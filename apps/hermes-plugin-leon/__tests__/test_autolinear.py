@@ -287,7 +287,7 @@ async def test_status_tool_reacts_to_the_opening_request_behind_a_progress_card(
     request_for_thread.assert_called_once_with(team, NEW, card)
     client.reactions_add.assert_awaited_once_with(channel=NEW, timestamp=COPY_TS, name="question")
     assert {entry.kwargs["name"] for entry in client.reactions_remove.await_args_list} == {
-        "gear", "bust_in_silhouette"}
+        "gear", "bust_in_silhouette", "satellite_antenna"}
     client.chat_postMessage.assert_not_awaited()
 
     result = await tools["slack_task_status"]({"status": "done"})

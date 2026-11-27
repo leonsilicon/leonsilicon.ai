@@ -572,7 +572,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Use Muse for research and complex work", guide)
         self.assertIn("Set up every Muse reminder and routine with muse_schedule", guide)
         self.assertIn("A standing feed watch is a Linear issue in the Watcher backlog status", guide)
-        self.assertIn("gets an Awaiting Hermes issue in its Routine project", guide)
+        self.assertIn("gets an Awaiting Hermes sub-issue under that Routine task", guide)
         self.assertIn("Silicon Dot", guide)
         self.assertIn("target desktop", guide)
         result = self.call("muse_handoff", task="Summarize LEON-1 and its open questions")

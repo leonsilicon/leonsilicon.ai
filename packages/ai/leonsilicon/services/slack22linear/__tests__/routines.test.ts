@@ -35,6 +35,7 @@ function fakeLinear() {
   const created: NewProject[] = [];
   const updated: { id: string; input: ProjectUpdate }[] = [];
   const issues: NewIssue[] = [];
+  const tracking = new Map<string, NewIssue>();
   const add = (name: string, status = "Routine", content = "", summary = "") => {
     const s = STATUSES.find((x) => x.name === status)!;
     const project: LinearProjectText = {
@@ -52,6 +53,19 @@ function fakeLinear() {
     projects.set(project.id, project);
     return project;
   };
+  const asIssue = (input: NewIssue) => ({
+    id: input.id,
+    identifier: "LEON-600",
+    number: 600,
+    title: input.title,
+    url: "",
+    description: input.description,
+    priority: 0,
+    state: { id: input.stateId, name: input.stateId, type: "backlog" },
+    teamKey: "LEON",
+    projectId: input.projectId,
+    dueDate: null,
+  });
   const api: RoutinesLinear = {
     projectsInStatus: async (_team, status) =>
       [...projects.values()].filter((p) => p.status.name === status && !p.gone),
@@ -88,28 +102,35 @@ function fakeLinear() {
     team: async () => ({
       id: "team-leon",
       states: [
+        { id: "st-routine", name: "Routine", type: "backlog" },
         { id: "st-hermes", name: "Awaiting Hermes", type: "started" },
         { id: "st-done", name: "Done", type: "completed" },
       ],
     }),
+    issue: async (id) => {
+      const input = tracking.get(id);
+      return input ? asIssue(input) : null;
+    },
+    updateIssue: async (id, update) => {
+      const input = tracking.get(id)!;
+      tracking.set(id, {
+        ...input,
+        ...update,
+        description: update.description ?? input.description,
+      });
+    },
     createIssue: async (input) => {
-      if (issues.some((i) => i.id === input.id)) throw new Error("Entity already exists");
-      issues.push(input);
-      return {
-        id: input.id,
-        identifier: `LEON-${600 + issues.length}`,
-        number: 600 + issues.length,
-        title: input.title,
-        url: "",
-        description: input.description,
-        priority: 0,
-        state: { id: input.stateId, name: "Awaiting Hermes", type: "started" },
-        teamKey: "LEON",
-        dueDate: null,
-      };
+      if (input.stateId === "st-routine") {
+        if (tracking.has(input.id)) throw new Error("Entity already exists");
+        tracking.set(input.id, input);
+      } else {
+        if (issues.some((i) => i.id === input.id)) throw new Error("Entity already exists");
+        issues.push(input);
+      }
+      return asIssue(input);
     },
   };
-  return { api, projects, created, updated, issues, add };
+  return { api, projects, created, updated, issues, tracking, add };
 }
 
 function setup() {
@@ -119,6 +140,7 @@ function setup() {
     config: {
       teamKey: "LEON",
       routineProjectStatus: "Routine",
+      routineState: "Routine",
       hermesState: "Awaiting Hermes",
       closedProjectTypes: ["completed", "canceled"],
     },
@@ -207,11 +229,16 @@ test("a routine Muse runs gets a Routine project linked to it, once", async () =
   assert.match(made!.description!, /daily@08:00 \(America\/Toronto\)/);
   assert.match(made!.content!, /goals\/briefing\/crons\/daily/);
   assert.equal(linear.issues.length, 0);
+  assert.equal(linear.tracking.size, 1);
+  const [task] = linear.tracking.values();
+  assert.equal(task!.projectId, made!.id);
+  assert.equal(routineLink(task!.description), "morning-briefing");
 
   advance(10 * 60_000);
   const again = await routines.run(snap(now(), heartbeat, briefing, reminder));
   assert.deepEqual(again.created, []);
   assert.equal(linear.created.length, 1);
+  assert.equal(linear.tracking.size, 1);
 });
 
 test("a paused routine without a project gets none", async () => {

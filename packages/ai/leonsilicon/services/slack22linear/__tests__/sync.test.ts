@@ -22,6 +22,7 @@ import {
   Sync,
   type Adoption,
   type CommandJob,
+  watcherContentId,
 } from "#sync";
 
 const LEON = "U0LEON00001";
@@ -41,6 +42,7 @@ const STATES: LinearIssue["state"][] = [
   "Awaiting Hermes:started",
   "Awaiting Leon:started",
   "Watcher:backlog",
+  "Routine:backlog",
   "Awaiting Trigger:started",
   "Done:completed",
   "Canceled:canceled",
@@ -80,6 +82,7 @@ function fakeLinear(makeChannel: MakeChannel, now: () => number = Date.now) {
   const created: { id: string; issueId: string; body: string; parentId?: string }[] = [];
   const updates: { id: string; input: IssueUpdate }[] = [];
   const newIssues: NewIssue[] = [];
+  const archivedStates = new Set<string>();
   const api: LinearApi = {
     issue: async (id) =>
       issues.get(id) ?? [...issues.values()].find((i) => i.identifier === id) ?? null,
@@ -88,7 +91,13 @@ function fakeLinear(makeChannel: MakeChannel, now: () => number = Date.now) {
       [...issues.values()].filter(
         (i) => !["completed", "canceled", "duplicate"].includes(i.state.type),
       ),
-    states: async () => STATES,
+    issuesInState: async (team, name) =>
+      [...issues.values()].filter((i) => i.teamKey === team && i.state.name === name),
+    states: async () => STATES.filter((item) => !archivedStates.has(item.id)),
+    archiveWorkflowState: async (id) => {
+      assert.ok(![...issues.values()].some((issue) => issue.state.id === id && !issue.archivedAt));
+      archivedStates.add(id);
+    },
     createIssue: async (input) => {
       if (issues.has(input.id)) throw new Error("Entity already exists");
       newIssues.push(input);
@@ -686,7 +695,7 @@ test("status moves post a message, mention the right party and move the section"
   assert.equal(channel.topic, "Notes from Slack");
   assert.equal(channel.archived, true);
   assert.equal(slack.sectionOf(channel.id), null);
-  assert.deepEqual(slack.order(), [], "closing empties and removes its section");
+  assert.deepEqual(slack.order(), ["Watchers"], "the dedicated Watchers section stays available");
 
   // Reopening brings the same channel back.
   issue.state = state("Executing");
@@ -731,14 +740,16 @@ test("sections are created in the configured order", async () => {
     [1, "Executing"],
     [2, "Awaiting Date"],
     [3, "Awaiting Leon"],
-    [4, "Awaiting Trigger"],
+    [4, "Watcher"],
+    [5, "Routine"],
   ] as const) {
     linear.addIssue(n, `task ${n}`, s);
     await sync.run("linear", issueHook(`issue-${n}`, "create"));
   }
   assert.deepEqual(slack.order(), [
     "Awaiting Leon",
-    "Awaiting Trigger",
+    "Watchers",
+    "Routines",
     "Executing",
     "Awaiting Date",
   ]);
@@ -1008,7 +1019,7 @@ test("an expired listener goes back to Leon with a comment, on its timer", async
   const listener = linear.addIssue(
     205,
     "switch to rogers `{event: Rogers deal, stop: 2026-12-01T09:00:00-05:00}`",
-    "Awaiting Trigger",
+    "Watcher",
   );
   await sync.run("linear", issueHook(listener.id, "create"));
   assert.equal(store.timer(`timer:${listener.id}`), Date.UTC(2026, 11, 1, 14, 0));
@@ -1768,6 +1779,7 @@ test("Leon's slash commands can set workflow details and close an issue silently
   assert.equal(issue.state.name, "Awaiting Init");
   await t.sync.run("command", slash("move watcher", 2));
   assert.equal(issue.state.name, "Watcher");
+  assert.equal(t.slack.sectionOf(channel.id), "Watchers");
   await t.sync.run("slack", statusReaction(channel.id, "gear"));
   assert.equal(issue.state.name, "Watcher");
   await t.sync.run("command", slash("move date --start 2026-12-01", 3));
@@ -1778,4 +1790,56 @@ test("Leon's slash commands can set workflow details and close an issue silently
   assert.equal(issue.state.name, "Done");
   assert.equal(channel.archived, true);
   assert.equal(t.slack.posts.length, posts);
+});
+
+test("a feed trigger reactivates the same task and links the event in its Slack channel", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t, "Watcher");
+  issue.description = "Watch for the reply from Meta.";
+  const payload = {
+    issueId: issue.id,
+    issueContentId: await watcherContentId(issue),
+    source: "feed-gmail",
+    permalink: "https://example.slack.com/archives/C0123456789/p1795521000000002",
+  };
+  await t.sync.run("reactivate-watcher", payload);
+  await t.sync.run("reactivate-watcher", payload);
+  assert.equal(t.linear.updates.length, 1);
+  assert.equal(issue.state.name, "Awaiting Hermes");
+  assert.match(issue.description, /Watch for the reply from Meta/);
+  issue.description = issue.description!.replace(payload.permalink, `<${payload.permalink}>`);
+  await t.sync.run("linear", issueHook(issue.id));
+  assert.match(t.slack.posts.at(-1)!.text, /Message in #feed-gmail/);
+  assert.ok(t.slack.posts.at(-1)!.text.includes(`<${payload.permalink}|Message in #feed-gmail>`));
+  assert.ok(t.slack.posts.at(-1)!.text.includes(`<@${HERMES}>`));
+  assert.equal(t.slack.sectionOf(channel.id), "Awaiting Hermes");
+  await t.sync.run("slack", statusReaction(channel.id, "satellite_antenna"));
+  assert.equal(issue.state.name, "Watcher");
+  assert.equal(t.slack.sectionOf(channel.id), "Watchers");
+  await t.sync.run("reactivate-watcher", payload);
+  assert.equal(issue.state.name, "Watcher", "a replay cannot undo a re-armed wait");
+  const next = {
+    ...payload,
+    issueContentId: await watcherContentId(issue),
+    permalink: payload.permalink + "3",
+  };
+  await t.sync.run("reactivate-watcher", next);
+  assert.equal(issue.state.name, "Awaiting Hermes");
+  assert.equal(issue.description?.split("### Latest feed trigger").length, 2);
+  assert.ok(issue.description?.includes(next.permalink));
+});
+
+test("backfill moves retired waits to Watcher and removes the legacy section", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t, "Awaiting Trigger");
+  issue.title = "[AWAITING: Meta Support] Check the reply";
+  const old = t.slack.sections.find((section) => section.name === "Watchers")!;
+  old.name = "Awaiting Trigger";
+  t.store.putIssue({ ...t.store.issue(issue.id)!, section: "Awaiting Trigger" });
+  await t.sync.backfill();
+  assert.equal(issue.state.name, "Watcher");
+  assert.equal(issueWorkflow(issue).who, "Meta Support");
+  assert.equal(t.slack.sectionOf(channel.id), "Watchers");
+  assert.ok(!t.slack.order().includes("Awaiting Trigger"));
+  assert.ok(!(await t.linear.api.states("LEON")).some((item) => item.name === "Awaiting Trigger"));
 });

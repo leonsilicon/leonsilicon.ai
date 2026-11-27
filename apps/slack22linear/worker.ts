@@ -3,6 +3,7 @@ import {
   feedEvent,
   feedMessage,
   museRun,
+  RoutineLinkPending,
   type Delivery,
   type FeedMessage,
 } from "@-/ai.leonsilicon.services.autotrigger";
@@ -353,11 +354,6 @@ export class SyncObject {
         }),
       );
     }
-    if (request.method === "POST" && url.pathname === "/autotrigger-channel") {
-      const { issueId } = (await request.json()) as { issueId: string };
-      const issue = this.#store.issue(issueId);
-      return json({ channel: issue && !issue.archived ? issue.channelId : null });
-    }
     if (url.pathname === "/issue-metadata") {
       if (!this.#teamId) {
         const { team_id } = await botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN)("auth.test");
@@ -457,7 +453,9 @@ export class SyncObject {
   }
 }
 
-type TriggerJob = { source: FeedMessage; delivery?: Delivery } | "done";
+type TriggerJob =
+  | { source: FeedMessage; delivery?: Delivery; routineLinkDeadline?: number }
+  | "done";
 const TRIGGER_KEEP_MS = 3 * 24 * 3600_000;
 
 /** One alarm-backed delivery per source message, shared by both Slack subscriptions. */
@@ -488,6 +486,17 @@ export class AutotriggerObject {
     try {
       await this.#run(job);
     } catch (error) {
+      if (error instanceof RoutineLinkPending) {
+        const now = Date.now();
+        const routineLinkDeadline = job.routineLinkDeadline ?? now + 30 * 60_000;
+        if (routineLinkDeadline > now) {
+          await this.#storage.transaction(async (txn) => {
+            await txn.put("job", { ...job, routineLinkDeadline });
+            await txn.setAlarm(now + 2 * 60_000);
+          });
+          return;
+        }
+      }
       log("autotrigger_failed", {
         channel: job.source.channel,
         ts: job.source.ts,
@@ -496,7 +505,8 @@ export class AutotriggerObject {
         ...(error instanceof Error && "status" in error ? { status: error.status } : {}),
       });
       // Cloudflare retries a thrown alarm up to six times.
-      if (retryCount < 6) throw new Error("Autotrigger delivery failed");
+      if (!(error instanceof RoutineLinkPending) && retryCount < 6)
+        throw new Error("Autotrigger delivery failed");
     }
     await this.#storage.transaction(async (txn) => {
       await txn.put("job", "done");
@@ -512,40 +522,30 @@ export class AutotriggerObject {
     const trigger = new Autotrigger({
       apiKey: env.OPENAI_API_KEY ?? "",
       linear,
-      watchers: {
-        status: config.watcherState,
-        routineStatus: config.routineProjectStatus,
-        hermesState: config.hermesState,
-        closedStateTypes: config.closedStateTypes,
-        linear,
-      },
-      channelFor: async (issueId) => {
-        const response = await stub(env).fetch(
-          new Request("https://sync/autotrigger-channel", {
-            method: "POST",
-            body: JSON.stringify({ issueId }),
-          }),
-        );
-        if (!response.ok) throw new Error(`Issue channel lookup failed: ${response.status}`);
-        const { channel } = (await response.json()) as { channel: string | null };
-        return channel;
-      },
-      session:
+      status: config.watcherState,
+      legacyState: config.triggerState,
+      routineStatus: config.routineProjectStatus,
+      routineState: config.routineState,
+      hermesState: config.hermesState,
+      reactivate: (source, watcher) =>
+        enqueue(
+          env,
+          `reactivate-watcher:${source.channel}:${source.ts}`,
+          "reactivate-watcher",
+          watcher,
+        ),
+      slack:
         env.SLACK_SESSION_TOKEN && env.SLACK_SESSION_COOKIE
           ? sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE })
-          : null,
-      bot: botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
-      hermesUserId: config.hermesUserId,
+          : botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
       teamKey: config.teamKey,
-      state: config.triggerState,
       timeZone: config.timeZone,
     });
     const delivery = job.delivery ?? (await trigger.select(job.source));
     if (!delivery) return;
     if (!job.delivery) {
-      if (delivery.kind !== "spawn") delivery.startedAt = Date.now();
       await this.#storage.put("job", { source: job.source, delivery });
     }
-    await trigger.deliver(job.source, delivery, Boolean(job.delivery));
+    await trigger.deliver(job.source, delivery);
   }
 }

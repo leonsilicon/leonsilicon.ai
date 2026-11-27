@@ -71,6 +71,7 @@ STATUS_REACTIONS = {
     "executing": "gear",
     "clarification": "question",
     "leon": "bust_in_silhouette",
+    "watcher": "satellite_antenna",
 }
 STATUS_SCHEMA = {
     "name": TOOL,
@@ -78,7 +79,7 @@ STATUS_SCHEMA = {
         "Set the current Linear issue's status by reacting to its original Slack request. "
         "Use executing while work is active, clarification when you need Leon's answer, "
         "and leon when there is a result for Leon to review or an action for him. "
-        "Use Linear's Watcher status for an issue responsible for watching incoming #feed- channels. "
+        "Use watcher when the issue should resume on a specific incoming feed message. "
         "Leon closes issues after review."
     ),
     "parameters": {

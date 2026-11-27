@@ -50,12 +50,14 @@ export type RoutinesLinear = Pick<
   | "updateProject"
   | "team"
   | "createIssue"
+  | "issue"
+  | "updateIssue"
 >;
 
 export interface RoutinesDeps {
   config: Pick<
     SyncConfig,
-    "teamKey" | "routineProjectStatus" | "hermesState" | "closedProjectTypes"
+    "teamKey" | "routineProjectStatus" | "routineState" | "hermesState" | "closedProjectTypes"
   >;
   linear: RoutinesLinear;
   sql: Sql;
@@ -82,6 +84,49 @@ export function routineLink(content: string): string | null {
 export function withRoutineLink(content: string, id: string): string {
   const rest = content.replace(LINK_LINE, "").trim();
   return rest ? `Muse routine: \`${id}\`\n\n${rest}` : `Muse routine: \`${id}\``;
+}
+
+/** A persistent task for the project and its linked Muse schedule. */
+export async function ensureRoutineTask(
+  linear: Pick<LinearClient, "issue" | "createIssue" | "updateIssue">,
+  team: NonNullable<Awaited<ReturnType<LinearClient["team"]>>>,
+  status: string,
+  projectId: string,
+  name: string,
+  scheduleId: string,
+): Promise<string> {
+  const state = team.states.find((item) => item.name === status);
+  if (!state) throw new Error(`no Linear issue status named ${status}`);
+  const id = await stableUuid(`routine-task:${projectId}`);
+  const existing = await linear.issue(id);
+  if (existing) {
+    const description = withRoutineLink(existing.description ?? "", scheduleId);
+    if (
+      !existing.archivedAt &&
+      !existing.trashed &&
+      (existing.state.id !== state.id ||
+        existing.projectId !== projectId ||
+        existing.description !== description)
+    )
+      await linear.updateIssue(id, { projectId, stateId: state.id, description });
+    return id;
+  }
+  try {
+    await linear.createIssue({
+      id,
+      teamId: team.id,
+      projectId,
+      stateId: state.id,
+      title: name,
+      description: withRoutineLink(
+        "Recurring work tracked by this issue and its linked project.",
+        scheduleId,
+      ),
+    });
+  } catch (error) {
+    if (!/already exists/i.test(String(error))) throw error;
+  }
+  return id;
 }
 
 /** Whether a Muse schedule is a routine: it repeats and isn't Muse's own heartbeat. */
@@ -311,6 +356,7 @@ export class Routines {
         if (!/already exists/i.test(String(error))) throw error;
       }
       this.#put(`link:${madeId}`, routine.id);
+      linkOf.set(madeId, routine.id);
       report.created.push(routine.id);
       this.#log("routine_project_created", { routine: routine.id, name });
     }
@@ -351,6 +397,20 @@ export class Routines {
       });
     }
 
+    for (const [projectId, scheduleId] of linkOf) {
+      const schedule = snapshot.schedules.find((entry) => entry.id === scheduleId);
+      if (!schedule || !isRoutine(schedule)) continue;
+      const name =
+        projects.find((project) => project.id === projectId)?.name ?? routineName(schedule);
+      await ensureRoutineTask(
+        this.#linear,
+        await this.#team(),
+        this.#c.routineState,
+        projectId,
+        name,
+        scheduleId,
+      );
+    }
     for (const problem of problems) if (await this.#raise(problem)) report.raised.push(problem.key);
     this.#put("snapshot-at", String(snapshot.at));
     return report;

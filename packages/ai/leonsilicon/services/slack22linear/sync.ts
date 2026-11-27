@@ -3,6 +3,7 @@ import { CLIENT_MSG_ID_PREFIX } from "@-/ai.leonsilicon.services.slack-as-leon";
 import { AWAITING_HERMES, matchStatus, parseCommand } from "#command";
 import type { AutolinearCommand } from "#command";
 import type { SyncConfig } from "#config";
+import { ROUTINES_SECTION, WATCHERS_SECTION } from "#config";
 import {
   channelName,
   channelNumber,
@@ -40,6 +41,30 @@ export interface LinearWebhook {
   data: { id: string };
   /** On an update, the changed fields' previous values. */
   updatedFrom?: Record<string, unknown>;
+}
+
+export interface WatcherTrigger {
+  issueId: string;
+  issueContentId: string;
+  source: string;
+  permalink: string;
+}
+
+export function watcherContentId(issue: Pick<LinearIssue, "title" | "description">) {
+  return stableUuid(JSON.stringify([issue.title, issue.description]));
+}
+
+const TRIGGER_HEADING = "### Latest feed trigger";
+const TRIGGER_BLOCK =
+  /^### Latest feed trigger\n\n\[Message in #(feed-[\w-]+)\]\(<?(https:\/\/[a-z0-9.-]+\.slack\.com\/[\w./?=&%-]+)>?\)(?:\n\n|$)/;
+
+export function watcherDescription(description: string | null): string {
+  return (description ?? "").replace(TRIGGER_BLOCK, "");
+}
+
+function watcherSlackLink(description: string | null): string | undefined {
+  const match = TRIGGER_BLOCK.exec(description ?? "");
+  return match ? `<${escapeSlack(match[2]!)}|Message in #${match[1]}>` : undefined;
 }
 
 export interface SlackFile {
@@ -207,6 +232,8 @@ export function statusForReaction(reaction: string, config: SyncConfig): string 
       return "Awaiting Clarification";
     case "bust_in_silhouette":
       return "Awaiting Leon";
+    case "satellite_antenna":
+      return config.watcherState;
     default:
       return undefined;
   }
@@ -314,6 +341,8 @@ export class Sync {
     } else if (kind === "timer") await this.onTimer((payload as { id: string }).id);
     else if (kind === "adopted") await this.onAdopted(payload as Adoption);
     else if (kind === "command") await this.onCommand(payload as CommandJob);
+    else if (kind === "reactivate-watcher")
+      await this.#reactivateWatcher(payload as WatcherTrigger);
     else if (RETIRED_JOBS.has(kind)) return;
     else if (kind === "routines") {
       // Muse's schedules, from the hermes22muse relay through autolinear's Worker.
@@ -476,8 +505,9 @@ export class Sync {
     if (mode === "live" && prev && prev.stateName !== issue.state.name)
       await this.#notifyStatus(rec.channelId, prev.stateName, issue);
 
-    if (rec.section !== issue.state.name && (await this.#place(rec.channelId, issue.state.name)))
-      rec.section = issue.state.name;
+    const section = this.#issueSection(issue.state.name);
+    if (rec.section !== section && (await this.#place(rec.channelId, section)))
+      rec.section = section;
 
     rec.stateName = issue.state.name;
     rec.title = issue.title;
@@ -765,7 +795,8 @@ export class Sync {
       issue.archivedAt ||
       issue.trashed ||
       issue.teamKey !== this.#c.teamKey ||
-      issue.state.name === this.#c.watcherState ||
+      this.#watching(issue.state.name) ||
+      issue.state.name === this.#c.routineState ||
       this.#c.closedStateTypes.includes(issue.state.type)
     )
       return;
@@ -834,7 +865,7 @@ export class Sync {
     const { keys } = command;
     const previous = issueWorkflow(issue);
     const meta = { ...previous };
-    for (const status of [this.#c.dateState, this.#c.triggerState]) {
+    for (const status of [this.#c.dateState, this.#c.watcherState]) {
       if (status === to) continue;
       for (const key of this.#statusKeys(status)) {
         if (key in keys) return `\`--${key}\` goes with *${status}* only`;
@@ -869,6 +900,37 @@ export class Sync {
     if (!moved) throw new Error(`could not refresh ${issue.identifier} after its slash command`);
     await this.syncIssue(moved, moved.state.name === to ? "quiet" : "live");
     this.#log("autolinear_command", { issue: issue.identifier, from: issue.state.name, to });
+  }
+
+  async #reactivateWatcher(trigger: WatcherTrigger): Promise<void> {
+    if (
+      !/^feed-[\w-]+$/.test(trigger.source) ||
+      !/^https:\/\/[a-z0-9.-]+\.slack\.com\/[\w./?=&%-]+$/i.test(trigger.permalink)
+    )
+      return;
+    const issue = await this.#linear.issue(trigger.issueId);
+    if (
+      !issue ||
+      issue.archivedAt ||
+      issue.trashed ||
+      issue.teamKey !== this.#c.teamKey ||
+      !this.#watching(issue.state.name) ||
+      (await watcherContentId(issue)) !== trigger.issueContentId
+    )
+      return;
+    const { stop } = issueWorkflow(issue);
+    if (stop && (metaInstant(stop, this.#c.timeZone)?.getTime() ?? 0) <= this.#now()) return;
+    const description = [
+      TRIGGER_HEADING,
+      `[Message in #${trigger.source}](${trigger.permalink})`,
+      watcherDescription(issue.description),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    await this.#linear.updateIssue(issue.id, {
+      description,
+      stateId: await this.#stateId(this.#c.hermesState),
+    });
   }
 
   // ── autolinear's issues ────────────────────────────────────────────────────
@@ -998,8 +1060,7 @@ export class Sync {
   }
 
   /**
-   * Moves an Awaiting Date issue whose `start` has come to its target status, sends an Awaiting
-   * Trigger issue whose `stop` has passed back to Leon, and announces an issue whose due time has
+   * Moves an Awaiting Date issue whose `start` has come to its target status, sends a Watcher issue whose `stop` has passed back to Leon, and announces an issue whose due time has
    * come in the feed channel, once. Then sets the issue's timer for whatever is left.
    */
   async #runTimes(issue: LinearIssue): Promise<void> {
@@ -1015,9 +1076,9 @@ export class Sync {
       await this.#move(issue, this.#c.dateTarget);
       this.#log("start_date_reached", { issue: issue.identifier });
       moved = true;
-    } else if (issue.state.name === this.#c.triggerState && come(meta.stop)) {
+    } else if (this.#watching(issue.state.name) && come(meta.stop)) {
       const { event, stop } = meta;
-      await this.#move(issue, this.#c.triggerExpiredTarget);
+      await this.#move(issue, this.#c.watcherExpiredTarget);
       await this.#linear.createComment({
         id: await stableUuid(`listener-expired:${issue.id}:${stop}`),
         issueId: issue.id,
@@ -1037,7 +1098,7 @@ export class Sync {
 
   /**
    * Sets the issue's timer for the earliest of its times still to act on: the `start` of an Awaiting
-   * Date issue, the `stop` of an Awaiting Trigger issue, and a due time not yet announced. A time
+   * Date issue, the `stop` of a Watcher, and a due time not yet announced. A time
    * already past goes off at once. A closed issue has no timer.
    */
   #planTimer(issue: LinearIssue): void {
@@ -1049,7 +1110,7 @@ export class Sync {
         if (at) times.push(at.getTime());
       };
       if (issue.state.name === this.#c.dateState) add(meta.start);
-      if (issue.state.name === this.#c.triggerState) add(meta.stop);
+      if (this.#watching(issue.state.name)) add(meta.stop);
       const due = this.#due(issue);
       if (due && !this.#store.fired(dueKey(issue.id, due.at))) times.push(due.at);
     }
@@ -1189,9 +1250,15 @@ export class Sync {
     const issues = await this.#linear.openIssues(this.#c.teamKey, this.#c.closedStateTypes);
     const open = new Set(issues.map((i) => i.id));
     for (const listed of issues) {
-      const issue = await this.#syncDue(listed);
+      const issue = await this.#syncDue(await this.#migrateWatcher(listed));
       const rec = this.#store.issue(issue.id);
-      if (!rec || rec.archived || rec.stateName !== issue.state.name || rec.title !== issue.title)
+      if (
+        !rec ||
+        rec.archived ||
+        rec.stateName !== issue.state.name ||
+        rec.title !== issue.title ||
+        (this.#sidebar && rec.section !== this.#issueSection(issue.state.name))
+      )
         await this.syncIssue(issue, "live");
       else {
         this.#issueMetadata.save(rec.channelId, issue);
@@ -1208,6 +1275,7 @@ export class Sync {
         this.#store.putIssue({ ...rec, archived: true, section: null });
       } else await this.syncIssue(issue, "live");
     }
+    await this.#retireTriggerStatus();
     await this.#reconcileProjects();
   }
 
@@ -1241,7 +1309,7 @@ export class Sync {
   async backfill(): Promise<void> {
     this.#channels = null;
     const issues = await this.#linear.openIssues(this.#c.teamKey, this.#c.closedStateTypes);
-    for (const issue of issues) await this.syncIssue(issue, "quiet");
+    for (const issue of issues) await this.syncIssue(await this.#migrateWatcher(issue), "quiet");
     const openNumbers = new Set(issues.map((i) => i.number));
     for (const channel of await this.#listChannels()) {
       const number = channelNumber(this.#c.channelPrefix, channel.name);
@@ -1261,6 +1329,7 @@ export class Sync {
         });
       this.#log("archived_closed", { issue: issue.identifier, channel: channel.name });
     }
+    await this.#retireTriggerStatus();
     await this.#reconcileProjects();
   }
 
@@ -1283,7 +1352,7 @@ export class Sync {
   /** Workflow details that belong to a status. */
   #statusKeys(status: string): string[] {
     if (status === this.#c.dateState) return ["start"];
-    if (status === this.#c.triggerState) return ["who", "event", "stop"];
+    if (this.#watching(status)) return ["who", "event", "stop"];
     return [];
   }
 
@@ -1292,7 +1361,7 @@ export class Sync {
    */
   async #move(issue: LinearIssue, to: string): Promise<void> {
     const meta = issueWorkflow(issue);
-    const stale = [this.#c.dateState, this.#c.triggerState]
+    const stale = [this.#c.dateState, this.#c.watcherState]
       .filter((status) => status !== to)
       .flatMap((status) => this.#statusKeys(status))
       .filter((key) => key in meta);
@@ -1475,7 +1544,46 @@ export class Sync {
   /** The managed sections, top to bottom: the statuses, then projects. */
   #order(): string[] {
     const { sectionOrder, projectSection } = this.#c;
-    return sectionOrder.includes(projectSection) ? sectionOrder : [...sectionOrder, projectSection];
+    return [...new Set([...sectionOrder.map((name) => this.#issueSection(name)), projectSection])];
+  }
+
+  #watching(state: string): boolean {
+    return state === this.#c.watcherState || state === this.#c.triggerState;
+  }
+
+  async #migrateWatcher(issue: LinearIssue): Promise<LinearIssue> {
+    if (issue.state.name !== this.#c.triggerState || issue.archivedAt || issue.trashed)
+      return issue;
+    await this.#linear.updateIssue(issue.id, {
+      stateId: await this.#stateId(this.#c.watcherState),
+    });
+    return (await this.#linear.issue(issue.id)) ?? issue;
+  }
+
+  async #retireTriggerStatus(): Promise<void> {
+    const { teamKey, triggerState, watcherState } = this.#c;
+    if (triggerState === watcherState) return;
+    const states = await this.#statesByName();
+    const retired = states.get(triggerState);
+    if (!retired || !states.has(watcherState)) return;
+    const remaining = await this.#linear.issuesInState(teamKey, triggerState);
+    if (remaining.some((issue) => !issue.archivedAt && !issue.trashed)) return;
+    await this.#linear.archiveWorkflowState(retired.id);
+    states.delete(triggerState);
+    this.#log("trigger_status_retired", { status: triggerState });
+  }
+
+  #issueSection(state: string): string {
+    if (this.#watching(state)) return WATCHERS_SECTION;
+    if (state === this.#c.routineState) return ROUTINES_SECTION;
+    return state;
+  }
+
+  #managedSections(order: string[]): string[] {
+    const transient = order.filter(
+      (name) => name !== WATCHERS_SECTION && name !== ROUTINES_SECTION,
+    );
+    return [...transient, this.#c.triggerState, this.#c.watcherState, this.#c.routineState];
   }
 
   /** Files the channel in the named section (a status, or projects). False when there's no session. */
@@ -1483,12 +1591,12 @@ export class Sync {
     if (!this.#sidebar) return false;
     const order = this.#order().includes(name) ? this.#order() : [...this.#order(), name];
     const sections = await this.#sidebar.ensure(order, [name]);
-    await this.#sidebar.move(channelId, name, sections, order);
+    await this.#sidebar.move(channelId, name, sections, this.#managedSections(order));
     return true;
   }
 
   async #unplace(channelId: string): Promise<void> {
-    await this.#sidebar?.release(channelId, this.#order());
+    await this.#sidebar?.release(channelId, this.#managedSections(this.#order()));
   }
 
   #mentions(issue: LinearIssue): string {
@@ -1509,10 +1617,14 @@ export class Sync {
     if (this.#store.commandMove(issue.id)?.toState === to) return;
     const mentions = this.#mentions(issue);
     const status = `*${from}* → *${to}*`;
+    const trigger =
+      this.#watching(from) && to === this.#c.hermesState
+        ? watcherSlackLink(issue.description)
+        : undefined;
     await tolerate(
       this.#bot("chat.postMessage", {
         channel: channelId,
-        text: `${status}${mentions ? `\n${mentions}` : ""}`,
+        text: [status, trigger, mentions].filter(Boolean).join("\n"),
         unfurl_links: false,
       }),
       ARCHIVED,
@@ -1522,10 +1634,13 @@ export class Sync {
   async #postIntro(channelId: string, issue: LinearIssue): Promise<void> {
     const { name } = parseTitle(issue.title);
     const safe = name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const description = linearToSlack(issueDescription(issue.description)).trim();
+    const description = linearToSlack(
+      issueDescription(watcherDescription(issue.description)),
+    ).trim();
     const excerpt = description.length > 2500 ? `${description.slice(0, 2500)}…` : description;
     const text = [
       `*<${issue.url}|${issue.identifier}: ${safe}>* · ${issue.state.name}`,
+      watcherSlackLink(issue.description),
       excerpt,
       this.#mentions(issue),
     ]

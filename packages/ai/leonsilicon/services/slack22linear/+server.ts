@@ -44,6 +44,7 @@ export type {
 } from "#linear";
 export {
   isRoutine,
+  ensureRoutineTask,
   readSnapshot,
   ROUTINE_MISSING_GRACE_MS,
   ROUTINE_SNAPSHOT_MAX_AGE_MS,
@@ -73,6 +74,8 @@ export {
   PROJECT_GRACE_MS,
   stableUuid,
   statusForReaction,
+  watcherContentId,
+  watcherDescription,
   Sync,
 } from "#sync";
 export type {
@@ -82,6 +85,7 @@ export type {
   SlackFile,
   SlackMessageEvent,
   SlackReactionEvent,
+  WatcherTrigger,
   SyncDeps,
 } from "#sync";
 export { hmacHex, verifyLinear, verifySlack } from "#verify";

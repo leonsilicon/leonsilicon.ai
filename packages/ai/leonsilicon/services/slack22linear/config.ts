@@ -12,7 +12,7 @@ export interface SyncConfig {
   leonUserId: string;
   /** Hermes's Slack bot user ID: invited to every channel and mentioned to wake it. */
   hermesUserId: string;
-  /** Sidebar sections in order, top to bottom. Each is named exactly after a Linear status. */
+  /** Sidebar sections in order, top to bottom. */
   sectionOrder: string[];
   /** Statuses that mention Leon when an issue moves into them. */
   mentionLeonStates: string[];
@@ -23,9 +23,10 @@ export interface SyncConfig {
   /** The status whose issues wait for a `start` date, and where they go when it arrives. */
   dateState: string;
   dateTarget: string;
-  /** The status for an external response or event, and where a timed wait goes when `stop` passes. */
+  /** The retired issue status, read only to migrate existing waits. */
   triggerState: string;
-  triggerExpiredTarget: string;
+  /** Where a timed Watcher goes when its stop date passes. */
+  watcherExpiredTarget: string;
   /** The status selected by Hermes's gear reaction. */
   executingState: string;
   /** Time zone for bare dates in title metadata, and for Linear's own due dates, which have no time. */
@@ -38,7 +39,7 @@ export interface SyncConfig {
   closedProjectTypes: string[];
   /**
    * The status that asks Hermes to pick an issue up. Issues the sync opens for Hermes start in it:
-   * a Watcher's new case, a Routine project that needs a look.
+   * a reminder, a routine run, or a Routine project that needs a look.
    */
   hermesState: string;
   /**
@@ -50,7 +51,12 @@ export interface SyncConfig {
    * The issue status of Leon's watchers. Their descriptions tell Autotrigger what to watch for.
    */
   watcherState: string;
+  /** The issue status of the task that tracks a linked Muse routine. */
+  routineState: string;
 }
+
+export const WATCHERS_SECTION = "Watchers";
+export const ROUTINES_SECTION = "Routines";
 
 const list = (value: string | undefined, fallback: string[]) =>
   value === undefined
@@ -63,8 +69,8 @@ const list = (value: string | undefined, fallback: string[]) =>
 export const DEFAULT_SECTION_ORDER = [
   "Awaiting Leon",
   "Awaiting Clarification",
-  "Awaiting Trigger",
-  "Watcher",
+  WATCHERS_SECTION,
+  ROUTINES_SECTION,
   "Awaiting Hermes",
   "Awaiting Init",
   "Awaiting Start",
@@ -94,8 +100,11 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     dateState: env.DATE_STATE ?? "Awaiting Date",
     dateTarget: env.DATE_TARGET ?? "Awaiting Start",
     triggerState: env.TRIGGER_STATE ?? DEFAULT_TRIGGER_STATE,
-    triggerExpiredTarget:
-      env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
+    watcherExpiredTarget:
+      env.WATCHER_EXPIRED_TARGET ??
+      env.TRIGGER_EXPIRED_TARGET ??
+      env.LISTENER_EXPIRED_TARGET ??
+      "Awaiting Leon",
     executingState: env.HERMES_ACK_STATE ?? "Executing",
     timeZone: env.TIME_ZONE ?? "America/Toronto",
     feedChannel: (env.LINEAR_FEED_CHANNEL ?? "feed-linear").replace(/^#/, ""),
@@ -104,5 +113,6 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     hermesState: env.HERMES_STATE ?? "Awaiting Hermes",
     routineProjectStatus: env.ROUTINE_PROJECT_STATUS ?? "Routine",
     watcherState: env.WATCHER_STATE ?? "Watcher",
+    routineState: env.ROUTINE_STATE ?? "Routine",
   };
 }

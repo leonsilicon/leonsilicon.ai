@@ -60,7 +60,7 @@ Other tasks:
 
 ## Autotrigger
 
-[Autotrigger](../../packages/ai/leonsilicon/services/autotrigger/README.md) matches new Slack feed messages against Awaiting Trigger issues. It uses this Worker's issue-channel map and posts a link to the source message as the slack22linear bot. Its decisions and delivery retries run outside the sync queue.
+[Autotrigger](../../packages/ai/leonsilicon/services/autotrigger/README.md) matches new Slack feed messages against Watcher issues. A clear match reactivates the same issue and links the event in its Slack channel. The sync also groups Watcher and Routine issue channels under Watchers and Routines.
 
 ## autolinear
 

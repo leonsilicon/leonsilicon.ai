@@ -6,7 +6,7 @@ import type {
   LinearProjectText,
   NewIssue,
   SlackCall,
-  SlackParams,
+  WatcherTrigger,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import {
   Autotrigger,
@@ -18,7 +18,6 @@ import {
 } from "@-/ai.leonsilicon.services.autotrigger";
 
 const SOURCE = "C01234567";
-const DESTINATION = "C34567890";
 const TS = "1795521000.000002";
 const ROOT_TS = "1795521000.000001";
 const LINK = "https://example.slack.com/archives/C01234567/p1795521000000002";
@@ -47,101 +46,6 @@ const issue: LinearIssue = {
   dueDate: null,
 };
 
-function setup(answer = "LEON-1", confidence = 0.98, candidates = [issue]) {
-  const calls: Record<string, unknown>[] = [];
-  const posts: SlackParams[] = [];
-  let current: LinearIssue | null = issue;
-  let priorPost: SlackParams | undefined;
-  let failPost = false;
-  const client: DecisionsClient = {
-    decisions: {
-      async create(body) {
-        calls.push(body as unknown as Record<string, unknown>);
-        return {
-          model: "gpt-6-luna",
-          answers: [
-            {
-              name: "trigger",
-              type: "choice",
-              choice: answer,
-              confidence,
-              probabilities: [{ value: answer, probability: confidence }],
-            },
-          ],
-          usage: {
-            input_tokens: 1,
-            input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
-            output_tokens: 1,
-            output_tokens_details: { reasoning_tokens: 0 },
-            total_tokens: 2,
-          },
-        };
-      },
-    },
-  };
-  const session: SlackCall = async (method, params) => {
-    assert.equal(params?.channel, SOURCE);
-    if (method === "chat.getPermalink") {
-      assert.equal(params?.message_ts, TS);
-      return { ok: true, permalink: LINK };
-    }
-    assert.equal(method, "conversations.replies");
-    assert.equal(params?.ts, ROOT_TS);
-    return {
-      ok: true,
-      messages: [
-        { ts: ROOT_TS, text: "App Review, did the mobile app pass review?" },
-        { ts: TS, text: message.text },
-        { ts: "1795521000.000003", text: "A later reply" },
-      ],
-    };
-  };
-  const bot: SlackCall = async (method, params = {}) => {
-    assert.equal(params.channel, DESTINATION);
-    if (method === "conversations.history") {
-      return {
-        ok: true,
-        messages: priorPost ? [{ metadata: JSON.parse(String(priorPost.metadata)) }] : [],
-      };
-    }
-    assert.equal(method, "chat.postMessage");
-    posts.push(params);
-    priorPost = params;
-    if (failPost) throw new Error("response lost");
-    return { ok: true };
-  };
-  const trigger = new Autotrigger({
-    apiKey: "",
-    client,
-    linear: {
-      issuesInState: async (team, state) => {
-        assert.equal(team, "LEON");
-        assert.equal(state, "Awaiting Trigger");
-        return candidates;
-      },
-      issue: async () => current,
-    },
-    channelFor: async (id) => (id === issue.id ? DESTINATION : null),
-    session,
-    bot,
-    teamKey: "LEON",
-    state: "Awaiting Trigger",
-    timeZone: "America/Toronto",
-    hermesUserId: HERMES,
-  });
-  return {
-    trigger,
-    calls,
-    posts,
-    setCurrent: (value: LinearIssue | null) => {
-      current = value;
-    },
-    loseSlackResponse: () => {
-      failPost = true;
-    },
-  };
-}
-
 test("accepts new bot messages and replies, and skips edits and held channels", async () => {
   const event = {
     type: "message",
@@ -169,61 +73,6 @@ test("accepts new bot messages and replies, and skips edits and held channels", 
     null,
   );
 });
-
-test("matches a fresh reply using its thread and posts one link to the mapped issue channel", async () => {
-  const { trigger, calls, posts } = setup();
-  const delivery = await trigger.select(message);
-  assert.ok(delivery && delivery.kind !== "spawn");
-  assert.equal(delivery.issueId, issue.id);
-  assert.equal(delivery.channel, DESTINATION);
-  assert.equal(delivery.permalink, LINK);
-  const input = JSON.stringify(calls[0]);
-  assert.match(input, /did the mobile app pass review/);
-  assert.match(input, /"waiting_for":\{"who":"App Review"/);
-  assert.doesNotMatch(input, /A later reply/);
-  await trigger.deliver(message, delivery, false);
-  assert.equal(posts.length, 1);
-  assert.match(String(posts[0]!.text), new RegExp(`<@${HERMES}> Autotrigger`));
-  assert.ok(String(posts[0]!.text).includes(`<${LINK}|#feed-gmail>`));
-  assert.ok(!String(posts[0]!.text).includes(message.text));
-  assert.equal(posts[0]!.unfurl_links, false);
-});
-
-test("does not post for low confidence, no match, archived or expired issues, or a status change", async () => {
-  for (const testCase of [setup("LEON-1", 0.89), setup("no_match")]) {
-    assert.equal(await testCase.trigger.select(message), null);
-    assert.deepEqual(testCase.posts, []);
-  }
-  const { trigger, calls } = setup("LEON-1", 0.98, [
-    { ...issue, archivedAt: "2026-11-23" },
-    { ...issue, title: "Wait for news `{stop: 2001-01-01}`" },
-  ]);
-  assert.equal(await trigger.select(message), null);
-  assert.deepEqual(calls, []);
-
-  const moved = setup();
-  const delivery = await moved.trigger.select(message);
-  assert.ok(delivery);
-  moved.setCurrent({ ...issue, state: { ...issue.state, name: "Executing" } });
-  await moved.trigger.deliver(message, delivery, false);
-  assert.deepEqual(moved.posts, []);
-  moved.setCurrent({ ...issue, description: "Now waiting for a different decision." });
-  await moved.trigger.deliver(message, delivery, false);
-  assert.deepEqual(moved.posts, []);
-});
-
-test("does not post twice when Slack saved a notification before its response was lost", async () => {
-  const { trigger, loseSlackResponse, posts } = setup();
-  const delivery = await trigger.select(message);
-  assert.ok(delivery && delivery.kind !== "spawn");
-  delivery.startedAt = Date.now();
-  loseSlackResponse();
-  await assert.rejects(trigger.deliver(message, delivery, false), /response lost/);
-  await trigger.deliver(message, delivery, true);
-  assert.equal(posts.length, 1);
-});
-
-// ── Watchers ─────────────────────────────────────────────────────────────────
 
 const WATCHER: LinearIssue = {
   ...issue,
@@ -259,36 +108,40 @@ const inquiry: FeedMessage = {
   files: [],
 };
 
-function watcherSetup(
-  answers: string[],
-  options: {
-    cases?: LinearIssue[];
-    watcher?: LinearIssue | null;
-    otherWatchers?: LinearIssue[];
-    routines?: LinearProjectText[];
-  } = {},
-) {
-  const decisions: Record<string, unknown>[] = [];
-  const created: NewIssue[] = [];
-  const posts: SlackParams[] = [];
-  let watcher = options.watcher === undefined ? WATCHER : options.watcher;
-  const cases = options.cases ?? [];
-  const activeWatchers = () =>
-    [watcher, ...(options.otherWatchers ?? [])].filter((item) => item !== null);
+test("a case title is the email's subject, else the first line", () => {
+  assert.equal(caseTitle(inquiry.text, "x"), "Paid collab with Brand for your TikTok");
+  assert.equal(
+    caseTitle("Just one line about <https://a.example|a link>", "x"),
+    "Just one line about a link",
+  );
+  assert.equal(
+    caseTitle("", "New case for Content Sponsorships"),
+    "New case for Content Sponsorships",
+  );
+});
+
+function setup({
+  answer = "LEON-2",
+  confidence = 0.98,
+  watchers = [WATCHER],
+  routines = [] as LinearProjectText[],
+} = {}) {
+  const asked: unknown[] = [];
+  const created = new Map<string, NewIssue>();
+  const reactivated: WatcherTrigger[] = [];
   const client: DecisionsClient = {
     decisions: {
       async create(body) {
-        decisions.push(body as unknown as Record<string, unknown>);
-        const choice = answers[decisions.length - 1] ?? "no_match";
+        asked.push(body);
         return {
           model: "gpt-6-luna",
           answers: [
             {
               name: "trigger",
               type: "choice",
-              choice,
-              confidence: 0.97,
-              probabilities: [{ value: choice, probability: 0.97 }],
+              choice: answer,
+              confidence,
+              probabilities: [{ value: answer, probability: confidence }],
             },
           ],
           usage: {
@@ -302,245 +155,164 @@ function watcherSetup(
       },
     },
   };
-  const slack: SlackCall = async (method, params = {}) => {
+  const slack: SlackCall = async (method) => {
     if (method === "chat.getPermalink") return { ok: true, permalink: LINK };
-    if (method === "chat.postMessage") {
-      posts.push(params);
-      return { ok: true };
-    }
+    if (method === "conversations.replies")
+      return {
+        ok: true,
+        messages: [
+          { ts: ROOT_TS, text: "Any news on the application?" },
+          { ts: TS, text: message.text },
+        ],
+      };
     throw new Error(`unexpected ${method}`);
   };
+  const issueFromInput = (input: NewIssue): LinearIssue => ({
+    ...issue,
+    id: input.id,
+    title: input.title,
+    description: input.description,
+    projectId: input.projectId,
+    parentId: input.parentId,
+    state: { id: input.stateId, name: input.stateId, type: "backlog" },
+  });
   const trigger = new Autotrigger({
     apiKey: "",
     client,
-    linear: {
-      issuesInState: async (_, status) => (status === "Watcher" ? activeWatchers() : [issue]),
-      issue: async (id) => [...cases, ...activeWatchers()].find((item) => item.id === id) ?? null,
-    },
-    channelFor: async (id) => (cases.some((c) => c.id === id) ? DESTINATION : null),
-    session: slack,
-    bot: slack,
+    slack,
+    status: "Watcher",
+    legacyState: "Awaiting Trigger",
+    routineStatus: "Routine",
+    routineState: "Routine",
+    hermesState: "Awaiting Hermes",
     teamKey: "LEON",
-    state: "Awaiting Trigger",
     timeZone: "America/Toronto",
-    hermesUserId: HERMES,
-    watchers: {
-      status: "Watcher",
-      routineStatus: "Routine",
-      hermesState: "Awaiting Hermes",
-      closedStateTypes: ["completed", "canceled", "duplicate"],
-      linear: {
-        projectsInStatus: async (team, status) => {
-          assert.equal(team, "LEON");
-          assert.equal(status, "Routine");
-          return options.routines ?? [];
-        },
-        openSubIssues: async (ids) => {
-          assert.deepEqual(ids, [WATCHER.id]);
-          return cases;
-        },
-        projectText: async (id) => options.routines?.find((routine) => routine.id === id) ?? null,
-        team: async () => ({
-          id: "team-leon",
-          states: [{ id: "state-hermes", name: "Awaiting Hermes", type: "started" }],
-        }),
-        createIssue: async (input) => {
-          if (created.some((c) => c.id === input.id)) throw new Error("Entity already exists");
-          created.push(input);
-          return { ...issue, id: input.id, title: input.title };
-        },
+    reactivate: async (_, request) => {
+      reactivated.push(request);
+    },
+    linear: {
+      issuesInState: async (_, state) => watchers.filter((item) => item.state.name === state),
+      issue: async (id) => {
+        const input = created.get(id);
+        return input ? issueFromInput(input) : (watchers.find((item) => item.id === id) ?? null);
+      },
+      updateIssue: async () => {
+        throw new Error("unexpected issue update");
+      },
+      projectsInStatus: async (_, status) => routines.filter((item) => item.status.name === status),
+      projectText: async (id) => routines.find((item) => item.id === id) ?? null,
+      team: async () => ({
+        id: "team-leon",
+        states: [
+          { id: "Routine", name: "Routine", type: "backlog" },
+          { id: "Awaiting Hermes", name: "Awaiting Hermes", type: "started" },
+        ],
+      }),
+      createIssue: async (input) => {
+        if (created.has(input.id)) throw new Error("Entity already exists");
+        created.set(input.id, input);
+        return issueFromInput(input);
       },
     },
   });
-  return {
-    trigger,
-    decisions,
-    created,
-    posts,
-    setWatcher: (value: LinearIssue | null) => {
-      watcher = value;
-    },
-  };
+  return { trigger, asked, created, reactivated };
 }
 
-test("a message a watcher is for opens a new Awaiting Hermes sub-issue under the watcher", async () => {
-  const { trigger, decisions, created, posts } = watcherSetup(["no_match", "W1"]);
+test("a matching feed event queues reactivation of the same Watcher issue", async () => {
+  const { trigger, asked, created, reactivated } = setup();
   const delivery = await trigger.select(inquiry);
-  assert.ok(delivery && delivery.kind === "spawn");
-  assert.equal(decisions.length, 2);
-  const asked = JSON.stringify(decisions[1]);
-  assert.match(asked, /Content Sponsorships/);
-  assert.match(asked, /New sponsorship or paid collaboration inquiries/);
-  assert.equal(delivery.title, "Paid collab with Brand for your TikTok");
-  assert.match(delivery.description, /\[Content Sponsorships\]\(https:\/\/linear\.app/);
-  assert.match(delivery.description, /> Hi Leon, we'd love to sponsor a TikTok/);
-  assert.match(delivery.description, /Never offer Instagram/);
-  assert.ok(delivery.description.includes(`(${LINK})`));
-  assert.doesNotMatch(delivery.description, new RegExp(HERMES));
-
-  await trigger.deliver(inquiry, delivery, false);
-  await trigger.deliver(inquiry, delivery, true);
-  assert.equal(created.length, 1);
-  assert.equal(created[0]!.parentId, WATCHER.id);
-  assert.equal(created[0]!.projectId, WATCHER.projectId);
-  assert.equal(created[0]!.stateId, "state-hermes");
-  assert.equal(created[0]!.id, delivery.issueId);
-  assert.deepEqual(posts, []);
+  assert.ok(delivery?.kind === "reactivate");
+  assert.equal(delivery.issueId, WATCHER.id);
+  assert.match(JSON.stringify(asked), /New sponsorship or paid collaboration inquiries/);
+  await trigger.deliver(inquiry, delivery);
+  assert.equal(reactivated[0]?.issueId, WATCHER.id);
+  assert.equal(reactivated[0]?.permalink, LINK);
+  assert.equal(created.size, 0);
 });
 
-test("an Awaiting Trigger issue that matches wins over the watchers", async () => {
-  const { trigger, decisions } = watcherSetup(["LEON-1", "W1"]);
-  const delivery = await trigger.select(inquiry);
-  assert.equal(decisions.length, 1);
-  assert.equal(delivery, null); // LEON-1 has no channel in this setup
+test("an existing wait still matches through cutover and uses earlier reply context", async () => {
+  const { trigger, asked } = setup({ watchers: [issue], answer: "LEON-1" });
+  const delivery = await trigger.select(message);
+  assert.ok(delivery?.kind === "reactivate");
+  assert.equal(delivery.issueId, issue.id);
+  assert.match(JSON.stringify(asked), /Any news on the application/);
+  assert.match(JSON.stringify(asked), /App Review/);
 });
 
-test("only a top-level #feed-muse run from Hermes can select a scheduled Watcher", () => {
-  const source = {
-    ...inquiry,
-    name: "feed-muse",
-    text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
-  };
+test("no match, low confidence, archived, expired and active issues do not reactivate", async () => {
+  for (const options of [
+    { answer: "no_match" },
+    { confidence: 0.4 },
+    { watchers: [{ ...WATCHER, archivedAt: "2026-11-27" }] },
+    {
+      watchers: [
+        {
+          ...WATCHER,
+          description: '### AutoLinear workflow\n\n```json\n{"stop":"2020-01-01"}\n```',
+        },
+      ],
+    },
+    { watchers: [{ ...WATCHER, state: { id: "Executing", name: "Executing", type: "started" } }] },
+  ])
+    assert.equal(await setup(options).trigger.select(inquiry), null);
+});
+
+const museMessage = {
+  ...inquiry,
+  name: "feed-muse",
+  text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
+};
+
+test("only a top-level #feed-muse post from Hermes carries a scheduled run", async () => {
   const bot = { user: HERMES, bot_id: "B01234567" };
-  assert.deepEqual(museRun(source, bot, HERMES), { scheduleId: "tripod", runId: "run-1" });
-  assert.equal(museRun(source, { user: HERMES }, HERMES), undefined);
-  assert.equal(museRun(source, { ...bot, user: "U98765432" }, HERMES), undefined);
-  assert.equal(museRun({ ...source, threadTs: ROOT_TS }, bot, HERMES), undefined);
-  assert.equal(museRun({ ...source, name: "feed-gmail" }, bot, HERMES), undefined);
+  assert.deepEqual(museRun(museMessage, bot, HERMES), { scheduleId: "tripod", runId: "run-1" });
+  assert.equal(museRun(museMessage, { user: HERMES }, HERMES), undefined);
+  assert.equal(museRun({ ...museMessage, threadTs: ROOT_TS }, bot, HERMES), undefined);
+  assert.equal(await setup().trigger.select(museMessage), null);
 });
 
-test("a Muse run prefers its linked Watcher and opens one Hermes case across Slack retries", async () => {
-  const linked = {
-    ...WATCHER,
-    description: "Muse schedule: `tripod`\n\nRemind Leon to bring the tripod.",
-  };
-  const fallback = { ...WATCHER, id: "fallback", description: "Muse schedule: \\*" };
-  const { trigger, decisions, created } = watcherSetup([], {
-    watcher: linked,
-    otherWatchers: [fallback],
-  });
-  const source: FeedMessage = {
-    ...inquiry,
-    name: "feed-muse",
-    text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
-    museRun: { scheduleId: "tripod", runId: "run-1" },
-  };
+test("a specifically linked one-time reminder reactivates its Watcher", async () => {
+  const linked = { ...WATCHER, description: "Muse schedule: tripod" };
+  const { trigger, reactivated, created } = setup({ watchers: [linked] });
+  const source = { ...museMessage, museRun: { scheduleId: "tripod", runId: "run-1" } };
   const delivery = await trigger.select(source);
-  assert.ok(delivery && delivery.kind === "spawn");
-  assert.deepEqual(delivery.target, { kind: "watcher", id: linked.id });
-  assert.match(delivery.description, /Remind Leon to bring the tripod/);
-  assert.match(delivery.description, /#feed-muse/);
-  const retry = await trigger.select({ ...source, ts: "1795521001.000002" });
-  assert.ok(retry && retry.kind === "spawn");
-  assert.equal(retry.issueId, delivery.issueId);
-  await trigger.deliver(source, delivery, false);
-  await trigger.deliver(source, retry, true);
-  assert.equal(created.length, 1);
-  assert.equal(created[0]!.stateId, "state-hermes");
-  assert.equal(decisions.length, 0);
-
-  const unmatched = await trigger.select({
-    ...source,
-    museRun: { scheduleId: "other", runId: "run-2" },
-  });
-  assert.ok(unmatched?.kind === "spawn");
-  assert.deepEqual(unmatched.target, { kind: "watcher", id: fallback.id });
-
-  const conflicting = watcherSetup([], {
-    watcher: linked,
-    otherWatchers: [{ ...linked, id: "dupe" }, fallback],
-  });
-  await assert.rejects(conflicting.trigger.select(source), /one matching Watcher/);
+  assert.ok(delivery?.kind === "reactivate");
+  await trigger.deliver(source, delivery);
+  assert.equal(reactivated[0]?.issueId, linked.id);
+  assert.equal(created.size, 0);
 });
 
-test("adding a Muse schedule link preserves a Watcher's other feeds", async () => {
-  const watcher = { ...WATCHER, description: `${WATCHER.description}\n\nMuse schedule: tripod` };
-  const { trigger, decisions } = watcherSetup(["no_match", "W1"], { watcher });
-  const imitation = {
-    ...inquiry,
-    name: "feed-muse",
-    text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
-  };
-  assert.equal(await trigger.select(imitation), null);
-  assert.equal(decisions.length, 0);
-  const delivery = await trigger.select(inquiry);
-  assert.ok(delivery?.kind === "spawn");
-  assert.deepEqual(delivery.target, { kind: "watcher", id: watcher.id });
-});
-
-test("a follow-up in a watcher's open case goes to that case, not a new issue", async () => {
-  const open: LinearIssue = {
-    ...issue,
-    id: "case-1",
-    identifier: "LEON-700",
-    title: "Paid collab with Brand",
-    state: { id: "state-leon", name: "Awaiting Leon", type: "started" },
-    parentId: WATCHER.id,
-  };
-  const { trigger, decisions, created, posts } = watcherSetup(["no_match", "LEON-700"], {
-    cases: [open],
-  });
-  const delivery = await trigger.select(inquiry);
-  assert.ok(delivery && delivery.kind !== "spawn");
-  assert.equal(delivery.watcherId, WATCHER.id);
-  assert.match(JSON.stringify(decisions[1]), /"open_cases":\[\{"id":"LEON-700","watcher":"W1"/);
-  await trigger.deliver(inquiry, delivery, false);
-  assert.equal(created.length, 0);
-  assert.equal(posts.length, 1);
-  assert.match(String(posts[0]!.text), /a possible follow-up for this case/);
-
-  const closed = watcherSetup(["no_match", "LEON-700"], { cases: [open] });
-  closed.setWatcher(null);
-  await closed.trigger.deliver(inquiry, delivery, false);
-  assert.deepEqual(closed.posts, []);
-});
-
-test("nothing is opened when no watcher is clearly for the message, or the watcher closed", async () => {
-  const none = watcherSetup(["no_match", "no_match"]);
-  assert.equal(await none.trigger.select(inquiry), null);
-
-  const closed = watcherSetup(["no_match", "W1"]);
-  const delivery = await closed.trigger.select(inquiry);
-  assert.ok(delivery);
-  closed.setWatcher({ ...WATCHER, state: { id: "closed", name: "Done", type: "completed" } });
-  await closed.trigger.deliver(inquiry, delivery, false);
-  assert.equal(closed.created.length, 0);
-
-  const without = watcherSetup([], { watcher: null });
-  assert.equal(await without.trigger.select({ ...inquiry, text: "Unrelated" }), null);
-  assert.equal(without.decisions.length, 1);
-});
-
-test("a repeating Muse run opens a case in its Routine project", async () => {
-  const { trigger, created } = watcherSetup([], {
-    watcher: { ...WATCHER, description: "Muse schedule: tripod" },
-    routines: [ROUTINE],
-  });
-  const source: FeedMessage = {
-    ...inquiry,
-    name: "feed-muse",
-    text: "Muse reminder due: Prep camera gear",
-    museRun: { scheduleId: "tripod", runId: "run-1" },
-  };
+test("the fallback Watcher opens one issue per otherwise unlinked one-time reminder", async () => {
+  const fallback = { ...WATCHER, description: "Muse schedule: \\*" };
+  const { trigger, created } = setup({ watchers: [fallback] });
+  const source = { ...museMessage, museRun: { scheduleId: "tripod", runId: "run-1" } };
   const delivery = await trigger.select(source);
   assert.ok(delivery?.kind === "spawn");
-  assert.deepEqual(delivery.target, { kind: "routine", id: ROUTINE.id });
+  await trigger.deliver(source, delivery);
+  await trigger.deliver(source, delivery);
+  assert.equal(created.size, 1);
+  assert.equal(created.get(delivery.issueId)?.parentId, fallback.id);
+});
+
+test("a recurring run files work under the persistent Routine task", async () => {
+  const source = {
+    ...museMessage,
+    text: museMessage.text.replace("reminder", "routine"),
+    museRun: { scheduleId: "tripod", runId: "run-1" },
+  };
+  await assert.rejects(setup().trigger.select(source), /no linked Routine project/);
+  const { trigger, created } = setup({ routines: [ROUTINE] });
+  const delivery = await trigger.select(source);
+  assert.ok(delivery?.kind === "spawn");
   assert.match(delivery.description, /Pack the tripod and camera/);
-  await trigger.deliver(source, delivery, false);
-  await trigger.deliver(source, delivery, true);
-  assert.equal(created.length, 1);
-  assert.equal(created[0]!.projectId, ROUTINE.id);
-  assert.equal(created[0]!.parentId, undefined);
-});
-
-test("a case title is the email's subject, else the first line", () => {
-  assert.equal(caseTitle(inquiry.text, "x"), "Paid collab with Brand for your TikTok");
-  assert.equal(
-    caseTitle("Just one line about <https://a.example|a link>", "x"),
-    "Just one line about a link",
-  );
-  assert.equal(
-    caseTitle("", "New case for Content Sponsorships"),
-    "New case for Content Sponsorships",
-  );
+  await trigger.deliver(source, delivery);
+  await trigger.deliver(source, delivery);
+  assert.equal(created.size, 2);
+  const run = created.get(delivery.issueId);
+  assert.equal(run?.projectId, ROUTINE.id);
+  assert.equal(run?.stateId, "Awaiting Hermes");
+  const tracker = created.get(run!.parentId!);
+  assert.equal(tracker?.stateId, "Routine");
+  assert.equal(tracker?.projectId, ROUTINE.id);
+  assert.match(tracker!.description, /Muse routine: `tripod`/);
 });

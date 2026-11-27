@@ -69,6 +69,7 @@ export interface LinearApi {
   issue(id: string): Promise<LinearIssue | null>;
   comment(id: string): Promise<LinearComment | null>;
   openIssues(teamKey: string, closedTypes: string[]): Promise<LinearIssue[]>;
+  issuesInState(teamKey: string, stateName: string): Promise<LinearIssue[]>;
   project(id: string): Promise<LinearProject | null>;
   openProjects(teamKey: string, closedTypes: string[]): Promise<LinearProject[]>;
   closedProjectChannels(teamKey: string, closedTypes: string[]): Promise<string[]>;
@@ -84,6 +85,7 @@ export interface LinearApi {
     integrationId: string;
   }): Promise<void>;
   states(teamKey: string): Promise<LinearState[]>;
+  archiveWorkflowState(id: string): Promise<void>;
   /** When the issue's status last changed (ms), from its history; null when it never has. */
   lastStatusChange(id: string): Promise<number | null>;
   /**
@@ -459,6 +461,14 @@ export class LinearClient implements LinearApi {
     return data.workflowStates.nodes;
   }
 
+  async archiveWorkflowState(id: string): Promise<void> {
+    const data = await this.gql<{ workflowStateArchive: { success: boolean } }>(
+      `mutation($id: String!) { workflowStateArchive(id: $id) { success } }`,
+      { id },
+    );
+    if (!data.workflowStateArchive.success) throw new LinearError("workflowStateArchive failed");
+  }
+
   /** The team with this key, or null. Callers cache it: creating an issue then takes one request. */
   async team(key: string): Promise<LinearTeam | null> {
     const data = await this.gql<{
@@ -535,23 +545,6 @@ export class LinearClient implements LinearApi {
           project: { id: { in: $projects } }, state: { type: { nin: $closed } } }) {
           nodes { ${ISSUE_FIELDS} } } }`,
       { projects: projectIds, closed: closedTypes, first: limit },
-    );
-    return data.issues.nodes.map(toIssue);
-  }
-
-  /** Open cases under these watcher issues, newest first. */
-  async openSubIssues(
-    parentIds: string[],
-    closedTypes: string[],
-    limit: number,
-  ): Promise<LinearIssue[]> {
-    if (!parentIds.length) return [];
-    const data = await this.gql<{ issues: { nodes: IssueNode[] } }>(
-      `query($parents: [ID!], $closed: [String!], $first: Int) {
-        issues(first: $first, orderBy: createdAt, filter: {
-          parent: { id: { in: $parents } }, state: { type: { nin: $closed } } }) {
-          nodes { ${ISSUE_FIELDS} } } }`,
-      { parents: parentIds, closed: closedTypes, first: limit },
     );
     return data.issues.nodes.map(toIssue);
   }
