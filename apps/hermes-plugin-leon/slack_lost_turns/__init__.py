@@ -8,10 +8,8 @@ have nobody to ask, so Hermes settles those itself as interrupted, never replaye
 (``gateway/session_unattended_unknown.py``).
 
 In Leon's Slack this pause stranded tasks: on 2026-11-26 the gateway died six times, and LEON-494's
-"mark as done" was answered with the pause notice hours later. Nobody types ``/hermes discard``, and
-slack22linear already follows up on a turn that never ended (Autolinear's reminder, then Executing's
-lease, which hands the issue to Leon). So a lost turn from Slack settles like an automation turn: as
-interrupted, never replayed, with a notice in the transcript that tells the next turn what happened.
+"mark as done" was answered with the pause notice hours later. A lost Slack turn settles as
+interrupted and adds a notice to the transcript so the next turn knows what happened.
 The next message in the conversation then runs, with the lost request still in its history.
 
 It wraps Hermes's two settling points, ``settle_recovered_unattended`` (boot recovery, before any

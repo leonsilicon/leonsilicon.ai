@@ -50,24 +50,11 @@ export interface ProjectAppearance {
   icon: string | null;
 }
 
-/**
- * Hermes's 👀 moved an issue to Executing: the status it had before, and when the move was
- * done (ms; null while it's under way). Autolinear's reminder names that status, so Hermes can put
- * the issue back with a command.
- */
-export interface AckRecord {
-  issueId: string;
-  fromState: string;
-  at: number | null;
-  /** The message Hermes took up, or its thread parent for acknowledgements saved by older versions. */
-  messageTs: string | null;
-}
-
 /** A command that changes state, saved before the Linear write so a webhook can finish the sync. */
 export interface CommandMove {
   issueId: string;
   ts: string;
-  by: "hermes" | "leon";
+  by: "hermes" | "leon" | "reaction";
   fromState: string;
   toState: string;
 }
@@ -103,13 +90,9 @@ const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS matrix_project_appearance (
     channel_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, color TEXT, icon TEXT)`,
   `CREATE TABLE IF NOT EXISTS fired (key TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS acks (issue_id TEXT PRIMARY KEY, from_state TEXT NOT NULL, at INTEGER, thread_ts TEXT)`,
   `CREATE TABLE IF NOT EXISTS command_moves (
     issue_id TEXT PRIMARY KEY, ts TEXT NOT NULL, caller TEXT NOT NULL,
     from_state TEXT NOT NULL, to_state TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS progress_edits (
-    channel_id TEXT NOT NULL, message_ts TEXT NOT NULL, revision TEXT NOT NULL, answer_digest TEXT NOT NULL,
-    PRIMARY KEY (channel_id, message_ts))`,
 ];
 
 const MAX_ATTEMPTS = 6;
@@ -158,8 +141,6 @@ export class Store {
   constructor(sql: Sql) {
     this.#sql = sql;
     for (const statement of MIGRATIONS) sql.exec(statement);
-    if (!sql.exec(`PRAGMA table_info(acks)`).some((column) => column.name === "thread_ts"))
-      sql.exec(`ALTER TABLE acks ADD COLUMN thread_ts TEXT`);
   }
 
   issue(issueId: string): IssueRecord | null {
@@ -366,21 +347,6 @@ export class Store {
     );
   }
 
-  /** Moves each timer whose key starts with `prefix` and goes off before `at` to `at`. */
-  postponeTimers(prefix: string, at: number, now: number): void {
-    const rows = this.#sql.exec(
-      `SELECT id, kind, payload FROM queue WHERE substr(id, 1, ?) = ? AND not_before < ?`,
-      prefix.length,
-      prefix,
-      at,
-    );
-    for (const row of rows) {
-      const id = row.id as string;
-      const key = id.slice(0, id.lastIndexOf("@"));
-      this.setTimer(key, row.kind as string, JSON.parse(row.payload as string), at, now);
-    }
-  }
-
   /** When `key` goes off next (ms), or null when it isn't set. */
   timer(key: string): number | null {
     const prefix = `${key}@`;
@@ -392,114 +358,15 @@ export class Store {
     return row?.t === null || row?.t === undefined ? null : Number(row.t);
   }
 
-  /** The current timer and its payload, including a retry's next run time. */
-  timerJob<T>(key: string): { id: string; at: number; payload: T } | null {
-    const prefix = `${key}@`;
-    const row = this.#sql.exec(
-      `SELECT id, not_before, payload FROM queue WHERE substr(id, 1, ?) = ? LIMIT 1`,
-      prefix.length,
-      prefix,
-    )[0];
-    return row
-      ? {
-          id: row.id as string,
-          at: Number(row.not_before),
-          payload: JSON.parse(row.payload as string),
-        }
-      : null;
-  }
-
-  /** Saves a job's progress without changing its run time or retry count. */
-  saveJobPayload(id: string, payload: unknown): void {
-    this.#sql.exec(`UPDATE queue SET payload = ? WHERE id = ?`, JSON.stringify(payload), id);
-  }
-
-  /** Remember the newest card revision. Agent-report edits carry the same answer digest. */
-  progressAnswerChanged(channel: string, ts: string, revision: string, digest: string): boolean {
-    const prior = this.#sql.exec(
-      `SELECT revision, answer_digest FROM progress_edits WHERE channel_id = ? AND message_ts = ?`,
-      channel,
-      ts,
-    )[0];
-    if (prior && String(prior.revision) >= revision) return false;
-    this.#sql.exec(
-      `INSERT INTO progress_edits (channel_id, message_ts, revision, answer_digest) VALUES (?, ?, ?, ?)
-       ON CONFLICT (channel_id, message_ts) DO UPDATE SET
-         revision = excluded.revision, answer_digest = excluded.answer_digest`,
-      channel,
-      ts,
-      revision,
-      digest,
-    );
-    return prior ? prior.answer_digest !== digest : Boolean(digest);
-  }
-
   /** Whether something that should happen once, such as an issue's due notice, already has. */
   fired(key: string): boolean {
     return this.#sql.exec(`SELECT key FROM fired WHERE key = ?`, key).length > 0;
   }
 
-  /** What happened once since `since` (ms) whose key starts with `prefix`, oldest first. */
-  firedSince(prefix: string, since: number): { key: string; at: number }[] {
-    return this.#sql
-      .exec(
-        `SELECT key, at FROM fired WHERE substr(key, 1, ?) = ? AND at > ? ORDER BY at`,
-        prefix.length,
-        prefix,
-        since,
-      )
-      .map((r) => ({ key: r.key as string, at: Number(r.at) }));
-  }
-
-  /** Whether a person wrote in the channel after the message `ts` (their messages become comments). */
-  spokeAfter(channelId: string, ts: string): boolean {
-    return (
-      this.#sql.exec(
-        `SELECT 1 FROM comments WHERE channel_id = ? AND origin = 'slack' AND slack_ts > ? LIMIT 1`,
-        channelId,
-        ts,
-      ).length > 0
-    );
-  }
-
-  /** The ts of the newest message a person wrote in the channel (mirrored as a comment), or null. */
-  lastSpoke(channelId: string): string | null {
-    const row = this.#sql.exec(
-      `SELECT MAX(slack_ts) AS ts FROM comments WHERE channel_id = ? AND origin = 'slack'`,
-      channelId,
-    )[0];
-    return typeof row?.ts === "string" ? row.ts : null;
-  }
-
-  ack(issueId: string): AckRecord | null {
-    const row = this.#sql.exec(
-      `SELECT from_state, at, thread_ts FROM acks WHERE issue_id = ?`,
-      issueId,
-    )[0];
-    if (!row) return null;
-    return {
-      issueId,
-      fromState: row.from_state as string,
-      at: row.at === null || row.at === undefined ? null : Number(row.at),
-      messageTs: (row.thread_ts as string | null) ?? null,
-    };
-  }
-
-  putAck(ack: AckRecord): void {
-    // Older versions wrote the thread parent to this column. It still gives pending moves a target.
-    this.#sql.exec(
-      `INSERT INTO acks (issue_id, from_state, at, thread_ts) VALUES (?, ?, ?, ?)
-       ON CONFLICT (issue_id) DO UPDATE SET from_state = excluded.from_state, at = excluded.at,
-         thread_ts = excluded.thread_ts`,
-      ack.issueId,
-      ack.fromState,
-      ack.at,
-      ack.messageTs,
-    );
-  }
-
-  dropAck(issueId: string): void {
-    this.#sql.exec(`DELETE FROM acks WHERE issue_id = ?`, issueId);
+  /** When an event was last recorded under this key. */
+  firedAt(key: string): number | null {
+    const row = this.#sql.exec(`SELECT at FROM fired WHERE key = ?`, key)[0];
+    return row ? Number(row.at) : null;
   }
 
   commandMove(issueId: string): CommandMove | null {

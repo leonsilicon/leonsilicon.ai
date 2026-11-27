@@ -1,12 +1,5 @@
 export { IssueMetadata } from "#issue-metadata";
-export {
-  AWAITING_PREFIX,
-  COMMAND_KEYS,
-  commandLine,
-  commandUsage,
-  matchStatus,
-  parseCommand,
-} from "#command";
+export { AWAITING_PREFIX, COMMAND_KEYS, matchStatus, parseCommand } from "#command";
 export type { AutolinearCommand, ParsedCommand } from "#command";
 export { DEFAULT_SECTION_ORDER, loadConfig } from "#config";
 export type { SyncConfig } from "#config";
@@ -70,42 +63,25 @@ export type {
 export { botClient, Sidebar, SlackError, tolerate } from "#slack";
 export type { Section, SlackCall, SlackParams, SlackResponse } from "#slack";
 export { Store } from "#store";
-export type {
-  AckRecord,
-  CommentRecord,
-  IssueRecord,
-  Job,
-  ProjectRecord,
-  Row,
-  Sql,
-  SqlValue,
-} from "#store";
+export type { CommentRecord, IssueRecord, Job, ProjectRecord, Row, Sql, SqlValue } from "#store";
 export {
   ADOPT_WAIT_MS,
-  ANSWER_SETTLE_MS,
   AUTOLINEAR_ID_PREFIX,
   autolinearIssueId,
-  COMMAND_SETTLE_MS,
   excerptQuote,
-  hermesCommandContent,
   isAutolinearIssue,
-  MAX_REMINDERS,
   PROJECT_GRACE_MS,
-  readMuseAnswer,
-  readTurns,
   stableUuid,
-  STUCK_MS,
+  statusForReaction,
   Sync,
 } from "#sync";
 export type {
   Adoption,
   CommandJob,
   LinearWebhook,
-  MuseAnswer,
   SlackFile,
   SlackMessageEvent,
   SlackReactionEvent,
   SyncDeps,
-  Turns,
 } from "#sync";
 export { hmacHex, verifyLinear, verifySlack } from "#verify";

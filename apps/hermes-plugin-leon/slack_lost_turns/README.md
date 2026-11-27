@@ -8,7 +8,7 @@ Hermes plugin: when Hermes restarts in the middle of a turn on a Slack message, 
 
 Hermes fences a turn whose gateway died under it as `unknown` and pauses its conversation behind it, because only the person who sent it knows whether to send it again. Every later message there is saved but not answered, and the first one gets "⏸️ This conversation is paused: a previous turn did not finish when Hermes restarted … Send /hermes discard to drop the lost turn and continue". Hermes settles automation turns (cron, webhooks) itself, since there's nobody to ask.
 
-In Leon's Slack that pause stranded tasks. On 2026-11-26 the gateway died six times. LEON-494's "mark as done" at 10:08 ET died in the 10:14 crash, and Leon's "mark as done" at 1:54 PM got the pause notice instead of an answer. Nobody types `/hermes discard`, and [slack22linear](../../../packages/ai/leonsilicon/services/slack22linear/README.md) already follows up on a turn that never ended: Autolinear reminds Hermes to pick it up from where it stopped, and Executing's lease hands the issue to Leon.
+In Leon's Slack that pause stranded tasks. On 2026-11-26 the gateway died six times. LEON-494's "mark as done" at 10:08 ET died in the 10:14 crash, and Leon's "mark as done" at 1:54 PM got the pause notice instead of an answer.
 
 ## What it does
 
@@ -17,7 +17,7 @@ A lost turn from Slack (its sender is `messaging:` with platform `slack`) settle
 It wraps Hermes's two settling points in `gateway/session_unattended_unknown.py`:
 
 - `settle_recovered_unattended`, at boot, before any conversation runs (when Hermes has loaded plugins by then);
-- `settle_unattended_unknown`, when a conversation's queue finds a lost turn at its head, which is what the next message, or Autolinear's reminder, does.
+- `settle_unattended_unknown`, when a conversation's queue finds a lost turn at its head, when the next Slack message arrives.
 
 Turns from other platforms still pause. It decides in Python, not through the policy bridge, because boot recovery runs on a worker thread before the gateway is up. If Hermes's settling points change, it logs a warning and Hermes pauses as before.
 

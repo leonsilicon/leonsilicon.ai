@@ -24,32 +24,8 @@ export interface SyncConfig {
   /** The status for an external response or event, and where a timed wait goes when `stop` passes. */
   triggerState: string;
   triggerExpiredTarget: string;
-  /**
-   * Hermes's reaction (Slack's name, no colons) to Leon's message when it takes it up (👀). The
-   * issue moves to `hermesAckState` at once, so the sidebar shows Hermes has it (`Sync.onHermesAck`).
-   */
-  hermesAckReaction: string;
-  hermesAckState: string;
-  /**
-   * Where an issue in `hermesAckState` goes when its lease ends with nothing working on it
-   * (`Sync.onLeaseEnded`): to someone who will see it.
-   */
-  leaseEndedTarget: string;
-  /** The status autolinear opens new issues in. `stay` never puts an issue back in it. */
-  intakeState: string;
-  /**
-   * Hermes's reactions (Slack's names, no colons) to the message it took up once its turn is over
-   * (✅), or once its turn failed (❌). Hermes then owes Autolinear a command (`Sync.onAnswered`).
-   */
-  hermesAnsweredReaction: string;
-  hermesFailedReaction: string;
-  /**
-   * Autolinear's bot user (Leon's rule, 2026-11-23): Hermes ends every turn in an issue channel with
-   * a line mentioning it that says what to do with the channel (`#command`), and it reminds Hermes
-   * when a turn ends without one. Null until the bot exists: then no reminders are sent, and only a
-   * plain-text `@Autolinear` line is read as a command.
-   */
-  autolinearUserId: string | null;
+  /** The status selected by Hermes's gear reaction. */
+  executingState: string;
   /** Time zone for bare dates in title metadata, and for Linear's own due dates, which have no time. */
   timeZone: string;
   /** The public channel where issues coming due are announced, created when missing: `feed-linear`. */
@@ -118,13 +94,7 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     triggerState: env.TRIGGER_STATE ?? "Awaiting Trigger",
     triggerExpiredTarget:
       env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
-    hermesAckReaction: env.HERMES_ACK_REACTION ?? "eyes",
-    hermesAckState: env.HERMES_ACK_STATE ?? "Executing",
-    leaseEndedTarget: env.LEASE_ENDED_TARGET ?? "Awaiting Leon",
-    intakeState: env.INTAKE_STATE ?? "Awaiting Init",
-    hermesAnsweredReaction: env.HERMES_ANSWERED_REACTION ?? "white_check_mark",
-    hermesFailedReaction: env.HERMES_FAILED_REACTION ?? "x",
-    autolinearUserId: env.AUTOLINEAR_BOT_USER_ID?.trim() || null,
+    executingState: env.HERMES_ACK_STATE ?? "Executing",
     timeZone: env.TIME_ZONE ?? "America/Toronto",
     feedChannel: (env.LINEAR_FEED_CHANNEL ?? "feed-linear").replace(/^#/, ""),
     projectSection: env.PROJECT_SECTION ?? "Projects",

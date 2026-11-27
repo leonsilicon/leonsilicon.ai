@@ -8,13 +8,12 @@ import {
 } from "@-/ai.leonsilicon.services.autotrigger";
 import {
   botClient,
-  commandLine,
-  hermesCommandContent,
   IssueMetadata,
   LinearClient,
   loadConfig,
   Routines,
   Store,
+  statusForReaction,
   Sync,
   verifyLinear,
   verifySlack,
@@ -79,8 +78,6 @@ interface Env {
   /** Bot token and signing secret of the slack22linear Slack app. */
   LINEAR_SYNC_SLACK_BOT_TOKEN: string;
   LINEAR_SYNC_SLACK_SIGNING_SECRET?: string;
-  /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
-  AUTOLINEAR_SLACK_BOT_TOKEN?: string;
   /** Leon's Slack web session, for his sidebar sections. Optional: without it, sections are skipped. */
   SLACK_SESSION_TOKEN?: string;
   SLACK_SESSION_COOKIE?: string;
@@ -123,35 +120,24 @@ async function enqueue(env: Env, id: string, kind: string, payload: unknown): Pr
   if (!response.ok) throw new Error(`enqueue failed: ${response.status}`);
 }
 
-/**
- * Slack events worth queueing: people's messages and edits in channels, Hermes's messages and edits
- * with a command for Autolinear, and Hermes's 👀, ✅ and ❌ on messages (the sync checks where).
- */
+/** Human messages and explicit status reactions from Hermes. */
 function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConfig): boolean {
   if (event?.type === "reaction_added")
     return (
       event.user === config.hermesUserId &&
       (event.item as { type?: string } | undefined)?.type === "message" &&
-      (event.reaction === config.hermesAckReaction ||
-        event.reaction === config.hermesAnsweredReaction ||
-        event.reaction === config.hermesFailedReaction)
+      typeof event.reaction === "string" &&
+      statusForReaction(event.reaction, config) !== undefined
     );
-  if (!event || event.type !== "message") return false;
+  if (event?.type !== "message") return false;
   if (event.channel_type !== "channel" && event.channel_type !== "group") return false;
-  const hermesCommand = (message: Partial<SlackMessageEvent>) => {
-    const content = hermesCommandContent(message);
-    return content !== null && commandLine(content.text, config.autolinearUserId) !== null;
-  };
-  if (event.subtype === "message_changed") {
-    // People's edits, and Hermes's edits with a command (it can stream a reply by editing it).
-    const edited = event.message;
-    if (edited?.user === config.hermesUserId) return hermesCommand(edited);
-    return !edited?.bot_id;
-  }
+  if (event.subtype === "message_changed")
+    return Boolean(
+      event.message?.user && event.message.user !== config.hermesUserId && !event.message.bot_id,
+    );
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
     return false;
-  if (event.user === config.hermesUserId) return hermesCommand(event);
-  return !event.bot_id;
+  return Boolean(event.user && event.user !== config.hermesUserId && !event.bot_id);
 }
 
 const authorized = (request: Request, env: Env) =>
@@ -322,9 +308,6 @@ export class SyncObject {
       session: this.#session(),
       log,
       botUserId: this.#botUserId,
-      autolinear: this.#env.AUTOLINEAR_SLACK_BOT_TOKEN
-        ? botClient(this.#env.AUTOLINEAR_SLACK_BOT_TOKEN)
-        : null,
     });
   }
 
@@ -430,26 +413,10 @@ export class SyncObject {
       } catch (error) {
         checks.projects = String(error);
       }
-      // Autolinear's bot asks Hermes for its commands; its user ID must be the one Hermes mentions.
-      const autolinearToken = this.#env.AUTOLINEAR_SLACK_BOT_TOKEN;
-      if (!autolinearToken) checks.autolinear = "missing";
-      else
-        try {
-          const me = (await botClient(autolinearToken)("auth.test")).user_id;
-          const config = loadConfig(this.#env as Record<string, string | undefined>);
-          checks.autolinear =
-            me === config.autolinearUserId ? "ok" : "AUTOLINEAR_BOT_USER_ID isn't its bot user";
-        } catch (error) {
-          checks.autolinear = String(error);
-        }
       checks.autotrigger = this.#env.OPENAI_API_KEY ? "configured" : "unconfigured";
       const { queued, dead } = this.#store.stats();
       return json({
-        ok:
-          checks.bot === "ok" &&
-          checks.session === "ok" &&
-          checks.projects === "ok" &&
-          checks.autolinear === "ok",
+        ok: checks.bot === "ok" && checks.session === "ok" && checks.projects === "ok",
         ...checks,
         issueMetadata: this.#env.LINEAR_ISSUE_METADATA_TOKEN ? "matrix" : "unconfigured",
         queued,

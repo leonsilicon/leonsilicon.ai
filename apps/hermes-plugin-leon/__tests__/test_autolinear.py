@@ -7,6 +7,7 @@ import importlib.util
 import sys
 import pathlib
 import urllib.error
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -247,9 +248,7 @@ async def test_an_existing_issue_gets_a_hermes_turn_in_its_conversation(adapter,
 
 
 @pytest.mark.asyncio
-async def test_anyones_turn_in_an_issue_channel_gets_the_rule_with_autolinears_mention(
-        adapter, intake, monkeypatch):
-    monkeypatch.setenv(plugin.BOT_ENV, "U0AUTOLIN01")
+async def test_issue_channel_prompts_hermes_to_use_reactions_and_leave_the_channel_open(adapter, intake):
     plugin.wire(None, adapter)
     await adapter._handle_slack_message(
         _message(ISSUE, "1794000000.000023", "<@U_BOT> LEON-12 is now Awaiting Start", user="U0SYNCBOT1"))
@@ -257,17 +256,68 @@ async def test_anyones_turn_in_an_issue_channel_gets_the_rule_with_autolinears_m
     assert intake.requests == []
     turn = _turn(adapter)
     assert turn.source.chat_id == ISSUE
-    assert "Start that line with <@U0AUTOLIN01>, written exactly so" in turn.channel_prompt
-    assert "Choose and coordinate agents as the work requires" in turn.channel_prompt
-    assert "`move executing --until <45m, 2h or an RFC 3339 time, at most 24h>` (a delegated agent is still working on it" in turn.channel_prompt
-    assert '`move trigger --who "<who>"`' in turn.channel_prompt
-    assert '`move trigger --event "<what>" --stop YYYY-MM-DD`' in turn.channel_prompt
-    assert "move hermes" not in turn.channel_prompt
+    assert "`slack_task_status`" in turn.channel_prompt
+    assert "Leave completed work in Awaiting Leon" in turn.channel_prompt
+    assert "mention him when you need a response" in turn.channel_prompt
+
+
+@pytest.mark.asyncio
+async def test_status_tool_reacts_to_the_opening_request_behind_a_progress_card(adapter, monkeypatch):
+    from gateway import session_context
+
+    team, card, report = "T0WORKSPACE", "1794000000.000901", "1794000000.000902"
+    current = dict(platform="slack", chat_id=NEW, chat_name=CHANNELS[NEW]["name"], scope_id=team,
+                   message_id=report, thread_id=card)
+    monkeypatch.setattr(session_context, "get_session_env",
+                        lambda name: current[name.removeprefix("HERMES_SESSION_").lower()])
+    client = adapter._app.client
+    adapter._team_clients[team] = client
+    request_for_thread = MagicMock(return_value=COPY_TS)
+    adapter._hermes22muse_relay = SimpleNamespace(store=SimpleNamespace(
+        progress=SimpleNamespace(request_for_thread=request_for_thread)))
+    tools = {}
+    plugin.register(SimpleNamespace(
+        register_platform_handler=lambda _, wire: wire(None, adapter),
+        register_tool=lambda **tool: tools.update({tool["name"]: tool["handler"]}),
+    ))
+
+    result = await asyncio.to_thread(
+        lambda: asyncio.run(tools["slack_task_status"]({"status": "clarification"})))
+    assert result["ok"] and result["message_ts"] == COPY_TS
+    request_for_thread.assert_called_once_with(team, NEW, card)
+    client.reactions_add.assert_awaited_once_with(channel=NEW, timestamp=COPY_TS, name="question")
+    assert {entry.kwargs["name"] for entry in client.reactions_remove.await_args_list} == {
+        "gear", "bust_in_silhouette", "hourglass_flowing_sand"}
+    client.chat_postMessage.assert_not_awaited()
+
+    result = await tools["slack_task_status"]({"status": "done"})
+    assert "error" in result
+    current["chat_name"] = "general"
+    result = await tools["slack_task_status"]({"status": "executing"})
+    assert "error" in result
+    assert client.reactions_add.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_status_tool_refreshes_an_existing_reaction(adapter):
+    from slack_sdk.errors import SlackApiError
+
+    team = "T0WORKSPACE"
+    client = adapter._app.client
+    adapter._team_clients[team] = client
+    client.reactions_add.side_effect = [SlackApiError("already reacted", {"error": "already_reacted"}), {}]
+    current = dict(platform="slack", chat_id=NEW, chat_name=CHANNELS[NEW]["name"], scope_id=team,
+                   message_id=COPY_TS, thread_id=None)
+    result = await plugin._set_task_status(adapter, current, "executing", {})
+    assert result["ok"]
+    assert client.reactions_add.await_count == 2
+    assert client.reactions_remove.await_args_list[0].kwargs == {
+        "channel": NEW, "timestamp": COPY_TS, "name": "gear"}
 
 
 @pytest.mark.parametrize("marker", ["b075-4000", "b075-4b22", "c0de-4000"])
 @pytest.mark.asyncio
-async def test_delegated_reports_only_get_a_command_for_a_status_change(adapter, intake, marker):
+async def test_delegated_reports_only_react_for_a_status_change(adapter, intake, marker):
     for module in (guard, always_react, plugin):
         module.wire(None, adapter)
     root, ts = "1794000000.000025", "1794000000.000026"
@@ -283,17 +333,11 @@ async def test_delegated_reports_only_get_a_command_for_a_status_change(adapter,
     assert turn.source.chat_id == ISSUE
     assert turn.reply_expected is False
     assert "return NO_REPLY" in turn.channel_prompt
-    assert "only if this report calls for a different issue status" in turn.channel_prompt
-    assert "Do not post `stay`" in turn.channel_prompt
-    assert "`move leon`" in turn.channel_prompt
+    assert "only when the report changes what happens next" in turn.channel_prompt
+    assert "`slack_task_status`" in turn.channel_prompt
     assert "Choose and coordinate agents" not in turn.channel_prompt
     assert adapter._reacting_target(turn) is None
     adapter._app.client.chat_postMessage.assert_not_awaited()
-
-
-def test_without_the_bots_id_the_rule_asks_for_a_plain_mention(monkeypatch):
-    monkeypatch.delenv(plugin.BOT_ENV, raising=False)
-    assert "Start that line with @Autolinear, written exactly so" in plugin.call(plugin.__file__, "taskPrompt", True, False, "")
 
 
 @pytest.mark.parametrize("answers", [

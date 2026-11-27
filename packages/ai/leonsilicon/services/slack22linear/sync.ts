@@ -1,13 +1,6 @@
 import type { IssueMetadata } from "#issue-metadata";
 import { CLIENT_MSG_ID_PREFIX } from "@-/ai.leonsilicon.services.slack-as-leon";
-import {
-  AWAITING_HERMES,
-  commandLine,
-  commandUsage,
-  matchStatus,
-  parseCommand,
-  untilDuration,
-} from "#command";
+import { AWAITING_HERMES, matchStatus, parseCommand } from "#command";
 import type { AutolinearCommand } from "#command";
 import type { SyncConfig } from "#config";
 import {
@@ -20,7 +13,6 @@ import {
   linearToSlack,
   localDay,
   localLabel,
-  mentions,
   metaInstant,
   parseTitle,
   projectChannelName,
@@ -34,10 +26,11 @@ import type {
   LinearApi,
   LinearIssue,
   LinearProject,
+  LinearState,
   ProjectChannelSettings,
 } from "#linear";
 import { Sidebar, SlackError, tolerate } from "#slack";
-import type { SlackCall, SlackParams, SlackResponse } from "#slack";
+import type { SlackCall } from "#slack";
 import type { IssueRecord, ProjectRecord, Store } from "#store";
 import type { Routines } from "#routines";
 
@@ -83,44 +76,13 @@ export interface SlackMessageEvent extends SlackMessageContent {
   };
 }
 
-/** The text Autolinear can read for commands, shared by the webhook filter and the sync. */
-export function hermesCommandContent(message: Partial<SlackMessageContent>) {
-  const blockId = message.blocks?.[0]?.block_id;
-  if (blockId?.startsWith("hermes-task-progress-note/")) return null;
-  const text = typeof message.text === "string" ? message.text : "";
-  const card = blockId?.startsWith("hermes-task-progress/");
-  const legacyCard = !card && /^\*Task progress\*(?:\s|$)/.test(text);
-  if ((!card && !legacyCard) || (message.thread_ts && message.thread_ts !== message.ts))
-    return { text, progress: false };
-  if (card && !blockId?.startsWith("hermes-task-progress/answer/"))
-    return { text: "", progress: true };
-
-  // Slack can flatten the top-level text of a Block Kit message. The answer's sections keep
-  // the line breaks that distinguish a command from a mention in the middle of a sentence.
-  const heading = "*Update from Hermes*\n";
-  const sections = (message.blocks ?? []).flatMap((block) =>
-    block.type === "section" && block.text?.type === "mrkdwn" && typeof block.text.text === "string"
-      ? [block.text.text]
-      : [],
-  );
-  const start = sections.findIndex((section) => section.startsWith(heading));
-  if (start !== -1)
-    return { text: sections.slice(start).join("\n").slice(heading.length), progress: true };
-
-  const fallback = `\n\n${text}`;
-  const boundary = `\n\n${heading}`;
-  const offset = fallback.indexOf(boundary);
-  return { text: offset === -1 ? "" : fallback.slice(offset + boundary.length), progress: true };
-}
-
 export interface SlackReactionEvent {
   type: "reaction_added";
   /** Who reacted. */
   user: string;
   /** The emoji's name, without colons. */
   reaction: string;
-  /** Who wrote the message reacted to. */
-  item_user?: string;
+  event_ts: string;
   item: { type: string; channel?: string; ts?: string };
 }
 
@@ -152,94 +114,12 @@ interface SlackMessage {
   text?: string;
 }
 
-/** Hermes finished a turn on a message in an issue channel (`Sync.onAnswered`). */
-interface Answer {
-  channel: string;
-  /** The message Hermes took up. */
-  ts: string;
-  /** Hermes reacted ❌: the turn failed. */
-  failed: boolean;
-}
-
-/** A turn Hermes took up (👀) whose end is overdue (`Sync.onStuck`). */
-interface Stuck {
-  channel: string;
-  /** The message Hermes took up. */
-  ts: string;
-}
-
-/** Leon's message in an issue channel that Hermes hasn't taken up (👀) yet (`Sync.onUnseen`). */
-interface Unseen {
-  channel: string;
-  ts: string;
-  text: string;
-}
-
-/** The channels where Hermes's gateway is running a turn now (`Sync.onTurns`). */
-export interface Turns {
-  channels: string[];
-}
-
-/**
- * Muse answered a handoff that no running Hermes turn will read (`Sync.onMuseAnswer`), from the
- * hermes22muse relay through autolinear's Worker.
- */
-export interface MuseAnswer {
-  channel: string;
-  /** The handoff's Slack thread. */
-  thread: string;
-  handoff: string;
-  sideChat: string;
-}
-
-const SLACK_CHANNEL = /^[CG][A-Z0-9]{1,30}$/;
-const SLACK_TS = /^[0-9]{10}\.[0-9]{6}$/;
-
-/** The gateway's report of its running turns, or null when it isn't one. */
-export function readTurns(input: unknown): Turns | null {
-  const channels = (input as { channels?: unknown } | null)?.channels;
-  if (!Array.isArray(channels) || channels.length > 200) return null;
-  return {
-    channels: channels.filter((c): c is string => typeof c === "string" && SLACK_CHANNEL.test(c)),
-  };
-}
-
-/** The relay's report of an unread Muse answer, or null when it isn't one. */
-export function readMuseAnswer(input: unknown): MuseAnswer | null {
-  const { channel, thread, handoff, sideChat } = (input ?? {}) as Record<string, unknown>;
-  if (typeof channel !== "string" || !SLACK_CHANNEL.test(channel)) return null;
-  if (typeof thread !== "string" || !SLACK_TS.test(thread)) return null;
-  if (typeof handoff !== "string" || !/^[0-9a-f-]{36}$/.test(handoff)) return null;
-  if (typeof sideChat !== "string" || sideChat !== `https://muse.ai/thread/${handoff}`) return null;
-  return { channel, thread, handoff, sideChat };
-}
-
-/** A command for Autolinear (`Sync.onCommand`): from Hermes's message, or Leon's `/autolinear`. */
+/** Leon's explicit `/autolinear` command. */
 export interface CommandJob {
   channel: string;
-  /** Hermes's message ts, progress card ts plus edit ts, or Leon's `slash-<trigger id>`. */
   ts: string;
-  /** The Slack thread parent, or the command's own timestamp for a top-level message. */
-  threadTs?: string;
-  /** Hermes's whole message, or Leon's words after `/autolinear`. */
   text: string;
-  by: "hermes" | "leon";
-  /** Where Leon's slash command is answered (Slack's `response_url`, ephemeral). */
-  responseUrl?: string;
-}
-
-/** What a command came to: told back to Leon, or to Hermes when it didn't work. */
-interface Outcome {
-  ok: boolean;
-  text: string;
-}
-
-interface LeaseJob {
-  id: string;
-  /** The Slack message that started or explicitly set this lease. */
-  messageTs?: string | null;
-  /** Saved before the Linear write so retries can finish the same expiration. */
-  ending?: { at: number; to: string };
+  by: "leon";
 }
 
 export interface SyncDeps {
@@ -257,27 +137,8 @@ export interface SyncDeps {
   log?: (event: string, fields?: Record<string, unknown>) => void;
   /** The bot's own Slack user ID, when the caller already knows it; else `auth.test` finds it. */
   botUserId?: string;
-  /**
-   * Autolinear's bot reacts to automatic moves, reminds Hermes when it owes a command, and
-   * explains command failures.
-   */
-  autolinear?: SlackCall | null;
-  /** Answers Leon's `/autolinear` at Slack's `response_url`. Tests pass a fake. */
-  respond?: (url: string, text: string) => Promise<void>;
   /** Keeps Routine projects in step with Muse's routines (`routines` jobs). Without it they're logged. */
   routines?: Pick<Routines, "run"> | null;
-}
-
-/** Answers a slash command, visible only to whoever typed it. */
-async function respondAt(url: string, text: string): Promise<void> {
-  if (!url.startsWith("https://hooks.slack.com/")) throw new Error("not a Slack response URL");
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ response_type: "ephemeral", text }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!response.ok) throw new Error(`Slack's response URL answered ${response.status}`);
 }
 
 interface ChannelInfo {
@@ -315,75 +176,6 @@ export const isAutolinearIssue = (issueId: string) =>
 export const ADOPT_WAIT_MS = 2 * 60_000;
 
 /**
- * How long after Hermes's ✅ (or ❌) its turn is checked for a command to Autolinear: Hermes reacts
- * right after its last post, and that post can reach the queue after the reaction does.
- */
-export const ANSWER_SETTLE_MS = 10_000;
-
-/** How long after Hermes last posted or edited a message its command is read and carried out. */
-export const COMMAND_SETTLE_MS = 3000;
-
-/**
- * How many times Autolinear asks Hermes for a command (a reminder, or why a command didn't work)
- * since Leon last wrote or a command last worked, before it tells Leon instead.
- */
-export const MAX_REMINDERS = 2;
-
-/**
- * How long a turn Hermes took up (👀) may go without ending (✅ or ❌) once its gateway stops
- * reporting a turn running in the channel (`Sync.onTurns`, about every minute). Then Autolinear
- * reminds Hermes: a gateway restart drops the turns it was running (LEON-509, 2026-11-25).
- */
-export const STUCK_MS = 5 * 60_000;
-
-/**
- * How recent the gateway's last report of its running turns must be for a turn missing from it to
- * count as cut off. The relay reports every minute, with no channels when no turn is running. A
- * gateway that reports nothing has lost track of its turns, as after the live plugin reload of
- * 2026-11-26 (LEON-533 got a reminder 3 seconds before its 5-minute turn ended), so a quiet report
- * proves nothing; Executing's lease still catches a turn that really stopped.
- */
-export const REPORTS_MS = 3 * 60_000;
-
-/**
- * How long Leon's message at the top of an issue channel may go without Hermes's 👀 before
- * Autolinear hands it to Hermes. A message sent while the gateway is down never reaches it, and
- * Slack doesn't send it again once the gateway is back (LEON-494's "mark as done" at 12:02 ET,
- * 2026-11-26, during a 20-minute outage). While the gateway reports nothing, Autolinear waits on.
- */
-export const UNSEEN_MS = 3 * 60_000;
-/** How long Autolinear waits for a gateway that reports nothing before it stops asking about a message. */
-export const UNSEEN_GIVE_UP_MS = 6 * 3600_000;
-
-/**
- * What Hermes's gateway posts instead of running a turn on a message: the conversation is paused,
- * the message is saved to run later, or it was turned away (`gateway/session_ingress.py`,
- * `gateway/run_busy.py`). Each opens with an emoji that Slack may spell as a `:shortcode:`. Hermes
- * still swaps its 👀 for ✅, but no turn ended, so it owes Autolinear nothing (LEON-494, 2026-11-26:
- * the pause notice got a reminder, and the reminder's thread answered `stay` for "mark as done").
- */
-const NO_TURN_NOTICE =
-  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}️?)\s*(?:This conversation is paused|Hermes is restarting|Your message is saved|Too many messages are already waiting|Hermes already received a different message|Hermes refused this message|Hermes did not answer this message|Gateway is \S+ and is not accepting new work|This agent is draining|Another turn is still running|Turn setup stalled)/u;
-
-/**
- * Executing is a lease (Leon's rule, 2026-11-25: nothing may sit in Executing with no one working on
- * it; LEON-479–498 did, for up to 30 hours). Every issue in Executing has an end time, and when it
- * comes the issue moves to `leaseEndedTarget` (`Sync.onLeaseEnded`). Signs of work push the end to
- * at least `LEASE_MS` from now: Hermes's gateway reporting a turn running in the channel
- * (`Sync.onTurns`, about every minute), Hermes's 👀, and any post or edit there other than
- * Autolinear's and this sync's own, such as Hermes's Task progress or an agent's report. An issue
- * that enters Executing any other way gets `LEASE_MS` too.
- */
-export const LEASE_MS = 15 * 60_000;
-/** How long `move executing` holds an issue without `--until`. */
-export const EXECUTING_MS = 60 * 60_000;
-/** The furthest `--until` may be. A longer wait is Awaiting Date or Awaiting Trigger. */
-export const MAX_LEASE_MS = 24 * 3600_000;
-
-/** A Slack message ts as milliseconds. */
-const slackTsMs = (ts: string) => Math.round(Number(ts) * 1000);
-
-/**
  * The start of a Slack message as an mrkdwn quote, at most `max` characters, never cut inside a
  * `<…>` link or mention or an `&…;` entity.
  */
@@ -404,19 +196,23 @@ export function excerptQuote(text: string, max: number): string {
 }
 
 const ARCHIVED = ["is_archived", "already_archived"];
-const STATUS_REACTIONS = new Map([
-  ["Awaiting Init", "seedling"],
-  ["Awaiting Clarification", "grey_question"],
-  ["Awaiting Date", "calendar"],
-  ["Awaiting Start", "checkered_flag"],
-  ["Awaiting Hermes", "robot_face"],
-  ["Awaiting Leon", "bust_in_silhouette"],
-  ["Awaiting Trigger", "bell"],
-  ["Executing", "gear"],
-  ["Done", "white_check_mark"],
-  ["Canceled", "x"],
-  ["Duplicate", "repeat"],
-]);
+const SLACK_TS = /^[0-9]{10}\.[0-9]{6}$/;
+
+/** The only reactions that can move a task. Slack's usual receipt and turn outcome are separate. */
+export function statusForReaction(reaction: string, config: SyncConfig): string | undefined {
+  switch (reaction) {
+    case "gear":
+      return config.executingState;
+    case "question":
+      return "Awaiting Clarification";
+    case "bust_in_silhouette":
+      return "Awaiting Leon";
+    case "hourglass_flowing_sand":
+      return config.triggerState;
+    default:
+      return undefined;
+  }
+}
 
 /**
  * How long a new project is left alone before the sync asks for its channel. Linear's own "Create
@@ -429,29 +225,22 @@ const PROJECT_RETRY_MS = 30 * 60_000;
 
 /** The timer of an issue: when its next start, stop or due time comes. */
 const issueTimer = (issueId: string) => `timer:${issueId}`;
-/** When an issue in Executing goes to `leaseEndedTarget`, unless something works on it first. */
-const leaseKey = (issueId: string) => `lease:${issueId}`;
+/** Old lease comments that were already marked for silent delivery before the upgrade. */
 const leaseCommentKey = (commentId: string) => `lease-comment:${commentId}`;
 /** Recorded once an issue's due time has been announced, so it is announced once. */
 const dueKey = (issueId: string, at: number) => `due:${issueId}:${at}`;
-/**
- * Autolinear's records, per channel and message (a prefix with `ts` left out): `said` when Hermes's
- * message (or Leon's slash command) gave a command, so the turn said what to do; `done` once the
- * command was read, so it acts once; `worked` when it moved or kept the status; `asked` for each
- * time Autolinear asked Hermes for one.
- */
-const saidKey = (channel: string, ts = "") => `said:${channel}:${ts}`;
-const doneKey = (channel: string, ts = "") => `done:${channel}:${ts}`;
-const workedKey = (channel: string, ts = "") => `worked:${channel}:${ts}`;
-const askedKey = (channel: string, ts = "") => `asked:${channel}:${ts}`;
-/** The timer of a turn Hermes took up (👀) and hasn't ended (`Sync.onStuck`). */
-const stuckKey = (channel: string, ts = "") => `stuck:${channel}:${ts}`;
-/** The timer of Leon's message that Hermes hasn't taken up (`Sync.onUnseen`). */
-const unseenKey = (channel: string, ts: string) => `unseen:${channel}:${ts}`;
-/** Recorded when Hermes answers a message with a notice instead of a turn (`NO_TURN_NOTICE`). */
-const noticeKey = (channel: string, ts = "") => `notice:${channel}:${ts}`;
-/** When the gateway last reported its running turns (`Sync.onTurns`). */
-const TURNS_REPORTED = "turns-reported";
+const doneKey = (channel: string, ts: string) => `done:${channel}:${ts}`;
+const reactionKey = (issueId: string) => `status-reaction:${issueId}`;
+/** Old jobs can still be in the durable queue during rollout. */
+const RETIRED_JOBS = new Set([
+  "answered",
+  "stuck",
+  "unseen",
+  "lease",
+  "turns",
+  "muse-answer",
+  "resume-hermes",
+]);
 // Ignore late Slack deliveries of continuation messages sent before the command was retired.
 const RETIRED_RESUME_MSG_ID_PREFIX = "a7011eaf-";
 /** A notice for a due time (not a bare day) this late says "Overdue". */
@@ -480,14 +269,12 @@ export class Sync {
   readonly #now: () => number;
   readonly #log: (event: string, fields?: Record<string, unknown>) => void;
   readonly #sleep: (ms: number) => Promise<void>;
-  readonly #autolinear: SlackCall | null;
-  readonly #respond: (url: string, text: string) => Promise<void>;
   readonly #routines: Pick<Routines, "run"> | null;
   #botUserId: string | null = null;
   #channels: ChannelInfo[] | null = null;
   #projectChannels: ProjectChannelSettings | null | undefined;
-  /** Linear status IDs by name, read once per drain. */
-  #states: Map<string, string> | null = null;
+  /** Linear statuses by name, read once per drain. */
+  #states: Map<string, LinearState> | null = null;
   #feedId: string | null = null;
 
   constructor(deps: SyncDeps) {
@@ -502,8 +289,6 @@ export class Sync {
     this.#sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.#log = deps.log ?? (() => {});
     this.#botUserId = deps.botUserId ?? null;
-    this.#autolinear = deps.autolinear ?? null;
-    this.#respond = deps.respond ?? respondAt;
     this.#routines = deps.routines ?? null;
   }
 
@@ -530,14 +315,8 @@ export class Sync {
       else await this.onSlackMessage(event as SlackMessageEvent);
     } else if (kind === "timer") await this.onTimer((payload as { id: string }).id);
     else if (kind === "adopted") await this.onAdopted(payload as Adoption);
-    else if (kind === "answered") await this.onAnswered(payload as Answer);
     else if (kind === "command") await this.onCommand(payload as CommandJob);
-    else if (kind === "stuck") await this.onStuck(payload as Stuck);
-    else if (kind === "unseen") await this.onUnseen(payload as Unseen);
-    else if (kind === "lease") await this.onLeaseEnded((payload as { id: string }).id);
-    else if (kind === "turns") this.onTurns(payload as Turns);
-    else if (kind === "muse-answer") await this.onMuseAnswer(payload as MuseAnswer);
-    else if (kind === "resume-hermes") return; // Discard continuation jobs queued before deployment.
+    else if (RETIRED_JOBS.has(kind)) return;
     else if (kind === "routines") {
       // Muse's schedules, from the hermes22muse relay through autolinear's Worker.
       if (!this.#routines) return this.#log("routines_unconfigured");
@@ -559,7 +338,6 @@ export class Sync {
   async onLinearIssue(hook: LinearWebhook): Promise<void> {
     if (hook.action === "remove") {
       this.#store.setTimer(issueTimer(hook.data.id), "timer", null, null, this.#now());
-      this.#store.setTimer(leaseKey(hook.data.id), "lease", null, null, this.#now());
       const rec = this.#store.issue(hook.data.id);
       if (rec) this.#issueMetadata.remove(rec);
       if (rec && !rec.archived) {
@@ -634,7 +412,6 @@ export class Sync {
    */
   async syncIssue(issue: LinearIssue, mode: "live" | "quiet"): Promise<IssueRecord | null> {
     this.#planTimer(issue);
-    this.#planLease(issue);
     const prev = this.#store.issue(issue.id);
     if (this.#c.closedStateTypes.includes(issue.state.type)) {
       if (!prev) return null;
@@ -919,13 +696,9 @@ export class Sync {
 
   async onSlackMessage(event: SlackMessageEvent): Promise<void> {
     if (event.type !== "message") return;
-    await this.#noteWork(event);
     if (event.subtype === "message_changed") {
       const edited = event.message;
-      // Hermes can stream a reply by editing it, so its command can first show up in an edit.
-      if (edited?.user === this.#c.hermesUserId)
-        return this.#onHermesMessage(event.channel, edited, edited.edited?.ts ?? event.ts);
-      if (!edited || edited.bot_id || !edited.user) return;
+      if (!edited || edited.bot_id || !edited.user || edited.user === this.#c.hermesUserId) return;
       const known = this.#store.commentBySlack(event.channel, edited.ts);
       if (known?.origin === "slack")
         await this.#linear.updateComment(
@@ -937,9 +710,7 @@ export class Sync {
     if (!event.user) return;
     if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
       return;
-    // Hermes's posts aren't mirrored, but one can carry a command for Autolinear.
-    if (event.user === this.#c.hermesUserId) return this.#onHermesMessage(event.channel, event);
-    if (event.bot_id) return;
+    if (event.user === this.#c.hermesUserId || event.bot_id) return;
     // Hermes posting as Leon through slack-as-leon, to wake other bots; not Leon's own words.
     if (event.client_msg_id?.startsWith(CLIENT_MSG_ID_PREFIX)) return;
     if (event.client_msg_id?.startsWith(RETIRED_RESUME_MSG_ID_PREFIX)) return;
@@ -948,18 +719,6 @@ export class Sync {
     if (this.#store.commentBySlack(event.channel, event.ts)) return;
 
     const reply = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : null;
-    if (!reply && event.user === this.#c.leonUserId && !/^\s*[/!]/.test(event.text ?? "")) {
-      // Hermes answers each of Leon's messages here; its 👀 says the message reached it.
-      const now = this.#now();
-      const unseen: Unseen = { channel: event.channel, ts: event.ts, text: event.text ?? "" };
-      this.#store.setTimer(
-        unseenKey(event.channel, event.ts),
-        "unseen",
-        unseen,
-        now + UNSEEN_MS,
-        now,
-      );
-    }
     const parent = reply ? this.#store.commentBySlack(event.channel, reply) : null;
     const id = await stableUuid(`slack:${event.channel}:${event.ts}`);
     const body = await this.#slackBody(event.user, event.text ?? "", event.files);
@@ -986,440 +745,79 @@ export class Sync {
     }
   }
 
-  /**
-   * Hermes reacts to each message it takes up: 👀 when it starts, ✅ when its turn is over, ❌ when
-   * the turn failed.
-   *
-   * - 👀 on Leon's message or a handoff ping in an issue channel moves the issue to Executing.
-   * - ✅ or ❌ on any message in an issue channel (Leon's, a bot's ping, Autolinear's reminder) ends
-   *   a turn, after which Hermes owes Autolinear a command. `onAnswered` checks a few seconds later,
-   *   once Hermes's last posts are in. The answer itself moves nothing (Leon's rule, 2026-11-23).
-   * - A turn that never ends, because its gateway stopped running it, gets a reminder (`onStuck`).
-   * - Any of them says the message reached Hermes, so Autolinear won't hand it over (`onUnseen`).
-   */
+  /** Apply an explicit status reaction from Hermes in a mapped, open issue channel. */
   async onSlackReaction(event: SlackReactionEvent): Promise<void> {
-    const { hermesAckReaction, hermesAnsweredReaction, hermesFailedReaction } = this.#c;
-    const ended =
-      event.reaction === hermesAnsweredReaction || event.reaction === hermesFailedReaction;
-    if (event.reaction !== hermesAckReaction && !ended) return;
-    if (event.user !== this.#c.hermesUserId) return;
+    if (event.user !== this.#c.hermesUserId || event.item?.type !== "message") return;
     const { channel, ts } = event.item;
-    if (event.item.type !== "message" || !channel || !ts) return;
-    const now = this.#now();
-    // The message reached Hermes.
-    this.#store.setTimer(unseenKey(channel, ts), "unseen", null, null, now);
+    const to = statusForReaction(event.reaction, this.#c);
+    if (!to || !channel || !ts || !SLACK_TS.test(ts) || !SLACK_TS.test(event.event_ts)) return;
     const rec = this.#store.issueByChannel(channel);
     if (!rec || rec.archived) return;
-    // The turn now owes an end. Its gateway pushes the timer on while it runs (`onTurns`).
-    this.#store.setTimer(
-      stuckKey(channel, ts),
-      "stuck",
-      { channel, ts } satisfies Stuck,
-      ended ? null : now + STUCK_MS,
-      now,
-    );
-    if (!ended) {
-      this.#workedIn(channel);
-      if (event.item_user === this.#c.leonUserId) return this.onHermesAck(rec, ts);
-      if (!event.item_user || !this.#c.pingHermesStates.includes(rec.stateName)) return;
-      if (event.item_user !== (await this.#botUser())) return;
-      const ping = await this.#reactionMessage(channel, ts);
-      if (ping?.text && mentions(ping.text, this.#c.hermesUserId)) await this.onHermesAck(rec, ts);
+    const key = reactionKey(rec.issueId);
+    const at = Number(event.event_ts.replace(".", ""));
+    if ((this.#store.firedAt(key) ?? 0) >= at) {
+      this.#store.dropCommandMove(rec.issueId, event.event_ts);
       return;
     }
-    const answer: Answer = { channel, ts, failed: event.reaction === hermesFailedReaction };
-    this.#store.enqueue(
-      `answered:${channel}:${ts}`,
-      "answered",
-      answer,
-      now,
-      now + ANSWER_SETTLE_MS,
-    );
-  }
-
-  /**
-   * Hermes took up a message (👀): the issue moves to Executing without pinging Hermes. The
-   * sidebar moves alongside the issue. The previous status and title keys stay available so
-   * Hermes can restore the issue with a command.
-   */
-  async onHermesAck(rec: IssueRecord, ts: string): Promise<void> {
-    const issue = await this.#openIssueIn(rec.channelId);
-    if (!issue) return;
-    const to = this.#c.hermesAckState;
-    const from = issue.state.name;
-    const prior = this.#store.ack(issue.id);
-    // Already Hermes's: from an earlier 👀 (whose `from` still counts), or by someone's choice.
-    if (from === to && prior?.at !== null) return;
-    // Keep the message timestamp so a retry or the Linear webhook can react to the same message.
-    const pending = from === to ? prior : null;
-    const ack = {
-      issueId: issue.id,
-      fromState: pending?.fromState ?? from,
-      at: null,
-      messageTs: pending?.messageTs ?? ts,
-    };
-    this.#store.putAck(ack);
-    const [placed] = await Promise.all([
-      this.#place(rec.channelId, to),
-      from !== to ? this.#move(issue, to, { keepKeys: true }) : null,
-    ]);
-    const current = this.#store.issue(issue.id);
-    if (placed && current) this.#store.putIssue({ ...current, section: to });
-    const moved = await this.#linear.issue(issue.id);
-    if (moved) await this.syncIssue(moved, "live");
-    this.#store.putAck({ ...ack, at: this.#now() });
-    this.#log("hermes_ack", { issue: issue.identifier, from });
-  }
-
-  async #reactionMessage(channel: string, ts: string): Promise<SlackMessage | undefined> {
-    const result = await tolerate(this.#bot("reactions.get", { channel, timestamp: ts }), [
-      "message_not_found",
-    ]);
-    return result?.message as SlackMessage | undefined;
-  }
-
-  /**
-   * Hermes's turn in an issue channel is over. Leon's rule (2026-11-23): every turn ends with Hermes
-   * telling Autolinear what to do with the channel, in a line that starts with Autolinear's mention
-   * (`onCommand`), and nothing moves on what Hermes answered. A turn that ended without a command, or
-   * failed, gets a reminder from Autolinear, which mentions Hermes and so starts another turn. A turn
-   * on a message Leon has written after is skipped: Hermes's turn on his newer message counts. So is
-   * a "turn" in which the gateway only posted a notice (`NO_TURN_NOTICE`): no turn ran on it.
-   */
-  async onAnswered(answer: Answer): Promise<void> {
-    const issue = await this.#openIssueIn(answer.channel);
-    if (!issue) return;
-    if (this.#store.spokeAfter(answer.channel, answer.ts)) return;
-    if (this.#store.firedSince(saidKey(answer.channel), slackTsMs(answer.ts)).length) return;
-    if (this.#store.firedSince(noticeKey(answer.channel), slackTsMs(answer.ts)).length)
-      return this.#log("autolinear_no_turn", { issue: issue.identifier, ts: answer.ts });
-    const status = issue.state.name;
-    const ack = this.#store.ack(issue.id);
-    const before =
-      ack && status === this.#c.hermesAckState && ack.fromState !== status
-        ? ` Before your :${this.#c.hermesAckReaction}: it was *${ack.fromState}*.`
-        : "";
-    const opening = answer.failed
-      ? "Your turn here failed, so I still don't know"
-      : "Your turn here is over, but you haven't told me";
-    await this.#askHermes(
-      issue,
-      answer.channel,
-      `${opening} what to do with ${issue.identifier}, which is *${status}*.${before} Answer with a line of its own that starts with my mention:\n${commandUsage("@Autolinear")}`,
-    );
-    this.#log("autolinear_reminded", { issue: issue.identifier, failed: answer.failed });
-  }
-
-  /**
-   * Hermes's gateway reports the channels where it is running a turn, about every minute, and an
-   * empty list when it runs none. Their turns aren't overdue yet, so their timers go off `STUCK_MS`
-   * after this report instead.
-   */
-  onTurns(turns: Turns): void {
-    const now = this.#now();
-    this.#store.markLatest(TURNS_REPORTED, now);
-    for (const channel of new Set(turns.channels)) {
-      this.#store.postponeTimers(stuckKey(channel), now + STUCK_MS, now);
-      this.#workedIn(channel);
-    }
-  }
-
-  // ── Executing's lease ──────────────────────────────────────────────────────
-
-  /** Gives an issue in Executing a lease when it has none; any other issue has none. */
-  #planLease(issue: LinearIssue): void {
-    const now = this.#now();
-    const key = leaseKey(issue.id);
-    const lease = this.#store.timerJob<LeaseJob>(key);
-    if (issue.state.name !== this.#c.hermesAckState) {
-      if (lease && !lease.payload.ending) this.#store.setTimer(key, "lease", null, null, now);
-    } else if (!lease) {
-      const ack = this.#store.ack(issue.id);
-      this.#store.setTimer(
-        key,
-        "lease",
-        { id: issue.id, messageTs: ack?.at === null ? ack.messageTs : null } satisfies LeaseJob,
-        now + LEASE_MS,
-        now,
-      );
-    }
-  }
-
-  /** Work can extend a lease. A command sets its exact end and source (`null` for a slash command). */
-  #extendLease(issueId: string, at: number, commandTs?: string | null): void {
-    const key = leaseKey(issueId);
-    const current = this.#store.timerJob<LeaseJob>(key);
-    if (commandTs === undefined && current && (current.payload.ending || current.at >= at)) return;
-    const messageTs = commandTs === undefined ? current?.payload.messageTs : commandTs;
-    const lease = { id: issueId, messageTs } satisfies LeaseJob;
-    if (current?.at === at) this.#store.saveJobPayload(current.id, lease);
-    else this.#store.setTimer(key, "lease", lease, at, this.#now());
-  }
-
-  /** A sign of work in an issue's channel: an issue in Executing keeps its lease `LEASE_MS` more. */
-  #workedIn(channelId: string): void {
-    const rec = this.#store.issueByChannel(channelId);
-    if (rec && !rec.archived && rec.stateName === this.#c.hermesAckState)
-      this.#extendLease(rec.issueId, this.#now() + LEASE_MS);
-  }
-
-  /** Any post or edit in an issue's channel is a sign of work, except Autolinear's and the sync's. */
-  async #noteWork(event: SlackMessageEvent): Promise<void> {
-    const { subtype } = event;
+    const pending = this.#store.commandMove(rec.issueId);
+    if (pending?.by === "reaction" && pending.ts > event.event_ts) return;
+    const issue = await this.#linear.issue(rec.issueId);
     if (
-      subtype &&
-      !["message_changed", "file_share", "thread_broadcast", "bot_message"].includes(subtype)
+      !issue ||
+      issue.archivedAt ||
+      issue.trashed ||
+      issue.teamKey !== this.#c.teamKey ||
+      this.#c.closedStateTypes.includes(issue.state.type)
     )
       return;
-    const rec = this.#store.issueByChannel(event.channel);
-    if (!rec || rec.archived || rec.stateName !== this.#c.hermesAckState) return;
-    const author = subtype === "message_changed" ? event.message : event;
-    if (author?.user && author.user === this.#c.autolinearUserId) return;
-    if (author?.bot_id && author.user === (await this.#botUser())) return;
-    this.#workedIn(event.channel);
-  }
-
-  /**
-   * An issue's lease ended while it was in Executing: no Hermes turn has run in its channel, no one
-   * has posted there for `LEASE_MS`, and the time `move executing` gave has passed. Whatever was
-   * working on it stopped (a dropped turn, a failed handoff, an agent whose report nobody acted
-   * on), so it goes to `leaseEndedTarget`, with a reaction on the source message and a Linear
-   * comment that says why. Workflow details stay, so the issue can go back to a wait it had.
-   */
-  async onLeaseEnded(issueId: string): Promise<void> {
-    const now = this.#now();
-    const job = this.#store.timerJob<LeaseJob>(leaseKey(issueId));
-    if (!job || job.at > now) return;
-    const issue = await this.#linear.issue(issueId);
-    if (!issue) return;
-    const from = this.#c.hermesAckState;
-    const { ending } = job.payload;
-    if (issue.state.name !== from && issue.state.name !== ending?.to) return;
-    const { to, at } = ending ?? { to: this.#c.leaseEndedTarget, at: now };
-    const { messageTs = this.#store.ack(issue.id)?.messageTs ?? null } = job.payload;
-    if (!ending) this.#store.saveJobPayload(job.id, { id: issueId, messageTs, ending: { at, to } });
-    if (issue.state.name === from) await this.#move(issue, to, { keepKeys: true });
-
-    const moved = issue.state.name === to ? issue : await this.#linear.issue(issue.id);
-    if (!moved || moved.state.name !== to) return;
-    const rec = this.#store.issue(issue.id);
-    const id = await stableUuid(`lease-ended:${issue.id}:${at}`);
-    if (messageTs && rec && this.#autolinear) {
-      await this.#reactStatus(rec.channelId, messageTs, to);
-      this.#store.markFired(leaseCommentKey(id), now);
+    const target = (await this.#statesByName()).get(to);
+    if (!target || this.#c.closedStateTypes.includes(target.type)) {
+      this.#log("autolinear_reaction_unavailable", { issue: issue.identifier, to });
+      return;
     }
-    await this.syncIssue(moved, "live");
-    this.#store.dropAck(issue.id);
-    try {
-      await this.#linear.createComment({
-        id,
+    // A webhook can finish a move if the worker stops after writing to Linear.
+    if (pending?.ts !== event.event_ts)
+      this.#store.putCommandMove({
         issueId: issue.id,
-        body: `**slack22linear:** nothing is working on this any more, so it left *${from}*: no Hermes turn is running in its channel, no one has posted there for ${LEASE_MS / 60_000} minutes, and any time given with \`move executing --until\` has passed. Reply in the channel to pick it back up.`,
+        ts: event.event_ts,
+        by: "reaction",
+        fromState: issue.state.name,
+        toState: to,
       });
-    } catch (error) {
-      if (!/already exists|duplicate|unique/i.test(String(error))) throw error;
+    if (issue.state.id !== target.id) {
+      // Emoji convey a status alone. Keep any workflow details Leon has already set.
+      await this.#linear.updateIssue(issue.id, { stateId: target.id });
     }
-    this.#log("lease_ended", { issue: issue.identifier, to });
+    const current = await this.#linear.issue(issue.id);
+    if (!current)
+      throw new Error(`could not refresh ${issue.identifier} after its status reaction`);
+    await this.syncIssue(current, current.state.id === target.id ? "quiet" : "live");
+    this.#store.markLatest(key, at);
+    this.#store.dropCommandMove(issue.id, event.event_ts);
+    this.#log("autolinear_reaction", { issue: issue.identifier, from: issue.state.name, to, ts });
   }
 
-  /**
-   * A turn Hermes took up (👀) never ended (✅ or ❌), and its gateway hasn't reported it running for
-   * `STUCK_MS`: the gateway most likely restarted under it, which drops the turn (LEON-509,
-   * 2026-11-25). Autolinear reminds Hermes, so the issue isn't left in Executing with no one on it.
-   * Skipped once Leon has written again (Hermes's turn on his newer message counts), a command came
-   * after the message, or the issue left Executing; and when the gateway hasn't reported its turns
-   * for `REPORTS_MS`, because then a missing report says nothing about the turn (the lease decides).
-   */
-  async onStuck(stuck: Stuck): Promise<void> {
-    const issue = await this.#openIssueIn(stuck.channel);
-    if (!issue || issue.state.name !== this.#c.hermesAckState) return;
-    if (this.#store.spokeAfter(stuck.channel, stuck.ts)) return;
-    if (this.#store.firedSince(saidKey(stuck.channel), slackTsMs(stuck.ts)).length) return;
-    if (!this.#store.firedSince(TURNS_REPORTED, this.#now() - REPORTS_MS).length)
-      return this.#log("autolinear_stuck_unreported", { issue: issue.identifier, ts: stuck.ts });
-    const message = `<https://app.slack.com/archives/${stuck.channel}/p${stuck.ts.replace(".", "")}|this message>`;
-    await this.#askHermes(
-      issue,
-      stuck.channel,
-      `Your turn on ${message} never ended: no :${this.#c.hermesAnsweredReaction}: or :${this.#c.hermesFailedReaction}:, and your gateway hasn't been running a turn here for ${STUCK_MS / 60_000} minutes, so it was most likely cut off. Pick the task up from where it stopped: check what the agents in this channel's threads came back with, give Leon the outcome, then tell me what to do with ${issue.identifier}, which is *${issue.state.name}*. Answer with a line of its own that starts with my mention:\n${commandUsage("@Autolinear")}`,
-    );
-    this.#log("autolinear_stuck", { issue: issue.identifier, ts: stuck.ts });
-  }
-
-  /**
-   * Leon's message at the top of an issue channel never got Hermes's 👀 (nor ✅ or ❌) within
-   * `UNSEEN_MS`: it reached the channel while the gateway was down, and Slack doesn't send it again
-   * once the gateway is back. Autolinear hands it to Hermes with a quote, at the top of the channel,
-   * so the channel's conversation takes it up. While the gateway reports nothing (`REPORTS_MS`), it is
-   * most likely still down, so Autolinear waits on, for up to `UNSEEN_GIVE_UP_MS`. A newer message of
-   * his that is waiting too is handed over instead, with a word about the ones before it.
-   */
-  async onUnseen(unseen: Unseen): Promise<void> {
-    const { channel, ts } = unseen;
-    const issue = await this.#openIssueIn(channel);
-    if (!issue) return;
-    const latest = this.#store.lastSpoke(channel);
-    if (latest && latest > ts && this.#store.timer(unseenKey(channel, latest)) !== null) return;
-    const now = this.#now();
-    const waited = now - slackTsMs(ts);
-    if (!this.#store.firedSince(TURNS_REPORTED, now - REPORTS_MS).length) {
-      if (waited >= UNSEEN_GIVE_UP_MS)
-        return this.#log("autolinear_unseen_gave_up", { issue: issue.identifier, ts });
-      this.#store.setTimer(unseenKey(channel, ts), "unseen", unseen, now + UNSEEN_MS, now);
-      return this.#log("autolinear_unseen_unreported", { issue: issue.identifier, ts });
-    }
-    const message = `<https://app.slack.com/archives/${channel}/p${ts.replace(".", "")}|this message>`;
-    await this.#askHermes(
-      issue,
-      channel,
-      `Leon wrote ${message} here ${Math.max(1, Math.round(waited / 60_000))} minutes ago, and it never reached you: your gateway was most likely down, and Slack doesn't send a message again once it's back.\n${excerptQuote(unseen.text, 600)}\nAnswer it, and anything else he wrote here that you haven't answered, then tell me what to do with ${issue.identifier}, which is *${issue.state.name}*. Answer with a line of its own that starts with my mention:\n${commandUsage("@Autolinear")}`,
-    );
-    this.#log("autolinear_unseen", { issue: issue.identifier, ts });
-  }
-
-  /**
-   * Muse answered a handoff after the Hermes turn that sent it had ended (it didn't wait, or the
-   * gateway restarted under it), so no turn will read the answer. Autolinear asks Hermes in the
-   * handoff's thread, with the same budget as its other reminders.
-   */
-  async onMuseAnswer(answer: MuseAnswer): Promise<void> {
-    const issue = await this.#openIssueIn(answer.channel);
-    if (!issue) return this.#log("muse_answer_outside_issue", { channel: answer.channel });
-    await this.#askHermes(
-      issue,
-      answer.channel,
-      `Muse answered handoff \`${answer.handoff}\` (${answer.sideChat}), but none of your turns has read the answer: the turn that sent it ended or was cut off. Read it with \`muse_wait\` (handoff \`${answer.handoff}\`), check it against Leon's request, give Leon the outcome, then tell me what to do with ${issue.identifier}, which is *${issue.state.name}*. Answer with a line of its own that starts with my mention:\n${commandUsage("@Autolinear")}`,
-      answer.thread,
-    );
-    this.#log("autolinear_muse_answer", { issue: issue.identifier, handoff: answer.handoff });
-  }
-
-  /**
-   * Hermes's message in an issue channel, new or edited. A line that starts with Autolinear's mention
-   * is a command: the turn has said what to do from the moment the line shows up, and the command is
-   * read and carried out (`onCommand`) once Hermes hasn't edited the message for a few seconds.
-   * Mentioning Leon moves nothing, here or in a Linear comment (Leon's rule, 2026-11-23: issues move
-   * only by explicit commands).
-   */
-  async #onHermesMessage(
-    channelId: string,
-    message: SlackMessageContent,
-    editedAt?: string,
-  ): Promise<void> {
-    const rec = this.#store.issueByChannel(channelId);
-    if (!rec || rec.archived) return;
-    const { ts, thread_ts: threadTs } = message;
-    if (!editedAt && NO_TURN_NOTICE.test(message.text ?? "")) {
-      this.#store.markFired(noticeKey(channelId, ts), this.#now());
-      return this.#log("hermes_no_turn_notice", { issue: rec.issueId, ts });
-    }
-    const content = hermesCommandContent(message);
-    if (!content) return;
-    const { text, progress } = content;
-    let commandTs = ts;
-    if (progress) {
-      const revision = editedAt ?? ts;
-      if (!/^[0-9]+\.[0-9]{6}$/.test(revision)) return;
-      const digest = text ? await stableUuid(text) : "";
-      if (!this.#store.progressAnswerChanged(channelId, ts, revision, digest)) return;
-      commandTs = `${ts}:${revision}`;
-    }
-    if (commandLine(text, this.#c.autolinearUserId) === null) return;
-    const now = this.#now();
-    this.#store.markFired(saidKey(channelId, commandTs), now);
-    if (this.#store.fired(doneKey(channelId, commandTs))) return;
-    const job: CommandJob = {
-      channel: channelId,
-      ts: commandTs,
-      threadTs: threadTs ?? ts,
-      text,
-      by: "hermes",
-    };
-    this.#store.setTimer(
-      `command:${channelId}:${ts}`,
-      "command",
-      job,
-      now + COMMAND_SETTLE_MS,
-      now,
-    );
-  }
-
-  /**
-   * A command for Autolinear (Leon's rule, 2026-11-23; `#command`): from the last line of Hermes's
-   * message that starts with Autolinear's mention, or from Leon's `/autolinear`. `move` goes through
-   * at once, with its workflow details, and the channel follows; `stay` keeps the status. Successful
-   * Hermes commands run silently. Autolinear explains failures so Hermes can try again. Leon's slash
-   * command gets its answer privately. Each message or distinct progress answer acts once.
-   */
+  /** Only Leon's slash command is supported. Discard text commands from older Hermes turns. */
   async onCommand(job: CommandJob): Promise<void> {
+    if (job.by !== "leon") return;
     const done = doneKey(job.channel, job.ts);
     if (this.#store.fired(done)) return;
-    const words = job.by === "leon" ? job.text : commandLine(job.text, this.#c.autolinearUserId);
     const rec = this.#store.issueByChannel(job.channel);
     const pending = rec && this.#store.commandMove(rec.issueId);
-    const move = pending?.ts === job.ts ? pending : null;
+    const move = pending?.by === "leon" && pending.ts === job.ts ? pending : null;
     const issue = rec && (!rec.archived || move) ? await this.#linear.issue(rec.issueId) : null;
-    const moved = issue !== null && issue.state.name === move?.toState;
-    const open = issue && !this.#c.closedStateTypes.includes(issue.state.type);
-    if (job.by === "leon") this.#store.markFired(saidKey(job.channel, job.ts), this.#now());
-    if (words !== null && (moved || open || job.by === "leon")) {
-      let outcome: Outcome;
-      if (moved) {
-        // A previous attempt wrote to Linear. Finish syncing even if the command closed the issue.
-        await this.syncIssue(issue, "live");
-        outcome = { ok: true, text: `${issue.identifier} is now *${move.toState}*.` };
-      } else if (open) outcome = await this.#command(issue, words, job);
-      else outcome = { ok: false, text: "This isn't the channel of an open issue." };
-      if (job.by === "leon") {
-        if (job.responseUrl) await this.#respond(job.responseUrl, outcome.text);
-      } else if (!outcome.ok)
-        await this.#askHermes(issue!, job.channel, outcome.text, job.threadTs ?? job.ts);
-      if (outcome.ok && issue) {
-        this.#store.markFired(workedKey(job.channel, job.ts), this.#now());
-        this.#store.dropAck(issue.id);
+    if (issue && move && issue.state.name === move.toState) {
+      // A previous attempt wrote to Linear. Finish syncing even if the command closed the issue.
+      await this.syncIssue(issue, "quiet");
+    } else if (issue && !this.#c.closedStateTypes.includes(issue.state.type)) {
+      const parsed = parseCommand(job.text);
+      if (parsed.ok && parsed.command.verb === "move") {
+        const error = await this.#commandMove(issue, parsed.command, job);
+        if (error) this.#log("autolinear_command_rejected", { issue: issue.identifier, error });
       }
     }
-    if (rec) this.#store.dropCommandMove(rec.issueId, job.ts);
     this.#store.markFired(done, this.#now());
-  }
-
-  /** Reads and carries out a command's words for an issue. */
-  async #command(issue: LinearIssue, words: string, job: CommandJob): Promise<Outcome> {
-    const lead = job.by === "leon" ? "/autolinear" : "@Autolinear";
-    const parsed = parseCommand(words);
-    if (!parsed.ok)
-      return { ok: false, text: `I couldn't do that: ${parsed.error}.\n${commandUsage(lead)}` };
-    const { command } = parsed;
-    if (command.verb === "help")
-      return {
-        ok: false,
-        text: `Tell me what to do with ${issue.identifier}, which is *${issue.state.name}*:\n${commandUsage(lead)}`,
-      };
-    if (command.verb === "stay") return this.#stay(issue, job, lead);
-    return this.#commandMove(issue, command, job);
-  }
-
-  /**
-   * `stay` keeps the status. In Executing, which Hermes's 👀 moved the issue to, it means the
-   * status from before the 👀 (Leon's rule, 2026-11-25: LEON-487, 488 and 494 sat in Executing
-   * after a `stay`). With no wait to go back to, Hermes has to say who is next, or which agent is
-   * still working (`move executing --until`). Leon's `/autolinear stay` keeps the status as it is.
-   */
-  async #stay(issue: LinearIssue, job: CommandJob, lead: string): Promise<Outcome> {
-    const status = issue.state.name;
-    if (job.by === "leon" || status !== this.#c.hermesAckState)
-      return { ok: true, text: `${issue.identifier} stays *${status}*.` };
-    const before = this.#store.ack(issue.id)?.fromState;
-    const waits =
-      before &&
-      ![status, this.#c.intakeState, this.#c.hermesState, ...this.#c.pingHermesStates].includes(
-        before,
-      );
-    if (waits) return this.#commandMove(issue, { verb: "move", status: before, keys: {} }, job);
-    return {
-      ok: false,
-      text: `I couldn't do that: ${issue.identifier} is *${status}*${before ? ` (it was *${before}* before your :${this.#c.hermesAckReaction}:)` : ""}, and an issue only stays *${status}* while something works on it. If an agent is still on it, say \`move executing --until <when it should be done>\`; otherwise say who is next.\n${commandUsage(lead)}`,
-    };
+    if (rec) this.#store.dropCommandMove(rec.issueId, job.ts);
   }
 
   /**
@@ -1430,62 +828,46 @@ export class Sync {
     issue: LinearIssue,
     command: Extract<AutolinearCommand, { verb: "move" }>,
     job: CommandJob,
-  ): Promise<Outcome> {
-    const fail = (why: string) => ({ ok: false, text: `I couldn't do that: ${why}.` });
-    const names = [...(await this.#stateIds()).keys()].filter(
+  ): Promise<string | undefined> {
+    const names = [...(await this.#statesByName()).keys()].filter(
       (name) => name.toLowerCase() !== AWAITING_HERMES.toLowerCase(),
     );
-    // Older Hermes prompts and already queued commands may still use the old status names.
+    // Older slash commands may still use the old status names.
     const status = matchStatus(command.status, ["Awaiting Others", "Awaiting Listener"])
       ? this.#c.triggerState
       : command.status;
     const to = matchStatus(status, names);
-    if (!to) return fail(`no status is called "${command.status}"; use one of ${names.join(", ")}`);
-    const { until, ...keys } = command.keys;
-    let leaseEnd: number | null = null;
-    if (to === this.#c.hermesAckState) {
-      const now = this.#now();
-      leaseEnd = until
-        ? (untilDuration(until, now) ?? metaInstant(until, this.#c.timeZone)?.getTime() ?? null)
-        : now + EXECUTING_MS;
-      if (leaseEnd === null)
-        return fail(`\`--until ${until}\` needs a duration (\`45m\`, \`2h\`) or an RFC 3339 time`);
-      if (leaseEnd <= now) return fail(`\`--until ${until}\` has already passed`);
-      if (leaseEnd - now > MAX_LEASE_MS)
-        return fail(
-          `\`--until\` can be at most ${MAX_LEASE_MS / 3600_000} hours away; for a longer wait, use \`move date\` or \`move trigger\``,
-        );
-    } else if (until) return fail(`\`--until\` goes with *${this.#c.hermesAckState}* only`);
+    if (!to) return `no status is called "${command.status}"; use one of ${names.join(", ")}`;
+    const { keys } = command;
     const previous = issueWorkflow(issue);
     const meta = { ...previous };
     for (const status of [this.#c.dateState, this.#c.triggerState]) {
       if (status === to) continue;
       for (const key of this.#statusKeys(status)) {
-        if (key in keys) return fail(`\`--${key}\` goes with *${status}* only`);
+        if (key in keys) return `\`--${key}\` goes with *${status}* only`;
         delete meta[key];
       }
     }
     for (const [key, value] of Object.entries(keys))
       if (key !== "event" && key !== "who" && !metaInstant(value, this.#c.timeZone))
-        return fail(`\`--${key} ${value}\` needs a day (YYYY-MM-DD) or an RFC 3339 time`);
+        return `\`--${key} ${value}\` needs a day (YYYY-MM-DD) or an RFC 3339 time`;
     Object.assign(meta, keys);
     let required = to === this.#c.dateState ? ["start"] : [];
     if (to === this.#c.triggerState) {
       const timed = keys.event || keys.stop;
       const either = "`--who` or both `--event` and `--stop`";
-      if (keys.who && timed) return fail(`*${to}* accepts either ${either}`);
+      if (keys.who && timed) return `*${to}* accepts either ${either}`;
       if (keys.who) {
         delete meta.event;
         delete meta.stop;
       } else if (timed) delete meta.who;
       if (!meta.who) {
-        if (!meta.event && !meta.stop) return fail(`*${to}* needs ${either}`);
+        if (!meta.event && !meta.stop) return `*${to}* needs ${either}`;
         required = ["event", "stop"];
       }
     }
     const missing = required.filter((key) => !meta[key]);
-    if (missing.length)
-      return fail(`*${to}* needs ${missing.map((k) => `\`--${k}\``).join(" and ")}`);
+    if (missing.length) return `*${to}* needs ${missing.map((k) => `\`--${k}\``).join(" and ")}`;
     const update: IssueUpdate = {};
     if (to !== issue.state.name) update.stateId = await this.#stateId(to);
     if (Object.keys({ ...previous, ...meta }).some((key) => previous[key] !== meta[key]))
@@ -1495,20 +877,8 @@ export class Sync {
       const day = localDay(due.getTime(), this.#c.timeZone);
       if (day !== issue.dueDate) update.dueDate = day;
     }
-    const hold = () => {
-      if (leaseEnd === null) return;
-      const ts = job.by === "hermes" ? job.ts.split(":", 1)[0]! : null;
-      this.#extendLease(issue.id, leaseEnd, ts);
-    };
-    const held =
-      leaseEnd === null
-        ? ""
-        : ` If nothing happens in its channel by ${localLabel(leaseEnd, this.#c.timeZone, true)}, it goes to *${this.#c.leaseEndedTarget}*.`;
-    if (!Object.keys(update).length) {
-      hold();
-      return { ok: true, text: `${issue.identifier} is already *${to}*.${held}` };
-    }
-    if (update.stateId !== undefined) {
+    if (!Object.keys(update).length) return;
+    if (update.stateId !== undefined)
       this.#store.putCommandMove({
         issueId: issue.id,
         ts: job.ts,
@@ -1516,92 +886,11 @@ export class Sync {
         fromState: issue.state.name,
         toState: to,
       });
-      // Save the lease before entering Executing so a retry or webhook sees its exact deadline.
-      hold();
-    }
     await this.#linear.updateIssue(issue.id, update);
-    if (update.stateId === undefined) hold();
     const moved = await this.#linear.issue(issue.id);
-    const by = job.by === "leon" ? "Leon" : "Hermes";
-    if (moved) await this.syncIssue(moved, "live");
-    this.#log("autolinear_command", { issue: issue.identifier, from: issue.state.name, to, by });
-    return { ok: true, text: `${issue.identifier} is now *${to}*.${held}` };
-  }
-
-  /**
-   * Autolinear asks Hermes for a command, mentioning it, so the answer starts a turn: a reminder,
-   * or why a command didn't work (in a thread under Hermes's message, `threadTs`). After
-   * `MAX_REMINDERS` since Leon last wrote or a command last worked, it tells Leon once instead and
-   * stops asking, so Hermes and Autolinear can't keep each other going.
-   */
-  async #askHermes(
-    issue: LinearIssue,
-    channel: string,
-    text: string,
-    threadTs?: string,
-  ): Promise<void> {
-    if (!this.#autolinear || !this.#c.autolinearUserId) {
-      this.#log("autolinear_unconfigured", { issue: issue.identifier });
-      return;
-    }
-    const spoke = this.#store.lastSpoke(channel);
-    const since = Math.max(
-      spoke ? slackTsMs(spoke) : 0,
-      this.#store.firedSince(workedKey(channel), 0).at(-1)?.at ?? 0,
-    );
-    const now = this.#now();
-    if (this.#store.firedSince(askedKey(channel), since).length >= MAX_REMINDERS) {
-      const key = `gave-up:${channel}:${since}`;
-      if (this.#store.fired(key)) return;
-      await this.#autolinearCall("chat.postMessage", {
-        channel,
-        text: `<@${this.#c.leonUserId}> Hermes still hasn't told me what to do with ${issue.identifier} after ${MAX_REMINDERS} reminders, so it stays *${issue.state.name}*.`,
-        unfurl_links: false,
-      });
-      this.#store.markFired(key, now);
-      this.#log("autolinear_gave_up", { issue: issue.identifier });
-      return;
-    }
-    const posted = await this.#autolinearCall("chat.postMessage", {
-      channel,
-      text: `<@${this.#c.hermesUserId}> ${text}`,
-      thread_ts: threadTs,
-      unfurl_links: false,
-    });
-    this.#store.markFired(askedKey(channel, posted.ts as string), now);
-  }
-
-  /**
-   * Autolinear's bot, in an issue channel. A private channel it isn't in answers as if it didn't
-   * exist, so Leon's session invites it and the call is made again.
-   */
-  async #autolinearCall(method: string, params: SlackParams): Promise<SlackResponse> {
-    const bot = this.#autolinear!;
-    try {
-      return await bot(method, params);
-    } catch (error) {
-      const outside =
-        error instanceof SlackError &&
-        (error.code === "not_in_channel" || error.code === "channel_not_found");
-      if (!outside || !this.#session || !this.#c.autolinearUserId) throw error;
-      await tolerate(
-        this.#session("conversations.invite", {
-          channel: params.channel,
-          users: this.#c.autolinearUserId,
-        }),
-        ["already_in_channel"],
-      );
-      return bot(method, params);
-    }
-  }
-
-  /** The open issue whose channel this is, read fresh from Linear. Null for any other channel. */
-  async #openIssueIn(channelId: string): Promise<LinearIssue | null> {
-    const rec = this.#store.issueByChannel(channelId);
-    if (!rec || rec.archived) return null;
-    const issue = await this.#linear.issue(rec.issueId);
-    if (!issue || this.#c.closedStateTypes.includes(issue.state.type)) return null;
-    return issue;
+    if (!moved) throw new Error(`could not refresh ${issue.identifier} after its slash command`);
+    await this.syncIssue(moved, moved.state.name === to ? "quiet" : "live");
+    this.#log("autolinear_command", { issue: issue.identifier, from: issue.state.name, to });
   }
 
   // ── autolinear's issues ────────────────────────────────────────────────────
@@ -1619,7 +908,7 @@ export class Sync {
     const session = this.#session;
     if (!session) throw new Error("adopting a channel needs Leon's session to invite the bot");
     // Invited before the channel is recorded: from then on, any job may post in it.
-    const users = [await this.#botUser(), ...this.#helpers()];
+    const users = [await this.#botUser(), this.#c.hermesUserId];
     try {
       await session("conversations.invite", { channel: a.channelId, users: users.join(",") });
     } catch (error) {
@@ -1929,7 +1218,6 @@ export class Sync {
       else {
         this.#issueMetadata.save(rec.channelId, issue);
         this.#planTimer(issue);
-        this.#planLease(issue);
       }
     }
     for (const rec of this.#store.allIssues()) {
@@ -2000,16 +1288,16 @@ export class Sync {
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
-  /** The team's Linear statuses, name to ID, read once per drain. */
-  async #stateIds(): Promise<Map<string, string>> {
+  /** The team's Linear statuses, read once per drain. */
+  async #statesByName(): Promise<Map<string, LinearState>> {
     this.#states ??= new Map(
-      (await this.#linear.states(this.#c.teamKey)).map((s) => [s.name, s.id]),
+      (await this.#linear.states(this.#c.teamKey)).map((state) => [state.name, state]),
     );
     return this.#states;
   }
 
   async #stateId(name: string): Promise<string> {
-    const id = (await this.#stateIds()).get(name);
+    const id = (await this.#statesByName()).get(name)?.id;
     if (!id) throw new Error(`no Linear status named ${name}`);
     return id;
   }
@@ -2023,16 +1311,13 @@ export class Sync {
 
   /**
    * Moves an issue to another status in Linear, clearing details for other statuses.
-   * Hermes's 👀 move keeps the details so it can return to its previous status.
    */
-  async #move(issue: LinearIssue, to: string, { keepKeys = false } = {}): Promise<void> {
+  async #move(issue: LinearIssue, to: string): Promise<void> {
     const meta = issueWorkflow(issue);
-    const stale = keepKeys
-      ? []
-      : [this.#c.dateState, this.#c.triggerState]
-          .filter((status) => status !== to)
-          .flatMap((status) => this.#statusKeys(status))
-          .filter((key) => key in meta);
+    const stale = [this.#c.dateState, this.#c.triggerState]
+      .filter((status) => status !== to)
+      .flatMap((status) => this.#statusKeys(status))
+      .filter((key) => key in meta);
     for (const key of stale) delete meta[key];
     await this.#linear.updateIssue(issue.id, {
       stateId: await this.#stateId(to),
@@ -2165,7 +1450,7 @@ export class Sync {
         if (error instanceof SlackError && error.code === "name_taken") continue;
         throw error;
       }
-      for (const user of [this.#c.leonUserId, ...this.#helpers()])
+      for (const user of [this.#c.leonUserId, this.#c.hermesUserId])
         await tolerate(this.#bot("conversations.invite", { channel: id, users: user }), [
           "already_in_channel",
           "cant_invite_self",
@@ -2178,12 +1463,7 @@ export class Sync {
     throw new Error(`no free channel name for ${issue.identifier}`);
   }
 
-  /** Who joins every issue channel besides Leon and the sync's bot: Hermes, and Autolinear's bot. */
-  #helpers(): string[] {
-    return [this.#c.hermesUserId, ...(this.#c.autolinearUserId ? [this.#c.autolinearUserId] : [])];
-  }
-
-  /** Makes the bot, Hermes and Autolinear members of a channel Leon is in, invited by his session. */
+  /** Makes the sync bot and Hermes members of a channel Leon is already in. */
   async #join(channelId: string): Promise<void> {
     if (!this.#session) {
       await tolerate(this.#bot("conversations.join", { channel: channelId }), [
@@ -2192,7 +1472,7 @@ export class Sync {
       ]);
       return;
     }
-    for (const user of [await this.#botUser(), ...this.#helpers()])
+    for (const user of [await this.#botUser(), this.#c.hermesUserId])
       await tolerate(this.#session("conversations.invite", { channel: channelId, users: user }), [
         "already_in_channel",
         "cant_invite_self",
@@ -2233,11 +1513,10 @@ export class Sync {
     await this.#sidebar?.release(channelId, this.#order());
   }
 
-  #mentions(issue: LinearIssue, quietLeon = false): string {
+  #mentions(issue: LinearIssue): string {
     const status = issue.state.name;
     const lines: string[] = [];
-    if (this.#c.mentionLeonStates.includes(status) && !quietLeon)
-      lines.push(`<@${this.#c.leonUserId}>`);
+    if (this.#c.mentionLeonStates.includes(status)) lines.push(`<@${this.#c.leonUserId}>`);
     if (this.#c.pingHermesStates.includes(status))
       lines.push(
         `<@${this.#c.hermesUserId}> ${issue.identifier} is now ${status}: ${
@@ -2247,38 +1526,11 @@ export class Sync {
     return lines.join(" ");
   }
 
-  async #reactStatus(channelId: string, ts: string, status: string): Promise<void> {
-    await tolerate(
-      this.#autolinearCall("reactions.add", {
-        channel: channelId,
-        timestamp: ts,
-        name:
-          STATUS_REACTIONS.get(status) ??
-          (status === this.#c.hermesAckState ? "gear" : "white_check_mark"),
-      }),
-      ["already_reacted", "message_not_found", ...ARCHIVED],
-    );
-  }
-
   async #notifyStatus(channelId: string, from: string, issue: LinearIssue): Promise<void> {
     const to = issue.state.name;
-    if (this.#autolinear && from === this.#c.hermesAckState) {
-      const lease = this.#store.timerJob<LeaseJob>(leaseKey(issue.id))?.payload;
-      if (lease?.ending?.to === to && lease.messageTs) return;
-    }
-    const command = this.#store.commandMove(issue.id);
-    const move = command?.toState === to ? command : null;
-    if (move?.by === "hermes") return;
-    if (!move && to === this.#c.hermesAckState) {
-      const ack = this.#store.ack(issue.id);
-      if (ack?.at === null) {
-        if (ack.messageTs && this.#autolinear)
-          await this.#reactStatus(channelId, ack.messageTs, to);
-        return;
-      }
-    }
-    const mentions = this.#mentions(issue, move?.by === "leon");
-    const status = `*${move?.fromState ?? from}* → *${to}*${move ? " (Leon told Autolinear)" : ""}`;
+    if (this.#store.commandMove(issue.id)?.toState === to) return;
+    const mentions = this.#mentions(issue);
+    const status = `*${from}* → *${to}*`;
     await tolerate(
       this.#bot("chat.postMessage", {
         channel: channelId,

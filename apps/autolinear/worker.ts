@@ -9,12 +9,9 @@ import type {
   SlackMessageEvent,
 } from "@-/ai.leonsilicon.services.autolinear";
 import {
-  commandUsage,
   LinearClient,
   parseCommand,
-  readMuseAnswer,
   readSnapshot,
-  readTurns,
   verifySlack,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import type { Adoption, CommandJob } from "@-/ai.leonsilicon.services.slack22linear";
@@ -171,17 +168,6 @@ function fromHermes(request: Request, env: Env): boolean {
   );
 }
 
-/** Puts a job on slack22linear's queue. */
-async function queueSync(
-  env: Env,
-  job: { id: string; kind: string; payload: unknown },
-): Promise<Response> {
-  const queued = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
-    new Request("https://sync/enqueue", { method: "POST", body: JSON.stringify(job) }),
-  );
-  return queued.ok ? json({ queued: true }) : json({ error: "couldn't queue it" }, 502);
-}
-
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const page = await serveSite(request, env.ASSETS);
@@ -239,30 +225,11 @@ export default {
       return queued.ok ? json({ queued: true }) : json({ error: "couldn't queue it" }, 502);
     }
 
-    // The hermes22muse relay on Hermes Cloud, about every minute while Hermes runs turns: the
-    // channels they're in. slack22linear reminds Hermes about a turn it took up (👀) that never
-    // ended once its channel stops showing up here, as after a gateway restart.
-    if (request.method === "POST" && url.pathname === "/turns") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
-      const turns = readTurns(await request.json().catch(() => null));
-      if (!turns) return json({ error: "channels are required" }, 400);
-      return queueSync(env, { id: `turns:${crypto.randomUUID()}`, kind: "turns", payload: turns });
-    }
+    // A previous Hermes plugin may still send these during rollout.
+    if (request.method === "POST" && ["/turns", "/muse-answer"].includes(url.pathname))
+      return new Response(null, { status: fromHermes(request, env) ? 204 : 401 });
 
-    // The hermes22muse relay: Muse answered a handoff that no running Hermes turn will read.
-    // slack22linear's Autolinear bot asks Hermes in the handoff's thread, once per answer.
-    if (request.method === "POST" && url.pathname === "/muse-answer") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
-      const body = (await request.json().catch(() => null)) as { id?: unknown } | null;
-      const answer = readMuseAnswer(body);
-      if (!answer || typeof body?.id !== "string" || !/^[\w:.-]{1,200}$/.test(body.id))
-        return json({ error: "id, channel, thread, handoff and sideChat are required" }, 400);
-      log("muse_answer", { channel: answer.channel, handoff: answer.handoff });
-      return queueSync(env, { id: `muse-answer:${body.id}`, kind: "muse-answer", payload: answer });
-    }
-
-    // Leon's /autolinear: the commands Hermes gives Autolinear by mention, for the issue channel he
-    // types it in. slack22linear's queue carries it out and answers him privately.
+    // Leon's explicit slash command updates the issue without sending a Slack message.
     if (request.method === "POST" && url.pathname === "/slack/commands") {
       const body = await request.text();
       if (!env.AUTOLINEAR_SLACK_SIGNING_SECRET) return json({ error: "not configured" }, 503);
@@ -275,23 +242,18 @@ export default {
       );
       if (!verified) return json({ error: "bad signature" }, 401);
       const form = new URLSearchParams(body);
-      const privately = (text: string) => json({ response_type: "ephemeral", text });
       const config = loadConfig(env as Record<string, string | undefined>);
-      if (form.get("user_id") !== config.leonUserId)
-        return privately("Only Leon gives me commands this way.");
+      if (form.get("user_id") !== config.leonUserId) return json({ error: "unauthorized" }, 403);
       const text = form.get("text") ?? "";
       const parsed = parseCommand(text);
-      if (!parsed.ok || parsed.command.verb === "help")
-        return privately(
-          `${parsed.ok ? "In an issue's channel:" : `I couldn't do that: ${parsed.error}.`}\n${commandUsage("/autolinear")}`,
-        );
+      if (!parsed.ok) return json({ error: parsed.error }, 400);
+      if (parsed.command.verb === "help") return json({ error: "use move or stay" }, 400);
       const trigger = form.get("trigger_id") || String(Date.now());
       const job: CommandJob = {
         channel: form.get("channel_id") ?? "",
         ts: `slash-${trigger}`,
         text,
         by: "leon",
-        responseUrl: form.get("response_url") ?? undefined,
       };
       const queued = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
         new Request("https://sync/enqueue", {
@@ -299,9 +261,8 @@ export default {
           body: JSON.stringify({ id: `command:${job.ts}`, kind: "command", payload: job }),
         }),
       );
-      log("slash_command", { channel: job.channel, text, status: queued.status });
-      // The outcome comes from the queue, through the response URL.
-      return queued.ok ? new Response(null, { status: 200 }) : privately("I couldn't queue that.");
+      log("slash_command", { channel: job.channel, status: queued.status });
+      return new Response(null, { status: queued.ok ? 200 : 503 });
     }
 
     // The autolinear Slack app's user events: every message in Leon's DMs and public channels. One

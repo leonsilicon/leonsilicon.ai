@@ -14,7 +14,7 @@ Every message Leon sends to Hermes in his DM or a project channel (`project-…`
 2. Once the message reaches Hermes and passes dedup and the bot check, the plugin calls `POST /intake` in the background. AutoLinear creates the issue, opens its `leon-<n>-<first words>` channel, and posts a copy of the message there as Leon. Once Slack confirms the copy, AutoLinear replaces the original message with the channel link.
 3. Hermes adds 👀 to acknowledge the request. It keeps the message, Slack thread context and file links when AutoLinear moves the request. In an existing issue channel, the handoff uses Leon's conversation there.
 4. Hermes handles the request in its own model turn. [slack-flat-replies](../slack_flat_replies/README.md) keeps top-level requests and threaded requests in their respective conversations.
-5. slack22linear sees 👀 in the issue channel and moves the issue to Executing. Hermes uses the [Autolinear status commands](../../../packages/ai/leonsilicon/services/slack22linear/README.md#autolinears-commands) as it works. It can handle routine reports from delegated agents silently and sends a command when a report calls for a status change.
+5. Hermes uses `slack_task_status` to react to the original request in the issue channel. In a Task progress thread, it reacts to the opening request linked to the card. The [reaction mapping](../../../packages/ai/leonsilicon/services/slack22linear/README.md#status-reactions) moves the issue silently. Finished work goes to Awaiting Leon for review.
 
 ## Which messages
 
@@ -34,14 +34,13 @@ The copy carries slack-as-leon's `client_msg_id` marker, so [slack-as-leon-guard
 
 In `$HERMES_HOME/.env` (the dashboard's Keys page), from the `#hermes` items of the root [`.env.schema`](https://github.com/leonsilicon/leonsilicon.ai/blob/main/.env.schema). Without the first two, the plugin is off.
 
-| Key                         | Value                                                                                                                                                                                                              |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `AUTOLINEAR_TOKEN`          | autolinear's `AUTOLINEAR_TOKEN`                                                                                                                                                                                    |
-| `AUTOLINEAR_USER_ID`        | Leon's Slack user ID                                                                                                                                                                                               |
-| `AUTOLINEAR_URL`            | Optional; default `https://autolinear.leonsilicon.ai/intake`                                                                                                                                                       |
-| `AUTOLINEAR_CHANNEL_PREFIX` | Optional; default `leon`, slack22linear's channel prefix                                                                                                                                                           |
-| `AUTOLINEAR_SKIP_CHANNELS`  | Optional; comma-separated channel IDs whose messages Hermes answers there                                                                                                                                          |
-| `AUTOLINEAR_BOT_USER_ID`    | Optional; Autolinear's bot user, whose mention starts Hermes's command line. Without it, the prompt asks for a plain `@Autolinear`. Also add it to `SLACK_ALLOWED_USERS`, or Hermes ignores Autolinear's reminders |
+| Key                         | Value                                                                     |
+| --------------------------- | ------------------------------------------------------------------------- |
+| `AUTOLINEAR_TOKEN`          | autolinear's `AUTOLINEAR_TOKEN`                                           |
+| `AUTOLINEAR_USER_ID`        | Leon's Slack user ID                                                      |
+| `AUTOLINEAR_URL`            | Optional; default `https://autolinear.leonsilicon.ai/intake`              |
+| `AUTOLINEAR_CHANNEL_PREFIX` | Optional; default `leon`, slack22linear's channel prefix                  |
+| `AUTOLINEAR_SKIP_CHANNELS`  | Optional; comma-separated channel IDs whose messages Hermes answers there |
 
 They're read on every message, so removing the token turns the plugin off once Hermes's env reloads.
 
@@ -49,7 +48,7 @@ When [hermes22muse](../hermes22muse/README.md) is active, replies in a thread th
 
 ## Install
 
-It comes with the [leon plugin](../README.md#install). After a restart the gateway log shows `autolinear: issue intake for Leon's Slack messages`. Apply the [agent routing policy](../hermes22muse/README.md#agent-routing) in the Hermes Cloud profile. The same status rules apply to normal turns and issue sweeps. A sweep originating in Linear can use a Linear comment with Leon's mention to trigger a turn.
+The feature comes with the [leon plugin](../README.md#install). The gateway registers `slack_task_status` with the Slack adapter. For agent selection and handoffs, see the [agent routing policy](../hermes22muse/README.md#agent-routing).
 
 ## Test
 

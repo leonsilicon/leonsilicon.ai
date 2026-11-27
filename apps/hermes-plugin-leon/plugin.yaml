@@ -7,6 +7,7 @@ description: >
   no pause after a lost turn, own-thread replies, slack22orca). Each was a separate plugin until 2026-11-26.
 author: leonsilicon
 provides_tools:
+  - slack_task_status
   - dropbox_task_memory_read
   - dropbox_task_memory_list
   - dropbox_task_memory_write

@@ -99,53 +99,25 @@ export function copiedMessage(
   };
 }
 
-export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
+export function taskPrompt(inIssue: boolean, report: boolean) {
   if (!inIssue) return "";
-  const mention = bot ? "<@" + bot + ">" : "@Autolinear";
-  const instructions = report
-    ? "This is a report from an agent already assigned to the task. Follow up if they " +
-      "need coordination, and update Leon when there is something he needs to know. " +
-      "If there is no action or meaningful update, return NO_REPLY. " +
-      "Send one Autolinear command only if this report calls for a different issue status. " +
-      "If the status should stay the same, omit the command entirely, even if earlier " +
-      "turns used `stay`. Do not post `stay` for a delegated agent's report. "
-    : "This is a Linear issue's channel. End the turn with one line of its own that tells " +
-      "Autolinear what to do with the channel. ";
-  const stay = report
-    ? ""
-    : ", or `stay` (keep the status; after your 👀 moved the issue to Executing, that means the " +
-      "status it had before, and it's refused when there was none)";
-  const dispatch = report
-    ? ""
-    : "Choose and coordinate agents as the work requires. Use `move executing --until <duration>` while " +
-      "delegated work is active. Executing is a lease: once its `--until` has passed and nothing has " +
-      "happened in the channel for 15 minutes (no turn of yours running there, no posts), the issue " +
-      "goes to Leon. " +
-      "When results come back, verify them and set the status based on what remains. " +
-      "Keep device-only verification pending until it runs. ";
-  const reminder = report
-    ? ""
-    : " When you forget, Autolinear reminds you here. Answer it with the line.";
+  const context = report
+    ? "This is a report from an agent already assigned to the task. Coordinate with them when needed. " +
+      "If there is no action or meaningful update for Leon, return NO_REPLY. " +
+      "Change the issue status only when the report changes what happens next. "
+    : "This is a Linear issue's channel. Choose and coordinate agents as the work requires. ";
   return (
     issueScope +
     " " +
-    instructions +
-    "Start that line with " +
-    mention +
-    ", written exactly so, then one of: " +
-    "`move done` (nothing is left for anyone, even after a thanks), " +
-    "`move leon` (Leon needs to see, decide or do something; mention him in your message), " +
-    '`move trigger --who "<who>"` (waiting on someone else), ' +
-    '`move trigger --event "<what>" --stop YYYY-MM-DD` (waiting for an event until a stop date), ' +
-    "`move date --start <RFC 3339 time or YYYY-MM-DD>` (work starts later), " +
-    "`move executing --until <45m, 2h or an RFC 3339 time, at most 24h>` (a delegated agent is " +
-    "still working on it; without `--until` it holds for an hour)" +
-    stay +
-    ". " +
-    dispatch +
-    "Set the issue status through Autolinear. Mentioning Leon only notifies him." +
-    reminder +
-    " When Autolinear says a command didn't work, send a corrected line."
+    context +
+    "Use the `slack_task_status` tool to set the status with a reaction on the original request. " +
+    "Use `executing` while you or a delegated agent is actively working, `clarification` when you " +
+    "need Leon to answer a question, `leon` when a result is ready for his review or he has the " +
+    "next action, and `trigger` when waiting on an outside person or event. Tell Leon what you're " +
+    "waiting for or what he can review in your normal reply, and mention him when you need a response. " +
+    "Leon closes the issue after his review. Leave completed work in Awaiting Leon, with the " +
+    "channel open so he can read your answer. Use reactions for status updates and omit AutoLinear " +
+    "mentions and commands from Slack messages."
   );
 }
 
@@ -153,11 +125,10 @@ export function applyPrompt(
   current: string | undefined,
   inIssue: boolean,
   event: Message | undefined,
-  bot: string,
 ) {
   const report = Boolean(agentGroup(event?.client_msg_id));
   return {
-    prompt: [current, taskPrompt(inIssue, report, bot)].filter(Boolean).join("\n\n"),
+    prompt: [current, taskPrompt(inIssue, report)].filter(Boolean).join("\n\n"),
     silent: inIssue && report,
   };
 }
