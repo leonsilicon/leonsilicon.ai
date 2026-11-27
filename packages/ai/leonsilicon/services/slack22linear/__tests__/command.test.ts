@@ -7,40 +7,25 @@ test("move takes a status, then keys, with quotes for spaces", () => {
     ok: true,
     command: { verb: "move", status: "done", keys: {} },
   });
-  assert.deepEqual(parseCommand('move "Awaiting Trigger" who="Apple App Review".'), {
+  assert.deepEqual(parseCommand('move "Awaiting Date" start="2026-12-01T09:00:00-05:00".'), {
     ok: true,
-    command: { verb: "move", status: "Awaiting Trigger", keys: { who: "Apple App Review" } },
-  });
-  assert.deepEqual(
-    parseCommand("MOVE awaiting trigger event=“Rogers &amp; Fido” STOP=2026-12-01"),
-    {
-      ok: true,
-      command: {
-        verb: "move",
-        status: "awaiting trigger",
-        keys: { event: "Rogers & Fido", stop: "2026-12-01" },
-      },
+    command: {
+      verb: "move",
+      status: "Awaiting Date",
+      keys: { start: "2026-12-01T09:00:00-05:00" },
     },
-  );
+  });
   assert.deepEqual(parseCommand("stay."), { ok: true, command: { verb: "stay" } });
   assert.deepEqual(parseCommand("help"), { ok: true, command: { verb: "help" } });
 });
 
 test("Citty reads slash command options", () => {
-  assert.deepEqual(parseCommand("move Awaiting Trigger --who “Apple Inc.” --due=2026-12-01"), {
+  assert.deepEqual(parseCommand("move Awaiting Date --start “2026-11-30” --due=2026-12-01"), {
     ok: true,
     command: {
       verb: "move",
-      status: "Awaiting Trigger",
-      keys: { who: "Apple Inc.", due: "2026-12-01" },
-    },
-  });
-  assert.deepEqual(parseCommand("move trigger --event 'price=offer' STOP=2026-12-01"), {
-    ok: true,
-    command: {
-      verb: "move",
-      status: "trigger",
-      keys: { event: "price=offer", stop: "2026-12-01" },
+      status: "Awaiting Date",
+      keys: { start: "2026-11-30", due: "2026-12-01" },
     },
   });
   for (const words of ["--help", "-h", "move --help"])
@@ -52,20 +37,14 @@ test("a command that doesn't read says why", () => {
     ["", "enter a command after /autolinear"],
     ["done", "`done` isn't a command; use `move`, `stay` or `help`"],
     ["move", "`move` needs a status, such as `move done`"],
-    ["move who=x", "`move` needs a status, such as `move done`"],
-    [
-      "move trigger colour=red",
-      "unknown option `--colour`. Use `--who`, `--start`, `--event`, `--stop`, `--due`",
-    ],
-    [
-      "move trigger --colour red",
-      "unknown option `--colour`. Use `--who`, `--start`, `--event`, `--stop`, `--due`",
-    ],
-    ["move trigger who=", "`--who` has no value"],
-    ["move trigger --who --due 2026-12-01", "`--who` has no value"],
-    ["move trigger --who what else", "unexpected argument `else`. Quote values with spaces"],
+    ["move start=x", "`move` needs a status, such as `move done`"],
+    ["move date colour=red", "unknown option `--colour`. Use `--start`, `--due`"],
+    ["move date --colour red", "unknown option `--colour`. Use `--start`, `--due`"],
+    ["move date start=", "`--start` has no value"],
+    ["move date --start --due 2026-12-01", "`--start` has no value"],
+    ["move date --start what else", "unexpected argument `else`. Quote values with spaces"],
     ["move start=2026-12-01 date", "`move` needs a status, such as `move done`"],
-    ['move trigger who="Apple', "a quote isn't closed"],
+    ['move date start="Apple', "a quote isn't closed"],
     ["stay put", "`stay` takes nothing after it"],
   ])
     assert.deepEqual(parseCommand(words!), { ok: false, error }, words);
@@ -95,4 +74,23 @@ test("Awaiting Hermes is only available in Linear", () => {
       ok: false,
       error: "Awaiting Hermes is only available in Linear",
     });
+});
+
+test("AutoLinear rejects trigger moves and accepts the Watcher issue status", () => {
+  for (const words of [
+    'move trigger --who "Apple App Review"',
+    "MOVE “Awaiting  TRIGGER”.",
+    "move awaiting others",
+    "move listener",
+    "move Awaiting Feed",
+  ]) {
+    assert.deepEqual(parseCommand(words, "Awaiting Feed"), {
+      ok: false,
+      error: "Use Watcher for an issue that watches an incoming feed",
+    });
+  }
+  assert.deepEqual(parseCommand("move watcher"), {
+    ok: true,
+    command: { verb: "move", status: "watcher", keys: {} },
+  });
 });

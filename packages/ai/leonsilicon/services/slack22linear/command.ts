@@ -9,10 +9,7 @@ export type AutolinearCommand =
 export type ParsedCommand = { ok: true; command: AutolinearCommand } | { ok: false; error: string };
 
 const moveOptions = {
-  who: { type: "string" },
   start: { type: "string" },
-  event: { type: "string" },
-  stop: { type: "string" },
   due: { type: "string" },
 } as const;
 const moveArgs = { status: { type: "positional" }, ...moveOptions } as const;
@@ -21,6 +18,18 @@ const moveArgs = { status: { type: "positional" }, ...moveOptions } as const;
 export const COMMAND_KEYS = Object.keys(moveOptions) as readonly (keyof typeof moveOptions)[];
 const optionNames = COMMAND_KEYS.map((key) => `\`--${key}\``).join(", ");
 export const AWAITING_HERMES = "Awaiting Hermes";
+export const DEFAULT_TRIGGER_STATE = "Awaiting Trigger";
+
+function isTriggerStatus(name: string, configured: string): boolean {
+  return (
+    matchStatus(name, [
+      configured,
+      DEFAULT_TRIGGER_STATE,
+      "Awaiting Others",
+      "Awaiting Listener",
+    ]) !== null
+  );
+}
 
 const unescape = (text: string) =>
   text.replace(/[“”]/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
@@ -43,10 +52,12 @@ function tokens(text: string): string[] | null {
 const isOption = (arg: string) => arg.startsWith("-") || arg.includes("=");
 
 /** Keep multiword statuses and adapt legacy `key=value` before handing argv to Citty. */
-function parseMove(args: string[]): ParsedCommand {
+function parseMove(args: string[], triggerState: string): ParsedCommand {
   const firstOption = args.findIndex(isOption);
   const status = (firstOption < 0 ? args : args.slice(0, firstOption)).join(" ").trim();
   if (!status) return { ok: false, error: "`move` needs a status, such as `move done`" };
+  if (isTriggerStatus(status, triggerState))
+    return { ok: false, error: "Use Watcher for an issue that watches an incoming feed" };
   const options = firstOption < 0 ? [] : args.slice(firstOption);
   const argv = [status];
   for (let index = 0; index < options.length; index++) {
@@ -82,7 +93,7 @@ function parseMove(args: string[]): ParsedCommand {
 }
 
 /** Reads a command's words (after the mention or `/autolinear`). Errors say what's wrong in a sentence. */
-export function parseCommand(words: string): ParsedCommand {
+export function parseCommand(words: string, triggerState = DEFAULT_TRIGGER_STATE): ParsedCommand {
   // Treat trailing sentence punctuation outside quotes as Slack prose.
   const list = tokens(
     unescape(words)
@@ -108,7 +119,7 @@ export function parseCommand(words: string): ParsedCommand {
     case "-h":
       return { ok: true, command: { verb: "help" } };
     case "move":
-      return parseMove(args);
+      return parseMove(args, triggerState);
     case "":
       return { ok: false, error: "enter a command after /autolinear" };
     default:

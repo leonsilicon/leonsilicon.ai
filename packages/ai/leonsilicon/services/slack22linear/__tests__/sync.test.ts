@@ -40,6 +40,7 @@ const STATES: LinearIssue["state"][] = [
   "Executing:started",
   "Awaiting Hermes:started",
   "Awaiting Leon:started",
+  "Watcher:backlog",
   "Awaiting Trigger:started",
   "Done:completed",
   "Canceled:canceled",
@@ -1621,7 +1622,6 @@ test("Hermes's status reactions move the issue and sidebar silently", async () =
   const transitions = [
     ["gear", "Executing"],
     ["question", "Awaiting Clarification"],
-    ["hourglass_flowing_sand", "Awaiting Trigger"],
     ["bust_in_silhouette", "Awaiting Leon"],
   ] as const;
   for (const [index, [reaction, target]] of transitions.entries()) {
@@ -1677,6 +1677,7 @@ test("first-reply receipts, old commands and other actors cannot close or move a
   await t.sync.run("slack", hermesSays(channel.id, "Here is the answer.\n@Autolinear move done"));
   for (const event of [
     statusReaction(channel.id, "eyes"),
+    statusReaction(channel.id, "hourglass_flowing_sand"),
     statusReaction(channel.id, "white_check_mark"),
     statusReaction(channel.id, "x"),
     statusReaction(channel.id, "gear", { user: LEON }),
@@ -1764,13 +1765,16 @@ test("Leon's slash commands can set workflow details and close an issue silently
     by: "leon",
   });
   await t.sync.run("command", slash("move trigger --who Rogers", 1));
-  assert.equal(issue.state.name, "Awaiting Trigger");
-  assert.equal(issueWorkflow(issue).who, "Rogers");
-  await t.sync.run("command", slash("move date --start 2026-12-01", 2));
+  assert.equal(issue.state.name, "Awaiting Init");
+  await t.sync.run("command", slash("move watcher", 2));
+  assert.equal(issue.state.name, "Watcher");
+  await t.sync.run("slack", statusReaction(channel.id, "gear"));
+  assert.equal(issue.state.name, "Watcher");
+  await t.sync.run("command", slash("move date --start 2026-12-01", 3));
   assert.equal(issue.state.name, "Awaiting Date");
   assert.deepEqual(issueWorkflow(issue), { start: "2026-12-01" });
-  await t.sync.run("command", slash("move done", 3));
-  await t.sync.run("command", slash("move done", 3));
+  await t.sync.run("command", slash("move done", 4));
+  await t.sync.run("command", slash("move done", 4));
   assert.equal(issue.state.name, "Done");
   assert.equal(channel.archived, true);
   assert.equal(t.slack.posts.length, posts);

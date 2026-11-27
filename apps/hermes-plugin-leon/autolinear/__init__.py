@@ -71,15 +71,15 @@ STATUS_REACTIONS = {
     "executing": "gear",
     "clarification": "question",
     "leon": "bust_in_silhouette",
-    "trigger": "hourglass_flowing_sand",
 }
 STATUS_SCHEMA = {
     "name": TOOL,
     "description": (
         "Set the current Linear issue's status by reacting to its original Slack request. "
         "Use executing while work is active, clarification when you need Leon's answer, "
-        "leon when there is a result for Leon to review or an action for him, and trigger when "
-        "waiting on an external event or person. Leon closes issues after review."
+        "and leon when there is a result for Leon to review or an action for him. "
+        "Use Linear's Watcher status for an issue responsible for watching incoming #feed- channels. "
+        "Leon closes issues after review."
     ),
     "parameters": {
         "type": "object",

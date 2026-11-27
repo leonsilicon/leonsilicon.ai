@@ -59,6 +59,7 @@ interface Env {
   AUTOLINEAR_SLACK_SIGNING_SECRET?: string;
   /** Personal API key of the Linear account issues are created as (slack22linear's). */
   LINEAR_API_KEY: string;
+  TRIGGER_STATE?: string;
   /** Leon's Slack web session: autolinear acts as him. */
   SLACK_SESSION_TOKEN: string;
   SLACK_SESSION_COOKIE: string;
@@ -245,7 +246,7 @@ export default {
       const config = loadConfig(env as Record<string, string | undefined>);
       if (form.get("user_id") !== config.leonUserId) return json({ error: "unauthorized" }, 403);
       const text = form.get("text") ?? "";
-      const parsed = parseCommand(text);
+      const parsed = parseCommand(text, env.TRIGGER_STATE);
       if (!parsed.ok) return json({ error: parsed.error }, 400);
       if (parsed.command.verb === "help") return json({ error: "use move or stay" }, 400);
       const trigger = form.get("trigger_id") || String(Date.now());

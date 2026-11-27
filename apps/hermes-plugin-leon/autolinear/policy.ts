@@ -113,7 +113,8 @@ export function taskPrompt(inIssue: boolean, report: boolean) {
     "Use the `slack_task_status` tool to set the status with a reaction on the original request. " +
     "Use `executing` while you or a delegated agent is actively working, `clarification` when you " +
     "need Leon to answer a question, `leon` when a result is ready for his review or he has the " +
-    "next action, and `trigger` when waiting on an outside person or event. Tell Leon what you're " +
+    "next action. Use Linear's Watcher issue status for work that watches incoming #feed- channels " +
+    "and describe what to match and how to handle it. Tell Leon what you're " +
     "waiting for or what he can review in your normal reply, and mention him when you need a response. " +
     "Leon closes the issue after his review. Leave completed work in Awaiting Leon, with the " +
     "channel open so he can read your answer. Use reactions for status updates and omit AutoLinear " +

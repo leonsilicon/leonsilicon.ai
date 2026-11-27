@@ -18,7 +18,7 @@ Keeps one Slack channel per Linear issue, and one per Linear project. Leon works
 | Leon runs `/autolinear`                 | Applies the requested status or workflow details silently.                                                                                     |
 | A Linear project opens or closes        | Keeps its Slack channel, sidebar placement and Matrix metadata in step. Daily project channels follow [dailylinear](../dailylinear/README.md). |
 | A start, stop or due time arrives       | Applies [the issue's workflow timer](#times).                                                                                                  |
-| A Muse routine snapshot arrives         | Keeps [Routine projects](#routine-and-watcher-projects) in step with Muse.                                                                     |
+| A Muse routine snapshot arrives         | Keeps [Routine projects](#routine-projects) in step with Muse.                                                                                 |
 | The daily tick runs                     | Repairs stale issue or project mappings and restores missing date and due timers.                                                              |
 
 **No echoes:**
@@ -43,7 +43,7 @@ switch to rogers `{event: Rogers unlimited BYOD deal, stop: 2026-12-01}`
 ```
 
 - A bare date `YYYY-MM-DD` means midnight in Toronto. Times are RFC 3339 with an offset.
-- `start` belongs to Awaiting Date. `who`, `event` and `stop` belong to Awaiting Trigger. `due` belongs to the issue.
+- `start` belongs to Awaiting Date and `due` belongs to the issue. Existing Awaiting Trigger issues may still have `who`, `event` and `stop` details.
 
 ## autolinear's issues
 
@@ -59,23 +59,19 @@ The copied request links to the source message and the Linear issue. Hermes reac
 
 The sync accepts status reactions from Hermes's configured Slack user in a mapped, open issue channel. It updates Linear and the sidebar without posting a status message.
 
-| Hermes reaction             | Linear status          | When Hermes uses it                                             |
-| --------------------------- | ---------------------- | --------------------------------------------------------------- |
-| ⚙️ `gear`                   | Executing              | Hermes or a delegated agent is actively working.                |
-| ❓ `question`               | Awaiting Clarification | Leon needs to answer a question.                                |
-| 👤 `bust_in_silhouette`     | Awaiting Leon          | A result is ready for Leon's review, or he has the next action. |
-| ⏳ `hourglass_flowing_sand` | Awaiting Trigger       | An outside event or person is holding up the task.              |
+| Hermes reaction         | Linear status          | When Hermes uses it                                             |
+| ----------------------- | ---------------------- | --------------------------------------------------------------- |
+| ⚙️ `gear`               | Executing              | Hermes or a delegated agent is actively working.                |
+| ❓ `question`           | Awaiting Clarification | Leon needs to answer a question.                                |
+| 👤 `bust_in_silhouette` | Awaiting Leon          | A result is ready for Leon's review, or he has the next action. |
 
 The ordinary 👀, ✅ and ❌ reactions show receipt or turn outcome. Finished work waits in Awaiting Leon for review. Leon closes the issue in Linear or with `/autolinear move done` when he is ready to archive the channel.
 
-Leon can use `/autolinear` to set details that require values, such as `move trigger --who "Apple App Review"`, `move trigger --event "Rogers BYOD deal" --stop 2026-12-01`, or `move date --start 2026-12-01T09:00:00-05:00`. The date and trigger timers run on those workflow details. Agent activity in Executing can be monitored independently.
+Leon can use `/autolinear move date --start 2026-12-01T09:00:00-05:00` to start work later. Use `/autolinear move watcher` for an issue that monitors incoming feeds. Its description defines what to match and how to handle a case. Existing Awaiting Trigger issues continue to receive matches and stop-date processing.
 
-## Routine and Watcher projects
+## Routine projects
 
-Leon's rule (2026-11-25): what repeats and what keeps watching are projects, each in a project status of its own, never issues left open.
-
-- **Routine** (the project status that was Backlog until then): one of Leon's routines, scheduled in Muse. The project's body starts with a line `Muse routine: <id>` (the ID Muse's `tasks.list` gives), and work about the routine goes in the project. Due runs appear in `#feed-muse` for the Watcher that holds Hermes's work instructions.
-- **Watcher**: a standing watch. Its summary says what to watch for in the `#feed-*` channels and its body what to do with each case. [Autotrigger](../autotrigger/README.md#watchers) opens an Awaiting Hermes issue in it for each new case and sends follow-ups to that issue. The project stays open.
+Each repeating Muse schedule has a Linear project in **Routine**. Its body starts with `Muse routine: <id>` and holds the work instructions. Autotrigger opens an Awaiting Hermes issue in the linked project for each due run. [Feed watchers](../autotrigger/README.md#watchers) use the **Watcher** issue status.
 
 The [hermes22muse](../../../../../apps/hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines) relay on Hermes Cloud reads Muse's scheduled tasks every ten minutes and sends them through [autolinear's Worker](../../../../../apps/autolinear/README.md) to this queue (job `routines`). `Routines` (`#routines`) then keeps the Routine projects in step:
 
@@ -141,8 +137,8 @@ A day's project (a project named after a date, `20261122` or `2026-11-22`; `proj
 
 - `Sync` handles channel adoption and the durable jobs for Linear webhooks, Slack messages and status reactions, Leon's slash commands, projects, timers, routines, reconciliation and backfill.
 - `Store` records channel and comment mappings, jobs, timers, and applied status events. It runs over the Durable Object's SQLite storage or `node:sqlite` in tests.
-- `LinearClient`: Linear's GraphQL API with a personal API key, including `createProjectChannel` above, `team` and `createIssue` (with an ID the caller picks) for autolinear, `projectsNamed`, `projectStatuses`, `createProject` (with an ID the caller picks) and `updateProject` for dailylinear, and `projectsInStatus`, `projectText` (a project with its summary and body) and `openIssuesInProjects` for Routine and Watcher projects.
-- `Routines` (with `RoutinesDeps`): runs a `routines` job (see [Routine and Watcher projects](#routine-and-watcher-projects)), plus `routineLink`, `withRoutineLink`, `isRoutine`, `routineName`, `routineProjectText` and `readSnapshot`.
+- `LinearClient`: Linear's GraphQL API with a personal API key, including `createProjectChannel` above, `team` and `createIssue` (with an ID the caller picks) for autolinear, `projectsNamed`, `projectStatuses`, `createProject` (with an ID the caller picks) and `updateProject` for dailylinear, and `projectsInStatus`, `projectText` (a project with its summary and body) for Routine projects, and `openSubIssues` for watcher cases.
+- `Routines` (with `RoutinesDeps`): runs a `routines` job (see [Routine projects](#routine-projects)), plus `routineLink`, `withRoutineLink`, `isRoutine`, `routineName`, `routineProjectText` and `readSnapshot`.
 - `botClient`: the Slack Web API with a bot token. `Sidebar` covers the sections above, and `tolerate` treats the listed Slack errors as success.
 
 - `verifySlack` and `verifyLinear`: request signatures with a five-minute window.

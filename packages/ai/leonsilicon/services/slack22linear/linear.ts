@@ -20,6 +20,7 @@ export interface LinearIssue {
   dueDate: string | null;
   /** The project the issue is in, when the query asked for it. */
   projectId?: string | null;
+  parentId?: string | null;
 }
 
 export interface LinearComment {
@@ -47,7 +48,7 @@ export interface LinearProject {
   gone: boolean;
 }
 
-/** A project with its text: Routine and Watcher projects are defined by it. */
+/** A project with its summary and body. */
 export interface LinearProjectText extends LinearProject {
   /** The one-line summary under the project's name (`description` in Linear's API). */
   summary: string;
@@ -108,6 +109,7 @@ export interface NewIssue {
   description: string;
   stateId: string;
   projectId?: string;
+  parentId?: string;
 }
 
 /** A project to create: `id` is a UUID chosen by the caller, dates are `YYYY-MM-DD`. */
@@ -152,7 +154,7 @@ export class LinearError extends Error {
   }
 }
 
-const ISSUE_FIELDS = `id identifier number title url description priority archivedAt trashed dueDate state { id name type color } team { key } project { id }`;
+const ISSUE_FIELDS = `id identifier number title url description priority archivedAt trashed dueDate state { id name type color } team { key } project { id } parent { id }`;
 
 interface IssueNode {
   id: string;
@@ -168,6 +170,7 @@ interface IssueNode {
   state: LinearIssue["state"];
   team: { key: string };
   project?: { id: string } | null;
+  parent?: { id: string } | null;
 }
 
 const toIssue = (node: IssueNode): LinearIssue => ({
@@ -184,6 +187,7 @@ const toIssue = (node: IssueNode): LinearIssue => ({
   teamKey: node.team.key,
   dueDate: node.dueDate ?? null,
   projectId: node.project?.id ?? null,
+  parentId: node.parent?.id ?? null,
 });
 
 const PROJECT_FIELDS = `id name url icon color createdAt archivedAt trashed status { name type } slackChannelId
@@ -481,7 +485,7 @@ export class LinearClient implements LinearApi {
   }
 
   /**
-   * The team's open projects in the status with this name (Routine, Watcher), with their summary and
+   * The team's open projects in the status with this name, with their summary and
    * body. Archived and deleted ones are left out.
    */
   async projectsInStatus(teamKey: string, statusName: string): Promise<LinearProjectText[]> {
@@ -531,6 +535,23 @@ export class LinearClient implements LinearApi {
           project: { id: { in: $projects } }, state: { type: { nin: $closed } } }) {
           nodes { ${ISSUE_FIELDS} } } }`,
       { projects: projectIds, closed: closedTypes, first: limit },
+    );
+    return data.issues.nodes.map(toIssue);
+  }
+
+  /** Open cases under these watcher issues, newest first. */
+  async openSubIssues(
+    parentIds: string[],
+    closedTypes: string[],
+    limit: number,
+  ): Promise<LinearIssue[]> {
+    if (!parentIds.length) return [];
+    const data = await this.gql<{ issues: { nodes: IssueNode[] } }>(
+      `query($parents: [ID!], $closed: [String!], $first: Int) {
+        issues(first: $first, orderBy: createdAt, filter: {
+          parent: { id: { in: $parents } }, state: { type: { nin: $closed } } }) {
+          nodes { ${ISSUE_FIELDS} } } }`,
+      { parents: parentIds, closed: closedTypes, first: limit },
     );
     return data.issues.nodes.map(toIssue);
   }

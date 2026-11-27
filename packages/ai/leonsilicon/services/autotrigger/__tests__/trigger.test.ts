@@ -225,17 +225,29 @@ test("does not post twice when Slack saved a notification before its response wa
 
 // ── Watchers ─────────────────────────────────────────────────────────────────
 
-const WATCHER: LinearProjectText = {
-  id: "project-sponsorships",
-  name: "Content Sponsorships",
-  url: "https://linear.app/example/project/content-sponsorships",
-  status: { name: "Watcher", type: "backlog" },
-  slackChannelId: "C0WATCHER1",
+const WATCHER: LinearIssue = {
+  ...issue,
+  id: "watcher-sponsorships",
+  identifier: "LEON-2",
+  title: "Content Sponsorships",
+  url: "https://linear.app/example/issue/LEON-2",
+  projectId: "project-sponsorships",
+  state: { id: "watcher", name: "Watcher", type: "backlog" },
+  description:
+    "New sponsorship or paid collaboration inquiries in #feed-gmail. Reply with the standard quote: US$1,000 per TikTok. Never offer Instagram.",
+};
+
+const ROUTINE: LinearProjectText = {
+  id: "routine-tripod",
+  name: "Prep camera gear",
+  url: "https://linear.app/example/project/prep-camera-gear",
+  status: { name: "Routine", type: "backlog" },
+  slackChannelId: null,
   teamKeys: ["LEON"],
   createdAt: 0,
   gone: false,
-  summary: "New sponsorship or paid collaboration inquiries in #feed-gmail.",
-  content: "Reply with the standard quote: US$1,000 per TikTok. Never offer Instagram.",
+  summary: "Set up camera gear",
+  content: "Muse routine: tripod\n\nPack the tripod and camera.",
 };
 
 const inquiry: FeedMessage = {
@@ -251,8 +263,9 @@ function watcherSetup(
   answers: string[],
   options: {
     cases?: LinearIssue[];
-    watcher?: LinearProjectText | null;
-    otherWatchers?: LinearProjectText[];
+    watcher?: LinearIssue | null;
+    otherWatchers?: LinearIssue[];
+    routines?: LinearProjectText[];
   } = {},
 ) {
   const decisions: Record<string, unknown>[] = [];
@@ -260,6 +273,8 @@ function watcherSetup(
   const posts: SlackParams[] = [];
   let watcher = options.watcher === undefined ? WATCHER : options.watcher;
   const cases = options.cases ?? [];
+  const activeWatchers = () =>
+    [watcher, ...(options.otherWatchers ?? [])].filter((item) => item !== null);
   const client: DecisionsClient = {
     decisions: {
       async create(body) {
@@ -299,8 +314,8 @@ function watcherSetup(
     apiKey: "",
     client,
     linear: {
-      issuesInState: async () => [issue],
-      issue: async (id) => cases.find((c) => c.id === id) ?? null,
+      issuesInState: async (_, status) => (status === "Watcher" ? activeWatchers() : [issue]),
+      issue: async (id) => [...cases, ...activeWatchers()].find((item) => item.id === id) ?? null,
     },
     channelFor: async (id) => (cases.some((c) => c.id === id) ? DESTINATION : null),
     session: slack,
@@ -311,19 +326,20 @@ function watcherSetup(
     hermesUserId: HERMES,
     watchers: {
       status: "Watcher",
+      routineStatus: "Routine",
       hermesState: "Awaiting Hermes",
       closedStateTypes: ["completed", "canceled", "duplicate"],
       linear: {
         projectsInStatus: async (team, status) => {
           assert.equal(team, "LEON");
-          assert.equal(status, "Watcher");
-          return [...(watcher ? [watcher] : []), ...(options.otherWatchers ?? [])];
+          assert.equal(status, "Routine");
+          return options.routines ?? [];
         },
-        openIssuesInProjects: async (ids) => {
+        openSubIssues: async (ids) => {
           assert.deepEqual(ids, [WATCHER.id]);
           return cases;
         },
-        projectText: async () => watcher,
+        projectText: async (id) => options.routines?.find((routine) => routine.id === id) ?? null,
         team: async () => ({
           id: "team-leon",
           states: [{ id: "state-hermes", name: "Awaiting Hermes", type: "started" }],
@@ -341,13 +357,13 @@ function watcherSetup(
     decisions,
     created,
     posts,
-    setWatcher: (value: LinearProjectText | null) => {
+    setWatcher: (value: LinearIssue | null) => {
       watcher = value;
     },
   };
 }
 
-test("a message a watcher is for opens a new Awaiting Hermes issue in the watcher's project", async () => {
+test("a message a watcher is for opens a new Awaiting Hermes sub-issue under the watcher", async () => {
   const { trigger, decisions, created, posts } = watcherSetup(["no_match", "W1"]);
   const delivery = await trigger.select(inquiry);
   assert.ok(delivery && delivery.kind === "spawn");
@@ -365,7 +381,8 @@ test("a message a watcher is for opens a new Awaiting Hermes issue in the watche
   await trigger.deliver(inquiry, delivery, false);
   await trigger.deliver(inquiry, delivery, true);
   assert.equal(created.length, 1);
-  assert.equal(created[0]!.projectId, WATCHER.id);
+  assert.equal(created[0]!.parentId, WATCHER.id);
+  assert.equal(created[0]!.projectId, WATCHER.projectId);
   assert.equal(created[0]!.stateId, "state-hermes");
   assert.equal(created[0]!.id, delivery.issueId);
   assert.deepEqual(posts, []);
@@ -395,9 +412,9 @@ test("only a top-level #feed-muse run from Hermes can select a scheduled Watcher
 test("a Muse run prefers its linked Watcher and opens one Hermes case across Slack retries", async () => {
   const linked = {
     ...WATCHER,
-    content: "Muse schedule: `tripod`\n\nRemind Leon to bring the tripod.",
+    description: "Muse schedule: `tripod`\n\nRemind Leon to bring the tripod.",
   };
-  const fallback = { ...WATCHER, id: "fallback", content: "Muse schedule: *" };
+  const fallback = { ...WATCHER, id: "fallback", description: "Muse schedule: \\*" };
   const { trigger, decisions, created } = watcherSetup([], {
     watcher: linked,
     otherWatchers: [fallback],
@@ -410,7 +427,7 @@ test("a Muse run prefers its linked Watcher and opens one Hermes case across Sla
   };
   const delivery = await trigger.select(source);
   assert.ok(delivery && delivery.kind === "spawn");
-  assert.equal(delivery.watcherId, linked.id);
+  assert.deepEqual(delivery.target, { kind: "watcher", id: linked.id });
   assert.match(delivery.description, /Remind Leon to bring the tripod/);
   assert.match(delivery.description, /#feed-muse/);
   const retry = await trigger.select({ ...source, ts: "1795521001.000002" });
@@ -427,7 +444,7 @@ test("a Muse run prefers its linked Watcher and opens one Hermes case across Sla
     museRun: { scheduleId: "other", runId: "run-2" },
   });
   assert.ok(unmatched?.kind === "spawn");
-  assert.equal(unmatched.watcherId, fallback.id);
+  assert.deepEqual(unmatched.target, { kind: "watcher", id: fallback.id });
 
   const conflicting = watcherSetup([], {
     watcher: linked,
@@ -437,7 +454,7 @@ test("a Muse run prefers its linked Watcher and opens one Hermes case across Sla
 });
 
 test("adding a Muse schedule link preserves a Watcher's other feeds", async () => {
-  const watcher = { ...WATCHER, content: `${WATCHER.content}\n\nMuse schedule: tripod` };
+  const watcher = { ...WATCHER, description: `${WATCHER.description}\n\nMuse schedule: tripod` };
   const { trigger, decisions } = watcherSetup(["no_match", "W1"], { watcher });
   const imitation = {
     ...inquiry,
@@ -448,7 +465,7 @@ test("adding a Muse schedule link preserves a Watcher's other feeds", async () =
   assert.equal(decisions.length, 0);
   const delivery = await trigger.select(inquiry);
   assert.ok(delivery?.kind === "spawn");
-  assert.equal(delivery.watcherId, watcher.id);
+  assert.deepEqual(delivery.target, { kind: "watcher", id: watcher.id });
 });
 
 test("a follow-up in a watcher's open case goes to that case, not a new issue", async () => {
@@ -458,7 +475,7 @@ test("a follow-up in a watcher's open case goes to that case, not a new issue", 
     identifier: "LEON-700",
     title: "Paid collab with Brand",
     state: { id: "state-leon", name: "Awaiting Leon", type: "started" },
-    projectId: WATCHER.id,
+    parentId: WATCHER.id,
   };
   const { trigger, decisions, created, posts } = watcherSetup(["no_match", "LEON-700"], {
     cases: [open],
@@ -471,6 +488,11 @@ test("a follow-up in a watcher's open case goes to that case, not a new issue", 
   assert.equal(created.length, 0);
   assert.equal(posts.length, 1);
   assert.match(String(posts[0]!.text), /a possible follow-up for this case/);
+
+  const closed = watcherSetup(["no_match", "LEON-700"], { cases: [open] });
+  closed.setWatcher(null);
+  await closed.trigger.deliver(inquiry, delivery, false);
+  assert.deepEqual(closed.posts, []);
 });
 
 test("nothing is opened when no watcher is clearly for the message, or the watcher closed", async () => {
@@ -480,13 +502,35 @@ test("nothing is opened when no watcher is clearly for the message, or the watch
   const closed = watcherSetup(["no_match", "W1"]);
   const delivery = await closed.trigger.select(inquiry);
   assert.ok(delivery);
-  closed.setWatcher({ ...WATCHER, status: { name: "Completed", type: "completed" } });
+  closed.setWatcher({ ...WATCHER, state: { id: "closed", name: "Done", type: "completed" } });
   await closed.trigger.deliver(inquiry, delivery, false);
   assert.equal(closed.created.length, 0);
 
   const without = watcherSetup([], { watcher: null });
   assert.equal(await without.trigger.select({ ...inquiry, text: "Unrelated" }), null);
   assert.equal(without.decisions.length, 1);
+});
+
+test("a repeating Muse run opens a case in its Routine project", async () => {
+  const { trigger, created } = watcherSetup([], {
+    watcher: { ...WATCHER, description: "Muse schedule: tripod" },
+    routines: [ROUTINE],
+  });
+  const source: FeedMessage = {
+    ...inquiry,
+    name: "feed-muse",
+    text: "Muse reminder due: Prep camera gear",
+    museRun: { scheduleId: "tripod", runId: "run-1" },
+  };
+  const delivery = await trigger.select(source);
+  assert.ok(delivery?.kind === "spawn");
+  assert.deepEqual(delivery.target, { kind: "routine", id: ROUTINE.id });
+  assert.match(delivery.description, /Pack the tripod and camera/);
+  await trigger.deliver(source, delivery, false);
+  await trigger.deliver(source, delivery, true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0]!.projectId, ROUTINE.id);
+  assert.equal(created[0]!.parentId, undefined);
 });
 
 test("a case title is the email's subject, else the first line", () => {

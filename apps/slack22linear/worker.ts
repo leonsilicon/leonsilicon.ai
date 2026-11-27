@@ -512,9 +512,9 @@ export class AutotriggerObject {
     const trigger = new Autotrigger({
       apiKey: env.OPENAI_API_KEY ?? "",
       linear,
-      // Leon's Watcher projects: each new case they're for becomes an issue in them.
       watchers: {
-        status: config.watcherProjectStatus,
+        status: config.watcherState,
+        routineStatus: config.routineProjectStatus,
         hermesState: config.hermesState,
         closedStateTypes: config.closedStateTypes,
         linear,

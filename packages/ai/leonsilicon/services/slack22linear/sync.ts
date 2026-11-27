@@ -207,8 +207,6 @@ export function statusForReaction(reaction: string, config: SyncConfig): string 
       return "Awaiting Clarification";
     case "bust_in_silhouette":
       return "Awaiting Leon";
-    case "hourglass_flowing_sand":
-      return config.triggerState;
     default:
       return undefined;
   }
@@ -767,6 +765,7 @@ export class Sync {
       issue.archivedAt ||
       issue.trashed ||
       issue.teamKey !== this.#c.teamKey ||
+      issue.state.name === this.#c.watcherState ||
       this.#c.closedStateTypes.includes(issue.state.type)
     )
       return;
@@ -810,7 +809,7 @@ export class Sync {
       // A previous attempt wrote to Linear. Finish syncing even if the command closed the issue.
       await this.syncIssue(issue, "quiet");
     } else if (issue && !this.#c.closedStateTypes.includes(issue.state.type)) {
-      const parsed = parseCommand(job.text);
+      const parsed = parseCommand(job.text, this.#c.triggerState);
       if (parsed.ok && parsed.command.verb === "move") {
         const error = await this.#commandMove(issue, parsed.command, job);
         if (error) this.#log("autolinear_command_rejected", { issue: issue.identifier, error });
@@ -820,23 +819,17 @@ export class Sync {
     if (rec) this.#store.dropCommandMove(rec.issueId, job.ts);
   }
 
-  /**
-   * Moves an issue with workflow details from the command or already on the issue. Awaiting
-   * Trigger accepts a person or a timed event. Switching waits clears the previous wait's details.
-   */
+  /** Moves an issue and clears workflow details for its old status. */
   async #commandMove(
     issue: LinearIssue,
     command: Extract<AutolinearCommand, { verb: "move" }>,
     job: CommandJob,
   ): Promise<string | undefined> {
     const names = [...(await this.#statesByName()).keys()].filter(
-      (name) => name.toLowerCase() !== AWAITING_HERMES.toLowerCase(),
+      (name) =>
+        name !== this.#c.triggerState && name.toLowerCase() !== AWAITING_HERMES.toLowerCase(),
     );
-    // Older slash commands may still use the old status names.
-    const status = matchStatus(command.status, ["Awaiting Others", "Awaiting Listener"])
-      ? this.#c.triggerState
-      : command.status;
-    const to = matchStatus(status, names);
+    const to = matchStatus(command.status, names);
     if (!to) return `no status is called "${command.status}"; use one of ${names.join(", ")}`;
     const { keys } = command;
     const previous = issueWorkflow(issue);
@@ -849,25 +842,10 @@ export class Sync {
       }
     }
     for (const [key, value] of Object.entries(keys))
-      if (key !== "event" && key !== "who" && !metaInstant(value, this.#c.timeZone))
+      if (!metaInstant(value, this.#c.timeZone))
         return `\`--${key} ${value}\` needs a day (YYYY-MM-DD) or an RFC 3339 time`;
     Object.assign(meta, keys);
-    let required = to === this.#c.dateState ? ["start"] : [];
-    if (to === this.#c.triggerState) {
-      const timed = keys.event || keys.stop;
-      const either = "`--who` or both `--event` and `--stop`";
-      if (keys.who && timed) return `*${to}* accepts either ${either}`;
-      if (keys.who) {
-        delete meta.event;
-        delete meta.stop;
-      } else if (timed) delete meta.who;
-      if (!meta.who) {
-        if (!meta.event && !meta.stop) return `*${to}* needs ${either}`;
-        required = ["event", "stop"];
-      }
-    }
-    const missing = required.filter((key) => !meta[key]);
-    if (missing.length) return `*${to}* needs ${missing.map((k) => `\`--${k}\``).join(" and ")}`;
+    if (to === this.#c.dateState && !meta.start) return `*${this.#c.dateState}* needs --start`;
     const update: IssueUpdate = {};
     if (to !== issue.state.name) update.stateId = await this.#stateId(to);
     if (Object.keys({ ...previous, ...meta }).some((key) => previous[key] !== meta[key]))

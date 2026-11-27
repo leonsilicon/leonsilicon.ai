@@ -1,3 +1,5 @@
+import { DEFAULT_TRIGGER_STATE } from "#command";
+
 /** Settings for the Linear ⇄ Slack sync, read from the Worker's vars. */
 export interface SyncConfig {
   /** Linear team key whose issues get channels, e.g. `LEON`. */
@@ -45,10 +47,9 @@ export interface SyncConfig {
    */
   routineProjectStatus: string;
   /**
-   * The project status of Leon's watchers: each project in it watches the `#feed-*` channels for
-   * what its summary and body describe, and gets a new issue for each case Autotrigger finds.
+   * The issue status of Leon's watchers. Their descriptions tell Autotrigger what to watch for.
    */
-  watcherProjectStatus: string;
+  watcherState: string;
 }
 
 const list = (value: string | undefined, fallback: string[]) =>
@@ -63,6 +64,7 @@ export const DEFAULT_SECTION_ORDER = [
   "Awaiting Leon",
   "Awaiting Clarification",
   "Awaiting Trigger",
+  "Watcher",
   "Awaiting Hermes",
   "Awaiting Init",
   "Awaiting Start",
@@ -91,7 +93,7 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     closedStateTypes: list(env.CLOSED_STATE_TYPES, ["completed", "canceled", "duplicate"]),
     dateState: env.DATE_STATE ?? "Awaiting Date",
     dateTarget: env.DATE_TARGET ?? "Awaiting Start",
-    triggerState: env.TRIGGER_STATE ?? "Awaiting Trigger",
+    triggerState: env.TRIGGER_STATE ?? DEFAULT_TRIGGER_STATE,
     triggerExpiredTarget:
       env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
     executingState: env.HERMES_ACK_STATE ?? "Executing",
@@ -101,6 +103,6 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     closedProjectTypes: list(env.CLOSED_PROJECT_TYPES, ["completed", "canceled"]),
     hermesState: env.HERMES_STATE ?? "Awaiting Hermes",
     routineProjectStatus: env.ROUTINE_PROJECT_STATUS ?? "Routine",
-    watcherProjectStatus: env.WATCHER_PROJECT_STATUS ?? "Watcher",
+    watcherState: env.WATCHER_STATE ?? "Watcher",
   };
 }

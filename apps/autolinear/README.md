@@ -16,7 +16,7 @@ hermes22muse relay (Muse's routines, every 10 min) ── POST /routines ──�
 
 ```
 
-Since 2026-11-25 it also carries Leon's routines from Muse to Linear: the [hermes22muse](../hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines) relay on Hermes Cloud posts Muse's scheduled tasks to `/routines` with the same bearer token as `/intake`, and slack22linear keeps a Routine project for each ([Routine and Watcher projects](../../packages/ai/leonsilicon/services/slack22linear/README.md#routine-and-watcher-projects)).
+Since 2026-11-25 it also carries Leon's routines from Muse to Linear: the [hermes22muse](../hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines) relay on Hermes Cloud posts Muse's scheduled tasks to `/routines` with the same bearer token as `/intake`, and slack22linear keeps a Routine project for each ([Routine projects](../../packages/ai/leonsilicon/services/slack22linear/README.md#routine-projects)).
 
 ## Speed
 

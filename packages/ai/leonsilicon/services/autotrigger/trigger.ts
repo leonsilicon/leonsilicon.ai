@@ -8,12 +8,12 @@ import {
   issueDescription,
   issueWorkflow,
   metaInstant,
+  routineLink,
   slackToLinear,
   stableUuid,
   tolerate,
   type LinearClient,
   type LinearIssue,
-  type LinearProjectText,
   type SlackCall,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import { readMuseRun, type FeedMessage } from "#events";
@@ -29,21 +29,18 @@ const MAX_CASES = 30;
 const QUOTE_CHARS = 1_500;
 const INSTRUCTION_CHARS = 4_000;
 
-/**
- * Leon's watchers (his rule, 2026-11-25): projects in the Watcher status. Each describes, in its
- * summary and body, a kind of feed message to act on and what to do with it. A watcher never
- * closes: every message it's for becomes a new issue in it, and follow-ups go to that issue.
- */
 export interface WatcherOptions {
-  /** The project status of a watcher: `Watcher`. */
+  /** The issue status of a watcher. */
   status: string;
+  /** The project status used for recurring Muse schedules. */
+  routineStatus: string;
   /** Where a watcher's new issue starts, so slack22linear pings Hermes in its channel. */
   hermesState: string;
   /** Issue state types that close an issue: a closed case gets no follow-ups. */
   closedStateTypes: string[];
   linear: Pick<
     LinearClient,
-    "projectsInStatus" | "openIssuesInProjects" | "projectText" | "team" | "createIssue"
+    "projectsInStatus" | "openSubIssues" | "projectText" | "team" | "createIssue"
   >;
 }
 
@@ -71,20 +68,20 @@ export interface TriggerDelivery {
   permalink: string;
   /** Time of the first possible Slack post. Used to recover a post with a lost response. */
   startedAt?: number;
-  /** Set when the issue is an open case of this watcher, rather than an Awaiting Trigger issue. */
+  /** Set for follow-ups to an open watcher case. */
   watcherId?: string;
 }
 
-/** A watcher's new case: an issue to open in the watcher's project. */
-export interface WatcherSpawn {
+type SpawnTarget = { kind: "watcher" | "routine"; id: string };
+
+/** A new watcher case or scheduled routine run. */
+export type WatcherSpawn = {
   kind: "spawn";
-  /** Derived from the watcher and the message, so a retry finds the issue made the first time. */
   issueId: string;
-  watcherId: string;
   title: string;
   description: string;
   permalink: string;
-}
+} & ({ target: SpawnTarget } | { target?: undefined; watcherId: string });
 
 export type Delivery = TriggerDelivery | WatcherSpawn;
 
@@ -114,14 +111,10 @@ function choiceFrom(decision: Awaited<ReturnType<DecisionsClient["decisions"]["c
   return { kind: "match", value: String(answer.choice) };
 }
 
-/** A watcher's text for the decision: what it watches for, then what it does. */
-const watcherText = (watcher: Pick<LinearProjectText, "summary" | "content">) =>
-  [watcher.summary.trim(), watcher.content.trim()].filter(Boolean).join("\n\n");
-
-function museSchedules(watcher: LinearProjectText): string[] {
+function museSchedules(description: string): string[] {
   return Array.from(
-    watcher.content.matchAll(
-      /^[ \t]*(?:\*\*)?Muse schedule:(?:\*\*)?[ \t]*`?((?:[\w.-]|\\[_-]){1,200}|\*)`?[ \t]*$/gim,
+    description.matchAll(
+      /^[ \t]*(?:\*\*)?Muse schedule:(?:\*\*)?[ \t]*`?((?:[\w.-]|\\[_-]){1,200}|\\?\*)`?[ \t]*$/gim,
     ),
     (match) => match[1]!.replace(/\\/g, ""),
   );
@@ -141,9 +134,9 @@ export function caseTitle(text: string, fallback: string): string {
   return intakeTitle(subject ?? markdown, fallback);
 }
 
-/** The new issue's description: where the message came from, the message, and the watcher's text. */
+/** The source message and the instructions on the issue or project that matched it. */
 export function caseDescription(
-  watcher: Pick<LinearProjectText, "name" | "url" | "summary" | "content">,
+  owner: { name: string; url: string; instructions: string; kind: SpawnTarget["kind"] },
   source: FeedMessage,
   permalink: string,
 ): string {
@@ -153,18 +146,18 @@ export function caseDescription(
     .map((line) => `> ${line}`)
     .join("\n");
   const files = source.files.length ? `\n\nFiles: ${source.files.join(", ")}` : "";
-  const instructions = watcherText(watcher);
+  const { instructions, kind, name, url } = owner;
   return [
-    `A new case for the watcher [${watcher.name}](${watcher.url}): Autotrigger found [this message in #${source.name}](${permalink}).`,
+    `A new ${kind === "routine" ? "run" : "case"} for the ${kind} [${name}](${url}): Autotrigger found [this message in #${source.name}](${permalink}).`,
     `${quote || "> (no text)"}${files}`,
-    `### What the watcher does\n\n${
+    `### Instructions\n\n${
       instructions.length > INSTRUCTION_CHARS
-        ? `${instructions.slice(0, INSTRUCTION_CHARS)}…\n\n(The rest is in the watcher's project.)`
-        : instructions || "(The watcher's project has no description yet.)"
+        ? `${instructions.slice(0, INSTRUCTION_CHARS)}…\n\n(See the linked ${kind} for the rest.)`
+        : instructions || `(The ${kind} has no description yet.)`
     }`,
     source.museRun
       ? "Hermes, handle this due run here. Muse has already supplied the trigger. Keep the existing schedule and close this case when the work is done."
-      : "Handle this case here. The watcher stays open for the next one.",
+      : "Handle this case here. Leave the watcher in Watcher while it still needs to monitor the feed.",
   ].join("\n\n");
 }
 
@@ -188,16 +181,34 @@ export class Autotrigger {
     return !stop || (metaInstant(stop, timeZone)?.getTime() ?? 0) > Date.now();
   }
 
-  /** An open case of the watcher: still open, still in its project. */
-  #openCase(issue: LinearIssue, watcherId: string): boolean {
+  #openCase(issue: LinearIssue): boolean {
     const closed = this.#options.watchers?.closedStateTypes ?? [];
     return (
-      issue.teamKey === this.#options.teamKey &&
-      !issue.archivedAt &&
-      !issue.trashed &&
+      this.#openIssueInTeam(issue) &&
       !closed.includes(issue.state.type) &&
-      issue.projectId === watcherId
+      issue.state.name !== this.#options.watchers?.status
     );
+  }
+
+  #watching(issue: LinearIssue): boolean {
+    return this.#openIssueInTeam(issue) && issue.state.name === this.#options.watchers?.status;
+  }
+
+  async #caseStillOpen(issue: LinearIssue, watcherId: string): Promise<boolean> {
+    const side = this.#options.watchers;
+    if (!side || !this.#openCase(issue)) return false;
+    if (issue.parentId === watcherId) {
+      const parent = await this.#options.linear.issue(watcherId);
+      return parent !== null && this.#watching(parent);
+    }
+    // Deliveries already queued before watchers moved from projects to issues.
+    if (issue.projectId !== watcherId) return false;
+    const project = await side.linear.projectText(watcherId);
+    return Boolean(project && !project.gone && project.status.name === "Watcher");
+  }
+
+  #openIssueInTeam(issue: LinearIssue): boolean {
+    return issue.teamKey === this.#options.teamKey && !issue.archivedAt && !issue.trashed;
   }
 
   async select(source: FeedMessage): Promise<Delivery | null> {
@@ -205,21 +216,44 @@ export class Autotrigger {
     const watcherSide = this.#options.watchers;
     if (source.museRun && watcherSide) {
       const { scheduleId, runId } = source.museRun;
-      const watchers = await watcherSide.linear.projectsInStatus(teamKey, watcherSide.status);
-      const linked = watchers.filter(
-        (watcher) => !watcher.gone && museSchedules(watcher).includes(scheduleId),
+      const key = `muse:${source.channel}:${scheduleId}:${runId}`;
+      const routines = await watcherSide.linear.projectsInStatus(
+        teamKey,
+        watcherSide.routineStatus,
+      );
+      const matchingRoutines = routines.filter(
+        (routine) => !routine.gone && routineLink(routine.content) === scheduleId,
+      );
+      if (matchingRoutines.length > 1)
+        throw new Error("Muse schedule has multiple Routine projects");
+      const [routine] = matchingRoutines;
+      if (routine)
+        return this.#newCase(
+          source,
+          { kind: "routine", id: routine.id },
+          {
+            name: routine.name,
+            url: routine.url,
+            instructions: [routine.summary.trim(), routine.content.trim()]
+              .filter(Boolean)
+              .join("\n\n"),
+          },
+          key,
+        );
+
+      const watchers = (await linear.issuesInState(teamKey, watcherSide.status)).filter((watcher) =>
+        this.#watching(watcher),
+      );
+      const linked = watchers.filter((watcher) =>
+        museSchedules(issueDescription(watcher.description)).includes(scheduleId),
       );
       const matches = linked.length
         ? linked
-        : watchers.filter((watcher) => !watcher.gone && museSchedules(watcher).includes("*"));
+        : watchers.filter((watcher) =>
+            museSchedules(issueDescription(watcher.description)).includes("*"),
+          );
       if (matches.length !== 1) throw new Error("Muse schedule needs one matching Watcher");
-      const delivery = await this.#newCase(
-        source,
-        matches[0]!,
-        `muse:${source.channel}:${scheduleId}:${runId}`,
-      );
-      if (!delivery) throw new Error("Muse schedule has no Slack permalink");
-      return delivery;
+      return this.#watcherCase(source, matches[0]!, key);
     }
     if (source.name === "feed-muse" && readMuseRun(source.text)) return null;
     const current = { from: "", owner: false, text: source.text, type: "TEXT" };
@@ -235,8 +269,12 @@ export class Autotrigger {
       this.#waiting(issue),
     );
     const watchers = watcherSide
-      ? (await watcherSide.linear.projectsInStatus(teamKey, watcherSide.status))
-          .filter((project) => !project.gone && !museSchedules(project).includes("*"))
+      ? (await linear.issuesInState(teamKey, watcherSide.status))
+          .filter(
+            (watcher) =>
+              this.#watching(watcher) &&
+              !museSchedules(issueDescription(watcher.description)).includes("*"),
+          )
           .slice(0, MAX_WATCHERS)
       : [];
     if (!issues.length && !watchers.length) return null;
@@ -326,15 +364,15 @@ export class Autotrigger {
     if (!watchers.length || !watcherSide) return null;
 
     // Then the watchers: a new case for one, or a follow-up to one of their open cases.
+    const keys = new Map(watchers.map((watcher, index) => [`W${index + 1}`, watcher]));
+    const keyOf = new Map([...keys].map(([key, watcher]) => [watcher.id, key]));
     const cases = (
-      await watcherSide.linear.openIssuesInProjects(
+      await watcherSide.linear.openSubIssues(
         watchers.map((watcher) => watcher.id),
         watcherSide.closedStateTypes,
         MAX_CASES,
       )
-    ).filter((issue) => issue.projectId && issue.teamKey === teamKey);
-    const keys = new Map(watchers.map((watcher, index) => [`W${index + 1}`, watcher]));
-    const keyOf = new Map([...keys].map(([key, watcher]) => [watcher.id, key]));
+    ).filter((issue) => issue.parentId && keyOf.has(issue.parentId) && this.#openCase(issue));
     const choice = choiceFrom(
       await client.decisions.create({
         model: "gpt-6-luna",
@@ -356,12 +394,12 @@ export class Autotrigger {
                   earlier_thread_messages: context,
                   watchers: [...keys].map(([key, watcher]) => ({
                     id: key,
-                    name: watcher.name.slice(0, 200),
-                    watches_for: watcherText(watcher).slice(0, 1_500),
+                    name: watcher.title.slice(0, 200),
+                    watches_for: issueDescription(watcher.description).slice(0, 1_500),
                   })),
                   open_cases: cases.map((issue) => ({
                     id: issue.identifier,
-                    watcher: keyOf.get(issue.projectId!) ?? null,
+                    watcher: keyOf.get(issue.parentId!),
                     title: issue.title.slice(0, 200),
                     description: issueDescription(issue.description).slice(0, 600),
                   })),
@@ -380,7 +418,7 @@ export class Autotrigger {
               { value: NO_MATCH, description: "Neither: no watcher is clearly for it." },
               ...[...keys].map(([key, watcher]) => ({
                 value: key,
-                description: `A new case for the watcher ${watcher.name.slice(0, 100)}.`,
+                description: `A new case for the watcher ${watcher.title.slice(0, 100)}.`,
               })),
               ...cases.map((issue) => ({
                 value: issue.identifier,
@@ -393,25 +431,42 @@ export class Autotrigger {
     );
     if (choice.kind !== "match") return null;
     const followed = cases.find((issue) => issue.identifier === choice.value);
-    if (followed) return this.#notify(source, followed, followed.projectId!);
+    if (followed) return this.#notify(source, followed, followed.parentId!);
     const watcher = keys.get(choice.value);
     if (!watcher) throw new Error("Autotrigger received an unknown watcher");
-    return this.#newCase(source, watcher, `${source.channel}:${source.ts}`);
+    return this.#watcherCase(source, watcher, `${source.channel}:${source.ts}`);
+  }
+
+  #watcherCase(source: FeedMessage, watcher: LinearIssue, key: string) {
+    return this.#newCase(
+      source,
+      { kind: "watcher", id: watcher.id },
+      {
+        name: watcher.title,
+        url: watcher.url,
+        instructions: issueDescription(watcher.description),
+      },
+      key,
+    );
   }
 
   async #newCase(
     source: FeedMessage,
-    watcher: LinearProjectText,
+    target: SpawnTarget,
+    owner: { name: string; url: string; instructions: string },
     key: string,
   ): Promise<WatcherSpawn | null> {
     const permalink = await this.#permalink(source);
-    if (!permalink) return null;
+    if (!permalink) {
+      if (source.museRun) throw new Error("Muse schedule has no Slack permalink");
+      return null;
+    }
     return {
       kind: "spawn",
-      issueId: await stableUuid(source.museRun ? key : `watcher:${watcher.id}:${key}`),
-      watcherId: watcher.id,
-      title: caseTitle(source.text, `New case for ${watcher.name}`),
-      description: caseDescription(watcher, source, permalink),
+      issueId: await stableUuid(source.museRun ? key : `watcher:${target.id}:${key}`),
+      target,
+      title: caseTitle(source.text, owner.name),
+      description: caseDescription({ ...owner, kind: target.kind }, source, permalink),
       permalink,
     };
   }
@@ -451,7 +506,7 @@ export class Autotrigger {
   }
 
   async deliver(source: FeedMessage, delivery: Delivery, retry: boolean): Promise<void> {
-    if (delivery.kind === "spawn") return this.#spawn(delivery);
+    if (delivery.kind === "spawn") return this.#spawn(source, delivery);
     const { bot, linear, channelFor, hermesUserId } = this.#options;
     const clientMsgId = await stableUuid(`autotrigger:${source.channel}:${source.ts}`);
     if (retry && delivery.startedAt !== undefined) {
@@ -488,7 +543,9 @@ export class Autotrigger {
     ]);
     if (
       !issue ||
-      !(delivery.watcherId ? this.#openCase(issue, delivery.watcherId) : this.#waiting(issue)) ||
+      !(delivery.watcherId
+        ? await this.#caseStillOpen(issue, delivery.watcherId)
+        : this.#waiting(issue)) ||
       channel !== delivery.channel ||
       (await issueContentId(issue)) !== delivery.issueContentId
     )
@@ -510,16 +567,34 @@ export class Autotrigger {
     );
   }
 
-  /**
-   * Opens the watcher's new issue in Awaiting Hermes, in the watcher's project. slack22linear then
-   * gives it a channel and its intro mentions Hermes, who handles the case there. The issue's ID
-   * comes from the watcher and the message, so a retry can't open a second one.
-   */
-  async #spawn(spawn: WatcherSpawn): Promise<void> {
+  /** Verify that the watcher or routine is still active before opening its issue. */
+  async #spawn(source: FeedMessage, spawn: WatcherSpawn): Promise<void> {
     const side = this.#options.watchers;
     if (!side) return;
-    const watcher = await side.linear.projectText(spawn.watcherId);
-    if (!watcher || watcher.gone || watcher.status.name !== side.status) return;
+    let projectId: string | undefined;
+    let parentId: string | undefined;
+    if (spawn.target?.kind === "watcher") {
+      const watcher = await this.#options.linear.issue(spawn.target.id);
+      if (!watcher || !this.#watching(watcher)) return;
+      parentId = watcher.id;
+      projectId = watcher.projectId ?? undefined;
+    } else if (spawn.target) {
+      const routine = await side.linear.projectText(spawn.target.id);
+      if (
+        !routine ||
+        routine.gone ||
+        routine.status.name !== side.routineStatus ||
+        !routine.teamKeys.includes(this.#options.teamKey) ||
+        routineLink(routine.content) !== source.museRun?.scheduleId
+      )
+        return;
+      projectId = routine.id;
+    } else {
+      // This delivery was selected before watchers moved from projects to issues.
+      const project = await side.linear.projectText(spawn.watcherId);
+      if (!project || project.gone || project.status.name !== "Watcher") return;
+      projectId = project.id;
+    }
     const team = await side.linear.team(this.#options.teamKey);
     const state = team?.states.find((s) => s.name === side.hermesState);
     if (!team || !state)
@@ -531,7 +606,8 @@ export class Autotrigger {
         title: spawn.title,
         description: spawn.description,
         stateId: state.id,
-        projectId: watcher.id,
+        ...(projectId ? { projectId } : {}),
+        ...(parentId ? { parentId } : {}),
       });
     } catch (error) {
       if (!/already exists/i.test(String(error))) throw error;
