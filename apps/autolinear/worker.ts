@@ -12,6 +12,7 @@ import {
   LinearClient,
   parseCommand,
   readSnapshot,
+  readWorkSnapshot,
   verifySlack,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import type { Adoption, CommandJob } from "@-/ai.leonsilicon.services.slack22linear";
@@ -222,6 +223,19 @@ export default {
         }),
       );
       log("routines", { schedules: snapshot.schedules.length, status: queued.status });
+      return queued.ok ? json({ queued: true }) : json({ error: "couldn't queue it" }, 502);
+    }
+
+    if (request.method === "POST" && url.pathname === "/work") {
+      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      const work = readWorkSnapshot(await request.json().catch(() => null));
+      if (!work) return json({ error: "invalid work snapshot" }, 400);
+      const queued = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
+        new Request("https://sync/enqueue", {
+          method: "POST",
+          body: JSON.stringify({ id: `work:${work.at}`, kind: "work", payload: work }),
+        }),
+      );
       return queued.ok ? json({ queued: true }) : json({ error: "couldn't queue it" }, 502);
     }
 

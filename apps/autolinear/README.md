@@ -59,6 +59,8 @@ slack22linear must already have `/adopt` (deployed with it on 2026-11-21): autol
 - **A message that should have moved didn't:** the gateway log says why (`autolinear: left … alone (<reason>)`, or a warning with the error); `vpx wrangler tail autolinear` shows `intake` or `intake_failed`.
 - **Session expired:** intakes fail and Hermes answers in place. Re-copy the session into Infisical's `/shared` folder the way the slack-as-leon README describes, then deploy slack-as-leon, slack22linear and autolinear: they hold the same login.
 
+The Hermes gateway reports current Hermes and Orca runs to `/work`. When the Worker sees the final tracked run leave an issue in Executing it moves the issue to Awaiting Leon. See [Slack work](../hermes-plugin-leon/slack_work/README.md).
+
 ## Security
 
 - It acts as Leon through his Slack web session and creates issues with slack22linear's personal Linear key, both stored as Worker secrets.

@@ -85,3 +85,5 @@ export type {
   SyncDeps,
 } from "#sync";
 export { hmacHex, verifyLinear, verifySlack } from "#verify";
+
+export { readWorkSnapshot } from "#work";

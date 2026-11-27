@@ -68,7 +68,7 @@ The sync accepts status reactions from Hermes's configured Slack user in a mappe
 
 The ordinary 👀, ✅ and ❌ reactions show receipt or turn outcome. Finished work waits in Awaiting Leon for review. Leon closes the issue in Linear or with `/autolinear move done` when he is ready to archive the channel.
 
-Leon can use `/autolinear` to set details that require values, such as `move trigger --who "Apple App Review"`, `move trigger --event "Rogers BYOD deal" --stop 2026-12-01`, or `move date --start 2026-12-01T09:00:00-05:00`. The date and trigger timers run on those workflow details. Agent activity in Executing can be monitored independently.
+Leon can use `/autolinear` to set details that require values, such as `move trigger --who "Apple App Review"`, `move trigger --event "Rogers BYOD deal" --stop 2026-12-01`, or `move date --start 2026-12-01T09:00:00-05:00`. The date and trigger timers run on those workflow details. The gateway separately reports active Hermes and Orca runs. When the final tracked run ends, an issue still in Executing moves to Awaiting Leon. Grok, Muse, and Silicon Dot handoffs without a run status stay in their chosen status until an explicit update. [Slack work](../../../../../apps/hermes-plugin-leon/slack_work/README.md).
 
 ## Routine and Watcher projects
 

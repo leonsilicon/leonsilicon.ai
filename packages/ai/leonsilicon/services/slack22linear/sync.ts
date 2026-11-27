@@ -1,4 +1,5 @@
 import type { IssueMetadata } from "#issue-metadata";
+import type { WorkEnded, WorkSnapshot } from "#work";
 import { CLIENT_MSG_ID_PREFIX } from "@-/ai.leonsilicon.services.slack-as-leon";
 import { AWAITING_HERMES, matchStatus, parseCommand } from "#command";
 import type { AutolinearCommand } from "#command";
@@ -196,6 +197,7 @@ export function excerptQuote(text: string, max: number): string {
 }
 
 const ARCHIVED = ["is_archived", "already_archived"];
+const WORK_ENDED_STATE = "Awaiting Leon";
 const SLACK_TS = /^[0-9]{10}\.[0-9]{6}$/;
 
 /** The only reactions that can move a task. Slack's usual receipt and turn outcome are separate. */
@@ -315,6 +317,8 @@ export class Sync {
       else await this.onSlackMessage(event as SlackMessageEvent);
     } else if (kind === "timer") await this.onTimer((payload as { id: string }).id);
     else if (kind === "adopted") await this.onAdopted(payload as Adoption);
+    else if (kind === "work") this.onWork(payload as WorkSnapshot);
+    else if (kind === "work-ended") await this.onWorkEnded(payload as WorkEnded);
     else if (kind === "command") await this.onCommand(payload as CommandJob);
     else if (RETIRED_JOBS.has(kind)) return;
     else if (kind === "routines") {
@@ -413,6 +417,8 @@ export class Sync {
   async syncIssue(issue: LinearIssue, mode: "live" | "quiet"): Promise<IssueRecord | null> {
     this.#planTimer(issue);
     const prev = this.#store.issue(issue.id);
+    if (prev?.stateName === this.#c.executingState && issue.state.name !== this.#c.executingState)
+      this.#store.clearUnobservedWork(prev.channelId);
     if (this.#c.closedStateTypes.includes(issue.state.type)) {
       if (!prev) return null;
       this.#issueMetadata.save(prev.channelId, issue);
@@ -749,7 +755,7 @@ export class Sync {
   async onSlackReaction(event: SlackReactionEvent): Promise<void> {
     if (event.user !== this.#c.hermesUserId || event.item?.type !== "message") return;
     const { channel, ts } = event.item;
-    const to = statusForReaction(event.reaction, this.#c);
+    let to = statusForReaction(event.reaction, this.#c);
     if (!to || !channel || !ts || !SLACK_TS.test(ts) || !SLACK_TS.test(event.event_ts)) return;
     const rec = this.#store.issueByChannel(channel);
     if (!rec || rec.archived) return;
@@ -770,6 +776,16 @@ export class Sync {
       this.#c.closedStateTypes.includes(issue.state.type)
     )
       return;
+    // Slack can deliver the gear reaction after the gateway reports that its turn finished.
+    const work = this.#store.workChannel(channel);
+    if (
+      to === this.#c.executingState &&
+      work?.finishedAt != null &&
+      work.finishedAt >= at &&
+      !work.unobserved &&
+      !this.#store.workSnapshot()?.active.includes(channel)
+    )
+      to = WORK_ENDED_STATE;
     const target = (await this.#statesByName()).get(to);
     if (!target || this.#c.closedStateTypes.includes(target.type)) {
       this.#log("autolinear_reaction_unavailable", { issue: issue.identifier, to });
@@ -795,6 +811,50 @@ export class Sync {
     this.#store.markLatest(key, at);
     this.#store.dropCommandMove(issue.id, event.event_ts);
     this.#log("autolinear_reaction", { issue: issue.identifier, from: issue.state.name, to, ts });
+  }
+
+  /** A fresh snapshot tells us when the last observed run in an issue channel ended. */
+  onWork(work: WorkSnapshot): void {
+    const previous = this.#store.workSnapshot();
+    if (previous && previous.at >= work.at) return;
+    const active = new Set(work.active);
+    for (const channel of new Set(work.unobserved)) {
+      if (this.#store.issueByChannel(channel)) this.#store.holdUnobservedWork(channel);
+    }
+    for (const channel of new Set([...(previous?.active ?? []), ...work.finished])) {
+      if (active.has(channel) || !this.#store.issueByChannel(channel)) continue;
+      this.#store.finishWork(channel, work.at);
+      const ended: WorkEnded = { channel, at: work.at };
+      this.#store.enqueue(`work:ended:${channel}:${work.at}`, "work-ended", ended, this.#now());
+    }
+    this.#store.saveWorkSnapshot(work);
+  }
+
+  /** A failed Linear request can retry independently of subsequent gateway reports. */
+  async onWorkEnded({ channel, at }: WorkEnded): Promise<void> {
+    const work = this.#store.workChannel(channel);
+    if (
+      work?.finishedAt !== at ||
+      work.unobserved ||
+      this.#store.workSnapshot()?.active.includes(channel)
+    )
+      return;
+    const rec = this.#store.issueByChannel(channel);
+    if (!rec || rec.archived) return;
+    const issue = await this.#linear.issue(rec.issueId);
+    if (
+      !issue ||
+      issue.archivedAt ||
+      issue.trashed ||
+      issue.teamKey !== this.#c.teamKey ||
+      issue.state.name !== this.#c.executingState
+    )
+      return;
+    const to = WORK_ENDED_STATE;
+    await this.#linear.updateIssue(issue.id, { stateId: await this.#stateId(to) });
+    const moved = await this.#linear.issue(issue.id);
+    if (moved) await this.syncIssue(moved, "live");
+    this.#log("autolinear_work_ended", { issue: issue.identifier, to });
   }
 
   /** Only Leon's slash command is supported. Discard text commands from older Hermes turns. */
