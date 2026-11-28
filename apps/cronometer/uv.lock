@@ -3,9 +3,11 @@ revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version < '3.14' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform == 'emscripten'",
 ]
 
 [[package]]
@@ -135,7 +137,8 @@ name = "cronometer"
 version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "httpx" },
+    { name = "httpx", version = "0.28.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'emscripten'" },
+    { name = "httpx", version = "0.28.1", source = { url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl" }, marker = "sys_platform == 'emscripten'" },
     { name = "mcp" },
     { name = "tzdata" },
 ]
@@ -148,7 +151,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "httpx", marker = "sys_platform != 'emscripten'", specifier = "==0.28.1" },
+    { name = "httpx", marker = "sys_platform == 'emscripten'", url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl" },
     { name = "mcp", specifier = ">=1.30.0,<2" },
     { name = "tzdata" },
 ]
@@ -248,6 +252,12 @@ wheels = [
 name = "httpx"
 version = "0.28.1"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.14' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform == 'win32'",
+    "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
 dependencies = [
     { name = "anyio" },
     { name = "certifi" },
@@ -258,6 +268,38 @@ sdist = { url = "https://files.pythonhosted.org/packages/b1/df/48c586a5fe32a0f01
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl", hash = "sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad", size = 73517, upload-time = "2024-12-06T15:37:21.509Z" },
 ]
+
+[[package]]
+name = "httpx"
+version = "0.28.1"
+source = { url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl" }
+resolution-markers = [
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
+    "python_full_version < '3.14' and sys_platform == 'emscripten'",
+]
+dependencies = [
+    { name = "idna" },
+]
+wheels = [
+    { url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl", hash = "sha256:830cb1ec73bb4c46f2e38ebeb3dd50ffb45f62b804dd040519d34fe36f8fdfc7" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
+    { name = "brotli", marker = "platform_python_implementation == 'CPython' and extra == 'brotli'" },
+    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython' and extra == 'brotli'" },
+    { name = "certifi", marker = "sys_platform != 'emscripten'" },
+    { name = "click", marker = "extra == 'cli'", specifier = "==8.*" },
+    { name = "h2", marker = "extra == 'http2'", specifier = ">=3,<5" },
+    { name = "httpcore", marker = "sys_platform != 'emscripten'", specifier = "==1.*" },
+    { name = "idna" },
+    { name = "pygments", marker = "extra == 'cli'", specifier = "==2.*" },
+    { name = "rich", marker = "extra == 'cli'", specifier = ">=10,<14" },
+    { name = "socksio", marker = "extra == 'socks'", specifier = "==1.*" },
+    { name = "zstandard", marker = "extra == 'zstd'", specifier = ">=0.18.0" },
+]
+provides-extras = ["brotli", "cli", "http2", "socks", "zstd"]
 
 [[package]]
 name = "httpx-sse"
@@ -322,7 +364,8 @@ version = "1.30.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "httpx" },
+    { name = "httpx", version = "0.28.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'emscripten'" },
+    { name = "httpx", version = "0.28.1", source = { url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl" }, marker = "sys_platform == 'emscripten'" },
     { name = "httpx-sse" },
     { name = "jsonschema" },
     { name = "pydantic" },
@@ -609,7 +652,8 @@ version = "0.29.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version < '3.14' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and sys_platform == 'emscripten'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1d/85/d89ea2de12b8da5e82d5d8c2c8a03f2aebd0830416d22d654b5cfe05c6d9/pyodide_py-0.29.5.tar.gz", hash = "sha256:a38d410aec95e2e2b3d59bdd93176b207db32952953bc3e9df81406a5ee3facd", size = 58799, upload-time = "2026-09-15T22:04:04.018Z" }
 wheels = [
@@ -622,7 +666,8 @@ version = "314.0.8"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/21/58/76ff4706252e33a591a21e188a09bd2c663925939e354f3b5099bd87a85b/pyodide_py-314.0.8.tar.gz", hash = "sha256:63f371fa7db8f4caae4f25fe83faed9e969a5b8ad1ef25d7760ebba5127c6eb9", size = 63286, upload-time = "2026-11-13T21:28:25.465Z" }
 wheels = [

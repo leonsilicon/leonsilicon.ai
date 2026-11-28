@@ -2,6 +2,8 @@ import { parse as parseYaml } from "@-/com.npmjs.yaml";
 import { AWAITING_PREFIX, COMMAND_KEYS } from "#command";
 import type { LinearIssue } from "#linear";
 
+const WORKFLOW_KEYS = [...COMMAND_KEYS, "who", "event", "stop"] as const;
+
 export type TitleMeta = Record<string, string>;
 
 /** An issue title split into its name and the YAML metadata at its end. */
@@ -78,7 +80,7 @@ export function issueWorkflow(issue: Pick<LinearIssue, "title" | "description">)
   } catch {
     return meta;
   }
-  for (const key of COMMAND_KEYS) {
+  for (const key of WORKFLOW_KEYS) {
     const value = values[key];
     if (typeof value === "string") meta[key] = value;
     else if (value === null) delete meta[key];
@@ -94,7 +96,7 @@ export function issueDescription(description: string | null): string {
 export function workflowDescription(issue: LinearIssue, meta: TitleMeta): string {
   const legacy = legacyWorkflow(issue.title);
   const values = Object.fromEntries(
-    COMMAND_KEYS.filter((key) => legacy[key] !== meta[key]).map((key) => [key, meta[key] ?? null]),
+    WORKFLOW_KEYS.filter((key) => legacy[key] !== meta[key]).map((key) => [key, meta[key] ?? null]),
   );
   const description = issueDescription(issue.description);
   if (!Object.keys(values).length) return description;

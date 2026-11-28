@@ -8,7 +8,9 @@ Stock Hermes (checked through upstream `main` on 2026-11-06) registers a Slack m
 
 The plugin hooks `ctx.register_platform_handler("slack", …)`, which hands it the live adapter at connect. It wraps `_build_message_event`, which runs only after the auth, channel, mention and bot gates have accepted a message, and adds that message to the adapter's own reaction tracking. Synthetic reaction-triggered turns are skipped. `slack.reactions: false` still turns everything off. If the adapter internals change, it logs a warning and does nothing.
 
-A Grok bot's post in a task thread (slack-as-leon's marker with second group `b075`, since 2026-11-21) is answered but gets no reactions: it is posted as Leon, and slack22linear reads Hermes's ✅ or ❌ in an issue channel as the end of a turn, which owes Autolinear a command (since 2026-11-23; before then, a ✅ on Leon's message could close the issue or hand it to him).
+A successful redirect adds `:arrow_right_hook:` to the Slack message that triggered it. This replaces the gateway's redirect acknowledgment reply. Each correction gets its own reaction, subject to the Slack reaction and busy acknowledgment settings.
+
+Grok Bot and Codex reports marked as agent posts can be answered without the usual receipt reactions. For issue status updates, Hermes uses `slack_task_status` on the original request.
 
 ## Install
 

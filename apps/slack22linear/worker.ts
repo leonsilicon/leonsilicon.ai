@@ -3,18 +3,18 @@ import {
   feedEvent,
   feedMessage,
   museRun,
+  RoutineLinkPending,
   type Delivery,
   type FeedMessage,
 } from "@-/ai.leonsilicon.services.autotrigger";
 import {
   botClient,
-  commandLine,
-  hermesCommandContent,
   IssueMetadata,
   LinearClient,
   loadConfig,
   Routines,
   Store,
+  statusForReaction,
   Sync,
   verifyLinear,
   verifySlack,
@@ -79,8 +79,6 @@ interface Env {
   /** Bot token and signing secret of the slack22linear Slack app. */
   LINEAR_SYNC_SLACK_BOT_TOKEN: string;
   LINEAR_SYNC_SLACK_SIGNING_SECRET?: string;
-  /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
-  AUTOLINEAR_SLACK_BOT_TOKEN?: string;
   /** Leon's Slack web session, for his sidebar sections. Optional: without it, sections are skipped. */
   SLACK_SESSION_TOKEN?: string;
   SLACK_SESSION_COOKIE?: string;
@@ -123,35 +121,24 @@ async function enqueue(env: Env, id: string, kind: string, payload: unknown): Pr
   if (!response.ok) throw new Error(`enqueue failed: ${response.status}`);
 }
 
-/**
- * Slack events worth queueing: people's messages and edits in channels, Hermes's messages and edits
- * with a command for Autolinear, and Hermes's 👀, ✅ and ❌ on messages (the sync checks where).
- */
+/** Human messages and explicit status reactions from Hermes. */
 function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConfig): boolean {
   if (event?.type === "reaction_added")
     return (
       event.user === config.hermesUserId &&
       (event.item as { type?: string } | undefined)?.type === "message" &&
-      (event.reaction === config.hermesAckReaction ||
-        event.reaction === config.hermesAnsweredReaction ||
-        event.reaction === config.hermesFailedReaction)
+      typeof event.reaction === "string" &&
+      statusForReaction(event.reaction, config) !== undefined
     );
-  if (!event || event.type !== "message") return false;
+  if (event?.type !== "message") return false;
   if (event.channel_type !== "channel" && event.channel_type !== "group") return false;
-  const hermesCommand = (message: Partial<SlackMessageEvent>) => {
-    const content = hermesCommandContent(message);
-    return content !== null && commandLine(content.text, config.autolinearUserId) !== null;
-  };
-  if (event.subtype === "message_changed") {
-    // People's edits, and Hermes's edits with a command (it can stream a reply by editing it).
-    const edited = event.message;
-    if (edited?.user === config.hermesUserId) return hermesCommand(edited);
-    return !edited?.bot_id;
-  }
+  if (event.subtype === "message_changed")
+    return Boolean(
+      event.message?.user && event.message.user !== config.hermesUserId && !event.message.bot_id,
+    );
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
     return false;
-  if (event.user === config.hermesUserId) return hermesCommand(event);
-  return !event.bot_id;
+  return Boolean(event.user && event.user !== config.hermesUserId && !event.bot_id);
 }
 
 const authorized = (request: Request, env: Env) =>
@@ -322,9 +309,6 @@ export class SyncObject {
       session: this.#session(),
       log,
       botUserId: this.#botUserId,
-      autolinear: this.#env.AUTOLINEAR_SLACK_BOT_TOKEN
-        ? botClient(this.#env.AUTOLINEAR_SLACK_BOT_TOKEN)
-        : null,
     });
   }
 
@@ -369,11 +353,6 @@ export class SyncObject {
           body: JSON.stringify(source),
         }),
       );
-    }
-    if (request.method === "POST" && url.pathname === "/autotrigger-channel") {
-      const { issueId } = (await request.json()) as { issueId: string };
-      const issue = this.#store.issue(issueId);
-      return json({ channel: issue && !issue.archived ? issue.channelId : null });
     }
     if (url.pathname === "/issue-metadata") {
       if (!this.#teamId) {
@@ -430,26 +409,10 @@ export class SyncObject {
       } catch (error) {
         checks.projects = String(error);
       }
-      // Autolinear's bot asks Hermes for its commands; its user ID must be the one Hermes mentions.
-      const autolinearToken = this.#env.AUTOLINEAR_SLACK_BOT_TOKEN;
-      if (!autolinearToken) checks.autolinear = "missing";
-      else
-        try {
-          const me = (await botClient(autolinearToken)("auth.test")).user_id;
-          const config = loadConfig(this.#env as Record<string, string | undefined>);
-          checks.autolinear =
-            me === config.autolinearUserId ? "ok" : "AUTOLINEAR_BOT_USER_ID isn't its bot user";
-        } catch (error) {
-          checks.autolinear = String(error);
-        }
       checks.autotrigger = this.#env.OPENAI_API_KEY ? "configured" : "unconfigured";
       const { queued, dead } = this.#store.stats();
       return json({
-        ok:
-          checks.bot === "ok" &&
-          checks.session === "ok" &&
-          checks.projects === "ok" &&
-          checks.autolinear === "ok",
+        ok: checks.bot === "ok" && checks.session === "ok" && checks.projects === "ok",
         ...checks,
         issueMetadata: this.#env.LINEAR_ISSUE_METADATA_TOKEN ? "matrix" : "unconfigured",
         queued,
@@ -490,7 +453,9 @@ export class SyncObject {
   }
 }
 
-type TriggerJob = { source: FeedMessage; delivery?: Delivery } | "done";
+type TriggerJob =
+  | { source: FeedMessage; delivery?: Delivery; routineLinkDeadline?: number }
+  | "done";
 const TRIGGER_KEEP_MS = 3 * 24 * 3600_000;
 
 /** One alarm-backed delivery per source message, shared by both Slack subscriptions. */
@@ -521,6 +486,17 @@ export class AutotriggerObject {
     try {
       await this.#run(job);
     } catch (error) {
+      if (error instanceof RoutineLinkPending) {
+        const now = Date.now();
+        const routineLinkDeadline = job.routineLinkDeadline ?? now + 30 * 60_000;
+        if (routineLinkDeadline > now) {
+          await this.#storage.transaction(async (txn) => {
+            await txn.put("job", { ...job, routineLinkDeadline });
+            await txn.setAlarm(now + 2 * 60_000);
+          });
+          return;
+        }
+      }
       log("autotrigger_failed", {
         channel: job.source.channel,
         ts: job.source.ts,
@@ -529,7 +505,8 @@ export class AutotriggerObject {
         ...(error instanceof Error && "status" in error ? { status: error.status } : {}),
       });
       // Cloudflare retries a thrown alarm up to six times.
-      if (retryCount < 6) throw new Error("Autotrigger delivery failed");
+      if (!(error instanceof RoutineLinkPending) && retryCount < 6)
+        throw new Error("Autotrigger delivery failed");
     }
     await this.#storage.transaction(async (txn) => {
       await txn.put("job", "done");
@@ -545,40 +522,30 @@ export class AutotriggerObject {
     const trigger = new Autotrigger({
       apiKey: env.OPENAI_API_KEY ?? "",
       linear,
-      // Leon's Watcher projects: each new case they're for becomes an issue in them.
-      watchers: {
-        status: config.watcherProjectStatus,
-        hermesState: config.hermesState,
-        closedStateTypes: config.closedStateTypes,
-        linear,
-      },
-      channelFor: async (issueId) => {
-        const response = await stub(env).fetch(
-          new Request("https://sync/autotrigger-channel", {
-            method: "POST",
-            body: JSON.stringify({ issueId }),
-          }),
-        );
-        if (!response.ok) throw new Error(`Issue channel lookup failed: ${response.status}`);
-        const { channel } = (await response.json()) as { channel: string | null };
-        return channel;
-      },
-      session:
+      status: config.watcherState,
+      legacyState: config.triggerState,
+      routineStatus: config.routineProjectStatus,
+      routineState: config.routineState,
+      hermesState: config.hermesState,
+      reactivate: (source, watcher) =>
+        enqueue(
+          env,
+          `reactivate-watcher:${source.channel}:${source.ts}`,
+          "reactivate-watcher",
+          watcher,
+        ),
+      slack:
         env.SLACK_SESSION_TOKEN && env.SLACK_SESSION_COOKIE
           ? sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE })
-          : null,
-      bot: botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
-      hermesUserId: config.hermesUserId,
+          : botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
       teamKey: config.teamKey,
-      state: config.triggerState,
       timeZone: config.timeZone,
     });
     const delivery = job.delivery ?? (await trigger.select(job.source));
     if (!delivery) return;
     if (!job.delivery) {
-      if (delivery.kind !== "spawn") delivery.startedAt = Date.now();
       await this.#storage.put("job", { source: job.source, delivery });
     }
-    await trigger.deliver(job.source, delivery, Boolean(job.delivery));
+    await trigger.deliver(job.source, delivery);
   }
 }

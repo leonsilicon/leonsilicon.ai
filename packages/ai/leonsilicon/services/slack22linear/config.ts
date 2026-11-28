@@ -1,3 +1,5 @@
+import { DEFAULT_TRIGGER_STATE } from "#command";
+
 /** Settings for the Linear ⇄ Slack sync, read from the Worker's vars. */
 export interface SyncConfig {
   /** Linear team key whose issues get channels, e.g. `LEON`. */
@@ -10,7 +12,7 @@ export interface SyncConfig {
   leonUserId: string;
   /** Hermes's Slack bot user ID: invited to every channel and mentioned to wake it. */
   hermesUserId: string;
-  /** Sidebar sections in order, top to bottom. Each is named exactly after a Linear status. */
+  /** Sidebar sections in order, top to bottom. */
   sectionOrder: string[];
   /** Statuses that mention Leon when an issue moves into them. */
   mentionLeonStates: string[];
@@ -21,35 +23,12 @@ export interface SyncConfig {
   /** The status whose issues wait for a `start` date, and where they go when it arrives. */
   dateState: string;
   dateTarget: string;
-  /** The status for an external response or event, and where a timed wait goes when `stop` passes. */
+  /** The retired issue status, read only to migrate existing waits. */
   triggerState: string;
-  triggerExpiredTarget: string;
-  /**
-   * Hermes's reaction (Slack's name, no colons) to Leon's message when it takes it up (👀). The
-   * issue moves to `hermesAckState` at once, so the sidebar shows Hermes has it (`Sync.onHermesAck`).
-   */
-  hermesAckReaction: string;
-  hermesAckState: string;
-  /**
-   * Where an issue in `hermesAckState` goes when its lease ends with nothing working on it
-   * (`Sync.onLeaseEnded`): to someone who will see it.
-   */
-  leaseEndedTarget: string;
-  /** The status autolinear opens new issues in. `stay` never puts an issue back in it. */
-  intakeState: string;
-  /**
-   * Hermes's reactions (Slack's names, no colons) to the message it took up once its turn is over
-   * (✅), or once its turn failed (❌). Hermes then owes Autolinear a command (`Sync.onAnswered`).
-   */
-  hermesAnsweredReaction: string;
-  hermesFailedReaction: string;
-  /**
-   * Autolinear's bot user (Leon's rule, 2026-11-23): Hermes ends every turn in an issue channel with
-   * a line mentioning it that says what to do with the channel (`#command`), and it reminds Hermes
-   * when a turn ends without one. Null until the bot exists: then no reminders are sent, and only a
-   * plain-text `@Autolinear` line is read as a command.
-   */
-  autolinearUserId: string | null;
+  /** Where a timed Watcher goes when its stop date passes. */
+  watcherExpiredTarget: string;
+  /** The status selected by Hermes's gear reaction. */
+  executingState: string;
   /** Time zone for bare dates in title metadata, and for Linear's own due dates, which have no time. */
   timeZone: string;
   /** The public channel where issues coming due are announced, created when missing: `feed-linear`. */
@@ -60,7 +39,7 @@ export interface SyncConfig {
   closedProjectTypes: string[];
   /**
    * The status that asks Hermes to pick an issue up. Issues the sync opens for Hermes start in it:
-   * a Watcher's new case, a Routine project that needs a look.
+   * a reminder, a routine run, or a Routine project that needs a look.
    */
   hermesState: string;
   /**
@@ -69,11 +48,15 @@ export interface SyncConfig {
    */
   routineProjectStatus: string;
   /**
-   * The project status of Leon's watchers: each project in it watches the `#feed-*` channels for
-   * what its summary and body describe, and gets a new issue for each case Autotrigger finds.
+   * The issue status of Leon's watchers. Their descriptions tell Autotrigger what to watch for.
    */
-  watcherProjectStatus: string;
+  watcherState: string;
+  /** The issue status of the task that tracks a linked Muse routine. */
+  routineState: string;
 }
+
+export const WATCHERS_SECTION = "Watchers";
+export const ROUTINES_SECTION = "Routines";
 
 const list = (value: string | undefined, fallback: string[]) =>
   value === undefined
@@ -86,7 +69,8 @@ const list = (value: string | undefined, fallback: string[]) =>
 export const DEFAULT_SECTION_ORDER = [
   "Awaiting Leon",
   "Awaiting Clarification",
-  "Awaiting Trigger",
+  WATCHERS_SECTION,
+  ROUTINES_SECTION,
   "Awaiting Hermes",
   "Awaiting Init",
   "Awaiting Start",
@@ -115,22 +99,20 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     closedStateTypes: list(env.CLOSED_STATE_TYPES, ["completed", "canceled", "duplicate"]),
     dateState: env.DATE_STATE ?? "Awaiting Date",
     dateTarget: env.DATE_TARGET ?? "Awaiting Start",
-    triggerState: env.TRIGGER_STATE ?? "Awaiting Trigger",
-    triggerExpiredTarget:
-      env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
-    hermesAckReaction: env.HERMES_ACK_REACTION ?? "eyes",
-    hermesAckState: env.HERMES_ACK_STATE ?? "Executing",
-    leaseEndedTarget: env.LEASE_ENDED_TARGET ?? "Awaiting Leon",
-    intakeState: env.INTAKE_STATE ?? "Awaiting Init",
-    hermesAnsweredReaction: env.HERMES_ANSWERED_REACTION ?? "white_check_mark",
-    hermesFailedReaction: env.HERMES_FAILED_REACTION ?? "x",
-    autolinearUserId: env.AUTOLINEAR_BOT_USER_ID?.trim() || null,
+    triggerState: env.TRIGGER_STATE ?? DEFAULT_TRIGGER_STATE,
+    watcherExpiredTarget:
+      env.WATCHER_EXPIRED_TARGET ??
+      env.TRIGGER_EXPIRED_TARGET ??
+      env.LISTENER_EXPIRED_TARGET ??
+      "Awaiting Leon",
+    executingState: env.HERMES_ACK_STATE ?? "Executing",
     timeZone: env.TIME_ZONE ?? "America/Toronto",
     feedChannel: (env.LINEAR_FEED_CHANNEL ?? "feed-linear").replace(/^#/, ""),
     projectSection: env.PROJECT_SECTION ?? "Projects",
     closedProjectTypes: list(env.CLOSED_PROJECT_TYPES, ["completed", "canceled"]),
     hermesState: env.HERMES_STATE ?? "Awaiting Hermes",
     routineProjectStatus: env.ROUTINE_PROJECT_STATUS ?? "Routine",
-    watcherProjectStatus: env.WATCHER_PROJECT_STATUS ?? "Watcher",
+    watcherState: env.WATCHER_STATE ?? "Watcher",
+    routineState: env.ROUTINE_STATE ?? "Routine",
   };
 }

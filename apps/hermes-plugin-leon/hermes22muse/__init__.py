@@ -17,7 +17,6 @@ from .museweb import ROUTES, MuseApiError, MuseLoginRequired, MuseWeb, MuseWebEr
 from .progress import wire_progress_delivery
 from .relay import Relay, Slack, Store, operation_id
 from .schedules import schedule_request
-from .turns import Turns
 
 LOG = logging.getLogger(__name__)
 USER_ID = re.compile(r"[UW][A-Z0-9]+")
@@ -253,11 +252,7 @@ def keep_crash_log(home):
         LOG.warning("hermes22muse: could not keep a gateway crash log", exc_info=True)
 
 
-# Where the relay running in this gateway process is kept, as (relay, worker task). It lives on
-# `sys`, which a plugin reload doesn't replace: `hermes plugins install` re-imports every plugin
-# inside the running gateway, and Hermes doesn't always wire the new copy on the live adapter after.
-# On 2026-11-26 it didn't, so for 25 minutes the new copy had no relay: no guide, and its turn hooks
-# fed a list no relay reported, so autolinear reminded Hermes about turns still running (LEON-533).
+# Keep the active relay available across plugin reloads in this gateway process.
 _LIVE_RELAY = "_hermes22muse_live_relay"
 
 
@@ -283,14 +278,12 @@ def register(ctx):
 
     relay = None
     web = None
-    turns = Turns()
     running = live_relay()
     if running is not None:
         # A reload inside the running gateway: this copy's tools and hooks use the running relay, with
-        # its muse.ai login and turn list, until the next restart.
+        # its muse.ai login, until the next restart.
         relay = running
         web = running.web
-        turns = running.turns if running.turns is not None else turns
         LOG.info("hermes22muse: reusing the running Muse handoff relay after a plugin reload")
 
     def app():
@@ -408,11 +401,7 @@ def register(ctx):
         return call(__file__, "ownsRequest", user, owner, team or "", channel or "", message_id)
 
     def run_tool(name, args):
-        result = muse_tool(name, args)
-        if relay is not None and result.get("status") == "answered" and result.get("handoff"):
-            # Read: the relay won't ask autolinear to wake Hermes for this answer.
-            relay.store.mark_collected(result["handoff"])
-        return json.dumps(result)
+        return json.dumps(muse_tool(name, args))
 
     def muse_tool(name, args):
         store = relay.store if relay else None
@@ -624,26 +613,23 @@ def register(ctx):
                                              report["ts"], report["revision"], report["text"])
 
     def wire(_native, adapter):
-        nonlocal relay, web, turns
+        nonlocal relay, web
         if getattr(adapter, "_hermes22muse_worker", None):
             running = getattr(adapter, "_hermes22muse_relay", None)
             if running is not None and running is not relay:
                 # `hermes plugins install` and `enable` reload every plugin inside the running gateway
                 # and wire the reloaded copy on the live adapter. The relay keeps running there, so this
-                # copy's tools and hooks use it, with its muse.ai login and turn list, until the next
+                # copy's tools and hooks use it, with its muse.ai login, until the next
                 # restart. Before 2.13.1 they kept relay=None: no guide, no tools (LEON-527, 2026-11-25).
                 relay = running
                 if running.web is not None:
                     web = running.web
-                if running.turns is not None:
-                    turns = running.turns
                 LOG.info("hermes22muse: reusing the running Muse handoff relay after a plugin reload")
             return
         from hermes_constants import get_hermes_home
 
         keep_crash_log(get_hermes_home())
-        current = Relay(Store(get_hermes_home() / "hermes22muse"), Slack(adapter, muse_token), muse, owner, app(),
-                        turns=turns)
+        current = Relay(Store(get_hermes_home() / "hermes22muse"), Slack(adapter, muse_token), muse, owner, app())
         unwire_progress = wire_progress_delivery(current.slack, current.store.progress, owner)
         worker = asyncio.create_task(current.run())
         relay = current
@@ -730,31 +716,7 @@ def register(ctx):
         ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
                           emoji=emoji)
 
-    def track(kind, hook):
-        """Keep `turns` current. Hermes calls this on every turn and tool call, so it never raises."""
-        try:
-            if kind == "start":
-                current = session()
-                if current.get("platform") == "slack":
-                    turns.start(hook.get("session_id"), hook.get("turn_id"), current.get("chat_id"))
-            elif kind == "end":
-                turns.end(hook.get("session_id"), hook.get("turn_id"))
-            else:
-                turns.seen(hook.get("session_id"))
-        except Exception:
-            LOG.debug("hermes22muse: turn tracking skipped", exc_info=True)
-
-    def before_turn(**kwargs):
-        track("start", kwargs)
-        return guide(**kwargs)
-
-    def before_tool(**kwargs):
-        track("seen", kwargs)
-        return plan_first(**kwargs)
-
     ctx.register_platform_handler("slack", wire)
-    ctx.register_hook("pre_llm_call", before_turn)
-    ctx.register_hook("pre_tool_call", before_tool)
-    ctx.register_hook("post_tool_call", lambda **kwargs: track("seen", kwargs))
-    ctx.register_hook("on_session_end", lambda **kwargs: track("end", kwargs))
+    ctx.register_hook("pre_llm_call", guide)
+    ctx.register_hook("pre_tool_call", plan_first)
     ctx.register_hook("pre_gateway_dispatch", observe_slack)

@@ -18,8 +18,7 @@ posts, then answers with the channel and the copy's ts. The plugin wraps two sea
   or starts it then, and builds the turn as if Leon had written the copy: same text, files and
   thread history, in the new channel.
 
-Hermes decides how to handle the work in its own turn. In an issue channel, it ends ordinary turns with an explicit Autolinear command. Reports from delegated agents can be
-handled silently and only get a command when the report calls for a status change.
+Hermes sets the issue's status by reacting to the request through ``slack_task_status``.
 
 The copy's own event carries slack-as-leon's marker, so ``slack-as-leon-guard`` drops it and Hermes
 doesn't answer the message twice. That plugin must be enabled too.
@@ -35,10 +34,12 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Optional
+from weakref import WeakValueDictionary
 
 from .._bridge import acall, acall_with_host, call, on_host
 
@@ -55,10 +56,6 @@ USER_ENV = "AUTOLINEAR_USER_ID"  # Leon's Slack user ID
 URL_ENV = "AUTOLINEAR_URL"
 PREFIX_ENV = "AUTOLINEAR_CHANNEL_PREFIX"
 SKIP_ENV = "AUTOLINEAR_SKIP_CHANNELS"
-#: Autolinear's bot user, whose mention starts Hermes's command line. Without it, the prompt asks for a
-#: plain "@Autolinear", which Autolinear reads too.
-BOT_ENV = "AUTOLINEAR_BOT_USER_ID"
-
 DEFAULT_URL = "https://autolinear.leonsilicon.ai/intake"
 DEFAULT_PREFIX = "leon"
 TIMEOUT_SECONDS = 20.0
@@ -68,6 +65,31 @@ WAIT_SECONDS = 25.0
 REACTION_TIMEOUT_SECONDS = 2.0
 #: How long an intake nobody waited for is kept, in case its turn is still being built.
 KEEP_SECONDS = 120.0
+
+TOOL = "slack_task_status"
+STATUS_REACTIONS = {
+    "executing": "gear",
+    "clarification": "question",
+    "leon": "bust_in_silhouette",
+    "watcher": "satellite_antenna",
+}
+STATUS_SCHEMA = {
+    "name": TOOL,
+    "description": (
+        "Set the current Linear issue's status by reacting to its original Slack request. "
+        "Use executing while work is active, clarification when you need Leon's answer, "
+        "and leon when there is a result for Leon to review or an action for him. "
+        "Use watcher when the issue should resume on a specific incoming feed message. "
+        "Leon closes issues after review."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"status": {"type": "string", "enum": list(STATUS_REACTIONS)}},
+        "required": ["status"],
+        "additionalProperties": False,
+    },
+}
+SLACK_TS = re.compile(r"\d{10}\.\d{6}")
 
 # Thread bookkeeping that belongs to where the message was, not to its copy at the top of a channel.
 _THREAD_KEYS = (
@@ -281,10 +303,61 @@ def _note(result: dict) -> str:
 
 def _add_task_prompt(msg_event, *, in_issue_channel: bool, event: dict) -> None:
     result = call(__file__, "applyPrompt", msg_event.channel_prompt, in_issue_channel,
-                  event, os.environ.get(BOT_ENV, "").strip())
+                  event)
     if result["silent"]:
         msg_event.reply_expected = False
     msg_event.channel_prompt = result["prompt"]
+
+
+async def _set_task_status(adapter, current, status, locks):
+    reaction = STATUS_REACTIONS.get(status)
+    if reaction is None:
+        return {"error": "Choose an available task status."}
+    channel, team, ts, thread = (current[name] or "" for name in (
+        "chat_id", "scope_id", "message_id", "thread_id"))
+    prefix = os.environ.get(PREFIX_ENV, "").strip() or DEFAULT_PREFIX
+    if (current["platform"] != "slack" or not channel.startswith(("C", "G"))
+            or not SLACK_TS.fullmatch(ts) or not call(
+                __file__, "issueChannel", current["chat_name"] or "", prefix)):
+        return {"error": "Task status requires a request in a Slack issue channel."}
+    if adapter is None or team not in adapter._team_clients:
+        return {"error": "The Slack workspace is disconnected."}
+    if adapter._outbound_blocked(channel, "slack_task_status in"):
+        return {"error": "Slack status updates are blocked in this channel."}
+
+    # A Task progress thread lives under Hermes's card. The status belongs on Leon's request.
+    if SLACK_TS.fullmatch(thread):
+        relay = getattr(adapter, "_hermes22muse_relay", None)
+        progress = relay.store.progress if relay else None
+        find_request = getattr(progress, "request_for_thread", None)
+        request = find_request(team, channel, thread) if find_request else None
+        if request:
+            ts = request
+        elif not progress or not progress.is_thread(team, channel, thread):
+            ts = thread
+
+    from slack_sdk.errors import SlackApiError
+
+    client = adapter._get_client(channel, team_id=team)
+    coordinates = {"channel": channel, "timestamp": ts}
+    # Reports and follow-ups can reach the same request from different turns.
+    async with locks.setdefault((team, channel, ts), asyncio.Lock()):
+        try:
+            try:
+                await client.reactions_add(**coordinates, name=reaction)
+            except SlackApiError as error:
+                if error.response.get("error") != "already_reacted":
+                    raise
+                # A fresh event handles a status changed in Linear since the last reaction.
+                await client.reactions_remove(**coordinates, name=reaction)
+                await client.reactions_add(**coordinates, name=reaction)
+        except SlackApiError as error:
+            return {"error": f"Slack rejected the status reaction ({error.response.get('error')})."}
+        await asyncio.gather(*(
+            client.reactions_remove(**coordinates, name=other)
+            for other in STATUS_REACTIONS.values() if other != reaction
+        ), return_exceptions=True)
+    return {"ok": True, "status": status, "reaction": reaction, "message_ts": ts}
 
 
 def _remember(adapter, team_id: str, channel_id: str, name: str) -> None:
@@ -430,4 +503,27 @@ def wire(native, adapter) -> None:
 
 
 def register(ctx) -> None:
-    ctx.register_platform_handler("slack", wire)
+    adapter = gateway_loop = None
+    locks = WeakValueDictionary()
+
+    def wire_adapter(native, active):
+        nonlocal adapter, gateway_loop
+        wire(native, active)
+        adapter = active
+        gateway_loop = asyncio.get_running_loop()
+
+    async def react(args):
+        from gateway.session_context import get_session_env
+
+        current = {name: get_session_env(f"HERMES_SESSION_{name.upper()}") for name in (
+            "platform", "chat_id", "chat_name", "scope_id", "message_id", "thread_id")}
+        if gateway_loop is None or not gateway_loop.is_running():
+            return {"error": "The Slack gateway is disconnected."}
+        update = _set_task_status(adapter, current, args.get("status"), locks)
+        if asyncio.get_running_loop() is gateway_loop:
+            return await update
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(update, gateway_loop))
+
+    ctx.register_platform_handler("slack", wire_adapter)
+    ctx.register_tool(name=TOOL, toolset="autolinear", schema=STATUS_SCHEMA, handler=react,
+                      is_async=True, emoji="⚙️")

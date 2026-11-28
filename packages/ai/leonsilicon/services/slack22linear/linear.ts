@@ -20,6 +20,7 @@ export interface LinearIssue {
   dueDate: string | null;
   /** The project the issue is in, when the query asked for it. */
   projectId?: string | null;
+  parentId?: string | null;
 }
 
 export interface LinearComment {
@@ -47,7 +48,7 @@ export interface LinearProject {
   gone: boolean;
 }
 
-/** A project with its text: Routine and Watcher projects are defined by it. */
+/** A project with its summary and body. */
 export interface LinearProjectText extends LinearProject {
   /** The one-line summary under the project's name (`description` in Linear's API). */
   summary: string;
@@ -68,6 +69,7 @@ export interface LinearApi {
   issue(id: string): Promise<LinearIssue | null>;
   comment(id: string): Promise<LinearComment | null>;
   openIssues(teamKey: string, closedTypes: string[]): Promise<LinearIssue[]>;
+  issuesInState(teamKey: string, stateName: string): Promise<LinearIssue[]>;
   project(id: string): Promise<LinearProject | null>;
   openProjects(teamKey: string, closedTypes: string[]): Promise<LinearProject[]>;
   closedProjectChannels(teamKey: string, closedTypes: string[]): Promise<string[]>;
@@ -83,6 +85,7 @@ export interface LinearApi {
     integrationId: string;
   }): Promise<void>;
   states(teamKey: string): Promise<LinearState[]>;
+  archiveWorkflowState(id: string): Promise<void>;
   /** When the issue's status last changed (ms), from its history; null when it never has. */
   lastStatusChange(id: string): Promise<number | null>;
   /**
@@ -108,6 +111,7 @@ export interface NewIssue {
   description: string;
   stateId: string;
   projectId?: string;
+  parentId?: string;
 }
 
 /** A project to create: `id` is a UUID chosen by the caller, dates are `YYYY-MM-DD`. */
@@ -152,7 +156,7 @@ export class LinearError extends Error {
   }
 }
 
-const ISSUE_FIELDS = `id identifier number title url description priority archivedAt trashed dueDate state { id name type color } team { key } project { id }`;
+const ISSUE_FIELDS = `id identifier number title url description priority archivedAt trashed dueDate state { id name type color } team { key } project { id } parent { id }`;
 
 interface IssueNode {
   id: string;
@@ -168,6 +172,7 @@ interface IssueNode {
   state: LinearIssue["state"];
   team: { key: string };
   project?: { id: string } | null;
+  parent?: { id: string } | null;
 }
 
 const toIssue = (node: IssueNode): LinearIssue => ({
@@ -184,6 +189,7 @@ const toIssue = (node: IssueNode): LinearIssue => ({
   teamKey: node.team.key,
   dueDate: node.dueDate ?? null,
   projectId: node.project?.id ?? null,
+  parentId: node.parent?.id ?? null,
 });
 
 const PROJECT_FIELDS = `id name url icon color createdAt archivedAt trashed status { name type } slackChannelId
@@ -455,6 +461,14 @@ export class LinearClient implements LinearApi {
     return data.workflowStates.nodes;
   }
 
+  async archiveWorkflowState(id: string): Promise<void> {
+    const data = await this.gql<{ workflowStateArchive: { success: boolean } }>(
+      `mutation($id: String!) { workflowStateArchive(id: $id) { success } }`,
+      { id },
+    );
+    if (!data.workflowStateArchive.success) throw new LinearError("workflowStateArchive failed");
+  }
+
   /** The team with this key, or null. Callers cache it: creating an issue then takes one request. */
   async team(key: string): Promise<LinearTeam | null> {
     const data = await this.gql<{
@@ -481,7 +495,7 @@ export class LinearClient implements LinearApi {
   }
 
   /**
-   * The team's open projects in the status with this name (Routine, Watcher), with their summary and
+   * The team's open projects in the status with this name, with their summary and
    * body. Archived and deleted ones are left out.
    */
   async projectsInStatus(teamKey: string, statusName: string): Promise<LinearProjectText[]> {

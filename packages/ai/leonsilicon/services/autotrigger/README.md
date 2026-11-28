@@ -1,22 +1,21 @@
 # @-/ai.leonsilicon.services.autotrigger
 
-Autotrigger uses the OpenAI Decisions API to match new Slack messages in `#feed-*` channels with Linear issues in **Awaiting Trigger**, and with Leon's [Watcher projects](#watchers). A new email copied to `#feed-gmail` or a reply in a Slack feed thread can satisfy an issue's wait. The decision uses the issue's title, description and AutoLinear workflow details, including `who` and `event`. It uses the earlier messages in a Slack thread as context for short replies.
-
-When there is one clear match, the slack22linear bot mentions Hermes in the mapped issue channel and links the exact source message. It checks the issue again before posting. The notification leaves the issue's status for Hermes or Leon to update through the usual workflow. Ambiguous matches, expired waits, spam, and flagged messages stay quiet.
-
 ## Watchers
 
-Since 2026-11-25 (Leon's rule) a standing watch is a project in the **Watcher** status, never an issue left open in Awaiting Trigger. The project's summary says what to watch for and its body what to do with each case. When no Awaiting Trigger issue matches a feed message, a second decision looks at the watchers and their open issues:
+Set an issue to **Watcher** when it should resume on an external event in a Slack `#feed-*` channel. Describe the expected event or reply in the issue. Autotrigger uses the incoming message and earlier thread context to find a clear match.
 
-- **A new case** for one watcher: Autotrigger opens an issue in the watcher's project, in **Awaiting Hermes**. Its title is the message's subject (the bold line of an email copied to `#feed-gmail`) or first line, and its description links the source message, quotes it and copies the watcher's text. slack22linear gives the issue its channel, and the channel's intro mentions Hermes, who handles the case there and closes it with an Autolinear command. The watcher stays open for the next case.
-- **A follow-up** in one of a watcher's open issues (the same sender or conversation, such as a reply in the same email thread): the slack22linear bot mentions Hermes in that issue's channel with a link, as for an Awaiting Trigger match.
+A match reopens work on the same issue by moving it to **Awaiting Hermes**. The issue and its existing Slack channel receive the link to the source message. If it needs to wait again after Hermes handles the event, set it back to **Watcher**.
 
-An Awaiting Trigger issue that matches comes first, and an ambiguous answer posts nothing. The new issue's ID comes from the watcher and the message, so a retry can't open a second one. A watcher that left the Watcher status before the issue was opened gets none.
+Backfill and the daily sync move existing **Awaiting Trigger** issues to **Watcher**, preserve their wait details, and archive the retired status once it has no active issues.
 
-Muse reminders and routines use a direct route. A top-level schedule run posted by the configured Hermes Slack bot in `#feed-muse` opens a case in the Watcher whose body contains a `Muse schedule: <id>` line. A single Watcher with `Muse schedule: *` handles runs without a specific match. Each run opens a fresh Awaiting Hermes case, with the same issue ID across Slack retries. A specific Watcher can also match other feeds through its summary and body. See [Reminders and routines](../../../../../apps/hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines).
+## Routines
 
-## Runtime
+A repeating Muse schedule has a **Routine** project and a persistent Linear task in **Routine**, both linked to its Muse schedule ID. A verified `#feed-muse` run opens an **Awaiting Hermes** sub-issue under the Routine task. Retries reuse the same run issue. A due run whose project link is still pending waits for the Muse snapshot.
 
-[AutoLinear](../../../../../apps/autolinear/README.md)'s Slack user event subscription covers public feeds Leon has joined. [slack22linear](../../../../../apps/slack22linear/README.md)'s bot event subscription also covers public and private feeds the bot has joined. Autotrigger keeps one delivery per Slack channel and timestamp, even if both subscriptions see it. Slack Connect channels and the configured spam and flagged channels are excluded.
+A one-time Muse reminder can reactivate a Watcher with `Muse schedule: <id>` in its description. A single fallback Watcher with `Muse schedule: *` opens an issue for each otherwise unlinked reminder. See [Muse reminders and routines](../../../../../apps/hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines).
 
-The slack22linear Worker runs each decision and delivery in a separate Durable Object, with its `WATCHER_PROJECT_STATUS` and `HERMES_STATE` (Watcher and Awaiting Hermes by default). The alarm retries transient failures and the object keeps a completion marker for three days. The Worker uses the existing `OPENAI_API_KEY`, `FEED_FLAGGED_CHANNEL` and `FEED_SPAM_CHANNEL` in Infisical under `/gmail-feed`. It uses the existing Slack session to read feed threads and the slack22linear bot to post. Both Workers deploy on push to `main`. Check `/healthz` on slack22linear for configuration and look for `autotrigger_failed` in its Worker logs for delivery failures.
+## Delivery and configuration
+
+[AutoLinear](../../../../../apps/autolinear/README.md)'s Slack user subscription covers public feeds Leon has joined. [slack22linear](../../../../../apps/slack22linear/README.md)'s bot subscription covers public and private feeds the bot has joined. Autotrigger skips Slack Connect and the configured spam and flagged channels.
+
+The slack22linear Worker runs each delivery in a Durable Object, retrying transient failures and deduplicating by Slack message or Muse run. It uses `WATCHER_STATE`, `ROUTINE_STATE`, `ROUTINE_PROJECT_STATUS` and `HERMES_STATE`. Feed matching uses the configured Decisions API key. Look for `autotrigger_failed` in the Worker logs for delivery failures.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import pathlib
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -57,6 +57,84 @@ def _event(ts: str, **extra) -> dict:
 def _msg_event(ts: str) -> MessageEvent:
     source = SessionSource(platform=Platform.SLACK, chat_id="C_UNI", chat_type="group", user_id="U_USER")
     return MessageEvent(text="x", message_type=MessageType.TEXT, source=source, message_id=ts)
+
+
+@pytest.fixture()
+def busy_runner(monkeypatch, adapter):
+    from gateway.run import GatewayRunner
+    from gateway.run_busy import GatewayBusySessionMixin
+
+    monkeypatch.setattr(
+        GatewayBusySessionMixin, "_busy_interrupt_and_ack", GatewayBusySessionMixin._busy_interrupt_and_ack
+    )
+    plugin.register(MagicMock())
+    monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+    monkeypatch.setenv("SLACK_REACTIONS", "true")
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._delivery_adapter_for = lambda _source: adapter
+    runner._effective_busy_input_mode = lambda _source: "interrupt"
+    runner._effective_busy_text_mode = lambda _source: "interrupt"
+    runner._steer_text_with_origin = lambda text, _event: text
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_busy_slack_redirects_react_to_each_correction(adapter, busy_runner):
+    opener = _msg_event("1700000000.000010")
+    opener.source.thread_id = opener.message_id
+    opener.source.scope_id = "T_UNI"
+    corrections = ["1700000000.000011", "1700000000.000012"]
+    turn = busy_runner._session_state("slack-thread").turn
+    turn.event = opener
+    turn.agent = MagicMock(_supports_active_turn_redirect=True)
+    turn.agent.redirect.return_value = True
+    adapter._get_client = MagicMock(wraps=adapter._get_client)
+
+    for ts in corrections:
+        event = MessageEvent(text="Use the newer notes", source=opener.source, message_id=ts)
+        assert await busy_runner._hm_busy_preempt(event, event.source, "slack-thread")
+        assert opener.reply_anchor_override == ts
+
+    assert turn.agent.redirect.call_count == len(corrections)
+    assert adapter._app.client.reactions_add.await_args_list == [
+        call(channel="C_UNI", timestamp=ts, name="arrow_right_hook") for ts in corrections
+    ]
+    assert adapter._get_client.call_args_list == [call("C_UNI", team_id="T_UNI")] * len(corrections)
+    adapter._app.client.chat_postMessage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["SLACK_REACTIONS", "HERMES_GATEWAY_BUSY_ACK_ENABLED"])
+async def test_busy_redirect_respects_ack_settings(adapter, busy_runner, monkeypatch, setting):
+    monkeypatch.setenv(setting, "false")
+    event = _msg_event("1700000000.000013")
+    state = busy_runner._session_state("slack-thread")
+    outcome = busy_runner._BusySteerOutcome("interrupt", False, False, False, True)
+
+    await busy_runner._busy_interrupt_and_ack(event, "slack-thread", adapter, state, None, outcome)
+
+    adapter._app.client.reactions_add.assert_not_awaited()
+    adapter._app.client.chat_postMessage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "mode", "redirected"), [
+    (Platform.SLACK, "queue", False),
+    (Platform.SLACK, "interrupt", False),
+    (Platform.TELEGRAM, "interrupt", True),
+])
+async def test_other_busy_acks_still_send_text(adapter, busy_runner, platform, mode, redirected):
+    event = _msg_event("1700000000.000014")
+    event.source.platform = platform
+    state = busy_runner._session_state("busy")
+    outcome = busy_runner._BusySteerOutcome(mode, False, False, False, redirected)
+    busy_runner._compose_busy_ack_message = MagicMock(return_value="busy acknowledgment")
+    busy_runner._send_busy_ack_reply = AsyncMock()
+
+    await busy_runner._busy_interrupt_and_ack(event, "busy", adapter, state, None, outcome)
+
+    busy_runner._send_busy_ack_reply.assert_awaited_once_with(event, adapter, "busy acknowledgment")
+    adapter._app.client.reactions_add.assert_not_awaited()
 
 
 @pytest.mark.asyncio

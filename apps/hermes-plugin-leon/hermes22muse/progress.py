@@ -111,6 +111,13 @@ class Progress:
             return db.execute("SELECT 1 FROM progress WHERE team=? AND channel=? AND root=? AND card=root",
                               (team, channel, root)).fetchone() is not None
 
+    def request_for_thread(self, team, channel, root):
+        """The opening Slack request for a Task progress thread."""
+        with self.connection() as db:
+            row = db.execute("SELECT request FROM progress WHERE team=? AND channel=? AND root=?",
+                             (team, channel, root)).fetchone()
+            return row["request"] if row is not None else None
+
     @staticmethod
     def _changed(db, route):
         db.execute("INSERT OR IGNORE INTO progress(team, channel, root) VALUES (?, ?, ?)", route)

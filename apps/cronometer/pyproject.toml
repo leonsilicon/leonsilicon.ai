@@ -7,10 +7,14 @@ requires-python = ">=3.13"
 dependencies = [
   # What the upstream in src/cronometer_mcp declares (its SOCKS proxy extra isn't used here).
   "mcp>=1.30.0,<2",
-  "httpx>=0.27.0",
+  "httpx==0.28.1",
   # Upstream works in the account's time zone, and Python has no time zone data of its own here.
   "tzdata",
 ]
+
+[tool.uv.sources]
+# The Pyodide wheel uses fetch. The PyPI wheel uses sockets, which Workers do not support here.
+httpx = { url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/httpx-0.28.1-py3-none-any.whl", marker = "sys_platform == 'emscripten'" }
 
 [dependency-groups]
 dev = ["workers-py", "workers-runtime-sdk"]

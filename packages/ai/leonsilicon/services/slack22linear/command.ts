@@ -1,22 +1,6 @@
 import { parseArgs } from "@-/com.npmjs.citty";
 
-/**
- * Autolinear's commands (Leon's rule, 2026-11-23): after every turn in an issue channel, Hermes
- * tells Autolinear what to do with the channel in one line, and nothing moves on Hermes's answer
- * otherwise. Slack runs slash commands only for people, so Hermes writes the line as a mention of
- * Autolinear's bot; Leon can type the same words after `/autolinear`.
- *
- * ```text
- * @Autolinear move <status> [--who …] [--start …] [--event … --stop …] [--until …] [--due …]
- * @Autolinear stay
- * @Autolinear help
- * ```
- *
- * `<status>` is a Linear status available to Autolinear, with or without "Awaiting": `done`,
- * `leon`, `"Awaiting Trigger"`. Values with spaces are double-quoted. `--until` goes with Executing:
- * when the work should be done, as a duration (`45m`, `2h`, `1h30m`) or a time.
- */
-
+/** Leon's explicit status and workflow commands in an issue channel. */
 export type AutolinearCommand =
   | { verb: "move"; status: string; keys: Record<string, string> }
   | { verb: "stay" }
@@ -25,11 +9,7 @@ export type AutolinearCommand =
 export type ParsedCommand = { ok: true; command: AutolinearCommand } | { ok: false; error: string };
 
 const moveOptions = {
-  who: { type: "string" },
   start: { type: "string" },
-  event: { type: "string" },
-  stop: { type: "string" },
-  until: { type: "string" },
   due: { type: "string" },
 } as const;
 const moveArgs = { status: { type: "positional" }, ...moveOptions } as const;
@@ -38,46 +18,17 @@ const moveArgs = { status: { type: "positional" }, ...moveOptions } as const;
 export const COMMAND_KEYS = Object.keys(moveOptions) as readonly (keyof typeof moveOptions)[];
 const optionNames = COMMAND_KEYS.map((key) => `\`--${key}\``).join(", ");
 export const AWAITING_HERMES = "Awaiting Hermes";
+export const DEFAULT_TRIGGER_STATE = "Awaiting Trigger";
 
-/** What Hermes writes after Autolinear's mention (or Leon after `/autolinear`), as Slack mrkdwn. */
-export function commandUsage(lead: string): string {
-  return [
-    `\`${lead} move done\`: only once Leon has said it's done`,
-    `\`${lead} move leon\`: Leon needs to see or do something`,
-    `\`${lead} move trigger --who "Apple App Review"\`: waiting on someone else`,
-    `\`${lead} move trigger --event "Rogers BYOD deal" --stop 2026-12-01\`: waiting for an event until a stop date`,
-    `\`${lead} move date --start 2026-12-01T09:00:00-05:00\`: work starts later`,
-    `\`${lead} move executing --until 2h\`: an agent is still working on it; if nothing happens here by then, it goes to Leon`,
-    `\`${lead} stay\`: keep the status (after your :eyes:, the one from before it)`,
-  ]
-    .map((line) => `• ${line}`)
-    .join("\n")
-    .concat(
-      "\nKeep the issue title and Slack channel name. Create a separate Linear issue for new work and link it to this one.",
-    );
-}
-
-/**
- * The words after Autolinear's mention on the last line of `text` that starts with it, or null when
- * no line does. A mention inside a line, a quote or a code block isn't a command. The mention is
- * Slack's `<@U…>` token, or the plain `@Autolinear` Hermes may copy from what it has read (its Slack
- * adapter shows it every mention as `@Name`).
- */
-export function commandLine(text: string, botUserId: string | null): string | null {
-  const token = botUserId ? `<@${botUserId}(?:\\|[^>]*)?>|` : "";
-  const line = new RegExp(`^\\s*(?:${token}@autolinear\\b)[\\s:,]*(.*)$`, "i");
-  let found: string | null = null;
-  let fenced = false;
-  for (const raw of text.split("\n")) {
-    if (raw.trimStart().startsWith("```")) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced) continue;
-    const match = line.exec(raw);
-    if (match) found = match[1]!.trim();
-  }
-  return found;
+function isTriggerStatus(name: string, configured: string): boolean {
+  return (
+    matchStatus(name, [
+      configured,
+      DEFAULT_TRIGGER_STATE,
+      "Awaiting Others",
+      "Awaiting Listener",
+    ]) !== null
+  );
 }
 
 const unescape = (text: string) =>
@@ -101,10 +52,12 @@ function tokens(text: string): string[] | null {
 const isOption = (arg: string) => arg.startsWith("-") || arg.includes("=");
 
 /** Keep multiword statuses and adapt legacy `key=value` before handing argv to Citty. */
-function parseMove(args: string[]): ParsedCommand {
+function parseMove(args: string[], triggerState: string): ParsedCommand {
   const firstOption = args.findIndex(isOption);
   const status = (firstOption < 0 ? args : args.slice(0, firstOption)).join(" ").trim();
   if (!status) return { ok: false, error: "`move` needs a status, such as `move done`" };
+  if (isTriggerStatus(status, triggerState))
+    return { ok: false, error: "Use Watcher for an issue that watches an incoming feed" };
   const options = firstOption < 0 ? [] : args.slice(firstOption);
   const argv = [status];
   for (let index = 0; index < options.length; index++) {
@@ -139,20 +92,8 @@ function parseMove(args: string[]): ParsedCommand {
   return { ok: true, command: { verb: "move", status: parsed.status, keys } };
 }
 
-/**
- * When a `--until` value ends (ms): a duration from `now` (`45m`, `2h`, `1h30m`), or null when it
- * isn't one. Times are read by the caller.
- */
-export function untilDuration(value: string, now: number): number | null {
-  const match = /^\s*(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?|s)?)?)?\s*$/i.exec(
-    value,
-  );
-  if (!match || (match[1] === undefined && match[2] === undefined)) return null;
-  return now + (Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0)) * 60_000;
-}
-
 /** Reads a command's words (after the mention or `/autolinear`). Errors say what's wrong in a sentence. */
-export function parseCommand(words: string): ParsedCommand {
+export function parseCommand(words: string, triggerState = DEFAULT_TRIGGER_STATE): ParsedCommand {
   // Treat trailing sentence punctuation outside quotes as Slack prose.
   const list = tokens(
     unescape(words)
@@ -178,9 +119,9 @@ export function parseCommand(words: string): ParsedCommand {
     case "-h":
       return { ok: true, command: { verb: "help" } };
     case "move":
-      return parseMove(args);
+      return parseMove(args, triggerState);
     case "":
-      return { ok: false, error: "there's no command after my name" };
+      return { ok: false, error: "enter a command after /autolinear" };
     default:
       return {
         ok: false,
