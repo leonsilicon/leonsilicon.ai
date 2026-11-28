@@ -23,7 +23,7 @@ export interface SyncConfig {
   dateTarget: string;
   /**
    * The status for an issue waiting on an external response or event (Watching, Leon's name since
-   * 2026-11-28; Awaiting Trigger before): Autotrigger wakes it when a matching message arrives in a
+   * 2026-11-28; Awaiting Trigger before): the Waker wakes it when a matching message arrives in a
    * `#feed-*` channel. Also where a timed wait goes when `stop` passes.
    */
   triggerState: string;
@@ -80,8 +80,9 @@ export interface SyncConfig {
    */
   routineProjectStatus: string;
   /**
-   * The project status of Leon's watchers: each project in it watches the `#feed-*` channels for
-   * what its summary and body describe, and gets a new issue for each case Autotrigger finds.
+   * The project status of Leon's watchers: each project in it gives the Waker context about a matter
+   * (never where to look), and gets a new issue for each case the Waker finds in the `#feed-*`
+   * channels.
    */
   watcherProjectStatus: string;
 }

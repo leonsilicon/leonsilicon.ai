@@ -351,7 +351,7 @@ export default {
           (event.channel_type === "channel" || event.channel_type === "group")
         ) {
           const response = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
-            new Request("https://sync/autotrigger", {
+            new Request("https://sync/waker", {
               method: "POST",
               body: JSON.stringify(event),
             }),

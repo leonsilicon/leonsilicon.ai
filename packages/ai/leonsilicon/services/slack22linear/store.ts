@@ -72,6 +72,21 @@ export interface CommandMove {
   toState: string;
 }
 
+/**
+ * A question the Waker asks a watcher in its channel (`Sync.onWakerAsk`): waiting its turn until
+ * `questionTs` is set, then open until the watcher answers or it expires. `nudges` counts the times
+ * the Waker asked again for an answer it could read.
+ */
+export interface WakerAskRecord {
+  id: string;
+  channelId: string;
+  payload: string;
+  questionTs: string | null;
+  nudges: number;
+  /** When the Waker handed it over (ms). */
+  createdAt: number;
+}
+
 export interface Job {
   id: string;
   kind: string;
@@ -110,6 +125,10 @@ const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS progress_edits (
     channel_id TEXT NOT NULL, message_ts TEXT NOT NULL, revision TEXT NOT NULL, answer_digest TEXT NOT NULL,
     PRIMARY KEY (channel_id, message_ts))`,
+  `CREATE TABLE IF NOT EXISTS waker_asks (
+    id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, payload TEXT NOT NULL, question_ts TEXT,
+    nudges INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS waker_asks_channel ON waker_asks (channel_id, created_at)`,
 ];
 
 const MAX_ATTEMPTS = 6;
@@ -136,6 +155,15 @@ const toProject = (r: Row): ProjectRecord => ({
   archived: Number(r.archived) === 1,
   requestedAt:
     r.requested_at === null || r.requested_at === undefined ? null : Number(r.requested_at),
+});
+
+const toWakerAsk = (r: Row): WakerAskRecord => ({
+  id: r.id as string,
+  channelId: r.channel_id as string,
+  payload: r.payload as string,
+  questionTs: (r.question_ts as string | null) ?? null,
+  nudges: Number(r.nudges ?? 0),
+  createdAt: Number(r.created_at),
 });
 
 const toComment = (r: Row): CommentRecord => ({
@@ -529,6 +557,56 @@ export class Store {
 
   dropCommandMove(issueId: string, ts: string): void {
     this.#sql.exec(`DELETE FROM command_moves WHERE issue_id = ? AND ts = ?`, issueId, ts);
+  }
+
+  /** Queues a question for a watcher's channel. False when it was queued before. */
+  addWakerAsk(id: string, channelId: string, payload: unknown, now: number): boolean {
+    if (this.#sql.exec(`SELECT id FROM waker_asks WHERE id = ?`, id).length) return false;
+    this.#sql.exec(
+      `INSERT INTO waker_asks (id, channel_id, payload, created_at) VALUES (?, ?, ?, ?)`,
+      id,
+      channelId,
+      JSON.stringify(payload),
+      now,
+    );
+    return true;
+  }
+
+  wakerAsk(id: string): WakerAskRecord | null {
+    const row = this.#sql.exec(`SELECT * FROM waker_asks WHERE id = ?`, id)[0];
+    return row ? toWakerAsk(row) : null;
+  }
+
+  /** The question asked in the channel and not yet answered: at most one per channel. */
+  openWakerAsk(channelId: string): WakerAskRecord | null {
+    const row = this.#sql.exec(
+      `SELECT * FROM waker_asks WHERE channel_id = ? AND question_ts IS NOT NULL
+       ORDER BY created_at LIMIT 1`,
+      channelId,
+    )[0];
+    return row ? toWakerAsk(row) : null;
+  }
+
+  /** The oldest question still waiting its turn in the channel. */
+  nextWakerAsk(channelId: string): WakerAskRecord | null {
+    const row = this.#sql.exec(
+      `SELECT * FROM waker_asks WHERE channel_id = ? AND question_ts IS NULL
+       ORDER BY created_at, id LIMIT 1`,
+      channelId,
+    )[0];
+    return row ? toWakerAsk(row) : null;
+  }
+
+  markWakerAsked(id: string, questionTs: string): void {
+    this.#sql.exec(`UPDATE waker_asks SET question_ts = ? WHERE id = ?`, questionTs, id);
+  }
+
+  nudgeWakerAsk(id: string): void {
+    this.#sql.exec(`UPDATE waker_asks SET nudges = nudges + 1 WHERE id = ?`, id);
+  }
+
+  dropWakerAsk(id: string): void {
+    this.#sql.exec(`DELETE FROM waker_asks WHERE id = ?`, id);
   }
 
   markFired(key: string, now: number): void {

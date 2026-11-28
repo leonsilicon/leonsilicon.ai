@@ -96,6 +96,7 @@ export {
   stableUuid,
   STUCK_MS,
   Sync,
+  WAKER_ASK_TTL_MS,
 } from "#sync";
 export type {
   Adoption,
@@ -107,5 +108,16 @@ export type {
   SlackReactionEvent,
   SyncDeps,
   Turns,
+  WakerAnswer,
 } from "#sync";
 export { hmacHex, verifyLinear, verifySlack } from "#verify";
+export {
+  parseWakerReply,
+  quietMentions,
+  WAKER_NAME,
+  wakerLine,
+  wakerNote,
+  wakerQuestion,
+  wakerUsage,
+} from "#wake";
+export type { ParsedWakerReply, WakerAsk, WakerReply, WakerSource } from "#wake";

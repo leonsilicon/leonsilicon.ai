@@ -38,8 +38,18 @@ import type {
 } from "#linear";
 import { Sidebar, SlackError, tolerate } from "#slack";
 import type { SlackCall, SlackParams, SlackResponse } from "#slack";
-import type { IssueRecord, ProjectRecord, Store } from "#store";
+import type { IssueRecord, ProjectRecord, Store, WakerAskRecord } from "#store";
 import type { Routines } from "#routines";
+import {
+  parseWakerReply,
+  quietMentions,
+  WAKER_NAME,
+  wakerLine,
+  wakerNote,
+  wakerQuestion,
+  wakerUsage,
+} from "#wake";
+import type { WakerAsk } from "#wake";
 
 export interface LinearWebhook {
   action: string;
@@ -175,6 +185,15 @@ interface Unseen {
   text: string;
 }
 
+/** Hermes's answer to the Waker's open question in a watcher's channel (`Sync.onWakerAnswer`). */
+export interface WakerAnswer {
+  /** The question it answers. */
+  id: string;
+  channel: string;
+  ts: string;
+  text: string;
+}
+
 /** The channels where Hermes's gateway is running a turn now (`Sync.onTurns`). */
 export interface Turns {
   channels: string[];
@@ -266,6 +285,13 @@ export interface SyncDeps {
   respond?: (url: string, text: string) => Promise<void>;
   /** Keeps Routine projects in step with Muse's routines (`routines` jobs). Without it they're logged. */
   routines?: Pick<Routines, "run"> | null;
+  /**
+   * Carries out a watcher's `@Waker wake` (`Waker.answer` in the waker service): returns why it
+   * couldn't, or null once done. Without it, the Waker's questions get no `wake`.
+   */
+  waker?: {
+    answer(ask: WakerAsk, reply: { case: string | null; note: string }): Promise<string | null>;
+  } | null;
 }
 
 /** Answers a slash command, visible only to whoever typed it. */
@@ -380,6 +406,20 @@ export const EXECUTING_MS = 60 * 60_000;
 /** The furthest `--until` may be. A longer wait is Awaiting Date or Watching. */
 export const MAX_LEASE_MS = 24 * 3600_000;
 
+/**
+ * How long a watcher has to answer the Waker's question in its channel (`Sync.onWakerAsk`) before
+ * the Waker drops it and asks the next one. A question that waited longer than this for its turn
+ * is dropped unasked.
+ */
+export const WAKER_ASK_TTL_MS = 3 * 3600_000;
+/** How many times the Waker asks again for an answer it can read before it drops the question. */
+const MAX_WAKER_NUDGES = 2;
+/** When an open question to a watcher expires, and when Hermes's ended turn is checked for its answer. */
+const wakerExpireKey = (id: string) => `waker-expire:${id}`;
+const wakerCheckKey = (id: string) => `waker-check:${id}`;
+/** Recorded once the sync's bot is in a watcher's channel, where it reads the answers. */
+const wakerJoinedKey = (channel: string) => `waker-joined:${channel}`;
+
 /** A Slack message ts as milliseconds. */
 const slackTsMs = (ts: string) => Math.round(Number(ts) * 1000);
 
@@ -486,6 +526,7 @@ export class Sync {
   readonly #autolinear: SlackCall | null;
   readonly #respond: (url: string, text: string) => Promise<void>;
   readonly #routines: Pick<Routines, "run"> | null;
+  readonly #waker: SyncDeps["waker"];
   #botUserId: string | null = null;
   #channels: ChannelInfo[] | null = null;
   #projectChannels: ProjectChannelSettings | null | undefined;
@@ -508,6 +549,7 @@ export class Sync {
     this.#autolinear = deps.autolinear ?? null;
     this.#respond = deps.respond ?? respondAt;
     this.#routines = deps.routines ?? null;
+    this.#waker = deps.waker ?? null;
   }
 
   async run(kind: string, payload: unknown): Promise<void> {
@@ -540,6 +582,10 @@ export class Sync {
     else if (kind === "lease") await this.onLeaseEnded((payload as { id: string }).id);
     else if (kind === "turns") this.onTurns(payload as Turns);
     else if (kind === "muse-answer") await this.onMuseAnswer(payload as MuseAnswer);
+    else if (kind === "waker-ask") await this.onWakerAsk(payload as WakerAsk);
+    else if (kind === "waker-answer") await this.onWakerAnswer(payload as WakerAnswer);
+    else if (kind === "waker-check") await this.onWakerCheck((payload as { id: string }).id);
+    else if (kind === "waker-expire") await this.onWakerExpire((payload as { id: string }).id);
     else if (kind === "resume-hermes") return; // Discard continuation jobs queued before deployment.
     else if (kind === "routines") {
       // Muse's schedules, from the hermes22muse relay through autolinear's Worker.
@@ -811,7 +857,7 @@ export class Sync {
     return this.#projectChannels;
   }
 
-  /** A Watcher project: a standing watch that gets an issue for each case Autotrigger finds. */
+  /** A Watcher project: a standing watch that gets an issue for each case the Waker finds. */
   #isWatcher(project: LinearProject): boolean {
     return project.status.name === this.#c.watcherProjectStatus;
   }
@@ -1087,7 +1133,10 @@ export class Sync {
     // The message reached Hermes.
     this.#store.setTimer(unseenKey(channel, ts), "unseen", null, null, now);
     const rec = this.#store.issueByChannel(channel);
-    if (!rec || rec.archived) return;
+    if (!rec || rec.archived) {
+      if (ended) await this.#onWatcherTurnEnded(channel, ts, event.item_user);
+      return;
+    }
     // The turn now owes an end. Its gateway pushes the timer on while it runs (`onTurns`).
     this.#store.setTimer(
       stuckKey(channel, ts),
@@ -1385,7 +1434,7 @@ export class Sync {
     editedAt?: string,
   ): Promise<void> {
     const rec = this.#store.issueByChannel(channelId);
-    if (!rec || rec.archived) return;
+    if (!rec || rec.archived) return this.#onWatcherAnswer(channelId, message, editedAt);
     const { ts, thread_ts: threadTs } = message;
     if (!editedAt && NO_TURN_NOTICE.test(message.text ?? "")) {
       this.#store.markFired(noticeKey(channelId, ts), this.#now());
@@ -1685,6 +1734,210 @@ export class Sync {
     const issue = await this.#linear.issue(rec.issueId);
     if (!issue || this.#c.closedStateTypes.includes(issue.state.type)) return null;
     return issue;
+  }
+
+  // ── The Waker's questions to watchers ──────────────────────────────────────
+
+  /**
+   * The Waker isn't sure a feed message concerns a watcher (Leon's design, 2026-11-28), so it asks
+   * the watcher in its `#watcher-…` channel, where Hermes answers as the watcher with `@Waker wake`,
+   * `@Waker wake <open case>` or `@Waker skip` (`#wake`). Questions wait their turn: one is open per
+   * channel, so an answer always belongs to it and one question's turn never interrupts another's.
+   */
+  async onWakerAsk(ask: WakerAsk): Promise<void> {
+    const project = this.#store.project(ask.watcherId);
+    const channel = project && this.#isWatcherRecord(project) ? project.channelId : null;
+    if (!channel) return this.#log("waker_ask_no_channel", { watcher: ask.watcherName });
+    if (!this.#store.addWakerAsk(ask.id, channel, ask, this.#now())) return;
+    await this.#askNextWatcher(channel);
+  }
+
+  #isWatcherRecord(project: ProjectRecord): boolean {
+    return (
+      !project.archived &&
+      project.channelId !== null &&
+      project.statusName === this.#c.watcherProjectStatus
+    );
+  }
+
+  /** Asks the channel's next question, unless one is open there. */
+  async #askNextWatcher(channel: string): Promise<void> {
+    for (;;) {
+      if (this.#store.openWakerAsk(channel)) return;
+      const next = this.#store.nextWakerAsk(channel);
+      if (!next) return;
+      const ask = JSON.parse(next.payload) as WakerAsk;
+      const project = this.#store.project(ask.watcherId);
+      const now = this.#now();
+      if (
+        !project ||
+        !this.#isWatcherRecord(project) ||
+        project.channelId !== channel ||
+        now - next.createdAt > WAKER_ASK_TTL_MS
+      ) {
+        this.#store.dropWakerAsk(next.id);
+        this.#log("waker_ask_dropped", { watcher: ask.watcherName });
+        continue;
+      }
+      const quote = excerptQuote(quietMentions(ask.source.text) || "(no text)", 600);
+      const posted = await this.#wakerPost(
+        channel,
+        wakerQuestion(ask, this.#c.hermesUserId, quote),
+      );
+      if (!posted) {
+        this.#store.dropWakerAsk(next.id);
+        continue;
+      }
+      this.#store.markWakerAsked(next.id, posted.ts as string);
+      this.#store.setTimer(
+        wakerExpireKey(next.id),
+        "waker-expire",
+        { id: next.id },
+        now + WAKER_ASK_TTL_MS,
+        now,
+      );
+      this.#log("waker_asked", { watcher: ask.watcherName, guess: ask.guess });
+      return;
+    }
+  }
+
+  /**
+   * Posts as the Waker in a watcher's channel: the sync's bot under the Waker's name. The bot joins
+   * the channel first, since it reads Hermes's answers there. Null when the channel is archived.
+   */
+  async #wakerPost(channel: string, text: string): Promise<SlackResponse | null> {
+    const join = async () => {
+      if (this.#session)
+        await tolerate(
+          this.#session("conversations.invite", { channel, users: await this.#botUser() }),
+          ["already_in_channel"],
+        );
+      else await tolerate(this.#bot("conversations.join", { channel }), ["already_in_channel"]);
+      this.#store.markFired(wakerJoinedKey(channel), this.#now());
+    };
+    if (!this.#store.fired(wakerJoinedKey(channel))) await join();
+    const params = {
+      channel,
+      text,
+      username: WAKER_NAME,
+      unfurl_links: false,
+      unfurl_media: false,
+    };
+    try {
+      return await this.#bot("chat.postMessage", params);
+    } catch (error) {
+      if (error instanceof SlackError && ARCHIVED.includes(error.code)) return null;
+      const outside =
+        error instanceof SlackError &&
+        (error.code === "not_in_channel" || error.code === "channel_not_found");
+      if (!outside) throw error;
+      await join();
+      return this.#bot("chat.postMessage", params);
+    }
+  }
+
+  /**
+   * Hermes's answer, as the watcher, to the open question in a watcher's channel: read a few
+   * seconds after Hermes last posted or edited it, as a command is.
+   */
+  #onWatcherAnswer(channelId: string, message: SlackMessageContent, editedAt?: string): void {
+    const open = this.#store.openWakerAsk(channelId);
+    if (!open?.questionTs) return;
+    if (slackTsMs(editedAt ?? message.ts) <= slackTsMs(open.questionTs)) return;
+    const content = hermesCommandContent(message);
+    if (!content || wakerLine(content.text) === null) return;
+    const now = this.#now();
+    const job: WakerAnswer = {
+      id: open.id,
+      channel: channelId,
+      ts: message.ts,
+      text: content.text,
+    };
+    this.#store.setTimer(
+      `waker-answer:${channelId}:${message.ts}`,
+      "waker-answer",
+      job,
+      now + COMMAND_SETTLE_MS,
+      now,
+    );
+  }
+
+  /** Carries out the watcher's answer, or asks again when it can't be read or done. */
+  async onWakerAnswer(job: WakerAnswer): Promise<void> {
+    const open = this.#store.openWakerAsk(job.channel);
+    if (!open || open.id !== job.id) return;
+    const ask = JSON.parse(open.payload) as WakerAsk;
+    const parsed = parseWakerReply(wakerLine(job.text) ?? "");
+    if (!parsed.ok) return this.#nudgeWatcher(open, ask, `I couldn't read that: ${parsed.error}.`);
+    const { reply } = parsed;
+    if (reply.verb === "wake") {
+      if (!this.#waker) {
+        this.#log("waker_unconfigured", { watcher: ask.watcherName });
+        return this.#finishWakerAsk(open);
+      }
+      const problem = await this.#waker.answer(ask, {
+        case: reply.case,
+        note: wakerNote(job.text),
+      });
+      if (problem) return this.#nudgeWatcher(open, ask, `I couldn't do that: ${problem}.`);
+    }
+    this.#log("waker_answered", {
+      watcher: ask.watcherName,
+      answer: reply.verb === "wake" ? (reply.case ?? "new") : "skip",
+    });
+    await this.#finishWakerAsk(open);
+  }
+
+  /** Hermes ended a turn in a watcher's channel (✅ or ❌): it should have answered by now. */
+  async #onWatcherTurnEnded(channel: string, ts: string, author?: string): Promise<void> {
+    const open = this.#store.openWakerAsk(channel);
+    if (!open) return;
+    if (ts !== open.questionTs && author !== (await this.#botUser())) return;
+    const now = this.#now();
+    this.#store.setTimer(
+      wakerCheckKey(open.id),
+      "waker-check",
+      { id: open.id },
+      now + ANSWER_SETTLE_MS,
+      now,
+    );
+  }
+
+  /** Still no answer after Hermes's turn: ask once more, then give up. */
+  async onWakerCheck(id: string): Promise<void> {
+    const open = this.#store.wakerAsk(id);
+    if (!open?.questionTs) return;
+    const ask = JSON.parse(open.payload) as WakerAsk;
+    await this.#nudgeWatcher(open, ask, "I didn't find your answer to my question.");
+  }
+
+  async onWakerExpire(id: string): Promise<void> {
+    const open = this.#store.wakerAsk(id);
+    if (!open?.questionTs) return;
+    const ask = JSON.parse(open.payload) as WakerAsk;
+    this.#log("waker_ask_expired", { watcher: ask.watcherName });
+    await this.#finishWakerAsk(open);
+  }
+
+  async #nudgeWatcher(open: WakerAskRecord, ask: WakerAsk, why: string): Promise<void> {
+    if (open.nudges >= MAX_WAKER_NUDGES) {
+      this.#log("waker_gave_up", { watcher: ask.watcherName, why });
+      return this.#finishWakerAsk(open);
+    }
+    this.#store.nudgeWakerAsk(open.id);
+    const posted = await this.#wakerPost(
+      open.channelId,
+      `<@${this.#c.hermesUserId}> ${why} End your answer to my question about <${ask.permalink}|the message in #${ask.source.name}> with one of these lines:\n${wakerUsage(ask.guess)}`,
+    );
+    if (!posted) await this.#finishWakerAsk(open);
+  }
+
+  async #finishWakerAsk(open: WakerAskRecord): Promise<void> {
+    const now = this.#now();
+    this.#store.dropWakerAsk(open.id);
+    this.#store.setTimer(wakerExpireKey(open.id), "waker-expire", null, null, now);
+    this.#store.setTimer(wakerCheckKey(open.id), "waker-check", null, null, now);
+    await this.#askNextWatcher(open.channelId);
   }
 
   // ── autolinear's issues ────────────────────────────────────────────────────

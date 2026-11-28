@@ -11,12 +11,14 @@
   "durable_objects": {
     "bindings": [
       { "name": "SYNC", "class_name": "SyncObject" },
-      { "name": "AUTOTRIGGER", "class_name": "AutotriggerObject" },
+      { "name": "WAKER", "class_name": "WakerObject" },
     ],
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["SyncObject"] },
     { "tag": "v2", "new_sqlite_classes": ["AutotriggerObject"] },
+    // Autotrigger became the Waker (Leon, 2026-11-28); the rename keeps each object's storage.
+    { "tag": "v3", "renamed_classes": [{ "from": "AutotriggerObject", "to": "WakerObject" }] },
   ],
   // Once a day (08:00 UTC, 03:00 or 04:00 in Toronto), the safety net: repairs anything a missed webhook
   // left behind and resets every issue's timer. Times themselves go off on the Durable Object's alarm.

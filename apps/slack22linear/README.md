@@ -58,9 +58,9 @@ Other tasks:
 - **Project channel missing:** `/healthz` says `projects: off…` when Linear's Slack app is gone or Project channels are off; otherwise `/admin/status` shows a failed `project` or `tick` job. If Linear's Slack app was disconnected or Project channels turned off, the sync logs `project_channels_off` and requests nothing. Reconnect it in Linear → Settings → Integrations → Slack.
 - **Turn it off:** `vpx wrangler delete --config apps/slack22linear/wrangler.jsonc`, then delete the Linear webhook and API key (Linear → Settings → API) and the Slack app (api.slack.com/apps → slack22linear). Project channels stay connected to their projects through Linear's own Slack app.
 
-## Autotrigger
+## Waker
 
-[Autotrigger](../../packages/ai/leonsilicon/services/autotrigger/README.md) matches new Slack feed messages against Watching issues (Awaiting Trigger until 2026-11-28). It uses this Worker's issue-channel map and posts a link to the source message as the slack22linear bot. Its decisions and delivery retries run outside the sync queue.
+The [Waker](../../packages/ai/leonsilicon/services/waker/README.md) (Autotrigger until 2026-11-28) wakes Watching issues and Leon's Watcher projects for new Slack feed messages. It uses this Worker's issue-channel map and posts as the slack22linear bot under the name Waker. Its decisions and delivery retries run in `WakerObject`, outside the sync queue. Its questions to watchers go through the sync queue (`waker-ask`), since the sync reads Hermes's answers in the watchers' channels.
 
 ## autolinear
 

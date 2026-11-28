@@ -71,7 +71,6 @@ export default defineConfig({
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           ...[
             "autolinear",
-            "autotrigger",
             "dailylinear",
             "gmail2slack",
             "grok-bot-roster",
@@ -79,6 +78,7 @@ export default defineConfig({
             "orcahermes-device",
             "slack-as-leon",
             "slack22linear",
+            "waker",
           ].map((service) => `${ai}/services/${service}/__tests__/*.test.ts`),
         ].join(" "),
       },

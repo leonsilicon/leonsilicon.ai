@@ -94,9 +94,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "gmail2slack",
     "slack22linear",
   ]);
-  assert.deepEqual(affected("packages/ai/leonsilicon/services/autotrigger/trigger.ts"), [
-    "slack22linear",
-  ]);
+  assert.deepEqual(affected("packages/ai/leonsilicon/services/waker/waker.ts"), ["slack22linear"]);
   // Things that don't run on Cloudflare: the mini, Hermes, docs and tests.
   assert.deepEqual(affected("apps/beeperd/main.go"), []);
   assert.deepEqual(affected("apps/beeperd/internal/inbox/inbox.go"), []);

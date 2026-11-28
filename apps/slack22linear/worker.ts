@@ -1,15 +1,16 @@
 import {
-  Autotrigger,
   feedEvent,
   feedMessage,
   museRun,
+  Waker,
   type Delivery,
   type FeedMessage,
-} from "@-/ai.leonsilicon.services.autotrigger";
+} from "@-/ai.leonsilicon.services.waker";
 import {
   botClient,
   commandLine,
   hermesCommandContent,
+  wakerLine,
   IssueMetadata,
   LinearClient,
   loadConfig,
@@ -26,6 +27,7 @@ import type {
   Sql,
   SqlValue,
   SyncConfig,
+  WakerAsk,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import { sessionClient } from "@-/ai.leonsilicon.services.slack-as-leon";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
@@ -52,20 +54,20 @@ interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-interface TriggerStorage {
+interface WakerStorage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   setAlarm(time: number): Promise<void>;
 }
-interface TriggerState {
-  storage: TriggerStorage & {
-    transaction<T>(run: (transaction: TriggerStorage) => Promise<T>): Promise<T>;
+interface WakerState {
+  storage: WakerStorage & {
+    transaction<T>(run: (transaction: WakerStorage) => Promise<T>): Promise<T>;
     deleteAll(): Promise<void>;
   };
 }
 
 interface Env {
-  AUTOTRIGGER: DurableObjectNamespace;
+  WAKER: DurableObjectNamespace;
   OPENAI_API_KEY?: string;
   FEED_FLAGGED_CHANNEL?: string;
   FEED_SPAM_CHANNEL?: string;
@@ -97,11 +99,11 @@ const log = (event: string, fields: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ event, ...fields }));
 
 const stub = (env: Env) => env.SYNC.get(env.SYNC.idFromName("sync"));
-async function enqueueTrigger(env: Env, event: Record<string, unknown>): Promise<void> {
+async function enqueueWaker(env: Env, event: Record<string, unknown>): Promise<void> {
   const response = await stub(env).fetch(
-    new Request("https://sync/autotrigger", { method: "POST", body: JSON.stringify(event) }),
+    new Request("https://sync/waker", { method: "POST", body: JSON.stringify(event) }),
   );
-  if (!response.ok) throw new Error(`Autotrigger enqueue failed: ${response.status}`);
+  if (!response.ok) throw new Error(`Waker enqueue failed: ${response.status}`);
 }
 
 const slackArchiveEvents = new Set([
@@ -125,7 +127,8 @@ async function enqueue(env: Env, id: string, kind: string, payload: unknown): Pr
 
 /**
  * Slack events worth queueing: people's messages and edits in channels, Hermes's messages and edits
- * with a command for Autolinear, and Hermes's 👀, ✅ and ❌ on messages (the sync checks where).
+ * with a command for Autolinear or an answer for the Waker, and Hermes's 👀, ✅ and ❌ on messages
+ * (the sync checks where).
  */
 function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConfig): boolean {
   if (event?.type === "reaction_added")
@@ -140,7 +143,11 @@ function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConf
   if (event.channel_type !== "channel" && event.channel_type !== "group") return false;
   const hermesCommand = (message: Partial<SlackMessageEvent>) => {
     const content = hermesCommandContent(message);
-    return content !== null && commandLine(content.text, config.autolinearUserId) !== null;
+    return (
+      content !== null &&
+      (commandLine(content.text, config.autolinearUserId) !== null ||
+        wakerLine(content.text) !== null)
+    );
   };
   if (event.subtype === "message_changed") {
     // People's edits, and Hermes's edits with a command (it can stream a reply by editing it).
@@ -219,7 +226,7 @@ export default {
         await Promise.all([
           sync,
           feed && (env.OPENAI_API_KEY || (event.bot_id && event.user === config.hermesUserId))
-            ? enqueueTrigger(env, event)
+            ? enqueueWaker(env, event)
             : undefined,
         ]);
       }
@@ -312,6 +319,7 @@ export class SyncObject {
   #sync(): Sync {
     const config = loadConfig(this.#env as Record<string, string | undefined>);
     const linear = new LinearClient(this.#env.LINEAR_API_KEY);
+    const env = this.#env;
     return new Sync({
       config,
       store: this.#store,
@@ -325,6 +333,14 @@ export class SyncObject {
       autolinear: this.#env.AUTOLINEAR_SLACK_BOT_TOKEN
         ? botClient(this.#env.AUTOLINEAR_SLACK_BOT_TOKEN)
         : null,
+      // A watcher's `@Waker wake`. Issue channels are read from this object's own store.
+      waker: {
+        answer: (ask, reply) =>
+          wakerFor(env, config, linear, async (issueId) => {
+            const issue = this.#store.issue(issueId);
+            return issue && !issue.archived ? issue.channelId : null;
+          }).answer(ask, reply),
+      },
     });
   }
 
@@ -346,7 +362,11 @@ export class SyncObject {
     }
     if (url.pathname === "/status") return json(this.#store.stats());
     // Internal only, through the binding from AutoLinear or the signed Slack events handler.
-    if (request.method === "POST" && url.pathname === "/autotrigger") {
+    // `/autotrigger` is the route's name before the Waker (2026-11-28), for a rolling deploy.
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/waker" || url.pathname === "/autotrigger")
+    ) {
       const raw = (await request.json()) as Record<string, unknown>;
       const event = feedEvent(raw);
       if (!event || this.#store.issueByChannel(event.channel)) return json({ queued: false });
@@ -359,18 +379,18 @@ export class SyncObject {
       const run = museRun(source, raw, this.#env.SLACK_HERMES_USER_ID);
       if (!run && !this.#env.OPENAI_API_KEY) return json({ queued: false });
       if (run) source.museRun = run;
-      const binding = this.#env.AUTOTRIGGER;
+      const binding = this.#env.WAKER;
       const key = run
         ? `muse:${source.channel}:${run.scheduleId}:${run.runId}`
         : `${source.channel}:${source.ts}`;
       return binding.get(binding.idFromName(key)).fetch(
-        new Request("https://autotrigger/enqueue", {
+        new Request("https://waker/enqueue", {
           method: "POST",
           body: JSON.stringify(source),
         }),
       );
     }
-    if (request.method === "POST" && url.pathname === "/autotrigger-channel") {
+    if (request.method === "POST" && url.pathname === "/waker-channel") {
       const { issueId } = (await request.json()) as { issueId: string };
       const issue = this.#store.issue(issueId);
       return json({ channel: issue && !issue.archived ? issue.channelId : null });
@@ -442,7 +462,7 @@ export class SyncObject {
         } catch (error) {
           checks.autolinear = String(error);
         }
-      checks.autotrigger = this.#env.OPENAI_API_KEY ? "configured" : "unconfigured";
+      checks.waker = this.#env.OPENAI_API_KEY ? "configured" : "unconfigured";
       const { queued, dead } = this.#store.stats();
       return json({
         ok:
@@ -490,15 +510,64 @@ export class SyncObject {
   }
 }
 
-type TriggerJob = { source: FeedMessage; delivery?: Delivery } | "done";
-const TRIGGER_KEEP_MS = 3 * 24 * 3600_000;
+/**
+ * The Waker for one feed message or one watcher's answer. `channelFor` reads an issue's channel
+ * from the sync's store: through the binding from the Waker's object, directly from the sync's own.
+ */
+function wakerFor(
+  env: Env,
+  config: SyncConfig,
+  linear: LinearClient,
+  channelFor: (issueId: string) => Promise<string | null>,
+): Waker {
+  return new Waker({
+    apiKey: env.OPENAI_API_KEY ?? "",
+    linear,
+    // Leon's Watcher projects: each new case they're for becomes an issue in them, and a watcher
+    // the Waker isn't sure about is asked in its channel, through the sync's queue.
+    watchers: {
+      status: config.watcherProjectStatus,
+      hermesState: config.hermesState,
+      closedStateTypes: config.closedStateTypes,
+      linear,
+      ask: async (ask: WakerAsk) => {
+        const response = await stub(env).fetch(
+          new Request("https://sync/enqueue", {
+            method: "POST",
+            body: JSON.stringify({ id: `waker-ask:${ask.id}`, kind: "waker-ask", payload: ask }),
+          }),
+        );
+        if (!response.ok) throw new Error(`Waker question enqueue failed: ${response.status}`);
+      },
+    },
+    channelFor,
+    session:
+      env.SLACK_SESSION_TOKEN && env.SLACK_SESSION_COOKIE
+        ? sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE })
+        : null,
+    bot: botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
+    hermesUserId: config.hermesUserId,
+    teamKey: config.teamKey,
+    state: config.triggerState,
+    timeZone: config.timeZone,
+  });
+}
 
-/** One alarm-backed delivery per source message, shared by both Slack subscriptions. */
-export class AutotriggerObject {
-  readonly #storage: TriggerState["storage"];
+/**
+ * A feed message's deliveries, done in order. `delivery` is the single delivery of a job saved before
+ * the Waker could wake several watchers (2026-11-28).
+ */
+type WakerJob =
+  | { source: FeedMessage; deliveries?: Delivery[]; delivered?: number; delivery?: Delivery }
+  | "done";
+const WAKER_KEEP_MS = 3 * 24 * 3600_000;
+
+/** One alarm-backed run per source message, shared by both Slack subscriptions. */
+export class WakerObject {
+  readonly #storage: WakerState["storage"];
   readonly #env: Env;
 
-  constructor(state: TriggerState, env: Env) {
+  constructor(state: WakerState, env: Env) {
     this.#storage = state.storage;
     this.#env = env;
   }
@@ -506,7 +575,7 @@ export class AutotriggerObject {
   async fetch(request: Request): Promise<Response> {
     const source = (await request.json()) as FeedMessage;
     const queued = await this.#storage.transaction(async (txn) => {
-      if (await txn.get<TriggerJob>("job")) return false;
+      if (await txn.get<WakerJob>("job")) return false;
       await txn.put("job", { source });
       await txn.setAlarm(Date.now());
       return true;
@@ -515,13 +584,13 @@ export class AutotriggerObject {
   }
 
   async alarm({ retryCount }: { retryCount: number }): Promise<void> {
-    const job = await this.#storage.get<TriggerJob>("job");
+    const job = await this.#storage.get<WakerJob>("job");
     if (job === "done") return this.#storage.deleteAll();
     if (!job) return;
     try {
       await this.#run(job);
     } catch (error) {
-      log("autotrigger_failed", {
+      log("waker_failed", {
         channel: job.source.channel,
         ts: job.source.ts,
         attempt: retryCount + 1,
@@ -529,56 +598,43 @@ export class AutotriggerObject {
         ...(error instanceof Error && "status" in error ? { status: error.status } : {}),
       });
       // Cloudflare retries a thrown alarm up to six times.
-      if (retryCount < 6) throw new Error("Autotrigger delivery failed");
+      if (retryCount < 6) throw new Error("Waker delivery failed");
     }
     await this.#storage.transaction(async (txn) => {
       await txn.put("job", "done");
-      await txn.setAlarm(Date.now() + TRIGGER_KEEP_MS);
+      await txn.setAlarm(Date.now() + WAKER_KEEP_MS);
     });
   }
 
-  async #run(job: Exclude<TriggerJob, "done">): Promise<void> {
+  async #run(job: Exclude<WakerJob, "done">): Promise<void> {
     const env = this.#env;
     if (!env.OPENAI_API_KEY && !job.source.museRun) return;
     const config = loadConfig(env as Record<string, string | undefined>);
     const linear = new LinearClient(env.LINEAR_API_KEY);
-    const trigger = new Autotrigger({
-      apiKey: env.OPENAI_API_KEY ?? "",
-      linear,
-      // Leon's Watcher projects: each new case they're for becomes an issue in them.
-      watchers: {
-        status: config.watcherProjectStatus,
-        hermesState: config.hermesState,
-        closedStateTypes: config.closedStateTypes,
-        linear,
-      },
-      channelFor: async (issueId) => {
-        const response = await stub(env).fetch(
-          new Request("https://sync/autotrigger-channel", {
-            method: "POST",
-            body: JSON.stringify({ issueId }),
-          }),
-        );
-        if (!response.ok) throw new Error(`Issue channel lookup failed: ${response.status}`);
-        const { channel } = (await response.json()) as { channel: string | null };
-        return channel;
-      },
-      session:
-        env.SLACK_SESSION_TOKEN && env.SLACK_SESSION_COOKIE
-          ? sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE })
-          : null,
-      bot: botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
-      hermesUserId: config.hermesUserId,
-      teamKey: config.teamKey,
-      state: config.triggerState,
-      timeZone: config.timeZone,
+    const waker = wakerFor(env, config, linear, async (issueId) => {
+      const response = await stub(env).fetch(
+        new Request("https://sync/waker-channel", {
+          method: "POST",
+          body: JSON.stringify({ issueId }),
+        }),
+      );
+      if (!response.ok) throw new Error(`Issue channel lookup failed: ${response.status}`);
+      const { channel } = (await response.json()) as { channel: string | null };
+      return channel;
     });
-    const delivery = job.delivery ?? (await trigger.select(job.source));
-    if (!delivery) return;
-    if (!job.delivery) {
-      if (delivery.kind !== "spawn") delivery.startedAt = Date.now();
-      await this.#storage.put("job", { source: job.source, delivery });
+    const saved = job.deliveries ?? (job.delivery ? [job.delivery] : undefined);
+    const resume = job.delivered ?? 0;
+    let deliveries = saved;
+    if (!deliveries) {
+      deliveries = await waker.select(job.source);
+      if (!deliveries.length) return;
+      for (const delivery of deliveries)
+        if (!delivery.kind || delivery.kind === "notify") delivery.startedAt = Date.now();
+      await this.#storage.put("job", { source: job.source, deliveries, delivered: 0 });
     }
-    await trigger.deliver(job.source, delivery, Boolean(job.delivery));
+    for (let index = resume; index < deliveries.length; index++) {
+      await waker.deliver(job.source, deliveries[index]!, Boolean(saved) && index === resume);
+      await this.#storage.put("job", { source: job.source, deliveries, delivered: index + 1 });
+    }
   }
 }

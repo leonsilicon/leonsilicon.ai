@@ -117,9 +117,9 @@
       "name": "@-apps/slack22linear",
       "dependencies": {
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
-        "@-/ai.leonsilicon.services.autotrigger": "workspace:*",
         "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
+        "@-/ai.leonsilicon.services.waker": "workspace:*",
       },
     },
     "packages/ai/leonsilicon/configs/cloudflare": {
@@ -212,13 +212,6 @@
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
-    "packages/ai/leonsilicon/services/autotrigger": {
-      "name": "@-/ai.leonsilicon.services.autotrigger",
-      "dependencies": {
-        "@-/ai.leonsilicon.services.feed-common": "workspace:*",
-        "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
-      },
-    },
     "packages/ai/leonsilicon/services/dailylinear": {
       "name": "@-/ai.leonsilicon.services.dailylinear",
       "version": "1.0.0",
@@ -273,6 +266,13 @@
         "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
         "@-/com.npmjs.citty": "workspace:*",
         "@-/com.npmjs.yaml": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/waker": {
+      "name": "@-/ai.leonsilicon.services.waker",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.feed-common": "workspace:*",
+        "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
     "packages/com/npmjs/citty": {
@@ -424,8 +424,6 @@
 
     "@-/ai.leonsilicon.services.autolinear": ["@-/ai.leonsilicon.services.autolinear@workspace:packages/ai/leonsilicon/services/autolinear"],
 
-    "@-/ai.leonsilicon.services.autotrigger": ["@-/ai.leonsilicon.services.autotrigger@workspace:packages/ai/leonsilicon/services/autotrigger"],
-
     "@-/ai.leonsilicon.services.dailylinear": ["@-/ai.leonsilicon.services.dailylinear@workspace:packages/ai/leonsilicon/services/dailylinear"],
 
     "@-/ai.leonsilicon.services.feed-common": ["@-/ai.leonsilicon.services.feed-common@workspace:packages/ai/leonsilicon/services/feed-common"],
@@ -441,6 +439,8 @@
     "@-/ai.leonsilicon.services.slack-as-leon": ["@-/ai.leonsilicon.services.slack-as-leon@workspace:packages/ai/leonsilicon/services/slack-as-leon"],
 
     "@-/ai.leonsilicon.services.slack22linear": ["@-/ai.leonsilicon.services.slack22linear@workspace:packages/ai/leonsilicon/services/slack22linear"],
+
+    "@-/ai.leonsilicon.services.waker": ["@-/ai.leonsilicon.services.waker@workspace:packages/ai/leonsilicon/services/waker"],
 
     "@-/com.leonsilicon.hermes.plugins.autodeploy": ["@-/com.leonsilicon.hermes.plugins.autodeploy@workspace:apps/hermes-plugin-autodeploy"],
 

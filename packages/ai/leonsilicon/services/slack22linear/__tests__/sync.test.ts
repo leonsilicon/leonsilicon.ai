@@ -30,9 +30,12 @@ import {
   Sync,
   UNSEEN_GIVE_UP_MS,
   UNSEEN_MS,
+  WAKER_ASK_TTL_MS,
   type Adoption,
   type CommandJob,
+  type SyncDeps,
 } from "#sync";
+import type { WakerAsk } from "#wake";
 
 const LEON = "U0LEON00001";
 const HERMES = "U0HERMES001";
@@ -587,7 +590,7 @@ function fakeSlack() {
   };
 }
 
-function setup(now = Date.UTC(2026, 10, 18, 20, 0)) {
+function setup(now = Date.UTC(2026, 10, 18, 20, 0), extra: Partial<SyncDeps> = {}) {
   const slack = fakeSlack();
   const clock = { now };
   const linear = fakeLinear(
@@ -619,6 +622,7 @@ function setup(now = Date.UTC(2026, 10, 18, 20, 0)) {
     now: () => clock.now,
     sleep: async () => {},
     log: (event, fields) => logs.push([event, fields]),
+    ...extra,
   });
   /** Runs every queued job that is due by the clock, as the Durable Object's alarm does. */
   const drain = async () => {
@@ -2776,4 +2780,157 @@ test("the daily tick gives an issue already stuck in Executing a lease with a st
   assert.equal(issue.state.name, "Awaiting Leon");
   assert.match(statusNotices(t).at(-1)!.text, /^\*Executing\* → \*Awaiting Leon\*/);
   assert.deepEqual(t.slack.reactions, []);
+});
+
+// ── The Waker's questions ────────────────────────────────────────────────────
+
+const wakerAsk = (n: number, watcherId: string, guess: string | null = "new"): WakerAsk => ({
+  id: `ask-${n}`,
+  watcherId,
+  watcherName: "Meta payout migration",
+  guess,
+  source: {
+    channel: "C0FEEDGMAIL",
+    ts: `1794000500.00000${n}`,
+    threadTs: null,
+    name: "feed-gmail",
+    text: `<@${HERMES}> *New email* from Meta <noreply@meta.example>\nYour payout account update ${n}, cc <@${LEON}> <!channel>`,
+    files: [],
+  },
+  permalink: `https://leonsilicon.slack.com/archives/C0FEEDGMAIL/p179400050000000${n}`,
+});
+
+function watcherChannel() {
+  const answers: { ask: WakerAsk; reply: { case: string | null; note: string } }[] = [];
+  let problem: string | null = null;
+  const t = setup(Date.UTC(2026, 10, 18, 20, 0), {
+    waker: {
+      answer: async (ask, reply) => {
+        answers.push({ ask, reply });
+        return problem;
+      },
+    },
+  });
+  const channel = t.slack.addLinearChannel("watcher-meta-payout-migration", [LEON, HERMES]);
+  const watcher = t.linear.addProject("Meta payout migration", "Watcher:backlog");
+  watcher.slackChannelId = channel.id;
+  const wakerPosts = () => t.slack.posts.filter((p) => p.channel === channel.id && p.by === "bot");
+  /** Hermes answers at the top of the watcher's channel; the sync reads it once it settles. */
+  const hermesAnswers = async (text: string) => {
+    t.clock.now += 1_000;
+    await hermesPosts(t, channel.id, text);
+    t.clock.now += COMMAND_SETTLE_MS;
+    await t.drain();
+  };
+  return {
+    ...t,
+    channel,
+    watcher,
+    answers,
+    wakerPosts,
+    hermesAnswers,
+    failWith: (value: string | null) => {
+      problem = value;
+    },
+  };
+}
+
+test("the Waker asks a watcher one question at a time in its channel, and acts on `@Waker wake`", async () => {
+  const t = watcherChannel();
+  await t.sync.run("linear", projectHook(t.watcher.id));
+  await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id));
+  await t.sync.run("waker-ask", wakerAsk(2, t.watcher.id, "LEON-700"));
+  await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id)); // a retry asks nothing new
+
+  // The sync's bot joined the channel to read the answer, and asked under the Waker's name.
+  assert.ok(t.channel.members.has(BOT));
+  const [question, ...queued] = t.wakerPosts();
+  assert.deepEqual(queued, []);
+  assert.equal(question!.username, "Waker");
+  assert.ok(question!.text.startsWith(`<@${HERMES}> Is this message for this watcher?`));
+  assert.ok(
+    question!.text.includes(`<${wakerAsk(1, t.watcher.id).permalink}|The message in #feed-gmail>`),
+  );
+  assert.match(question!.text, /> @someone \*New email\* from Meta/);
+  assert.doesNotMatch(question!.text, new RegExp(`<@${LEON}>|<!channel>`));
+  assert.match(question!.text, /My best guess is a new case\./);
+  assert.match(question!.text, /Add what I was missing to the project's description/);
+  assert.match(question!.text, /`@Waker wake`/);
+  assert.match(question!.text, /`@Waker skip`/);
+
+  await t.hermesAnswers("Yes: this is Meta answering our payout case.\n\n@Waker wake");
+  assert.deepEqual(t.answers, [
+    {
+      ask: wakerAsk(1, t.watcher.id),
+      reply: { case: null, note: "Yes: this is Meta answering our payout case." },
+    },
+  ]);
+  // Then the next question.
+  const second = t.wakerPosts()[1]!;
+  assert.match(second.text, /My best guess is a follow-up in LEON-700\./);
+  assert.match(second.text, /`@Waker wake LEON-700`/);
+
+  await t.hermesAnswers("It's the same case.\n*@Waker* wake leon-700.");
+  assert.deepEqual(t.answers[1]!.reply, { case: "LEON-700", note: "It's the same case." });
+  assert.equal(t.wakerPosts().length, 2);
+  assert.equal(t.store.openWakerAsk(t.channel.id), null);
+});
+
+test("the Waker asks again for an answer it can't read or carry out, then gives up", async () => {
+  const t = watcherChannel();
+  await t.sync.run("linear", projectHook(t.watcher.id));
+  await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id));
+
+  await t.hermesAnswers("Not sure.\n@Waker maybe");
+  assert.match(t.wakerPosts()[1]!.text, /I couldn't read that: `maybe` isn't an answer/);
+  assert.deepEqual(t.answers, []);
+
+  t.failWith("LEON-9 isn't an open case of this watcher");
+  await t.hermesAnswers("@Waker wake LEON-9");
+  assert.match(
+    t.wakerPosts()[2]!.text,
+    /I couldn't do that: LEON-9 isn't an open case of this watcher\./,
+  );
+
+  await t.hermesAnswers("@Waker wake LEON-9");
+  assert.equal(t.wakerPosts().length, 3);
+  assert.ok(t.logs.some(([event]) => event === "waker_gave_up"));
+  assert.equal(t.store.openWakerAsk(t.channel.id), null);
+});
+
+test("a turn that ends without an answer gets one reminder, `skip` asks nothing more, and an unanswered question expires", async () => {
+  const t = watcherChannel();
+  await t.sync.run("linear", projectHook(t.watcher.id));
+  await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id));
+  const question = t.wakerPosts()[0]!;
+
+  // Hermes's ✅ on the question, with no `@Waker` line since it.
+  await hermesReacts(t, t.channel.id, question.ts);
+  assert.match(t.wakerPosts()[1]!.text, /I didn't find your answer to my question\./);
+
+  await t.hermesAnswers("Not about Meta payouts: a different Meta product.\n@Waker skip");
+  assert.deepEqual(t.answers, []);
+  assert.ok(
+    t.logs.some(([event, fields]) => event === "waker_answered" && fields?.answer === "skip"),
+  );
+
+  await t.sync.run("waker-ask", wakerAsk(2, t.watcher.id));
+  assert.equal(t.wakerPosts().length, 3);
+  t.clock.now += WAKER_ASK_TTL_MS;
+  await t.drain();
+  assert.ok(t.logs.some(([event]) => event === "waker_ask_expired"));
+  assert.equal(t.store.openWakerAsk(t.channel.id), null);
+  // A line written after the question expired answers nothing.
+  await t.hermesAnswers("@Waker wake");
+  assert.deepEqual(t.answers, []);
+});
+
+test("a question for a project that isn't a Watcher with a channel is dropped", async () => {
+  const t = watcherChannel();
+  const planned = t.linear.addProject("unduo.me");
+  await t.sync.run("linear", projectHook(planned.id));
+  await t.sync.run("waker-ask", wakerAsk(1, planned.id));
+  await t.sync.run("waker-ask", wakerAsk(2, "project-unknown"));
+  assert.equal(t.slack.posts.filter((p) => p.by === "bot" && p.username === "Waker").length, 0);
+  assert.equal(t.logs.filter(([event]) => event === "waker_ask_no_channel").length, 2);
 });

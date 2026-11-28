@@ -1,10 +1,10 @@
 {
-  "name": "@-/ai.leonsilicon.services.autotrigger",
+  "name": "@-/ai.leonsilicon.services.waker",
   "private": true,
   "type": "module",
   "imports": {
     "#events": "./events.ts",
-    "#trigger": "./trigger.ts"
+    "#waker": "./waker.ts"
   },
   "exports": {
     ".": "./+server.ts"
