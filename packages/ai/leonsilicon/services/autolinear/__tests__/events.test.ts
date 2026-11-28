@@ -14,6 +14,7 @@ const config = loadConfig({
 const names: Record<string, string> = {
   C0GENERAL01: "general",
   C0PROJECT01: "project-2026-11-26",
+  C0WATCHER01: "watcher-content-sponsorships",
   C0ISSUE0001: "leon-12-fix-the-printer",
   C0SKIPPED01: "quiet",
 };
@@ -74,6 +75,13 @@ test("Leon's message in his DM with Hermes, or in a public channel, starts at on
   assert.deepEqual(reply?.files, [
     { id: "F1", name: "a.png", title: "receipt.png", permalink: "https://files/F1" },
   ]);
+  // A Watcher project's channel is a project channel too.
+  const watcher = await messageFromEvent(
+    event({ channel: "C0WATCHER01", channel_type: "channel" }),
+    config,
+    lookups,
+  );
+  assert.equal(watcher?.where, "#watcher-content-sponsorships");
 });
 
 test("anything Hermes might not answer waits for Hermes's own call, mostly without a lookup", async () => {

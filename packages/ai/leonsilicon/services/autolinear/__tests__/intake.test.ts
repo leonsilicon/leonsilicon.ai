@@ -480,4 +480,6 @@ test("someone else's message, or one in an issue channel, is left alone", async 
       skipped: "not_project_channel",
     });
   assert.deepEqual(t.log, []);
+  // A Watcher project's channel is a project channel too (2026-11-28).
+  assert.ok((await setup().intake.run(message({ where: "#watcher-content-sponsorships" }))).ok);
 });

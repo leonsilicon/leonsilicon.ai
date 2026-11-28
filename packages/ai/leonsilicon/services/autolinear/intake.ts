@@ -131,8 +131,9 @@ export class Intake {
     if (new RegExp(`^(?:a thread in )?#${c.channelPrefix}-\\d+(?:-|$)`).test(msg.where))
       return { ok: false, skipped: "issue_channel" };
     // Leon 2026-11-26: only his DM with Hermes and project channels start issues. A reply in a
-    // task channel whose name Hermes couldn't read arrives as "a channel" and stays there.
-    if (!/^(?:a thread in )?(?:a DM with Hermes|#project-)/.test(msg.where))
+    // task channel whose name Hermes couldn't read arrives as "a channel" and stays there. A
+    // Watcher project's channel is `watcher-…` since 2026-11-28.
+    if (!/^(?:a thread in )?(?:a DM with Hermes|#project-|#watcher-)/.test(msg.where))
       return { ok: false, skipped: "not_project_channel" };
 
     const p = await this.#d.progress.get();

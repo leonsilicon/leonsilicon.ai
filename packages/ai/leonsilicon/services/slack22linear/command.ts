@@ -13,7 +13,7 @@ import { parseArgs } from "@-/com.npmjs.citty";
  * ```
  *
  * `<status>` is a Linear status available to Autolinear, with or without "Awaiting": `done`,
- * `leon`, `"Awaiting Trigger"`. Values with spaces are double-quoted. `--until` goes with Executing:
+ * `leon`, `watching`, `"Awaiting Date"`. Values with spaces are double-quoted. `--until` goes with Executing:
  * when the work should be done, as a duration (`45m`, `2h`, `1h30m`) or a time.
  */
 
@@ -44,8 +44,8 @@ export function commandUsage(lead: string): string {
   return [
     `\`${lead} move done\`: only once Leon has said it's done`,
     `\`${lead} move leon\`: Leon needs to see or do something`,
-    `\`${lead} move trigger --who "Apple App Review"\`: waiting on someone else`,
-    `\`${lead} move trigger --event "Rogers BYOD deal" --stop 2026-12-01\`: waiting for an event until a stop date`,
+    `\`${lead} move watching --who "Apple App Review"\`: waiting on someone else's reply; a matching feed message wakes it`,
+    `\`${lead} move watching --event "Rogers BYOD deal" --stop 2026-12-01\`: waiting for an event until a stop date`,
     `\`${lead} move date --start 2026-12-01T09:00:00-05:00\`: work starts later`,
     `\`${lead} move executing --until 2h\`: an agent is still working on it; if nothing happens here by then, it goes to Leon`,
     `\`${lead} stay\`: keep the status (after your :eyes:, the one from before it)`,

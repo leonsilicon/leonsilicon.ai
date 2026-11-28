@@ -21,7 +21,11 @@ export interface SyncConfig {
   /** The status whose issues wait for a `start` date, and where they go when it arrives. */
   dateState: string;
   dateTarget: string;
-  /** The status for an external response or event, and where a timed wait goes when `stop` passes. */
+  /**
+   * The status for an issue waiting on an external response or event (Watching, Leon's name since
+   * 2026-11-28; Awaiting Trigger before): Autotrigger wakes it when a matching message arrives in a
+   * `#feed-*` channel. Also where a timed wait goes when `stop` passes.
+   */
   triggerState: string;
   triggerExpiredTarget: string;
   /**
@@ -56,6 +60,13 @@ export interface SyncConfig {
   feedChannel: string;
   /** The sidebar section for project channels, below the status sections. */
   projectSection: string;
+  /**
+   * The sidebar section for Watcher projects' channels, below projects (Leon's rule, 2026-11-28): a
+   * Watcher is a project in Linear, but its channel is `watcher-…` and sits here, not in Projects.
+   */
+  watcherSection: string;
+  /** What a Watcher project's channel name starts with, instead of Linear's `project-`. */
+  watcherChannelPrefix: string;
   /** Linear project status types that close a project; its channel is archived. */
   closedProjectTypes: string[];
   /**
@@ -86,7 +97,7 @@ const list = (value: string | undefined, fallback: string[]) =>
 export const DEFAULT_SECTION_ORDER = [
   "Awaiting Leon",
   "Awaiting Clarification",
-  "Awaiting Trigger",
+  "Watching",
   "Awaiting Hermes",
   "Awaiting Init",
   "Awaiting Start",
@@ -115,7 +126,7 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     closedStateTypes: list(env.CLOSED_STATE_TYPES, ["completed", "canceled", "duplicate"]),
     dateState: env.DATE_STATE ?? "Awaiting Date",
     dateTarget: env.DATE_TARGET ?? "Awaiting Start",
-    triggerState: env.TRIGGER_STATE ?? "Awaiting Trigger",
+    triggerState: env.TRIGGER_STATE ?? "Watching",
     triggerExpiredTarget:
       env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
     hermesAckReaction: env.HERMES_ACK_REACTION ?? "eyes",
@@ -128,6 +139,8 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     timeZone: env.TIME_ZONE ?? "America/Toronto",
     feedChannel: (env.LINEAR_FEED_CHANNEL ?? "feed-linear").replace(/^#/, ""),
     projectSection: env.PROJECT_SECTION ?? "Projects",
+    watcherSection: env.WATCHER_SECTION ?? "Watchers",
+    watcherChannelPrefix: env.WATCHER_CHANNEL_PREFIX ?? "watcher-",
     closedProjectTypes: list(env.CLOSED_PROJECT_TYPES, ["completed", "canceled"]),
     hermesState: env.HERMES_STATE ?? "Awaiting Hermes",
     routineProjectStatus: env.ROUTINE_PROJECT_STATUS ?? "Routine",

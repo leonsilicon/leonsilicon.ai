@@ -377,7 +377,7 @@ const NO_TURN_NOTICE =
 export const LEASE_MS = 15 * 60_000;
 /** How long `move executing` holds an issue without `--until`. */
 export const EXECUTING_MS = 60 * 60_000;
-/** The furthest `--until` may be. A longer wait is Awaiting Date or Awaiting Trigger. */
+/** The furthest `--until` may be. A longer wait is Awaiting Date or Watching. */
 export const MAX_LEASE_MS = 24 * 3600_000;
 
 /** A Slack message ts as milliseconds. */
@@ -411,12 +411,15 @@ const STATUS_REACTIONS = new Map([
   ["Awaiting Start", "checkered_flag"],
   ["Awaiting Hermes", "robot_face"],
   ["Awaiting Leon", "bust_in_silhouette"],
+  ["Watching", "bell"],
   ["Awaiting Trigger", "bell"],
   ["Executing", "gear"],
   ["Done", "white_check_mark"],
   ["Canceled", "x"],
   ["Duplicate", "repeat"],
 ]);
+/** Slack's longest channel name. */
+const SLACK_CHANNEL_NAME_MAX = 80;
 
 /**
  * How long a new project is left alone before the sync asks for its channel. Linear's own "Create
@@ -729,6 +732,10 @@ export class Sync {
    * Hermes in it. A closed project's channel is archived; reopening unarchives it. Linear names,
    * renames, sets the channel summary and populates the channel itself.
    *
+   * A Watcher project (Leon's rule, 2026-11-28) is a project in Linear, but its channel is named
+   * `watcher-…` and filed in Watchers instead of Projects. A project moving into or out of the
+   * Watcher status has its channel renamed and moved to match (`#nameProjectChannel`).
+   *
    * A day's project (named after a date, see `projectDay`) belongs to dailylinear, which makes it,
    * asks for its `project-YYYY-MM-DD` channel and keeps the day's channel in Starred. Here it only
    * gets Leon and Hermes in its channel, and has the channel archived when it closes.
@@ -775,10 +782,14 @@ export class Sync {
       ]);
     }
     if (!same || prev.archived) await this.#joinProject(channelId);
-    const section = this.#c.projectSection;
-    // dailylinear files a day's channel: in Starred on its day, under Projects after.
-    if (!day && rec.section !== section && (await this.#place(channelId, section)))
-      rec.section = section;
+    // dailylinear names and files a day's channel: in Starred on its day, under Projects after.
+    if (!day) {
+      const watcher = this.#isWatcher(project);
+      const section = watcher ? this.#c.watcherSection : this.#c.projectSection;
+      // Linear names a new channel `project-…`, and may rename it when the project is renamed.
+      await this.#nameProjectChannel(channelId, watcher);
+      if (rec.section !== section && (await this.#place(channelId, section))) rec.section = section;
+    }
     this.#store.putProject(rec);
     if (!same) this.#log("project_channel", { project: project.name, channel: channelId });
     this.#saveProjectAppearance(project, channelId);
@@ -800,6 +811,68 @@ export class Sync {
     return this.#projectChannels;
   }
 
+  /** A Watcher project: a standing watch that gets an issue for each case Autotrigger finds. */
+  #isWatcher(project: LinearProject): boolean {
+    return project.status.name === this.#c.watcherProjectStatus;
+  }
+
+  /** The sidebar section an open project's channel belongs in; null for a day's (dailylinear's). */
+  #projectSectionFor(project: LinearProject): string | null {
+    if (projectDay(project.name) !== null) return null;
+    return this.#isWatcher(project) ? this.#c.watcherSection : this.#c.projectSection;
+  }
+
+  /** Linear's project channel prefix (`project-`), and the one Watcher channels get instead. */
+  async #channelPrefixes(): Promise<{ project: string; watcher: string }> {
+    const project = (await this.#channelSettings())?.prefix ?? "project-";
+    return { project, watcher: this.#c.watcherChannelPrefix };
+  }
+
+  /** Whether a project channel's name starts as its kind wants, or with neither prefix (left alone). */
+  async #channelNamedFor(name: string, watcher: boolean): Promise<boolean> {
+    const prefixes = await this.#channelPrefixes();
+    const [want, other] = watcher
+      ? [prefixes.watcher, prefixes.project]
+      : [prefixes.project, prefixes.watcher];
+    return name.startsWith(want) || !name.startsWith(other);
+  }
+
+  /**
+   * Gives a project channel the prefix of its kind (Leon's rule, 2026-11-28): `watcher-…` while the
+   * project is a Watcher, Linear's `project-…` otherwise. Only the prefix changes, so the rest of the
+   * name stays as Linear or Leon made it; Linear keeps the connection by ID, so a rename doesn't break
+   * it. A name with neither prefix, a name another channel holds and a rename Slack refuses are left
+   * alone.
+   */
+  async #nameProjectChannel(channelId: string, watcher: boolean): Promise<void> {
+    if (!this.#session) return;
+    let name: string | undefined;
+    try {
+      const info = await this.#session("conversations.info", { channel: channelId });
+      name = (info.channel as { name?: string } | undefined)?.name;
+    } catch (error) {
+      if (!(error instanceof SlackError)) throw error;
+      this.#log("project_channel_unreadable", { channel: channelId, error: error.code });
+      return;
+    }
+    if (!name || (await this.#channelNamedFor(name, watcher))) return;
+    const prefixes = await this.#channelPrefixes();
+    const [want, other] = watcher
+      ? [prefixes.watcher, prefixes.project]
+      : [prefixes.project, prefixes.watcher];
+    const renamed = `${want}${name.slice(other.length)}`.slice(0, SLACK_CHANNEL_NAME_MAX);
+    try {
+      await this.#session("conversations.rename", { channel: channelId, name: renamed });
+    } catch (error) {
+      if (!(error instanceof SlackError)) throw error;
+      this.#log("project_rename_failed", { channel: channelId, name: renamed, error: error.code });
+      return;
+    }
+    this.#log("renamed_project_channel", { from: name, to: renamed });
+    const cached = this.#channels?.find((c) => c.id === channelId);
+    if (cached) cached.name = renamed;
+  }
+
   /** Keep the closed Slack and Linear project channels available to the Matrix publisher. */
   async #refreshProjectVisibility(): Promise<void> {
     if (!this.#session) return;
@@ -807,7 +880,11 @@ export class Sync {
     const channels = await this.#listChannels();
     const closed = new Set(
       channels
-        .filter(({ name, archived }) => archived && name.startsWith("project-"))
+        .filter(
+          ({ name, archived }) =>
+            archived &&
+            (name.startsWith("project-") || name.startsWith(this.#c.watcherChannelPrefix)),
+        )
         .map(({ id }) => id),
     );
     for (const id of await this.#linear.closedProjectChannels(
@@ -851,8 +928,9 @@ export class Sync {
       this.#log("project_channels_off", { project: project.name });
       return null;
     }
+    const prefix = this.#isWatcher(project) ? this.#c.watcherChannelPrefix : settings.prefix;
     const name = await this.#freeName(
-      projectChannelName(settings.prefix, project.name, this.#c.channelNameMax),
+      projectChannelName(prefix, project.name, this.#c.channelNameMax),
     );
     await this.#linear.createProjectChannel({
       projectId: project.id,
@@ -1423,8 +1501,8 @@ export class Sync {
   }
 
   /**
-   * Moves an issue with workflow details from the command or already on the issue. Awaiting
-   * Trigger accepts a person or a timed event. Switching waits clears the previous wait's details.
+   * Moves an issue with workflow details from the command or already on the issue. Watching
+   * accepts a person or a timed event. Switching waits clears the previous wait's details.
    */
   async #commandMove(
     issue: LinearIssue,
@@ -1436,7 +1514,12 @@ export class Sync {
       (name) => name.toLowerCase() !== AWAITING_HERMES.toLowerCase(),
     );
     // Older Hermes prompts and already queued commands may still use the old status names.
-    const status = matchStatus(command.status, ["Awaiting Others", "Awaiting Listener"])
+    const status = matchStatus(command.status, [
+      "Awaiting Others",
+      "Awaiting Listener",
+      "Awaiting Trigger",
+      "Watch",
+    ])
       ? this.#c.triggerState
       : command.status;
     const to = matchStatus(status, names);
@@ -1453,7 +1536,7 @@ export class Sync {
       if (leaseEnd <= now) return fail(`\`--until ${until}\` has already passed`);
       if (leaseEnd - now > MAX_LEASE_MS)
         return fail(
-          `\`--until\` can be at most ${MAX_LEASE_MS / 3600_000} hours away; for a longer wait, use \`move date\` or \`move trigger\``,
+          `\`--until\` can be at most ${MAX_LEASE_MS / 3600_000} hours away; for a longer wait, use \`move date\` or \`move watching\``,
         );
     } else if (until) return fail(`\`--until\` goes with *${this.#c.hermesAckState}* only`);
     const previous = issueWorkflow(issue);
@@ -1770,7 +1853,7 @@ export class Sync {
 
   /**
    * Sets the issue's timer for the earliest of its times still to act on: the `start` of an Awaiting
-   * Date issue, the `stop` of an Awaiting Trigger issue, and a due time not yet announced. A time
+   * Date issue, the `stop` of a Watching issue, and a due time not yet announced. A time
    * already past goes off at once. A closed issue has no timer.
    */
   #planTimer(issue: LinearIssue): void {
@@ -1948,13 +2031,23 @@ export class Sync {
   /** Syncs every open project that isn't settled, and closes the ones that left the open list. */
   async #reconcileProjects(): Promise<void> {
     const projects = await this.#linear.openProjects(this.#c.teamKey, this.#c.closedProjectTypes);
+    if (this.#session) this.#channels = null;
+    const names = this.#session
+      ? new Map((await this.#listChannels()).map((c) => [c.id, c.name]))
+      : new Map<string, string>();
     for (const project of projects) {
       const rec = this.#store.project(project.id);
+      const section = this.#projectSectionFor(project);
+      const name = rec?.channelId ? names.get(rec.channelId) : undefined;
       if (
         !rec ||
         rec.archived ||
         rec.channelId !== project.slackChannelId ||
-        (projectDay(project.name) === null && rec.section !== this.#c.projectSection)
+        (section !== null && rec.section !== section) ||
+        // Linear may have renamed a Watcher's channel back to `project-…` after a project rename.
+        (section !== null &&
+          name !== undefined &&
+          !(await this.#channelNamedFor(name, this.#isWatcher(project))))
       )
         await this.syncProject(project);
       else if (rec.channelId) this.#saveProjectAppearance(project, rec.channelId);
@@ -2214,10 +2307,13 @@ export class Sync {
     }
   }
 
-  /** The managed sections, top to bottom: the statuses, then projects. */
+  /** The managed sections, top to bottom: the statuses, then projects, then Watcher projects. */
   #order(): string[] {
-    const { sectionOrder, projectSection } = this.#c;
-    return sectionOrder.includes(projectSection) ? sectionOrder : [...sectionOrder, projectSection];
+    const { sectionOrder, projectSection, watcherSection } = this.#c;
+    return [
+      ...sectionOrder,
+      ...[projectSection, watcherSection].filter((name) => !sectionOrder.includes(name)),
+    ];
   }
 
   /** Files the channel in the named section (a status, or projects). False when there's no session. */

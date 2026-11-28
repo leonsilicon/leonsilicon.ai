@@ -50,7 +50,7 @@ const STATES: LinearIssue["state"][] = [
   "Executing:started",
   "Awaiting Hermes:started",
   "Awaiting Leon:started",
-  "Awaiting Trigger:started",
+  "Watching:started",
   "Done:completed",
   "Canceled:canceled",
 ].map((s) => {
@@ -685,10 +685,10 @@ test("status moves post a message, mention the right party and move the section"
   assert.equal(slack.sectionOf(channel.id), "Awaiting Leon");
   assert.deepEqual(slack.order(), ["Awaiting Leon"], "the emptied Executing section is removed");
 
-  issue.state = state("Awaiting Trigger");
+  issue.state = state("Watching");
   issue.title = "switch to rogers `{event: Rogers unlimited BYOD deal, stop: 2026-12-01}`";
   await sync.run("linear", issueHook(issue.id));
-  assert.equal(slack.posts.at(-1)!.text, "*Awaiting Leon* → *Awaiting Trigger*");
+  assert.equal(slack.posts.at(-1)!.text, "*Awaiting Leon* → *Watching*");
   assert.equal(channel.topic, "Notes from Slack");
   assert.equal(
     channel.name,
@@ -698,7 +698,7 @@ test("status moves post a message, mention the right party and move the section"
 
   issue.state = state("Done");
   await sync.run("linear", issueHook(issue.id));
-  assert.equal(slack.posts.at(-1)!.text, "*Awaiting Trigger* → *Done*");
+  assert.equal(slack.posts.at(-1)!.text, "*Watching* → *Done*");
   assert.equal(channel.topic, "Notes from Slack");
   assert.equal(channel.archived, true);
   assert.equal(slack.sectionOf(channel.id), null);
@@ -725,11 +725,7 @@ test("title edits keep the original channel and a new follow-up gets its own cha
   original.title = "[AWAITING: Wispr support ticket 281896] Apply for Wispr Flow student discount";
   await sync.run("linear", issueHook(original.id));
 
-  const followUp = linear.addIssue(
-    56,
-    "Follow up on Wispr support ticket 281896",
-    "Awaiting Trigger",
-  );
+  const followUp = linear.addIssue(56, "Follow up on Wispr support ticket 281896", "Watching");
   await sync.run("linear", issueHook(followUp.id, "create"));
 
   assert.equal(
@@ -747,17 +743,12 @@ test("sections are created in the configured order", async () => {
     [1, "Executing"],
     [2, "Awaiting Date"],
     [3, "Awaiting Leon"],
-    [4, "Awaiting Trigger"],
+    [4, "Watching"],
   ] as const) {
     linear.addIssue(n, `task ${n}`, s);
     await sync.run("linear", issueHook(`issue-${n}`, "create"));
   }
-  assert.deepEqual(slack.order(), [
-    "Awaiting Leon",
-    "Awaiting Trigger",
-    "Executing",
-    "Awaiting Date",
-  ]);
+  assert.deepEqual(slack.order(), ["Awaiting Leon", "Watching", "Executing", "Awaiting Date"]);
   assert.equal(slack.sections[0]!.name, "Awaiting Leon", "the managed block sits at the top");
 });
 
@@ -1024,7 +1015,7 @@ test("an expired listener goes back to Leon with a comment, on its timer", async
   const listener = linear.addIssue(
     205,
     "switch to rogers `{event: Rogers deal, stop: 2026-12-01T09:00:00-05:00}`",
-    "Awaiting Trigger",
+    "Watching",
   );
   await sync.run("linear", issueHook(listener.id, "create"));
   assert.equal(store.timer(`timer:${listener.id}`), Date.UTC(2026, 11, 1, 14, 0));
@@ -1330,6 +1321,74 @@ test("project channels sit below the status sections", async () => {
   linear.addIssue(2, "task", "Awaiting Leon");
   await sync.run("linear", issueHook("issue-2", "create"));
   assert.deepEqual(slack.order(), ["Awaiting Leon", "Executing", "Projects"]);
+});
+
+test("a Watcher project's channel is watcher-…, filed in Watchers below Projects", async () => {
+  const { linear, slack, sync, store } = setup();
+  await sync.run("linear", projectHook(linear.addProject("unduo.me").id));
+  // Linear's app made the channel when the project was new, with its own prefix.
+  const channel = slack.addLinearChannel("project-content-sponsorships", []);
+  const watcher = linear.addProject("Content Sponsorships", "Watcher:backlog");
+  watcher.slackChannelId = channel.id;
+  await sync.run("linear", projectHook(watcher.id));
+
+  assert.equal(channel.name, "watcher-content-sponsorships");
+  assert.equal(slack.sectionOf(channel.id), "Watchers");
+  assert.deepEqual(slack.order(), ["Projects", "Watchers"]);
+  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, HERMES].sort());
+  assert.equal(store.project(watcher.id)!.section, "Watchers");
+
+  // A redelivered webhook renames nothing.
+  const renames = () => slack.calls.filter(({ method }) => method === "conversations.rename");
+  await sync.run("linear", projectHook(watcher.id));
+  assert.equal(renames().length, 1);
+
+  // Out of the Watcher status, it's an ordinary project again; the emptied Watchers goes.
+  watcher.status = { name: "Planned", type: "planned" };
+  await sync.run("linear", projectHook(watcher.id));
+  assert.equal(channel.name, "project-content-sponsorships");
+  assert.equal(slack.sectionOf(channel.id), "Projects");
+  assert.deepEqual(slack.order(), ["Projects"]);
+});
+
+test("a Watcher project without a channel asks Linear for a watcher-… one", async () => {
+  const { linear, slack, sync } = setup();
+  const watcher = linear.addProject("Meta payout replies", "Watcher:backlog");
+  await sync.run("linear", projectHook(watcher.id));
+  assert.equal(linear.channelRequests.at(-1)!.name, "watcher-meta-payout-replies");
+  assert.equal(slack.sectionOf(watcher.slackChannelId!), "Watchers");
+  assert.ok(!slack.calls.some(({ method }) => method === "conversations.rename"));
+});
+
+test("the daily tick moves Watcher channels out of Projects and undoes Linear's renames", async () => {
+  const { linear, slack, sync, store } = setup();
+  const channel = slack.addLinearChannel("project-muse-reminders");
+  const watcher = linear.addProject("Muse reminders", "Watcher:backlog");
+  watcher.slackChannelId = channel.id;
+  // Filed before Watchers existed: in Projects, named by Linear.
+  store.putProject({
+    projectId: watcher.id,
+    name: watcher.name,
+    statusName: "Watcher",
+    channelId: channel.id,
+    section: "Projects",
+    archived: false,
+    requestedAt: null,
+  });
+  await sync.run("tick", {});
+  assert.equal(channel.name, "watcher-muse-reminders");
+  assert.equal(slack.sectionOf(channel.id), "Watchers");
+
+  // Linear renames a project's channel after its own prefix when the project is renamed.
+  channel.name = "project-muse-reminders-and-routines";
+  await sync.run("tick", {});
+  assert.equal(channel.name, "watcher-muse-reminders-and-routines");
+
+  // A name Leon gave it himself, with neither prefix, is his.
+  channel.name = "muse-runs";
+  await sync.run("tick", {});
+  assert.equal(channel.name, "muse-runs");
+  assert.equal(slack.sectionOf(channel.id), "Watchers");
 });
 
 test("a new project waits for Linear's own channel before asking for one", async () => {
@@ -1830,31 +1889,31 @@ test("Hermes moves an issue and updates workflow details without renaming it", a
   const command = await hermesCommands(
     t,
     channel.id,
-    "move trigger --event “Rogers BYOD deal” --stop 2026-12-01.",
+    "move watching --event “Rogers BYOD deal” --stop 2026-12-01.",
     "I'll watch for it.",
   );
   assert.equal(t.slack.posts.length, posts);
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
   assert.equal(issue.title, "testing autolinear");
   assert.deepEqual(issueWorkflow(issue), { event: "Rogers BYOD deal", stop: "2026-12-01" });
-  assert.equal(t.slack.sectionOf(channel.id), "Awaiting Trigger");
+  assert.equal(t.slack.sectionOf(channel.id), "Watching");
   assert.equal(t.store.timer(`timer:${issue.id}`), DEC_1);
   assert.deepEqual(autolinearReactions(t, command), []);
   await hermesReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t, posts).length, 0, "the turn said what to do");
 
-  // Back where it was before Hermes's 👀, keys kept, with `move trigger` alone.
+  // Back where it was before Hermes's 👀, keys kept, with `move watching` alone.
   t.clock.now += 60_000;
   message = await leonWrites(t, channel.id, "any update?");
   await hermesReacts(t, channel.id, message, "eyes");
   assert.equal(issue.state.name, "Executing");
-  await hermesCommands(t, channel.id, "move trigger", "Not yet.");
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  await hermesCommands(t, channel.id, "move watching", "Not yet.");
+  assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { event: "Rogers BYOD deal", stop: "2026-12-01" });
 
   // Changing who is responsible keeps the task's identity.
-  await hermesCommands(t, channel.id, 'move "Awaiting Trigger" who="Rogers support"');
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  await hermesCommands(t, channel.id, 'move "Watching" who="Rogers support"');
+  assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers support" });
   assert.equal(t.store.timer(`timer:${issue.id}`), null);
   const sameStatus = await hermesCommands(t, channel.id, 'move trigger who="Rogers billing"');
@@ -1882,21 +1941,28 @@ test("Hermes moves an issue and updates workflow details without renaming it", a
   assert.deepEqual(autolinearReactions(t, handoff), []);
 });
 
-test("older wait commands also move to Awaiting Trigger", async () => {
+test("older wait commands also move to Watching", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   await hermesCommands(t, channel.id, 'move others who="Rogers support"');
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers support" });
   await hermesCommands(t, channel.id, 'move "Awaiting Listener" event=deal stop=2026-12-01');
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
+  assert.deepEqual(issueWorkflow(issue), { event: "deal", stop: "2026-12-01" });
+  // Watching was Awaiting Trigger until 2026-11-28.
+  await hermesCommands(t, channel.id, 'move "Awaiting Trigger" who="Rogers billing"');
+  assert.equal(issue.state.name, "Watching");
+  assert.deepEqual(issueWorkflow(issue), { who: "Rogers billing" });
+  await hermesCommands(t, channel.id, "move watch event=deal stop=2026-12-01");
+  assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { event: "deal", stop: "2026-12-01" });
 });
 
-test("a trigger command requires an external response or a complete timed event", async () => {
+test("a watching command requires an external response or a complete timed event", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  await hermesCommands(t, channel.id, "move trigger");
+  await hermesCommands(t, channel.id, "move watching");
   assert.match(autolinearPosts(t).at(-1)!.text, /needs `--who` or both `--event` and `--stop`/);
   await hermesCommands(t, channel.id, "move trigger who=Rogers event=deal stop=2026-12-01");
   assert.match(
@@ -1909,7 +1975,7 @@ test("a trigger command requires an external response or a complete timed event"
 
 test("stay keeps the status, and a command in an edit is read once Hermes stops editing, once", async () => {
   const t = setup();
-  const { issue, channel } = await issueChannel(t, "Awaiting Trigger");
+  const { issue, channel } = await issueChannel(t, "Watching");
   const message = await leonWrites(t, channel.id, "how's the migration going?");
   t.clock.now += 1000;
   const ts = tsAt(t.clock.now);
@@ -1931,14 +1997,14 @@ test("stay keeps the status, and a command in an edit is read once Hermes stops 
   t.clock.now += 1;
   await t.drain();
   assert.deepEqual(t.slack.reactions, []);
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
   assert.equal(autolinearPosts(t).length, 0, "the half-written command got no answer");
 
   // A later edit of the same message doesn't act again.
   await t.sync.run("slack", edit(`Halfway there, really.\n<@${AUTO}> move done`));
   t.clock.now += COMMAND_SETTLE_MS;
   await t.drain();
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
   await hermesReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t).length, 0);
 });
@@ -2055,7 +2121,7 @@ test("a command that doesn't work is answered under it, and reminders stop after
   await hermesCommands(t, channel.id, "move trigger event=deal");
   assert.equal(
     autolinearPosts(t, posts).at(-1)!.text.split("\n")[0],
-    `<@${HERMES}> I couldn't do that: *Awaiting Trigger* needs \`--stop\`.`,
+    `<@${HERMES}> I couldn't do that: *Watching* needs \`--stop\`.`,
   );
   assert.equal(autolinearPosts(t, posts).length, MAX_REMINDERS);
 
@@ -2451,13 +2517,10 @@ test("Leon's /autolinear moves the issue and answers him privately", async () =>
   const message = await leonWrites(t, channel.id, "wait on rogers for me");
   t.clock.now += 2000;
   await t.sync.run("command", slash("move trigger --who Rogers"));
-  assert.equal(issue.state.name, "Awaiting Trigger");
-  assert.equal(
-    t.slack.posts.at(-1)!.text,
-    "*Awaiting Init* → *Awaiting Trigger* (Leon told Autolinear)",
-  );
+  assert.equal(issue.state.name, "Watching");
+  assert.equal(t.slack.posts.at(-1)!.text, "*Awaiting Init* → *Watching* (Leon told Autolinear)");
   assert.deepEqual(t.responses, [
-    { url: "https://hooks.slack.com/commands/1", text: "LEON-427 is now *Awaiting Trigger*." },
+    { url: "https://hooks.slack.com/commands/1", text: "LEON-427 is now *Watching*." },
   ]);
   // It's the turn's command: Hermes's answer after it isn't reminded.
   t.clock.now += 2000;
@@ -2472,7 +2535,7 @@ test("Leon's /autolinear moves the issue and answers him privately", async () =>
   assert.ok(!t.responses.at(-1)!.text.includes("<@"), "no one is pinged");
   await t.sync.run("command", slash("move done", "C-unmapped", 3));
   assert.equal(t.responses.at(-1)!.text, "This isn't the channel of an open issue.");
-  assert.equal(issue.state.name, "Awaiting Trigger");
+  assert.equal(issue.state.name, "Watching");
 });
 
 test("Autolinear's bot is invited when it isn't in an older channel", async () => {

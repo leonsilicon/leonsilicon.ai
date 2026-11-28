@@ -55,10 +55,11 @@ interface TriggerOptions {
   session: SlackCall | null;
   bot: SlackCall;
   teamKey: string;
+  /** The status of issues waiting for a feed message to wake them: Watching. */
   state: string;
   timeZone: string;
   hermesUserId: string;
-  /** Without it, only Awaiting Trigger issues are matched. */
+  /** Without it, only Watching issues are matched. */
   watchers?: WatcherOptions | null;
 }
 
@@ -71,7 +72,7 @@ export interface TriggerDelivery {
   permalink: string;
   /** Time of the first possible Slack post. Used to recover a post with a lost response. */
   startedAt?: number;
-  /** Set when the issue is an open case of this watcher, rather than an Awaiting Trigger issue. */
+  /** Set when the issue is an open case of this watcher, rather than a Watching issue. */
   watcherId?: string;
 }
 

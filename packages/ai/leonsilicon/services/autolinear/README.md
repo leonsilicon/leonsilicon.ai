@@ -15,7 +15,7 @@ It answers `{ ok, issue, channel, ts, source, ms }`, where `ts` is the copy's an
 
 ## Slack's events
 
-`messageFromEvent(event, config, lookups)` reads a `message` event from the autolinear Slack app's user events and returns the intake for it, or null. It starts only on messages Hermes is sure to answer, since nothing else would answer the copy: Leon's own (not a bot's, not one carrying the slack-as-leon marker, not an edit or a join), with no `/` or `!` command and no mention of anyone but Hermes, in his DM with Hermes (`SLACK_HERMES_DM_ID`, looked up with `conversations.open` when unset) or in a public project channel (`project-…`) that isn't in `AUTOLINEAR_SKIP_CHANNELS`. `fastPathKind` makes the checks that need no lookup; most events stop there. A private channel or a group DM waits for Hermes's call, since Hermes may not be in it.
+`messageFromEvent(event, config, lookups)` reads a `message` event from the autolinear Slack app's user events and returns the intake for it, or null. It starts only on messages Hermes is sure to answer, since nothing else would answer the copy: Leon's own (not a bot's, not one carrying the slack-as-leon marker, not an edit or a join), with no `/` or `!` command and no mention of anyone but Hermes, in his DM with Hermes (`SLACK_HERMES_DM_ID`, looked up with `conversations.open` when unset) or in a public project channel (`project-…`, or a Watcher project's `watcher-…`) that isn't in `AUTOLINEAR_SKIP_CHANNELS`. `fastPathKind` makes the checks that need no lookup; most events stop there. A private channel or a group DM waits for Hermes's call, since Hermes may not be in it.
 
 ## API
 

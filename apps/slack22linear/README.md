@@ -2,7 +2,7 @@
 
 The `22` in slack22linear stands for two-way sync between Slack and Linear.
 
-Runs [slack22linear](../../packages/ai/leonsilicon/services/slack22linear/README.md) as a Cloudflare Worker (since 2026-11-18). It keeps one Slack channel per Linear issue in team LEON, files each channel in Leon's sidebar section named exactly after its status, and mirrors comments both ways. Since 2026-11-19 it also gives every open project a channel connected through Linear's own Slack app, filed under Projects; the day's project and its channel (`project-YYYY-MM-DD`, in Starred) are [dailylinear](../dailylinear/README.md)'s since 2026-11-21. Since 2026-11-21 it also takes over the channels [autolinear](../autolinear/README.md) opens for the issues it makes from Leon's Slack messages ([autolinear](#autolinear)). It depends on no machine of Leon's.
+Runs [slack22linear](../../packages/ai/leonsilicon/services/slack22linear/README.md) as a Cloudflare Worker (since 2026-11-18). It keeps one Slack channel per Linear issue in team LEON, files each channel in Leon's sidebar section named exactly after its status, and mirrors comments both ways. Since 2026-11-19 it also gives every open project a channel connected through Linear's own Slack app, filed under Projects (a Watcher project's `watcher-…` channel under Watchers, since 2026-11-28); the day's project and its channel (`project-YYYY-MM-DD`, in Starred) are [dailylinear](../dailylinear/README.md)'s since 2026-11-21. Since 2026-11-21 it also takes over the channels [autolinear](../autolinear/README.md) opens for the issues it makes from Leon's Slack messages ([autolinear](#autolinear)). It depends on no machine of Leon's.
 
 ```text
 Linear (webhook: Issue, Comment, Project) ──┐                       ┌──▶ Slack Web API as the slack22linear bot (channels, posts)
@@ -60,7 +60,7 @@ Other tasks:
 
 ## Autotrigger
 
-[Autotrigger](../../packages/ai/leonsilicon/services/autotrigger/README.md) matches new Slack feed messages against Awaiting Trigger issues. It uses this Worker's issue-channel map and posts a link to the source message as the slack22linear bot. Its decisions and delivery retries run outside the sync queue.
+[Autotrigger](../../packages/ai/leonsilicon/services/autotrigger/README.md) matches new Slack feed messages against Watching issues (Awaiting Trigger until 2026-11-28). It uses this Worker's issue-channel map and posts a link to the source message as the slack22linear bot. Its decisions and delivery retries run outside the sync queue.
 
 ## autolinear
 
