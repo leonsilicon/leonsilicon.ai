@@ -439,7 +439,7 @@ class Slack:
             raise RuntimeError("Slack workspace is disconnected")
         return self.adapter._get_client(channel, team_id=team)
 
-    async def post(self, job, text, key, from_muse, muse_dm, *, blocks=None):
+    async def post(self, job, text, key, from_muse, muse_dm, *, blocks=None, mrkdwn=False):
         channel, thread = job["channel"], job["root"]
         client = self.client(job)
         if from_muse:
@@ -456,7 +456,7 @@ class Slack:
                     raise MuseSlackError("Slack did not open a separate Muse DM")
                 thread = None
         response = await asyncio.wait_for(client.chat_postMessage(
-            channel=channel, text=text, thread_ts=thread, mrkdwn=False, link_names=False,
+            channel=channel, text=text, thread_ts=thread, mrkdwn=mrkdwn, link_names=False,
             unfurl_links=False, unfurl_media=False, client_msg_id=key,
             **({"blocks": blocks} if blocks else {}),
         ), 15)
@@ -464,7 +464,7 @@ class Slack:
             raise RuntimeError("Slack returned no matching send receipt")
         # Replies in the handoff thread reach Hermes even where channels require a mention.
         register = getattr(self.adapter, "_register_mentioned_thread", None)
-        if channel == job["channel"] and callable(register):
+        if thread and channel == job["channel"] and callable(register):
             register(thread, job["team"])
         ts = response["ts"]
         return ts, (job["id"], channel, ts) if thread is None else None
@@ -635,6 +635,36 @@ class Relay:
         if status is not None and not 200 <= status < 300:
             LOG.warning("hermes22muse: autolinear refused the running turns (%s)", status)
 
+    async def control_threads(self, channels, *, register=None):
+        token = os.environ.get("AUTOLINEAR_TOKEN", "").strip()
+        if not token:
+            return {}
+        url = (os.environ.get("HERMES22MUSE_AUTOLINEAR_URL", "").strip() or AUTOLINEAR_URL).rstrip("/")
+        payload = {"channels": channels}
+        if register is not None:
+            payload["register"] = register
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=4) as client:
+                response = await client.post(f"{url}/control-threads", json=payload,
+                                             headers={"Authorization": f"Bearer {token}"})
+                response.raise_for_status()
+                return {record["channel"]: record for record in response.json()["records"]}
+        except Exception as exc:
+            LOG.warning("Could not %s the Slack Control Thread (%s)",
+                        "register" if register else "sync", type(exc).__name__)
+            return {}
+
+    async def watch_control_threads(self):
+        while True:
+            if self.slack.adapter._running:
+                try:
+                    await self.store.progress.refresh_control_threads(self.control_threads)
+                except sqlite3.Error:
+                    LOG.exception("Slack Control Thread sync is temporarily unavailable")
+            await asyncio.sleep(30)
+
     async def report_unread(self):
         """Ask autolinear to wake Hermes for each Muse answer that no running turn will read: Hermes
         didn't wait for it, or a gateway restart dropped the turn that was waiting (LEON-509)."""
@@ -774,6 +804,7 @@ class Relay:
             login_checked = 0
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(self.publish_progress())
+                tasks.create_task(self.watch_control_threads())
                 if self.web is not None:
                     tasks.create_task(self.sync_routines())
                     tasks.create_task(self.watch_schedule_runs())

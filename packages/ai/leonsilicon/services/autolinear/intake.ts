@@ -183,7 +183,7 @@ export class Intake {
     const reply = Boolean(msg.threadTs && msg.threadTs !== msg.ts);
     const where = escapeSlack(msg.where.replace(/^a thread in /, ""));
     const source = permalink ? `<${escapeSlack(permalink)}|${where}>` : where;
-    const footer = `Moved from ${source} | <${escapeSlack(issue.url)}|${issue.identifier}>`;
+    const footer = `*Moved from* ${source}`;
     const copyAndLink = async () => {
       if (msg.files?.length && !p.filesToDetach) {
         const fileIds = await this.#fileIds(msg);

@@ -6,7 +6,7 @@ Hermes can hand research and complex work to Muse side chats, review Muse’s an
 
 1. Hermes works out the request from the conversation and chooses the agents it needs. When it chooses Muse, Hermes writes a self-contained brief in the user’s own voice and sends it through `muse_handoff`.
 2. The `slack22muse` app posts Muse’s replies as **Muse** in the channel thread. For a one-to-one DM with Hermes, it opens a separate thread in the **Muse** DM and links back to the original request. Hermes checks the replies, sends follow-ups with `muse_reply`, and uses `muse_wait` when Muse needs more than about five minutes.
-3. Hermes posts brief progress replies in the task thread and edits its parent message with the reviewed answer. It answers Leon's later messages at the top of the issue channel with new messages in the channel. For ordinary channel messages outside issue channels, [slack-flat-replies](../slack_flat_replies/README.md) puts answers at the top level.
+3. Hermes keeps progress and coordination in the Control Thread. Answers, questions and important updates go to the task channel as new messages.
 
 Replies in existing handoff threads keep their Muse context. Messages typed directly in the side chat appear in Slack with a “You in Muse” label. File bytes, edits and deletions do not sync. Treat both the thread and the side chat as visible to everyone with access to the Slack conversation.
 
@@ -18,21 +18,18 @@ The plugin adds routing guidance to the configured user’s Slack turns. Update 
 
 In Slack, use [slack22orca](../slack22orca/README.md) 1.1.0 or later for the MacBook handoff and to queue deferred checks with `target: desktop`. Use the [Beeper inbox](../../beeperd/internal/handoff/README.md) (beeperd) to send a cloud handoff to Silicon Dot, and [slack22grokbot](../../beeperd/internal/grokrelay/README.md) for browser steps.
 
-## Shared task thread and progress
+## Slack Control Threads
 
-On Leon's first request in a new issue channel, Hermes opens a task thread with a top-level message. Before starting the work, Hermes sets its quick answer with `slack_task_progress` and `quick_answer` (`plan` from 2.11–2.12 still works). It gives its best answer so far and what it will check, or says what it will do, in one to three sentences. The turn's routing guide asks for it first, and the first other tool Hermes calls on that request is turned away once until it is set. The quick answer appears on its own at the top of the message. A **Progress** block quote appears below it when Hermes has a checked update or an agent has replied.
+Hermes opens or reuses one **Control Thread** in each Linear issue channel it works in. The parent shows the linked Linear issue ID first, followed by status, deadline and priority when available. Hermes refreshes the bar from slack22linear's issue metadata about every 30 seconds. An existing Hermes-owned task progress parent becomes the Control Thread when Hermes next takes up that issue.
 
-Use the issue channel ID and the parent message's timestamp for each handoff. `slack22muse` posts as Muse in that thread. [slack22chatgpt](../../beeperd/internal/handoff/README.md) gives Codex the same thread through Slack Puppet, and [slack22grokbot](../../beeperd/internal/grokrelay/README.md) relays the thread to Grok Bot. Use the channel AutoLinear creates when the request starts in a DM.
+Hermes uses the Control Thread's channel and parent timestamp for coordination. Use the channel AutoLinear creates when the request starts in a DM. Existing handoff messages remain available at their original thread links.
 
-- Start a reply with `To Muse:` to route a Grok Bot or Codex message to the existing Muse side chat. Hermes labels it as peer input. Retries and edits update the Slack record without forwarding the same reply again.
-- Muse’s replies can start with `To Codex:` or `To Grok Bot:`. Codex reads the shared thread through Slack Puppet. Grok Bot receives peer replies through its conversation bridge. Hermes handles Leon’s follow-ups to Muse with `muse_reply`.
-- Hermes calls `slack_task_progress` with `summary` as it reaches a milestone, verifies a finding, or encounters a blocker. The summary is posted as a new reply in the original task thread and shown as the latest progress on the parent. The parent also links to each agent's latest reply. Pending summaries survive gateway restarts. Hermes's progress and commentary replies stay in Slack. Use a new addressed reply for Grok Bot or Codex and `muse_reply` for Muse.
-- Hermes adds its full answer below the quick answer on the parent when it finishes the opening request or responds to a message in the thread. Autolinear reads status commands from the full answer. When Leon writes again at the top of the issue channel, Hermes posts any progress in the existing thread and gives its final answer as a new message in the channel (Leon's rule, 2026-11-26).
-- An answer that mentions Leon needs his response, and Slack never notifies a mention that an edit adds. Such an answer goes to the channel as a new message, and the parent's update links to it (Leon's rule, 2026-11-27). Autolinear reads its status command from the new message. A mention inside code doesn't count.
-- Hermes's button prompts (an approval, such as a write to SOUL.md, or a question) go to the channel with Leon's mention too, never into the task thread, where Slack notifies no one and they wait unseen until they time out (LEON-586, 2026-11-28). The mention sits above the card and says to tap a button: a typed "yes" approves nothing.
-- Existing collaborations keep the thread their agents joined. Their progress message links to that thread.
+- Call `slack_task_progress` with `quick_answer` to post a first answer or an important update as a new channel message. The full answer, files, questions and approval prompts also go to the channel.
+- Call `slack_task_progress` with `summary` to post a working note in the Control Thread. The tool returns the latest reports from Muse, Codex and Grok Bot.
+- Call `slack_task_progress` with `command: "move leon"` to post a separate `@Autolinear move leon` reply in the Control Thread.
+- Use `To Muse:`, `To Codex:` or `To Grok Bot:` for peer replies. Hermes handles Leon's follow-ups to Muse with `muse_reply`.
 
-Update [slack-as-leon-guard](../slack_as_leon_guard/README.md) to 1.3.0 or later so reports and Hermes’s replies stay in the collaboration thread. Install the current Beeper inbox release and configure Slack Puppet for the Codex environments that will join.
+The relay applies [the Control Thread rules](SOUL.md) to the profile's `SOUL.md` when the Slack gateway starts.
 
 ## The Muse app
 
@@ -77,7 +74,7 @@ Every ten minutes the relay also sends Muse's schedule list to autolinear's `/ro
 A gateway restart drops the turns it was running and never resumes them. On 2026-11-25 the gateway crashed with a segmentation fault 16 seconds after Muse answered LEON-509, while Hermes's turn waited in `muse_wait`. The answer sat in the thread, nothing moved the issue, and Leon found it an hour later. The relay now tells [autolinear](../../autolinear/README.md)'s Worker enough for Autolinear to remind Hermes:
 
 - Hermes's turn hooks (`pre_llm_call`, `pre_tool_call`, `post_tool_call`, `on_session_end`) keep a list of the Slack chats with a running turn, in memory, so a restart empties it. A turn with no hook for ten minutes counts as ended. Every minute the relay posts the issue channels on that list to `/turns`. [slack22linear](../../../packages/ai/leonsilicon/services/slack22linear/README.md#what-it-does) reminds Hermes about a turn it took up (👀) that hasn't ended (✅ or ❌) five minutes after its channel last showed up there.
-- A Muse answer counts as read once `muse_handoff`, `muse_reply` or `muse_wait` returns it as `answered`. When a finished answer in a channel stays unread while no turn runs there, for 20 seconds after Muse's last change and after the chat's last turn ended, the relay posts it to `/muse-answer` once. Autolinear then asks Hermes in the handoff's thread to read it with `muse_wait`. This also covers Hermes ending its turn without waiting for Muse. Answers Muse gives to Leon's own messages in the side chat, answers older than six hours, and DM handoffs are left alone. Answers from before 2.12.0 count as read.
+- A Muse answer counts as read once `muse_handoff`, `muse_reply` or `muse_wait` returns it as `answered`. When a finished answer in a channel stays unread while no turn runs there, for 20 seconds after Muse's last change and after the chat's last turn ended, the relay posts it to `/muse-answer` once. Autolinear then asks Hermes in the Control Thread to read it with `muse_wait`. This also covers Hermes ending its turn without waiting for Muse. Answers Muse gives to Leon's own messages in the side chat, answers older than six hours, and DM handoffs are left alone. Answers from before 2.12.0 count as read.
 
 Both use `AUTOLINEAR_TOKEN` from the Hermes profile's environment. `HERMES22MUSE_AUTOLINEAR_URL` overrides the Worker's address. Without the token nothing is sent, and the log says `could not report running turns` or `could not report unread Muse answers` when a post fails.
 

@@ -5,6 +5,8 @@ import functools
 from html import escape
 import json
 import logging
+import os
+import re
 import time
 import uuid
 from weakref import WeakValueDictionary
@@ -12,6 +14,32 @@ from weakref import WeakValueDictionary
 from .._bridge import call
 
 LOG = logging.getLogger(__name__)
+
+
+def control_command(line):
+    bot = os.environ.get("AUTOLINEAR_BOT_USER_ID", "").strip()
+    mention = r"@Autolinear\b"
+    if re.fullmatch(r"[UW][A-Z0-9]+", bot):
+        mention += rf"|<@{bot}(?:\|[^>]*)?>"
+    match = re.fullmatch(rf"\s*(?:{mention})[\s:,]*(\S[^\r\n]*)", line, re.IGNORECASE)
+    return match.group(1).strip() if match else None
+
+
+def split_control_answer(text):
+    """Move standalone command lines to the thread, including commands from older prompts."""
+    answer, commands = [], []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        delimiter = re.match(r"^\s*(```+|~~~+)", line)
+        if delimiter:
+            marker = delimiter.group(1)[0]
+            fence = marker if fence is None else None if fence == marker else fence
+        words = control_command(line) if fence is None else None
+        if words is not None:
+            commands.append(words)
+        else:
+            answer.append(line)
+    return "".join(answer).strip(), commands
 
 
 async def _post_note(slack, job, text, key, *, formatted=False):
@@ -64,8 +92,12 @@ class Progress:
             if "request" not in columns:
                 # Leon's message that opened the card: the turn that owes him a plan.
                 db.execute("ALTER TABLE progress ADD COLUMN request TEXT")
+            if "control" not in columns:
+                db.execute("ALTER TABLE progress ADD COLUMN control TEXT")
+            if "delivery" not in {row["name"] for row in db.execute("PRAGMA table_info(progress_notes)")}:
+                db.execute("ALTER TABLE progress_notes ADD COLUMN delivery TEXT NOT NULL DEFAULT 'note'")
 
-    async def open_thread(self, slack, team, channel, request=None):
+    async def open_thread(self, slack, team, channel, request=None, *, lookup=None):
         """Return the issue's thread, posting the top-level progress message on first use.
 
         Any other top-level ``request`` is a follow-up: it joins the thread's conversation, but its
@@ -73,21 +105,79 @@ class Progress:
         async with self._opening.setdefault((team, channel), asyncio.Lock()):
             with self.connection() as db:
                 existing = db.execute(
-                    "SELECT root, request FROM progress WHERE team=? AND channel=? "
-                    "ORDER BY COALESCE(root=card, 0) DESC, root DESC LIMIT 1", (team, channel),
+                    "SELECT root, card, request, control FROM progress WHERE team=? AND channel=? "
+                    "ORDER BY control IS NOT NULL DESC, COALESCE(root=card, 0) DESC, root DESC LIMIT 1",
+                    (team, channel),
                 ).fetchone()
-                if existing is not None and request and request != existing["request"]:
-                    db.execute("INSERT OR IGNORE INTO progress_follow_ups(team, channel, ts, root) "
-                               "VALUES (?, ?, ?, ?)", (team, channel, request, existing["root"]))
-            # Existing issues may have agents already committed to the original request's thread.
-            if existing is not None:
-                return existing["root"]
-            ts = await self._publish(slack, dict(team=team, channel=channel, root=None,
-                                                card=None, summary="", reports=[], answer="", plan=""))
+            # Existing handoffs keep their threads. An existing Hermes-owned parent can become the
+            # Control Thread in place, so its replies and links are preserved.
+            if lookup is None or (existing and existing["control"] is not None):
+                issue = None
+            else:
+                issue = (await lookup([channel])).get(channel, {})
+            ts = ((issue or {}).get("root") or
+                  (existing["root"] if existing and (existing["root"] == existing["card"] or lookup is None) else None))
+            if not ts:
+                ts = await self._publish(slack, dict(team=team, channel=channel, root=None, card=None,
+                                                    summary="", reports=[], answer="", plan="",
+                                                    control=issue))
             with self.connection() as db:
-                db.execute("INSERT INTO progress(team, channel, root, card, request) VALUES (?, ?, ?, ?, ?)",
-                           (team, channel, ts, ts, request))
+                db.execute("INSERT OR IGNORE INTO progress(team, channel, root, card, request, control) "
+                           "VALUES (?, ?, ?, ?, ?, ?)",
+                           (team, channel, ts, ts, request, json.dumps(issue) if issue is not None else None))
+                if existing and request and request != existing["request"]:
+                    db.execute("INSERT OR IGNORE INTO progress_follow_ups(team, channel, ts, root) "
+                               "VALUES (?, ?, ?, ?)", (team, channel, request, ts))
+                if issue is not None and existing and existing["root"] == ts:
+                    self._save_control(db, (team, channel, ts), issue)
+            if issue is not None and issue.get("root") != ts:
+                registered = (await lookup([channel], register={"channel": channel, "root": ts})).get(channel)
+                if registered:
+                    if registered["root"] != ts:
+                        with self.connection() as db:
+                            db.execute("UPDATE progress SET control=NULL WHERE team=? AND channel=? AND root=?",
+                                       (team, channel, ts))
+                            ts = registered["root"]
+                            db.execute("INSERT OR IGNORE INTO progress(team, channel, root, card, request) "
+                                       "VALUES (?, ?, ?, ?, ?)", (team, channel, ts, ts, request))
+                    with self.connection() as db:
+                        self._save_control(db, (team, channel, ts), registered)
             return ts
+
+    @staticmethod
+    def _save_control(db, route, issue):
+        encoded = json.dumps(issue, sort_keys=True)
+        db.execute("UPDATE progress SET control=?, version=version+1, due=0 "
+                   "WHERE team=? AND channel=? AND root=? AND control IS NOT ?",
+                   (encoded, *route, encoded))
+
+    async def refresh_control_threads(self, lookup):
+        with self.connection() as db:
+            entries = db.execute("SELECT team, channel, root FROM progress "
+                                 "WHERE control IS NOT NULL ORDER BY channel, root DESC").fetchall()
+        by_channel = {}
+        for team, channel, root in entries:
+            by_channel.setdefault(channel, []).append((team, channel, root))
+        channels = list(by_channel)
+        for start in range(0, len(channels), 100):
+            records = await lookup(channels[start:start + 100])
+            for channel, issue in records.items():
+                routes = by_channel[channel]
+                if issue.get("root") is None:
+                    root = routes[0][2]
+                    issue = (await lookup([channel], register={"channel": channel, "root": root})).get(channel)
+                if not issue or not issue.get("root"):
+                    continue
+                for team, _, root in routes:
+                    if issue["root"] != root:
+                        continue
+                    with self.connection() as db:
+                        self._save_control(db, (team, channel, root), issue)
+
+    def is_control(self, route):
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM progress WHERE team=? AND channel=? AND root=? "
+                              "AND control IS NOT NULL", route).fetchone() is not None
 
     def needs_plan(self, route, request):
         """Whether ``request`` opened this card and Hermes hasn't said yet what it will do."""
@@ -114,7 +204,8 @@ class Progress:
     @staticmethod
     def _changed(db, route):
         db.execute("INSERT OR IGNORE INTO progress(team, channel, root) VALUES (?, ?, ?)", route)
-        db.execute("UPDATE progress SET version=version+1 WHERE team=? AND channel=? AND root=?", route)
+        db.execute("UPDATE progress SET version=version+1 WHERE team=? AND channel=? AND root=? "
+                   "AND control IS NULL", route)
 
     def report(self, db, route, agent, ts, revision, text):
         changed = db.execute("""
@@ -145,12 +236,15 @@ class Progress:
         db.execute("UPDATE progress SET summary=?, answer='' WHERE team=? AND channel=? AND root=?",
                    (summary, *route))
 
-    def queue_note(self, route, request, summary, *, thread_only=False):
-        key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([*route, request, summary])))
+    def queue_note(self, route, request, summary, *, thread_only=False, delivery="note"):
+        identity = [*route, request, summary]
+        if delivery != "note":
+            identity.append(delivery)
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(identity)))
         with self.connection() as db:
-            added = db.execute("INSERT OR IGNORE INTO progress_notes(key, team, channel, root, text) "
-                               "VALUES (?, ?, ?, ?, ?)", (key, *route, summary)).rowcount
-            if added and not thread_only:
+            added = db.execute("INSERT OR IGNORE INTO progress_notes(key, team, channel, root, text, delivery) "
+                               "VALUES (?, ?, ?, ?, ?, ?)", (key, *route, summary, delivery)).rowcount
+            if added and delivery == "note" and not thread_only:
                 self._set_summary(db, route, summary)
         return bool(added)
 
@@ -161,7 +255,7 @@ class Progress:
 
     def finish(self, route, answer):
         with self.connection() as db:
-            db.execute("UPDATE progress SET version=version+1, summary='', answer=? "
+            db.execute("UPDATE progress SET version=version+(control IS NULL), summary='', answer=? "
                        "WHERE team=? AND channel=? AND root=? AND answer!=?", (answer, *route, answer))
 
     def recent(self, team, channel):
@@ -217,7 +311,20 @@ class Progress:
             """, (time.time(),)).fetchall()
         for note in notes:
             try:
-                await _post_note(slack, note, note["text"], note["key"])
+                if note["delivery"] == "channel":
+                    await slack.post({**dict(note), "root": None}, note["text"], note["key"], False, None,
+                                     mrkdwn=True)
+                elif note["delivery"] == "command":
+                    entry = self.read((note["team"], note["channel"], note["root"]))
+                    if entry is None or json.loads(entry["control"] or "{}").get("root") != note["root"]:
+                        with self.connection() as db:
+                            db.execute("UPDATE progress_notes SET due=? WHERE id=?", (time.time() + 15, note["id"]))
+                        continue
+                    bot = os.environ.get("AUTOLINEAR_BOT_USER_ID", "").strip()
+                    mention = f"<@{bot}>" if re.fullmatch(r"[UW][A-Z0-9]+", bot) else "@Autolinear"
+                    await slack.post(note, f"{mention} {note['text']}", note["key"], False, None, mrkdwn=True)
+                else:
+                    await _post_note(slack, note, note["text"], note["key"])
             except Exception as exc:
                 headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
                 delay = call(__file__, "retryDelay", 0, str(headers.get("Retry-After", "")))
@@ -233,11 +340,16 @@ class Progress:
     async def _publish(self, slack, entry):
         channel, root = entry["channel"], entry["root"]
         client = slack.client(entry)
-        thread_link = root if root != entry["card"] else None
-        answer = entry["answer"]
-        parts = slack.adapter.truncate_message(answer, 2900) if len(answer) > 2900 else [answer]
-        message = call(__file__, "progressMessage", channel, thread_link, entry["summary"], entry["reports"],
-                       answer, entry["plan"], entry.get("version", 0), parts)
+        control = entry.get("control")
+        if control is not None:
+            issue = json.loads(control) if isinstance(control, str) else control
+            message = call(__file__, "controlThreadMessage", issue, entry.get("version", 0))
+        else:
+            thread_link = root if root != entry["card"] else None
+            answer = entry["answer"]
+            parts = slack.adapter.truncate_message(answer, 2900) if len(answer) > 2900 else [answer]
+            message = call(__file__, "progressMessage", channel, thread_link, entry["summary"], entry["reports"],
+                           answer, entry["plan"], entry.get("version", 0), parts)
         args = dict(channel=channel, link_names=False, **message)
         if entry["card"]:
             response = await asyncio.wait_for(client.chat_update(ts=entry["card"], **args), 15)
@@ -252,10 +364,7 @@ class Progress:
 
 
 def wire_progress_delivery(slack, progress, owner=""):
-    """Post task commentary as replies and save completed answers to the progress message.
-
-    An answer that mentions ``owner`` goes to the channel as a new message instead, so Slack notifies him,
-    and so does a button prompt (an approval, a question), with his mention added."""
+    """Keep working notes in the Control Thread and deliver answers and attachments in the channel."""
     adapter = slack.adapter
     send = getattr(adapter, "send", None)
     draft = getattr(adapter, "send_draft", None)
@@ -274,8 +383,31 @@ def wire_progress_delivery(slack, progress, owner=""):
                 return route
         return None
 
+    def channel_metadata(metadata):
+        return {key: value for key, value in metadata.items()
+                if key not in ("thread_id", "thread_ts", "reply_to_message_id", "_hermes_task_answer")}
+
     @functools.wraps(send)
     async def send_to_progress(chat_id, content, reply_to=None, metadata=None):
+        if metadata and metadata.get("_hermes_task_ephemeral"):
+            return await send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        route = card_route(chat_id, metadata)
+        if route and progress.is_control(route) and not metadata.get("_interim_send"):
+            if metadata.get("expect_edits"):
+                return SendResult(success=False, error="Control Thread delivery uses completed replies")
+            if metadata.get("notify") or metadata.get("_hermes_task_answer"):
+                answer, commands = split_control_answer(content)
+                if call(__file__, "publishTaskAnswer", answer):
+                    await adapter.stop_typing(chat_id, metadata=metadata)
+                    result = await send(chat_id, answer, reply_to=None, metadata=channel_metadata(metadata))
+                    if result.success:
+                        progress.finish(route, answer)
+                else:
+                    result = await send(chat_id, answer, reply_to=reply_to, metadata=metadata)
+                if commands and result.success:
+                    anchor = metadata.get("reply_to_message_id") or reply_to
+                    progress.queue_note(route, anchor, commands[-1], delivery="command")
+                return result
         if metadata and (metadata.get("_interim_send") or not (
                 metadata.get("notify") or metadata.get("expect_edits") or metadata.get("_hermes_task_answer"))):
             route = card_route(chat_id, metadata)
@@ -331,10 +463,39 @@ def wire_progress_delivery(slack, progress, owner=""):
     @functools.wraps(final)
     async def final_to_progress(event, session_key, text_content, metadata, *, reply_to,
                                 is_ephemeral_response=False):
-        if not is_ephemeral_response and not event.is_command():
-            metadata = {**metadata, "_hermes_task_answer": True}
-        return await final(event, session_key, text_content, metadata, reply_to=reply_to,
-                           is_ephemeral_response=is_ephemeral_response)
+        if is_ephemeral_response or event.is_command():
+            metadata = {**metadata, "_hermes_task_ephemeral": True}
+            return await final(event, session_key, text_content, metadata, reply_to=reply_to,
+                               is_ephemeral_response=is_ephemeral_response)
+        metadata = {**metadata, "_hermes_task_answer": True}
+        route = card_route(event.source.chat_id, metadata)
+        commands = []
+        visible = False
+        anchor = metadata.get("reply_to_message_id") or reply_to
+        if route and progress.is_control(route):
+            text_content, commands = split_control_answer(text_content)
+            visible = call(__file__, "publishTaskAnswer", text_content)
+            if visible:
+                await adapter.stop_typing(event.source.chat_id, metadata=metadata)
+                metadata, reply_to = channel_metadata(metadata), None
+        result = await final(event, session_key, text_content, metadata, reply_to=reply_to)
+        if result[0].success:
+            if visible:
+                progress.finish(route, text_content)
+            if commands:
+                progress.queue_note(route, anchor, commands[-1], delivery="command")
+        return result
+
+    attachments = getattr(adapter, "_deliver_attachments", None)
+    if callable(attachments):
+        @functools.wraps(attachments)
+        async def attachments_to_channel(event, extracted, metadata, **kwargs):
+            route = card_route(event.source.chat_id, metadata)
+            if route and progress.is_control(route):
+                metadata = channel_metadata(metadata)
+            return await attachments(event, extracted, metadata, **kwargs)
+
+        adapter._deliver_attachments = attachments_to_channel
 
     post_prompt = getattr(adapter, "_post_interactive_blocks", None)
     if callable(post_prompt):
@@ -373,5 +534,7 @@ def wire_progress_delivery(slack, progress, owner=""):
             adapter.send_draft = draft
         if callable(post_prompt) and adapter._post_interactive_blocks is prompt_to_channel:
             adapter._post_interactive_blocks = post_prompt
+        if callable(attachments) and adapter._deliver_attachments is attachments_to_channel:
+            adapter._deliver_attachments = attachments
 
     return unwire

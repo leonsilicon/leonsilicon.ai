@@ -14,7 +14,6 @@ const LEON = "U0LEON00001";
 const HERMES = "U0HERMES001";
 const DM = "D0LEONDM01";
 const WORKSPACE = "https://leonsilicon.slack.com";
-const ISSUE_LINK = "<https://linear.app/leonsilicon/issue/LEON-401|LEON-401>";
 
 /** Slack and Linear, with every call logged and each answer `delay` ms late (on a fake clock). */
 function setup(env: Record<string, string> = {}, cache: IntakeCache = {}) {
@@ -243,7 +242,7 @@ test("a message is copied to its new issue channel before being replaced with th
   ]);
   const copy = t.slack.posts[0]!;
   assert.equal(copy.channel, "C1");
-  const footer = `Moved from <${permalink}|a DM with Hermes> | ${ISSUE_LINK}`;
+  const footer = `*Moved from* <${permalink}|a DM with Hermes>`;
   assert.equal(copy.params.text, `${message().text}\n\n${footer}`);
   assert.deepEqual(JSON.parse(String(copy.params.blocks)), [
     ...message().blocks!,
@@ -353,7 +352,7 @@ test("a reply links its thread, others' mentions get names, and a taken channel 
       elements: [
         {
           type: "mrkdwn",
-          text: `Moved from <${permalink.replace("&", "&amp;")}|#project-2026-11-26> | ${ISSUE_LINK}`,
+          text: `*Moved from* <${permalink.replace("&", "&amp;")}|#project-2026-11-26>`,
         },
       ],
     },
@@ -378,7 +377,7 @@ test("uploaded files and formatting move before the original is reduced to a cha
       elements: [
         {
           type: "mrkdwn",
-          text: `Moved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes> | ${ISSUE_LINK}`,
+          text: `*Moved from* <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes>`,
         },
       ],
     },
@@ -422,7 +421,7 @@ test("a file-only message keeps its source until shared and resumes a failed det
   assert.deepEqual(t.progress().filesToDetach, []);
 });
 
-test("a file share still includes the issue link when Slack rejects its blocks", async () => {
+test("a file share keeps the source link when Slack rejects its blocks", async () => {
   const t = setup();
   t.slack.rejectFileShareBlocks = true;
   const msg = message({ files: [{ id: "F1" }] });
@@ -433,7 +432,7 @@ test("a file share still includes the issue link when Slack rejects its blocks",
   assert.equal(share.params.blocks, undefined);
   assert.equal(
     share.params.comment,
-    `${msg.text}\n\nMoved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes> | ${ISSUE_LINK}`,
+    `${msg.text}\n\n*Moved from* <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes>`,
   );
 });
 

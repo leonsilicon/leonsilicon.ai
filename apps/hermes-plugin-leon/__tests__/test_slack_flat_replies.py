@@ -174,6 +174,12 @@ async def test_autolinear_reply_uses_the_moved_issue_context(
     if task_progress_enabled:
         muse = _feature("hermes22muse", "hermes22muse_flat_replies")
         monkeypatch.setattr(muse.Relay, "run", AsyncMock())
+        async def control_threads(_relay, channels, *, register=None):
+            assert channels == [NEW]
+            return {NEW: {"identifier": "LEON-428", "url": "https://linear.app/x",
+                          "statusName": "Awaiting Init", "root": register["root"] if register else None}}
+
+        monkeypatch.setattr(muse.Relay, "control_threads", control_threads)
         monkeypatch.setattr(adapter, "disconnect", AsyncMock())
         import hermes_constants
 
@@ -201,14 +207,18 @@ async def test_autolinear_reply_uses_the_moved_issue_context(
                 reply_to=_reply_anchor_for_event(turn),
             )
             assert result.success
-            client.chat_postMessage.assert_awaited_once()
+            assert client.chat_postMessage.await_count == 2
+            assert client.chat_postMessage.await_args.kwargs["text"] == "Sent the report."
+            assert "thread_ts" not in client.chat_postMessage.await_args.kwargs
 
             progress = muse.Store(tmp_path / "hermes22muse").progress
             slack = muse.Slack(adapter, "")
             client.chat_update.side_effect = lambda **kw: {"ok": True, "channel": kw["channel"], "ts": kw["ts"]}
             await progress.flush(slack)
             assert client.chat_update.await_args.kwargs["ts"] == root
-            assert "Sent the report.\n\n@Autolinear move done" in client.chat_update.await_args.kwargs["text"]
+            assert "*Control Thread*" in client.chat_update.await_args.kwargs["text"]
+            assert client.chat_postMessage.await_args.kwargs["text"] == "@Autolinear move done"
+            assert client.chat_postMessage.await_args.kwargs["thread_ts"] == root
 
             for transport in ("edit", "draft"):
                 consumer = GatewayStreamConsumer(adapter, NEW, StreamConsumerConfig(transport=transport),
@@ -220,9 +230,9 @@ async def test_autolinear_reply_uses_the_moved_issue_context(
                 consumer.finish(answer)
                 await asyncio.wait_for(stream, 2)
                 await progress.flush(slack)
-                assert answer in client.chat_update.await_args.kwargs["text"]
-                assert client.chat_update.await_args.kwargs["ts"] == root
-                client.chat_postMessage.assert_awaited_once()
+                assert client.chat_postMessage.await_args.kwargs["text"] == answer
+                assert "thread_ts" not in client.chat_postMessage.await_args.kwargs
+                client.chat_update.assert_awaited_once()
                 client.api_call.assert_not_called()
 
             await adapter.send_final_ledgered(

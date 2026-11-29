@@ -88,6 +88,7 @@ export interface SlackMessageEvent extends SlackMessageContent {
   message?: SlackMessageContent & {
     user?: string;
     bot_id?: string;
+    client_msg_id?: string;
     files?: SlackFile[];
     edited?: { ts?: string };
   };
@@ -233,18 +234,14 @@ export function readMuseAnswer(input: unknown): MuseAnswer | null {
   return { channel, thread, handoff, sideChat };
 }
 
-/** A command for Autolinear (`Sync.onCommand`): from Hermes's message, or Leon's `/autolinear`. */
+/** A status command from a reply in the issue's Control Thread. */
 export interface CommandJob {
   channel: string;
-  /** Hermes's message ts, progress card ts plus edit ts, or Leon's `slash-<trigger id>`. */
   ts: string;
-  /** The Slack thread parent, or the command's own timestamp for a top-level message. */
-  threadTs?: string;
-  /** Hermes's whole message, or Leon's words after `/autolinear`. */
+  threadTs: string;
+  /** The words after Autolinear's mention. */
   text: string;
   by: "hermes" | "leon";
-  /** Where Leon's slash command is answered (Slack's `response_url`, ephemeral). */
-  responseUrl?: string;
 }
 
 /** What a command came to: told back to Leon, or to Hermes when it didn't work. */
@@ -281,8 +278,6 @@ export interface SyncDeps {
    * explains command failures.
    */
   autolinear?: SlackCall | null;
-  /** Answers Leon's `/autolinear` at Slack's `response_url`. Tests pass a fake. */
-  respond?: (url: string, text: string) => Promise<void>;
   /** Keeps Routine projects in step with Muse's routines (`routines` jobs). Without it they're logged. */
   routines?: Pick<Routines, "run"> | null;
   /**
@@ -292,18 +287,6 @@ export interface SyncDeps {
   waker?: {
     answer(ask: WakerAsk, reply: { case: string | null; note: string }): Promise<string | null>;
   } | null;
-}
-
-/** Answers a slash command, visible only to whoever typed it. */
-async function respondAt(url: string, text: string): Promise<void> {
-  if (!url.startsWith("https://hooks.slack.com/")) throw new Error("not a Slack response URL");
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ response_type: "ephemeral", text }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!response.ok) throw new Error(`Slack's response URL answered ${response.status}`);
 }
 
 interface ChannelInfo {
@@ -348,6 +331,9 @@ export const ANSWER_SETTLE_MS = 10_000;
 
 /** How long after Hermes last posted or edited a message its command is read and carried out. */
 export const COMMAND_SETTLE_MS = 3000;
+
+/** Allow the Hermes relay to refresh the parent before Slack archives the channel. */
+export const CONTROL_ARCHIVE_MS = 90_000;
 
 /**
  * How many times Autolinear asks Hermes for a command (a reminder, or why a command didn't work)
@@ -474,6 +460,7 @@ const PROJECT_RETRY_MS = 30 * 60_000;
 const issueTimer = (issueId: string) => `timer:${issueId}`;
 /** When an issue in Executing goes to `leaseEndedTarget`, unless something works on it first. */
 const leaseKey = (issueId: string) => `lease:${issueId}`;
+const controlArchiveKey = (issueId: string) => `control-archive:${issueId}`;
 const leaseCommentKey = (commentId: string) => `lease-comment:${commentId}`;
 /** Recorded once an issue's due time has been announced, so it is announced once. */
 const dueKey = (issueId: string, at: number) => `due:${issueId}:${at}`;
@@ -524,7 +511,6 @@ export class Sync {
   readonly #log: (event: string, fields?: Record<string, unknown>) => void;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #autolinear: SlackCall | null;
-  readonly #respond: (url: string, text: string) => Promise<void>;
   readonly #routines: Pick<Routines, "run"> | null;
   readonly #waker: SyncDeps["waker"];
   #botUserId: string | null = null;
@@ -547,7 +533,6 @@ export class Sync {
     this.#log = deps.log ?? (() => {});
     this.#botUserId = deps.botUserId ?? null;
     this.#autolinear = deps.autolinear ?? null;
-    this.#respond = deps.respond ?? respondAt;
     this.#routines = deps.routines ?? null;
     this.#waker = deps.waker ?? null;
   }
@@ -577,7 +562,13 @@ export class Sync {
     else if (kind === "adopted") await this.onAdopted(payload as Adoption);
     else if (kind === "answered") await this.onAnswered(payload as Answer);
     else if (kind === "command") await this.onCommand(payload as CommandJob);
-    else if (kind === "stuck") await this.onStuck(payload as Stuck);
+    else if (kind === "control-archive") {
+      const { id } = payload as { id: string };
+      const record = this.#store.issue(id);
+      const issue = record?.archived ? await this.#linear.issue(id) : null;
+      if (record && issue && this.#c.closedStateTypes.includes(issue.state.type))
+        await this.#archive(record.channelId);
+    } else if (kind === "stuck") await this.onStuck(payload as Stuck);
     else if (kind === "unseen") await this.onUnseen(payload as Unseen);
     else if (kind === "lease") await this.onLeaseEnded((payload as { id: string }).id);
     else if (kind === "turns") this.onTurns(payload as Turns);
@@ -692,7 +683,16 @@ export class Sync {
         if (mode === "live" && prev.stateName !== issue.state.name)
           await this.#notifyStatus(prev.channelId, prev.stateName, issue);
         await this.#unplace(prev.channelId);
-        await this.#archive(prev.channelId);
+        if (this.#store.controlThread(prev.channelId)) {
+          const now = this.#now();
+          this.#store.setTimer(
+            controlArchiveKey(issue.id),
+            "control-archive",
+            { id: issue.id },
+            now + CONTROL_ARCHIVE_MS,
+            now,
+          );
+        } else await this.#archive(prev.channelId);
       }
       const closed = {
         ...prev,
@@ -704,6 +704,7 @@ export class Sync {
       this.#store.putIssue(closed);
       return closed;
     }
+    this.#store.setTimer(controlArchiveKey(issue.id), "control-archive", null, null, this.#now());
 
     // autolinear opens its issues' channels itself and hands them over (`adopt`) within a second or
     // so. Wait for that rather than race it to a second channel; if it never comes, the issue gets
@@ -1043,12 +1044,44 @@ export class Sync {
 
   async onSlackMessage(event: SlackMessageEvent): Promise<void> {
     if (event.type !== "message") return;
+    if (
+      event.subtype &&
+      !["message_changed", "file_share", "thread_broadcast", "bot_message"].includes(event.subtype)
+    )
+      return;
+    const edited = event.subtype === "message_changed" ? event.message : undefined;
+    const message = edited ?? event;
+    const actor = message.user;
+    const revision = edited ? (edited.edited?.ts ?? event.ts ?? edited.ts) : message.ts;
+    const root = this.#store.controlThread(event.channel);
+    const controlReply = root !== null && message.thread_ts === root && message.ts !== root;
+    if (actor === this.#c.hermesUserId) {
+      if (this.#store.issueByChannel(event.channel)) {
+        const words = commandLine(
+          hermesCommandContent(message)?.text ?? "",
+          this.#c.autolinearUserId,
+        );
+        if (words !== null && !controlReply) return;
+        await this.#noteWork(event);
+        if (!edited && NO_TURN_NOTICE.test(message.text ?? "")) {
+          this.#store.markFired(noticeKey(event.channel, message.ts), this.#now());
+        } else if (controlReply)
+          this.#queueCommand(event.channel, message, revision, "hermes", words);
+      } else this.#onWatcherAnswer(event.channel, message, edited ? revision : undefined);
+      return;
+    }
+    const marker = message.client_msg_id ?? event.client_msg_id;
+    const relayed =
+      marker?.startsWith(CLIENT_MSG_ID_PREFIX) || marker?.startsWith(RETIRED_RESUME_MSG_ID_PREFIX);
+    if (actor === this.#c.leonUserId && !message.bot_id && !relayed) {
+      const words = commandLine(message.text ?? "", this.#c.autolinearUserId);
+      if (controlReply && (words !== null || edited))
+        this.#queueCommand(event.channel, message, revision, "leon", words);
+      if (words !== null) return;
+    }
     await this.#noteWork(event);
+    if (relayed) return;
     if (event.subtype === "message_changed") {
-      const edited = event.message;
-      // Hermes can stream a reply by editing it, so its command can first show up in an edit.
-      if (edited?.user === this.#c.hermesUserId)
-        return this.#onHermesMessage(event.channel, edited, edited.edited?.ts ?? event.ts);
       if (!edited || edited.bot_id || !edited.user) return;
       const known = this.#store.commentBySlack(event.channel, edited.ts);
       if (known?.origin === "slack")
@@ -1059,14 +1092,7 @@ export class Sync {
       return;
     }
     if (!event.user) return;
-    if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
-      return;
-    // Hermes's posts aren't mirrored, but one can carry a command for Autolinear.
-    if (event.user === this.#c.hermesUserId) return this.#onHermesMessage(event.channel, event);
     if (event.bot_id) return;
-    // Hermes posting as Leon through slack-as-leon, to wake other bots; not Leon's own words.
-    if (event.client_msg_id?.startsWith(CLIENT_MSG_ID_PREFIX)) return;
-    if (event.client_msg_id?.startsWith(RETIRED_RESUME_MSG_ID_PREFIX)) return;
     const rec = this.#store.issueByChannel(event.channel);
     if (!rec || rec.archived) return;
     if (this.#store.commentBySlack(event.channel, event.ts)) return;
@@ -1421,98 +1447,79 @@ export class Sync {
     this.#log("autolinear_muse_answer", { issue: issue.identifier, handoff: answer.handoff });
   }
 
-  /**
-   * Hermes's message in an issue channel, new or edited. A line that starts with Autolinear's mention
-   * is a command: the turn has said what to do from the moment the line shows up, and the command is
-   * read and carried out (`onCommand`) once Hermes hasn't edited the message for a few seconds.
-   * Mentioning Leon moves nothing, here or in a Linear comment (Leon's rule, 2026-11-23: issues move
-   * only by explicit commands).
-   */
-  async #onHermesMessage(
-    channelId: string,
+  /** Wait briefly for an edit to a command before applying it once. */
+  #queueCommand(
+    channel: string,
     message: SlackMessageContent,
-    editedAt?: string,
-  ): Promise<void> {
-    const rec = this.#store.issueByChannel(channelId);
-    if (!rec || rec.archived) return this.#onWatcherAnswer(channelId, message, editedAt);
+    revision: string,
+    by: CommandJob["by"],
+    words: string | null,
+  ): void {
     const { ts, thread_ts: threadTs } = message;
-    if (!editedAt && NO_TURN_NOTICE.test(message.text ?? "")) {
-      this.#store.markFired(noticeKey(channelId, ts), this.#now());
-      return this.#log("hermes_no_turn_notice", { issue: rec.issueId, ts });
-    }
-    const content = hermesCommandContent(message);
-    if (!content) return;
-    const { text, progress } = content;
-    let commandTs = ts;
-    if (progress) {
-      const revision = editedAt ?? ts;
-      if (!/^[0-9]+\.[0-9]{6}$/.test(revision)) return;
-      const digest = text ? await stableUuid(text) : "";
-      if (!this.#store.progressAnswerChanged(channelId, ts, revision, digest)) return;
-      commandTs = `${ts}:${revision}`;
-    }
-    if (commandLine(text, this.#c.autolinearUserId) === null) return;
+    if (!threadTs || !/^\d+\.\d{6}$/.test(revision)) return;
+    if (!this.#store.commandChanged(channel, ts, revision, words === null ? "" : "!" + words))
+      return;
+    const key = `command:${channel}:${ts}`;
     const now = this.#now();
-    this.#store.markFired(saidKey(channelId, commandTs), now);
-    if (this.#store.fired(doneKey(channelId, commandTs))) return;
-    const job: CommandJob = {
-      channel: channelId,
-      ts: commandTs,
-      threadTs: threadTs ?? ts,
-      text,
-      by: "hermes",
-    };
-    this.#store.setTimer(
-      `command:${channelId}:${ts}`,
-      "command",
-      job,
-      now + COMMAND_SETTLE_MS,
-      now,
-    );
+    if (words === null) {
+      this.#store.setTimer(key, "command", null, null, now);
+      return;
+    }
+    this.#store.markFired(saidKey(channel, ts), now);
+    if (this.#store.fired(doneKey(channel, ts))) return;
+    const job: CommandJob = { channel, ts, threadTs, text: words, by };
+    const at = now + COMMAND_SETTLE_MS;
+    // An edit can arrive in the same millisecond as the original.
+    this.#store.setTimer(key, "command", null, null, now);
+    this.#store.setTimer(key, "command", job, at, now);
   }
 
-  /**
-   * A command for Autolinear (Leon's rule, 2026-11-23; `#command`): from the last line of Hermes's
-   * message that starts with Autolinear's mention, or from Leon's `/autolinear`. `move` goes through
-   * at once, with its workflow details, and the channel follows; `stay` keeps the status. Successful
-   * Hermes commands run silently. Autolinear explains failures so Hermes can try again. Leon's slash
-   * command gets its answer privately. Each message or distinct progress answer acts once.
-   */
   async onCommand(job: CommandJob): Promise<void> {
+    const root = this.#store.controlThread(job.channel);
+    if (!root || job.threadTs !== root || job.ts === root || !/^\d+\.\d{6}$/.test(job.ts)) return;
     const done = doneKey(job.channel, job.ts);
     if (this.#store.fired(done)) return;
-    const words = job.by === "leon" ? job.text : commandLine(job.text, this.#c.autolinearUserId);
     const rec = this.#store.issueByChannel(job.channel);
-    const pending = rec && this.#store.commandMove(rec.issueId);
+    if (!rec) return;
+    const pending = this.#store.commandMove(rec.issueId);
     const move = pending?.ts === job.ts ? pending : null;
-    const issue = rec && (!rec.archived || move) ? await this.#linear.issue(rec.issueId) : null;
-    const moved = issue !== null && issue.state.name === move?.toState;
-    const open = issue && !this.#c.closedStateTypes.includes(issue.state.type);
-    if (job.by === "leon") this.#store.markFired(saidKey(job.channel, job.ts), this.#now());
-    if (words !== null && (moved || open || job.by === "leon")) {
+    const issue = !rec.archived || move ? await this.#linear.issue(rec.issueId) : null;
+    if (issue) {
       let outcome: Outcome;
-      if (moved) {
+      if (issue.state.name === move?.toState) {
         // A previous attempt wrote to Linear. Finish syncing even if the command closed the issue.
         await this.syncIssue(issue, "live");
         outcome = { ok: true, text: `${issue.identifier} is now *${move.toState}*.` };
-      } else if (open) outcome = await this.#command(issue, words, job);
-      else outcome = { ok: false, text: "This isn't the channel of an open issue." };
-      if (job.by === "leon") {
-        if (job.responseUrl) await this.#respond(job.responseUrl, outcome.text);
-      } else if (!outcome.ok)
-        await this.#askHermes(issue!, job.channel, outcome.text, job.threadTs ?? job.ts);
-      if (outcome.ok && issue) {
+      } else if (!this.#c.closedStateTypes.includes(issue.state.type)) {
+        outcome = await this.#command(issue, job.text, job);
+      } else {
+        outcome = { ok: false, text: "This is the Control Thread of a closed issue." };
+      }
+      const parsed = parseCommand(job.text);
+      const help = parsed.ok && parsed.command.verb === "help";
+      if (!outcome.ok || help) {
+        if (job.by === "leon") {
+          const post = this.#autolinear ? this.#autolinearCall.bind(this) : this.#bot;
+          await post("chat.postMessage", {
+            channel: job.channel,
+            thread_ts: root,
+            text: outcome.text,
+            unfurl_links: false,
+          });
+        } else await this.#askHermes(issue, job.channel, outcome.text, root);
+      }
+      if (outcome.ok && !help) {
         this.#store.markFired(workedKey(job.channel, job.ts), this.#now());
         this.#store.dropAck(issue.id);
       }
     }
-    if (rec) this.#store.dropCommandMove(rec.issueId, job.ts);
+    this.#store.dropCommandMove(rec.issueId, job.ts);
     this.#store.markFired(done, this.#now());
   }
 
   /** Reads and carries out a command's words for an issue. */
   async #command(issue: LinearIssue, words: string, job: CommandJob): Promise<Outcome> {
-    const lead = job.by === "leon" ? "/autolinear" : "@Autolinear";
+    const lead = "@Autolinear";
     const parsed = parseCommand(words);
     if (!parsed.ok)
       return { ok: false, text: `I couldn't do that: ${parsed.error}.\n${commandUsage(lead)}` };
@@ -1530,7 +1537,7 @@ export class Sync {
    * `stay` keeps the status. In Executing, which Hermes's 👀 moved the issue to, it means the
    * status from before the 👀 (Leon's rule, 2026-11-25: LEON-487, 488 and 494 sat in Executing
    * after a `stay`). With no wait to go back to, Hermes has to say who is next, or which agent is
-   * still working (`move executing --until`). Leon's `/autolinear stay` keeps the status as it is.
+   * still working (`move executing --until`). Leon's `@Autolinear stay` keeps the status as it is.
    */
   async #stay(issue: LinearIssue, job: CommandJob, lead: string): Promise<Outcome> {
     const status = issue.state.name;
@@ -1697,7 +1704,7 @@ export class Sync {
     const posted = await this.#autolinearCall("chat.postMessage", {
       channel,
       text: `<@${this.#c.hermesUserId}> ${text}`,
-      thread_ts: threadTs,
+      thread_ts: this.#store.controlThread(channel) ?? threadTs,
       unfurl_links: false,
     });
     this.#store.markFired(askedKey(channel, posted.ts as string), now);

@@ -115,8 +115,7 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
       "Send one Autolinear command only if this report calls for a different issue status. " +
       "If the status should stay the same, omit the command entirely, even if earlier " +
       "turns used `stay`. Do not post `stay` for a delegated agent's report. "
-    : "This is a Linear issue's channel. End the turn with one line of its own that tells " +
-      "Autolinear what to do with the channel. ";
+    : "This is a Linear issue's channel. Before finishing the turn, tell Autolinear what to do with the issue. ";
   const stay = report
     ? ""
     : ", or `stay` (keep the status; after your 👀 moved the issue to Executing, that means the " +
@@ -131,14 +130,14 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
       "Keep device-only verification pending until it runs. ";
   const reminder = report
     ? ""
-    : " When you forget, Autolinear reminds you here. Answer it with the line.";
+    : " When Autolinear reminds you or reports an error, send the corrected command in the Control Thread.";
   return (
     issueScope +
     " " +
     instructions +
-    "Start that line with " +
+    "Call slack_task_progress with the command words alone. It sends a separate " +
     mention +
-    ", written exactly so, then one of: " +
+    " reply under the Control Thread. Commands only work under that parent. Use one of: " +
     "`move done` (only once Leon has said it's done or to close it; finished work, your answer, his " +
     "silence or his thanks never count, so finished work gets `move leon`), " +
     "`move leon` (Leon needs to see, decide or do something; mention him in your message), " +
@@ -152,9 +151,8 @@ export function taskPrompt(inIssue: boolean, report: boolean, bot: string) {
     stay +
     ". " +
     dispatch +
-    "Set the issue status through Autolinear. Mentioning Leon only notifies him." +
-    reminder +
-    " When Autolinear says a command didn't work, send a corrected line."
+    "Send every answer or important update for Leon as a new top-level channel message, and keep collaboration in the Control Thread. Mentioning Leon only notifies him." +
+    reminder
   );
 }
 

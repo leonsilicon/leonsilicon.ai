@@ -86,6 +86,7 @@ export {
   AUTOLINEAR_ID_PREFIX,
   autolinearIssueId,
   COMMAND_SETTLE_MS,
+  CONTROL_ARCHIVE_MS,
   excerptQuote,
   hermesCommandContent,
   isAutolinearIssue,

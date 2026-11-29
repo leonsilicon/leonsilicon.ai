@@ -41,6 +41,7 @@ import urllib.request
 from typing import Any, Optional
 
 from .._bridge import acall, acall_with_host, call, on_host
+from ..hermes22muse.progress import split_control_answer
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,9 @@ def wire(native, adapter) -> None:
             normalized, team_id, channel_id = accepted
             if not isinstance(normalized, dict):
                 return accepted
+            if normalized.get("user") == settings["user"] and split_control_answer(
+                    normalized.get("text") or "")[1]:
+                return None  # Only the status worker should handle Autolinear commands.
             team, ts = str(team_id or ""), str(normalized.get("ts") or "")
             edit = bool(normalized.get("_slack_changed_event_ts"))
             # An edit is judged as the message it changes: an unfurl leaves Leon's text as it was.

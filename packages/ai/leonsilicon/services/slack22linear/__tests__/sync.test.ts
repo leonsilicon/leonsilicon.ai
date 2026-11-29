@@ -20,6 +20,7 @@ import {
   ANSWER_SETTLE_MS,
   autolinearIssueId,
   COMMAND_SETTLE_MS,
+  CONTROL_ARCHIVE_MS,
   EXECUTING_MS,
   LEASE_MS,
   MAX_REMINDERS,
@@ -600,8 +601,6 @@ function setup(now = Date.UTC(2026, 10, 18, 20, 0), extra: Partial<SyncDeps> = {
   const sql = memorySql();
   const store = new Store(sql);
   const issueMetadata = new IssueMetadata(sql);
-  /** What Leon's `/autolinear` was told, through Slack's response URL. */
-  const responses: { url: string; text: string }[] = [];
   /** What the sync logged, as [event, fields]. */
   const logs: [string, Record<string, unknown> | undefined][] = [];
   const sync = new Sync({
@@ -616,9 +615,6 @@ function setup(now = Date.UTC(2026, 10, 18, 20, 0), extra: Partial<SyncDeps> = {
     bot: slack.bot,
     session: slack.session,
     autolinear: slack.autolinear,
-    respond: async (url, text) => {
-      responses.push({ url, text });
-    },
     now: () => clock.now,
     sleep: async () => {},
     log: (event, fields) => logs.push([event, fields]),
@@ -636,7 +632,7 @@ function setup(now = Date.UTC(2026, 10, 18, 20, 0), extra: Partial<SyncDeps> = {
     }
     throw new Error("the queue never settled");
   };
-  return { linear, slack, store, sync, clock, drain, responses, issueMetadata, logs };
+  return { linear, slack, store, sync, clock, drain, issueMetadata, logs };
 }
 
 const issueHook = (id: string, action = "update") => ({ action, type: "Issue", data: { id } });
@@ -1720,11 +1716,16 @@ async function hermesReacts(
   await t.drain();
 }
 
+const CONTROL_ROOT = "1794100000.000002";
+
 async function issueChannel(t: ReturnType<typeof setup>, status = "Awaiting Init") {
   const issue = t.linear.addIssue(427, "testing autolinear", status);
   await t.sync.run("linear", issueHook(issue.id, "create"));
   t.clock.now += 60_000;
-  return { issue, channel: t.slack.channels[0]! };
+  const channel = t.slack.channels[0]!;
+  t.slack.say(channel.id, HERMES, "*Control Thread*", { ts: CONTROL_ROOT });
+  t.store.registerControlThread(t.store.issue(issue.id)!, CONTROL_ROOT);
+  return { issue, channel };
 }
 
 const autolinearReactions = (t: ReturnType<typeof setup>, ts: string) =>
@@ -1786,8 +1787,7 @@ test("the Linear webhook retries the automatic move reaction on the exact Slack 
 test("an explicit move to Executing in an edited Hermes reply is silent", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  const parent = t.slack.say(channel.id, LEON, "Original message");
-  const reply = t.slack.say(channel.id, HERMES, "Working on it", { thread_ts: parent.ts });
+  const reply = t.slack.say(channel.id, HERMES, "Working on it", { thread_ts: CONTROL_ROOT });
   const posts = t.slack.posts.length;
   await t.sync.run("slack", {
     type: "message",
@@ -1807,19 +1807,28 @@ test("a retried closing command archives the channel silently", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
   const text = `<@${AUTO}> move done`;
-  const { ts } = t.slack.say(channel.id, HERMES, text);
+  const { ts } = t.slack.say(channel.id, HERMES, text, { thread_ts: CONTROL_ROOT });
   const posts = t.slack.posts.length;
-  const job: CommandJob = { channel: channel.id, ts, text, by: "hermes" };
+  const job: CommandJob = {
+    channel: channel.id,
+    ts,
+    threadTs: CONTROL_ROOT,
+    text: "move done",
+    by: "hermes",
+  };
   t.slack.failures.push(
     { who: "bot", method: "conversations.archive", code: "ratelimited" },
     { who: "leon", method: "conversations.archive", code: "ratelimited" },
   );
-  await assert.rejects(t.sync.run("command", job), /ratelimited/);
+  await t.sync.run("command", job);
   assert.equal(issue.state.name, "Done");
   assert.equal(channel.archived, false);
+  assert.match(t.issueMetadata.snapshot(), /"statusName":"Done"/);
 
+  t.clock.now += CONTROL_ARCHIVE_MS;
+  await assert.rejects(t.drain(), /ratelimited/);
   await t.sync.run("linear", issueHook(issue.id));
-  await t.sync.run("command", job);
+  await t.drain();
   assert.deepEqual(t.slack.reactions, []);
   assert.equal(t.linear.updates.length, 1);
   assert.equal(t.slack.posts.length, posts);
@@ -1836,7 +1845,7 @@ async function hermesCommands(
 ) {
   const ts = tsAt(t.clock.now);
   const text = `${answer ? `${answer}\n\n` : ""}<@${AUTO}> ${line}`;
-  await t.sync.run("slack", hermesSays(channel, text, { ts, thread_ts: undefined }));
+  await t.sync.run("slack", hermesSays(channel, text, { ts, thread_ts: CONTROL_ROOT }));
   t.clock.now += COMMAND_SETTLE_MS;
   await t.drain();
   return ts;
@@ -1869,13 +1878,15 @@ test("Hermes's answer moves nothing; Autolinear reminds it, and its command move
   assert.ok(
     reminder!.text.includes("• `@Autolinear move done`: only once Leon has said it's done"),
   );
-  assert.equal(reminder!.thread_ts, undefined, "at the top of the channel");
+  assert.equal(reminder!.thread_ts, CONTROL_ROOT);
   assert.ok(channel.members.has(AUTO), "Autolinear's bot is in the channel");
 
   // Hermes's turn on the reminder ends with a command: the issue is done.
   t.clock.now += 5000;
   const command = await hermesCommands(t, channel.id, "move done", "Nothing left here.");
   assert.equal(issue.state.name, "Done");
+  t.clock.now += CONTROL_ARCHIVE_MS;
+  await t.drain();
   assert.equal(channel.archived, true);
   assert.deepEqual(autolinearReactions(t, command), []);
   assert.equal(t.slack.posts.length, posts + 1, "only the reminder was posted");
@@ -1988,9 +1999,9 @@ test("stay keeps the status, and a command in an edit is read once Hermes stops 
     subtype: "message_changed",
     channel: channel.id,
     ts: tsAt(t.clock.now + 1),
-    message: { ts, user: HERMES, bot_id: "B0HERMES01", text },
+    message: { ts, thread_ts: CONTROL_ROOT, user: HERMES, bot_id: "B0HERMES01", text },
   });
-  await t.sync.run("slack", hermesSays(channel.id, "Halfway", { ts, thread_ts: undefined }));
+  await t.sync.run("slack", hermesSays(channel.id, "Halfway", { ts, thread_ts: CONTROL_ROOT }));
   t.clock.now += 1000;
   await t.sync.run("slack", edit(`Halfway there.\n<@${AUTO}> st`));
   t.clock.now += 1000;
@@ -2013,104 +2024,95 @@ test("stay keeps the status, and a command in an edit is read once Hermes stops 
   assert.equal(autolinearPosts(t).length, 0);
 });
 
-for (const layout of ["legacy text", "Slack blocks"]) {
-  test(`new answers can move the issue again on the same task message with ${layout}`, async () => {
-    const t = setup();
-    const { issue, channel } = await issueChannel(t);
-    const source = await leonWrites(t, channel.id, "Send the report.");
-    t.clock.now += 1000;
-    const ts = tsAt(t.clock.now);
-    const edit = (answer: string, reports = "", continuation = "") => {
-      t.clock.now += 1000;
-      const revision = tsAt(t.clock.now);
-      const sections = layout === "legacy text" ? ["*Task progress*", reports] : [reports];
-      if (answer) sections.push(`*Update from Hermes*\n${answer}`);
-      if (continuation) sections.push(continuation);
-      const text = sections.filter(Boolean).join("\n\n");
-      const section = (body: string) => ({
-        type: "section",
-        text: { type: "mrkdwn", text: body, verbatim: true },
-      });
-      return {
-        type: "message",
-        subtype: "message_changed",
-        channel: channel.id,
-        ts: revision,
-        message: {
-          ts,
-          user: HERMES,
-          text: layout === "Slack blocks" ? text.replace(/\n+/g, " ") : text,
-          ...(layout === "Slack blocks" && {
-            blocks: [
-              {
-                type: "rich_text",
-                block_id: `hermes-task-progress/${answer ? "answer/" : ""}${revision}`,
-              },
-              ...sections.filter(Boolean).map(section),
-            ],
-          }),
-          edited: { ts: revision },
-        },
-      };
-    };
-
-    const assigned = `The report is being checked.\n<@${AUTO}> move executing`;
-    const first = edit(assigned);
-    await t.sync.run("slack", first);
-    await hermesReacts(t, channel.id, source);
-    assert.equal(issue.state.name, "Executing");
-    assert.equal(autolinearPosts(t).length, 0, "the answer already gave a command");
-    const updates = t.linear.updates.length;
-
-    await t.sync.run(
-      "slack",
-      edit(assigned, "\n\n*Latest agent updates*\n• Verified the recipient"),
-    );
-    assert.equal(t.store.timer(`command:${channel.id}:${ts}`), null);
-    assert.equal(t.linear.updates.length, updates);
-
-    if (layout === "Slack blocks") {
-      await t.sync.run("slack", edit("", `I found the old command:\n<@${AUTO}> move done`));
-      await t.sync.run("slack", {
-        type: "message",
-        channel: channel.id,
-        ts: tsAt(t.clock.now + 1),
-        thread_ts: ts,
-        user: HERMES,
-        text: `I found the old command:\n<@${AUTO}> move done`,
-        blocks: [{ block_id: "hermes-task-progress-note/example" }],
-      });
-      t.clock.now += COMMAND_SETTLE_MS;
-      await t.drain();
-      assert.equal(issue.state.name, "Executing");
-    }
-
-    const waiting = edit(`Please confirm the recipient.\n<@${AUTO}> move leon`);
-    await t.sync.run("slack", waiting);
-    await t.sync.run("slack", first);
-    t.clock.now += COMMAND_SETTLE_MS;
-    await t.drain();
-    assert.equal(issue.state.name, "Awaiting Leon");
-
-    const done = edit("Sent and verified.", "", `<@${AUTO}> move done`);
-    await t.sync.run("slack", done);
-    await t.sync.run("slack", done);
-    t.clock.now += COMMAND_SETTLE_MS;
-    await t.drain();
-    assert.equal(issue.state.name, "Done");
-    assert.equal(channel.archived, true);
+test("Autolinear ignores commands outside replies to the registered Control Thread", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t);
+  const text = "@Autolinear move done";
+  for (const thread_ts of [undefined, "1794100000.000001", CONTROL_ROOT]) {
+    const ts = thread_ts === CONTROL_ROOT ? CONTROL_ROOT : tsAt(t.clock.now);
+    await t.sync.run("slack", hermesSays(channel.id, text, { ts, thread_ts }));
+    await t.sync.run("slack", {
+      type: "message",
+      channel: channel.id,
+      ts,
+      thread_ts,
+      text,
+      user: LEON,
+    });
+    await t.sync.run("slack", {
+      type: "message",
+      subtype: "message_changed",
+      channel: channel.id,
+      ts,
+      message: { ts, thread_ts, text, user: HERMES },
+    });
+  }
+  await t.sync.run(
+    "slack",
+    hermesSays(channel.id, text, {
+      ts: tsAt(t.clock.now),
+      thread_ts: CONTROL_ROOT,
+      blocks: [{ block_id: "hermes-task-progress-note/example" }],
+    }),
+  );
+  await t.sync.run("command", {
+    channel: channel.id,
+    ts: "slash-legacy",
+    text: "move done",
+    by: "leon",
   });
-}
+  t.clock.now += COMMAND_SETTLE_MS;
+  await t.drain();
+  assert.equal(issue.state.name, "Awaiting Init");
+  assert.deepEqual(t.linear.updates, []);
+  assert.equal(t.linear.comments.size, 0);
+  assert.deepEqual(autolinearPosts(t), []);
 
-test("a command that doesn't work is answered under it, and reminders stop after the limit", async () => {
+  t.store.registerControlThread(t.store.issue(issue.id)!, "1794100000.000099");
+  assert.equal(t.store.controlThread(channel.id), CONTROL_ROOT);
+  await hermesCommands(t, channel.id, "move leon");
+  assert.equal(issue.state.name, "Awaiting Leon");
+  t.clock.now += 1000;
+  await hermesCommands(t, channel.id, "move done");
+  assert.equal(issue.state.name, "Done");
+});
+
+test("removing a command before it settles cancels the status change", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t);
+  const ts = tsAt(t.clock.now);
+  await t.sync.run(
+    "slack",
+    hermesSays(channel.id, "@Autolinear move done", { ts, thread_ts: CONTROL_ROOT }),
+  );
+  const revision = tsAt(t.clock.now + 1000);
+  await t.sync.run("slack", {
+    type: "message",
+    subtype: "message_changed",
+    channel: channel.id,
+    ts: revision,
+    message: {
+      ts,
+      thread_ts: CONTROL_ROOT,
+      text: "Checking first.",
+      user: HERMES,
+      edited: { ts: revision },
+    },
+  });
+  t.clock.now += COMMAND_SETTLE_MS;
+  await t.drain();
+  assert.equal(issue.state.name, "Awaiting Init");
+});
+
+test("a failed command is answered in the Control Thread, and reminders stop after the limit", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const message = await leonWrites(t, channel.id, "remind me about rogers");
   const posts = t.slack.posts.length;
   t.clock.now += 2000;
-  const lion = await hermesCommands(t, channel.id, "move lion");
+  await hermesCommands(t, channel.id, "move lion");
   const [answer] = autolinearPosts(t, posts);
-  assert.equal(answer!.thread_ts, lion);
+  assert.equal(answer!.thread_ts, CONTROL_ROOT);
   assert.ok(
     answer!.text.startsWith(
       `<@${HERMES}> I couldn't do that: no status is called "lion"; use one of Awaiting Init,`,
@@ -2180,7 +2182,7 @@ test("a turn the gateway stopped running gets a reminder; one that ends or is re
     reminder!.text,
   );
   assert.ok(reminder!.text.includes("which is *Executing*"));
-  assert.equal(reminder!.thread_ts, undefined, "at the top of the channel");
+  assert.equal(reminder!.thread_ts, CONTROL_ROOT);
   assert.equal(issue.state.name, "Executing", "a reminder moves nothing");
   t.clock.now += STUCK_MS;
   await t.drain();
@@ -2255,7 +2257,7 @@ test("Muse's unread answer gets Hermes asked in the handoff's thread", async () 
   const posts = t.slack.posts.length;
   await t.sync.run("muse-answer", answer);
   const [ask] = autolinearPosts(t, posts);
-  assert.equal(ask!.thread_ts, question, "in the handoff's thread");
+  assert.equal(ask!.thread_ts, CONTROL_ROOT);
   assert.ok(
     ask!.text.startsWith(
       `<@${HERMES}> Muse answered handoff \`${handoff}\` (https://muse.ai/thread/${handoff}), but none of your turns has read the answer`,
@@ -2368,7 +2370,7 @@ test("Leon's message that never reached Hermes is handed to it once the gateway 
   }
   const [handoff, ...more] = autolinearPosts(t, posts);
   assert.equal(more.length, 0);
-  assert.equal(handoff!.thread_ts, undefined, "at the top of the channel");
+  assert.equal(handoff!.thread_ts, CONTROL_ROOT);
   assert.ok(
     handoff!.text.startsWith(
       `<@${HERMES}> Leon wrote <https://app.slack.com/archives/${channel.id}/p${message.replace(".", "")}|this message> here 21 minutes ago, and it never reached you:`,
@@ -2444,11 +2446,11 @@ test("Autolinear rejects a handoff to Hermes without changing the issue", async 
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
   const posts = t.slack.posts.length;
-  const ts = await hermesCommands(t, channel.id, "move hermes", "I'll pick this up next.");
+  await hermesCommands(t, channel.id, "move hermes", "I'll pick this up next.");
   const [reply] = t.slack.posts.slice(posts);
   assert.equal(t.slack.posts.length, posts + 1);
   assert.equal(reply!.user, AUTO);
-  assert.equal(reply!.thread_ts, ts);
+  assert.equal(reply!.thread_ts, CONTROL_ROOT);
   assert.match(reply!.text, /Awaiting Hermes is only available in Linear/);
   assert.equal(issue.state.name, "Executing");
   assert.equal(t.linear.updates.length, 0);
@@ -2508,37 +2510,34 @@ test("Hermes's turn on a bot's ping owes a command as well", async () => {
   assert.ok(autolinearPosts(t).at(-1)!.text.includes("which is *Awaiting Start*."));
 });
 
-test("Leon's /autolinear moves the issue and answers him privately", async () => {
+test("Leon can move the issue from a reply in the Control Thread", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  const slash = (text: string, channelId = channel.id, n = 1): CommandJob => ({
-    channel: channelId,
-    ts: `slash-${n}`,
-    text,
-    by: "leon",
-    responseUrl: `https://hooks.slack.com/commands/${n}`,
-  });
   const message = await leonWrites(t, channel.id, "wait on rogers for me");
-  t.clock.now += 2000;
-  await t.sync.run("command", slash("move trigger --who Rogers"));
+  const leonCommand = async (words: string) => {
+    t.clock.now += 2000;
+    await t.sync.run("slack", {
+      type: "message",
+      channel: channel.id,
+      ts: tsAt(t.clock.now),
+      user: LEON,
+      text: "@Autolinear " + words,
+      thread_ts: CONTROL_ROOT,
+    });
+    t.clock.now += COMMAND_SETTLE_MS;
+    await t.drain();
+  };
+  await leonCommand("move trigger --who Rogers");
   assert.equal(issue.state.name, "Watching");
   assert.equal(t.slack.posts.at(-1)!.text, "*Awaiting Init* → *Watching* (Leon told Autolinear)");
-  assert.deepEqual(t.responses, [
-    { url: "https://hooks.slack.com/commands/1", text: "LEON-427 is now *Watching*." },
-  ]);
-  // It's the turn's command: Hermes's answer after it isn't reminded.
-  t.clock.now += 2000;
   await hermesPosts(t, channel.id, "Okay.");
   await hermesReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t).length, 0);
 
-  await t.sync.run("command", slash("move nowhere", channel.id, 2));
-  assert.ok(
-    t.responses.at(-1)!.text.startsWith(`I couldn't do that: no status is called "nowhere"`),
-  );
-  assert.ok(!t.responses.at(-1)!.text.includes("<@"), "no one is pinged");
-  await t.sync.run("command", slash("move done", "C-unmapped", 3));
-  assert.equal(t.responses.at(-1)!.text, "This isn't the channel of an open issue.");
+  await leonCommand("move nowhere");
+  const error = autolinearPosts(t).at(-1)!;
+  assert.match(error.text, /^I couldn't do that: no status is called "nowhere"/);
+  assert.equal(error.thread_ts, CONTROL_ROOT);
   assert.equal(issue.state.name, "Watching");
 });
 
@@ -2687,10 +2686,13 @@ test("agents' posts and `move executing --until` hold the lease; Autolinear's po
   assert.equal(t2.store.timer(`lease:${other.issue.id}`), t2.clock.now + EXECUTING_MS);
 });
 
-test("lease expiry retries the reaction on the edited progress card without posting to Slack", async () => {
+test("lease expiry retries the reaction on the Control Thread command without posting to Slack", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  const { ts } = t.slack.say(channel.id, HERMES, "*Task progress*", { ts: tsAt(t.clock.now) });
+  const { ts } = t.slack.say(channel.id, HERMES, "Working", {
+    ts: tsAt(t.clock.now),
+    thread_ts: CONTROL_ROOT,
+  });
   t.clock.now += 1000;
   const revision = tsAt(t.clock.now);
   await t.sync.run("slack", {
@@ -2699,8 +2701,9 @@ test("lease expiry retries the reaction on the edited progress card without post
     channel: channel.id,
     message: {
       ts,
+      thread_ts: CONTROL_ROOT,
       user: HERMES,
-      text: `*Task progress*\n\n*Update from Hermes*\n<@${AUTO}> move executing --until 45m`,
+      text: "@Autolinear move executing --until 45m",
       edited: { ts: revision },
     },
   });

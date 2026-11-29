@@ -113,6 +113,8 @@ def fake_adapter():
         _running=False,
         disconnect=AsyncMock(),
         send=send,
+        stop_typing=AsyncMock(),
+        _deliver_attachments=AsyncMock(),
         send_final_ledgered=send_final_ledgered,
         format_message=lambda text: text,
         sent=sent,
@@ -695,6 +697,15 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(plugin, "keep_crash_log"):
             ctx.wire(None, self.adapter)
         self.addAsyncCleanup(self.adapter.disconnect)
+        self.issue = {"identifier": "LEON-1", "url": "https://linear.app/leon/issue/LEON-1",
+                      "statusName": "Awaiting Init", "dueDate": None, "priority": 2, "root": None}
+
+        async def control_threads(channels, *, register=None):
+            if register:
+                self.issue["root"] = self.issue["root"] or register["root"]
+            return {CHANNEL: dict(self.issue)} if CHANNEL in channels else {}
+
+        self.adapter._hermes22muse_relay.control_threads = control_threads
         self.session = {"platform": "slack", "scope_id": TEAM, "chat_id": CHANNEL, "thread_id": "",
                         "message_id": REQUEST, "user_id": OWNER}
         patcher = patch.object(plugin, "session", lambda: dict(self.session))
@@ -789,7 +800,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         relay = self.adapter._hermes22muse_relay
         self.session.update(thread_id=root)
         guide = hooks["pre_llm_call"](platform="slack", session_id="s", turn_id="t")["context"]
-        self.assertTrue(guide.startswith("[Task progress]"))
+        self.assertTrue(guide.startswith("[Control Thread]"))
         self.assertIn("[Agent routing]", guide)
         # The running relay reports the reloaded copy's turns to autolinear.
         self.assertIn(CHANNEL, relay.turns.running())
@@ -808,7 +819,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         tools, hooks = self.register_again(wire=False)
         self.session.update(thread_id=root)
         guide = hooks["pre_llm_call"](platform="slack", session_id="s", turn_id="t")["context"]
-        self.assertTrue(guide.startswith("[Task progress]"))
+        self.assertTrue(guide.startswith("[Control Thread]"))
         self.assertIn(CHANNEL, relay.turns.running())
         self.assertEqual(hooks["pre_tool_call"](tool_name="terminal", args={})["action"], "block")
         result = json.loads(tools["slack_task_progress"]({"quick_answer": "I'll check your calendar."}))
@@ -854,7 +865,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.client.chat_postMessage.assert_awaited_once()
         post = self.client.chat_postMessage.await_args.kwargs
         self.assertNotIn("thread_ts", post)
-        self.assertEqual(post["text"], "Thinking…")
+        self.assertIn("*Control Thread*", post["text"])
         root = opening.source.thread_id
         self.assertNotEqual(root, REQUEST)
         self.assertEqual(opening.source.message_id, REQUEST)
@@ -898,17 +909,10 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.client.chat_postMessage.assert_awaited_once()
         update = self.client.chat_update.await_args.kwargs
         self.assertEqual(update["ts"], root)
-        progress_quote = (
-            "> *Progress*\n"
-            f"> • *Codex* · To Muse: Which constraints apply? <https://app.slack.com/archives/{CHANNEL}/"
-            "p1795000200000001|Open reply>\n"
-            f"> • *Grok Bot* · Browser check confirmed requirement A. <https://app.slack.com/archives/{CHANNEL}/"
-            "p1795000200000002|Open reply>"
-        )
-        self.assertEqual(update["text"], progress_quote)
-        [block] = update["blocks"]
-        self.assertEqual(block["text"], {"type": "mrkdwn", "text": progress_quote, "verbatim": True})
+        self.assertIn("|LEON-1>  ·  Awaiting Init  ·  High priority", update["text"])
         self.assertEqual(progress.read(route)["card"], root)
+        self.assertEqual({report["agent"] for report in progress.read(route)["reports"] if report["ts"]},
+                         {"Codex", "Grok Bot"})
 
         # A Muse reply goes into the same Slack thread and is recorded with its Slack receipt.
         with self.store.connection() as db:
@@ -927,27 +931,9 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task_progress["queued"])
         self.assertEqual({item["agent"] for item in task_progress["reports"]}, {"Codex", "Grok Bot", "Muse"})
         await Store(self.store.directory).progress.flush(publisher)
-        update = self.client.chat_update.await_args.kwargs
-        self.assertEqual(update["ts"], root)
-        [block] = update["blocks"]
-        quote = block["text"]["text"]
-        self.assertTrue(quote.startswith("> *Progress*\n> Verified requirement A."))
-        self.assertIn("\n> • *Muse* · To Codex: The limit is 20.", quote)
+        self.client.chat_update.assert_awaited_once()  # Reports and notes stay below the parent.
         self.assertIn((root, "Verified requirement A. Codex is applying the limit."), posts(self.client))
         self.assertFalse(self.call("slack_task_progress")["queued"])
-
-        progress.finish(route, "Verified the result.\n\n@Autolinear move done")
-        with self.store.connection() as db:
-            progress.report(db, route, "Codex", "1795000201.000001", "1795000201.000001", "Confirmed.")
-        await Store(self.store.directory).progress.flush(publisher)
-        update = self.client.chat_update.await_args.kwargs
-        self.assertEqual(update["ts"], root)
-        self.assertIn("Confirmed.", update["text"])
-        self.assertIn("Verified the result.\n\n@Autolinear move done", update["text"])
-        self.assertEqual(update["blocks"][-1]["text"]["text"],
-                         "*Update from Hermes*\nVerified the result.\n\n@Autolinear move done")
-        self.assertEqual(self.call("slack_task_progress")["latest_answer"],
-                         "Verified the result.\n\n@Autolinear move done")
 
     async def test_a_new_task_shows_hermes_quick_answer_before_any_work(self):
         root = (await self.build_turn()).source.thread_id
@@ -957,12 +943,12 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
         # Leon's follow-up in the thread doesn't owe a quick answer; only the request that opened the card does.
         self.session.update(thread_id=root, message_id=LATER)
-        self.assertNotIn("[Task progress]", self.hooks["pre_llm_call"](platform="slack")["context"])
+        self.assertNotIn("[Control Thread]", self.hooks["pre_llm_call"](platform="slack")["context"])
         self.assertIsNone(check(tool_name="terminal", args={}))
 
         self.session.update(message_id=REQUEST)
         guide = self.hooks["pre_llm_call"](platform="slack")["context"]
-        self.assertTrue(guide.startswith("[Task progress]"))
+        self.assertTrue(guide.startswith("[Control Thread]"))
         self.assertIn("Before any other tool, call slack_task_progress with quick_answer", guide)
         self.assertIn("give your best answer now and say what you'll check", guide)
         self.assertIsNone(check(tool_name="slack_task_progress", args={}))
@@ -973,39 +959,21 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(check(tool_name="terminal", args={"command": "gcal list"}))
 
         self.assertIn("error", self.call("slack_task_progress", quick_answer="  "))
-        result = self.call("slack_task_progress", quick_answer="Probably 12 events, every Thursday since "
-                                                                 "September. I'll delete them all and check that "
-                                                                 "none are left.\n\n<!channel>")
+        quick = "Probably 12 events, every Thursday since September. I'll verify the series."
+        result = self.call("slack_task_progress", quick_answer=quick)
         self.assertTrue(result["queued"])
-        self.assertTrue(result["quick_answer"].startswith("Probably 12 events"))
         await self.store.progress.flush(publisher)
-        update = self.client.chat_update.await_args.kwargs
-        self.assertEqual(update["ts"], root)
-        quick = ("Probably 12 events, every Thursday since September. "
-                 "I'll delete them all and check that none are left.")
-        self.assertEqual(update["text"], quick + "\n&lt;!channel&gt;")
-        [quick_block] = update["blocks"]
-        self.assertEqual(quick_block["elements"][0]["elements"], [
-            {"type": "text", "text": quick + "\n<!channel>"}])
-        self.assertNotIn("[Task progress]", self.hooks["pre_llm_call"](platform="slack")["context"])
-        self.assertIn("post brief progress replies", self.hooks["pre_llm_call"](platform="slack")["context"])
+        self.assertIn((None, quick), posts(self.client))
+        self.assertNotIn("[Control Thread]", self.hooks["pre_llm_call"](platform="slack")["context"])
 
-        # A queued assignment is not an agent reply and does not show a Progress heading.
-        with self.store.connection() as db:
-            self.store.progress.report(db, route, "Muse", "", REQUEST, "Assigned. Waiting for the first reply.")
-        await self.store.progress.flush(publisher)
-        self.assertEqual(self.client.chat_update.await_args.kwargs["text"], quick + "\n&lt;!channel&gt;")
-
-        # Hermes can post a checked milestone while working. Retry only once and keep it after a restart.
+        # A failed delivery retries with the same Slack message ID across a restart.
         note = "Found the recurring series. The calendar identifies all 12 dates."
         self.assertTrue(self.call("slack_task_progress", summary=note)["queued"])
         send = self.client.chat_postMessage.side_effect
         self.client.chat_postMessage.side_effect = TimeoutError
         await self.store.progress.flush(publisher)
         attempt = self.client.chat_postMessage.await_args.kwargs
-        self.assertEqual(attempt["thread_ts"], root)
-        self.assertEqual(attempt["text"], note)
-        self.assertEqual(attempt["blocks"][0]["block_id"], f"hermes-task-progress-note/{attempt['client_msg_id']}")
+        self.assertEqual((attempt["thread_ts"], attempt["text"]), (root, note))
         self.assertEqual(attempt["blocks"][0]["text"], {"type": "plain_text", "text": note})
         with self.store.connection() as db:
             db.execute("UPDATE progress_notes SET due=0")
@@ -1013,141 +981,79 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         await Store(self.store.directory).progress.flush(publisher)
         self.assertEqual(self.client.chat_postMessage.await_args.kwargs["client_msg_id"], attempt["client_msg_id"])
         self.assertFalse(self.call("slack_task_progress", summary=note)["queued"])
-        await self.store.progress.flush(publisher)
-        self.assertEqual(posts(self.client).count((root, note)), 2)  # Initial request and retry only.
-        update = self.client.chat_update.await_args.kwargs
-        progress_quote = "> *Progress*\n> " + note
-        self.assertEqual(update["text"], quick + "\n&lt;!channel&gt;\n\n" + progress_quote)
-        self.assertEqual(update["blocks"][1]["text"]["text"], progress_quote)
+        self.client.chat_update.assert_awaited_once()
 
-        # The full answer joins the quick one; slack22linear still reads only the answer after its heading.
-        self.store.progress.finish(route, "Removed all 12 events.\n\n@Autolinear move done")
-        await self.store.progress.flush(publisher)
-        text = self.client.chat_update.await_args.kwargs["text"]
-        self.assertTrue(text.startswith(quick))
-        self.assertNotIn(progress_quote, text)
-        heading = "\n\n*Update from Hermes*\n"
-        self.assertEqual(text.count(heading), 1)
-        self.assertEqual(text[text.index(heading) + len(heading):],
-                         "Removed all 12 events.\n\n@Autolinear move done")
-
-        # A session that started before 2.13.0 still has the plan wording.
-        result = self.call("slack_task_progress", plan="I'll check the calendar again.")
-        self.assertEqual(result["quick_answer"], "I'll check the calendar again.")
-
-    async def test_long_final_answers_fit_slack_blocks_and_keep_the_command_text(self):
+    async def test_control_thread_refreshes_status_and_deadline_in_place(self):
         root = (await self.build_turn()).source.thread_id
-        first = "Results:\n" + "A verified result.\n" * 140
-        second = "The last result.\n\n@Autolinear move done"
-        answer = first + "Another verified result.\n" * 40 + second
-        self.adapter.truncate_message = Mock(return_value=[first, answer[len(first):]])
-        self.store.progress.finish((TEAM, CHANNEL, root), answer)
-        await self.store.progress.flush(Slack(self.adapter, BOT_TOKEN))
-        update = self.client.chat_update.await_args.kwargs
-        self.adapter.truncate_message.assert_called_once_with(answer, 2900)
-        self.assertEqual(update["text"], "*Update from Hermes*\n" + answer)
-        self.assertEqual(len(update["blocks"]), 2)
-        self.assertTrue(all(len(block["text"]["text"]) <= 3000 for block in update["blocks"]))
+        self.assertEqual(self.issue["root"], root)
+        progress = self.store.progress
+        publisher = Slack(self.adapter, BOT_TOKEN)
+        await progress.flush(publisher)
+        bar = self.client.chat_update.await_args.kwargs["blocks"][1]
+        self.assertEqual(bar["type"], "context")
+        self.assertIn("|LEON-1>  ·  Awaiting Init  ·  High priority", bar["elements"][0]["text"])
 
-    async def test_only_the_task_progress_thread_changes_the_card(self):
-        """Leon, 2026-11-26: "after i ask a follow up, hermes should NOT edit the original message. the original
-        message should only be edited based on new inputs in that message thread"."""
-        opening, follow_up = await asyncio.gather(self.build_turn(), self.build_turn(LATER))
-        root = opening.source.thread_id
-        route, progress = (TEAM, CHANNEL, root), self.store.progress
-        # The follow-up still runs in the card thread's conversation, so Hermes keeps its context.
-        self.assertEqual(follow_up.source.thread_id, root)
-        self.assertTrue(progress.is_follow_up(TEAM, CHANNEL, LATER))
-        await self.build_turn()  # Slack delivering the opening request twice doesn't make it a follow-up.
-        self.assertFalse(progress.is_follow_up(TEAM, CHANNEL, REQUEST))
-        thread = {"thread_id": root, "slack_team_id": TEAM}
-        event = SimpleNamespace(is_command=lambda: False)
-        sent = self.adapter.sent
-
-        first = "Probably the agent that runs your browser work. I'll check.\n\n@Autolinear stay"
-        await self.adapter.send_final_ledgered(event, "session", first, {**thread, "notify": True}, reply_to=REQUEST)
-        self.assertEqual(sent, [])
-        self.assertEqual(progress.read(route)["answer"], first)
-        version = progress.read(route)["version"]
-
-        # Leon's follow-up at the top of the channel: answered there, the card keeps its answer.
-        self.session.update(thread_id=root, message_id=LATER)
-        guide = self.hooks["pre_llm_call"](platform="slack")["context"]
-        self.assertTrue(guide.startswith("[Task progress] Leon wrote this message at the top of the issue channel"))
-        self.assertIn("only messages in that thread change Task progress",
-                      self.call("slack_task_progress", quick_answer="It's Grok Bot.")["error"])
-        self.assertTrue(self.call("slack_task_progress", summary="Grok Bot is the browser agent.")["queued"])
-        await progress.flush(Slack(self.adapter, BOT_TOKEN))
-        self.assertIn((root, "Grok Bot is the browser agent."), posts(self.client))
-        self.assertEqual(self.call("slack_task_progress")["latest_answer"], first)
-        draft = await self.adapter.send(CHANNEL, "The browser", metadata={
-            **thread, "expect_edits": True, "reply_to_message_id": LATER})
-        self.assertFalse(draft.success)  # Drafts still wait for the completed answer.
-        answer = "The browser agent is Grok Bot.\n\n@Autolinear stay"
-        result, _ = await self.adapter.send_final_ledgered(event, "session", answer, {**thread, "notify": True},
-                                                           reply_to=LATER)
-        self.assertEqual(result.message_id, "1795000300.000001")
-        self.assertEqual(sent, [(CHANNEL, answer, None, {"slack_team_id": TEAM, "notify": True})])
-        # The streaming consumer's final names the message it answers in its metadata (also after a redirect).
-        await self.adapter.send(CHANNEL, "Streamed answer.", metadata={
-            **thread, "notify": True, "reply_to_message_id": LATER})
-        self.assertEqual(sent[1], (CHANNEL, "Streamed answer.", None,
-                                   {"slack_team_id": TEAM, "notify": True, "reply_to_message_id": LATER}))
-        # A message for an agent still goes into the thread.
-        await self.adapter.send(CHANNEL, "To Muse: which agent did you use?", reply_to=LATER,
-                                metadata={**thread, "notify": True, "_hermes_task_answer": True})
-        self.assertEqual(sent[2][3]["thread_id"], root)
-        self.assertEqual(progress.read(route)["answer"], first)
-        self.assertEqual(progress.read(route)["version"], version)
-        # Hermes's notice about a message it turned away is no answer to the task (LEON-540): it goes
-        # into the thread like any reply, and the card keeps its answer.
-        notice = ("⚠️ Hermes already received a different message under this message id, so this "
-                  "version was not saved. Send it again as a new message to continue.")
-        await self.adapter.send_final_ledgered(event, "session", notice, {**thread, "notify": True},
-                                               reply_to=root)
-        self.assertEqual((sent[3][1], sent[3][3]["thread_id"]), (notice, root))
-        self.assertEqual(progress.read(route)["answer"], first)
-        self.assertEqual(progress.read(route)["version"], version)
-        del sent[3]
-
-        # Leon's reply in the card's thread changes the card.
-        in_thread = "1795000003.000001"
-        self.session.update(message_id=in_thread)
-        self.assertNotIn("[Task progress]", self.hooks["pre_llm_call"](platform="slack")["context"])
-        self.assertNotIn("error", self.call("slack_task_progress", summary="Checking with Grok Bot."))
-        await self.adapter.send_final_ledgered(event, "session", "It's Grok Bot.\n\n@Autolinear move done",
-                                               {**thread, "notify": True}, reply_to=in_thread)
-        self.assertEqual(len(sent), 3)
-        await progress.flush(Slack(self.adapter, BOT_TOKEN))
+        self.issue.update(statusName="Awaiting Leon", dueDate="2026-12-01", priority=0)
+        await progress.refresh_control_threads(self.adapter._hermes22muse_relay.control_threads)
+        await progress.flush(publisher)
         update = self.client.chat_update.await_args.kwargs
         self.assertEqual(update["ts"], root)
-        self.assertTrue(update["text"].endswith("*Update from Hermes*\nIt's Grok Bot.\n\n@Autolinear move done"))
-        self.assertNotIn("The browser agent is Grok Bot.", update["text"])
+        self.assertIn("|LEON-1>  ·  Awaiting Leon  ·  Due 2026-12-01", update["text"])
+        self.client.chat_postMessage.assert_awaited_once()
 
-        # A gateway update is a new reply in the original thread and carries the progress marker.
-        interim = {**thread, "_interim_send": True, "notify": True, "reply_to_message_id": in_thread}
-        commentary = "Grok Bot confirmed the active account."
-        result = await self.adapter.send(CHANNEL, commentary, reply_to=in_thread, metadata=interim)
-        self.assertTrue(result.success)
-        self.assertIsNotNone(result.message_id)
-        self.assertEqual(len(sent), 3)
-        post = self.client.chat_postMessage.await_args.kwargs
-        self.assertEqual(post["thread_ts"], root)
-        self.assertEqual(post["text"], commentary)
-        self.assertEqual(post["blocks"][0]["block_id"], f"hermes-task-progress-note/{post['client_msg_id']}")
-        self.assertEqual(progress.read(route)["answer"], "It's Grok Bot.\n\n@Autolinear move done")
+        await progress.refresh_control_threads(self.adapter._hermes22muse_relay.control_threads)
+        await progress.flush(publisher)
+        self.assertEqual(self.client.chat_update.await_count, 2)
 
-        # The gateway's fallback status path only provides the task route.
-        status = "I found the account overview."
-        await self.adapter.send(CHANNEL, status, metadata=thread)
-        post = self.client.chat_postMessage.await_args.kwargs
-        self.assertEqual((post["thread_ts"], post["text"]), (root, status))
-        self.assertIn("hermes-task-progress-note/", post["blocks"][0]["block_id"])
+    async def test_channel_replies_are_separate_from_control_work_and_commands(self):
+        opening, follow_up = await asyncio.gather(self.build_turn(), self.build_turn(LATER))
+        root = opening.source.thread_id
+        self.assertEqual(follow_up.source.thread_id, root)
+        progress = self.store.progress
+        route = (TEAM, CHANNEL, root)
+        self.assertTrue(progress.is_follow_up(TEAM, CHANNEL, LATER))
+        thread = {"thread_id": root, "slack_team_id": TEAM}
+        event = SimpleNamespace(is_command=lambda: False, source=opening.source)
+        publisher = Slack(self.adapter, BOT_TOKEN)
+        self.session.update(thread_id=root)
+        await progress.flush(publisher)
 
-        # A directed reply still goes to the agent as its own Slack message in the thread.
-        instruction = "To Grok Bot: check the expiration date."
-        await self.adapter.send(CHANNEL, instruction, reply_to=in_thread, metadata=interim)
-        self.assertEqual(sent[-1], (CHANNEL, instruction, in_thread, interim))
+        # Commands enter the durable thread outbox and regular answers go to Slack's channel.
+        self.assertTrue(self.call("slack_task_progress", command="move executing --until 2h")["queued"])
+        self.assertIn("error", self.call("slack_task_progress", thread_ts=LATER, command="move done"))
+        self.session.update(user_id="UAUTOLINEAR")
+        self.assertIn("error", self.call("muse_handoff", task="Run a check"))
+        self.assertFalse(self.call("slack_task_progress", command="move executing --until 2h")["queued"])
+        self.session.update(user_id=OWNER)
+        draft = await self.adapter.send(CHANNEL, "The browser", metadata={**thread, "expect_edits": True})
+        self.assertFalse(draft.success)
+        result, _ = await self.adapter.send_final_ledgered(
+            event, "session", "It is Grok Bot.\n\n@Autolinear move leon", {**thread, "notify": True},
+            reply_to=REQUEST)
+        self.assertEqual(result.message_id, "1795000300.000001")
+        self.assertEqual(self.adapter.sent[0], (CHANNEL, "It is Grok Bot.", None,
+                                               {"slack_team_id": TEAM, "notify": True}))
+        self.assertEqual(progress.read(route)["answer"], "It is Grok Bot.")
+        await progress.flush(publisher)
+        await progress.flush(publisher)
+        self.assertEqual(posts(self.client)[-2:], [
+            (root, "@Autolinear move executing --until 2h"), (root, "@Autolinear move leon")])
+
+        # Streamed replies and uploads that are part of the answer also belong in the channel.
+        await self.adapter.send(CHANNEL, "Streamed answer.", metadata={
+            **thread, "notify": True, "reply_to_message_id": LATER})
+        self.assertEqual(self.adapter.sent[-1], (CHANNEL, "Streamed answer.", None,
+                                               {"slack_team_id": TEAM, "notify": True}))
+        await self.adapter._deliver_attachments(event, object(), thread, anything_sent=True)
+        self.assertEqual(self.adapter._deliver_attachments.__wrapped__.await_args.args[2],
+                         {"slack_team_id": TEAM})
+
+        # Working notes and replies addressed to agents stay in the Control Thread.
+        await self.adapter.send(CHANNEL, "Checked the account.", metadata={**thread, "_interim_send": True})
+        self.assertEqual(posts(self.client)[-1], (root, "Checked the account."))
+        await self.adapter.send(CHANNEL, "To Muse: check this.", metadata={**thread, "notify": True})
+        self.assertEqual(self.adapter.sent[-1][3]["thread_id"], root)
+        self.assertIn("*Control Thread*", self.client.chat_update.await_args.kwargs["text"])
 
     async def test_a_button_prompt_in_the_card_thread_goes_to_the_channel_and_pings_leon(self):
         """LEON-586 (2026-11-27 and 11-28): both of Hermes's SOUL.md approvals waited in Task progress's thread,
@@ -1187,43 +1093,17 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         root = (await self.build_turn()).source.thread_id
         route, progress = (TEAM, CHANNEL, root), self.store.progress
         thread = {"thread_id": root, "slack_team_id": TEAM}
-        event = SimpleNamespace(is_command=lambda: False)
+        event = SimpleNamespace(is_command=lambda: False, source=SimpleNamespace(chat_id=CHANNEL))
         publisher = Slack(self.adapter, BOT_TOKEN)
         sent = self.adapter.sent
 
-        # A mention in code notifies nobody, so that answer still goes onto the card.
-        quoted = f"Hermes writes `<@{OWNER}>` to mention you.\n\n@Autolinear stay"
-        await self.adapter.send_final_ledgered(event, "session", quoted, {**thread, "notify": True}, reply_to=REQUEST)
-        self.assertEqual(sent, [])
-        self.assertEqual(progress.read(route)["answer"], quoted)
-
-        question = f"<@{OWNER}> The newer order is #9884. Approve this email?\n\n@Autolinear move leon"
+        question = f"<@{OWNER}> The newer order is #9884. Approve this email?"
         result, _ = await self.adapter.send_final_ledgered(event, "session", question, {**thread, "notify": True},
                                                            reply_to=REQUEST)
         self.assertEqual(result.message_id, "1795000300.000001")
         self.assertEqual(sent, [(CHANNEL, question, None, {"slack_team_id": TEAM, "notify": True})])
         await progress.flush(publisher)
-        update = self.client.chat_update.await_args.kwargs
-        self.assertEqual(update["ts"], root)
-        note = f"Asked you in <https://app.slack.com/archives/{CHANNEL}/p1795000300000001|a new message> in this channel."
-        self.assertTrue(update["text"].endswith("*Update from Hermes*\n" + note))
-        # The card shows neither the mention nor the command, which Autolinear reads from the new message.
-        self.assertNotIn(OWNER, update["text"])
-        self.assertNotIn("@Autolinear", update["text"])
-
-        # The same holds for an answer to Leon's reply in the card's thread, a streamed one included.
-        in_thread = "1795000003.000001"
-        await self.adapter.send(CHANNEL, f"Which card, <@{OWNER}|leon>?", metadata={
-            **thread, "notify": True, "reply_to_message_id": in_thread})
-        self.assertEqual(sent[1], (CHANNEL, f"Which card, <@{OWNER}|leon>?", None,
-                                   {"slack_team_id": TEAM, "notify": True, "reply_to_message_id": in_thread}))
-        self.assertIn("p1795000300000002|a new message", progress.read(route)["answer"])
-
-        # A mention of someone else stays on the card.
-        await self.adapter.send_final_ledgered(event, "session", "Sent it to <@U002>.", {**thread, "notify": True},
-                                               reply_to=in_thread)
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(progress.read(route)["answer"], "Sent it to <@U002>.")
+        self.assertNotIn(OWNER, self.client.chat_update.await_args.kwargs["text"])
 
     async def test_cards_from_before_plans_keep_working(self):
         with self.store.connection() as db:
@@ -1239,8 +1119,6 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_keeps_existing_slack_threads_and_retries_a_failed_open(self):
         self.assertIsNone((await self.build_turn(name="general")).source.thread_id)
-        self.assertEqual((await self.build_turn(LATER, thread_ts=REQUEST)).source.thread_id, REQUEST)
-        self.assertIsNone((await self.build_turn(user="UOTHER")).source.thread_id)
         self.client.chat_postMessage.assert_not_awaited()
 
         send = self.client.chat_postMessage.side_effect
@@ -1252,13 +1130,14 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.chat_postMessage.await_args_list[0].kwargs["client_msg_id"],
                          self.client.chat_postMessage.await_args_list[1].kwargs["client_msg_id"])
 
-    async def test_existing_issue_reuses_its_original_collaboration_thread(self):
-        route = (TEAM, CHANNEL, REQUEST)
-        self.store.progress.update(route, "Work is underway.")
-        await self.store.progress.flush(Slack(self.adapter, BOT_TOKEN))
-        self.assertIn("Collaboration thread", self.client.chat_postMessage.await_args.kwargs["text"])
-        self.assertEqual((await self.build_turn(LATER)).source.thread_id, REQUEST)
+    async def test_existing_issue_converts_its_hermes_owned_parent_in_place(self):
+        publisher = Slack(self.adapter, BOT_TOKEN)
+        root = await self.store.progress.open_thread(publisher, TEAM, CHANNEL, REQUEST)
+        self.assertEqual((await self.build_turn(LATER)).source.thread_id, root)
+        await self.store.progress.flush(publisher)
         self.client.chat_postMessage.assert_awaited_once()
+        self.assertEqual(self.client.chat_update.await_args.kwargs["ts"], root)
+        self.assertIn("*Control Thread*", self.client.chat_update.await_args.kwargs["text"])
 
     async def test_ignores_unmarked_or_outside_participants(self):
         receive = self.hooks["pre_gateway_dispatch"]

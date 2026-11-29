@@ -99,6 +99,8 @@ const MIGRATIONS = [
     issue_id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, state_name TEXT NOT NULL,
     channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, section TEXT, topic TEXT, archived INTEGER NOT NULL DEFAULT 0)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS issues_channel ON issues (channel_id)`,
+  `CREATE TABLE IF NOT EXISTS control_threads (
+    channel_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, root_ts TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comments (
     comment_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, channel_id TEXT NOT NULL, slack_ts TEXT NOT NULL,
     thread_ts TEXT, root_comment_id TEXT NOT NULL, origin TEXT NOT NULL)`,
@@ -198,6 +200,26 @@ export class Store {
   issueByChannel(channelId: string): IssueRecord | null {
     const row = this.#sql.exec(`SELECT * FROM issues WHERE channel_id = ?`, channelId)[0];
     return row ? toIssue(row) : null;
+  }
+
+  controlThread(channelId: string): string | null {
+    const row = this.#sql.exec(
+      `SELECT root_ts FROM control_threads JOIN issues USING (channel_id, issue_id)
+       WHERE channel_id = ?`,
+      channelId,
+    )[0];
+    return (row?.root_ts as string | undefined) ?? null;
+  }
+
+  registerControlThread(issue: IssueRecord, root: string): void {
+    this.#sql.exec(
+      `INSERT INTO control_threads(channel_id, issue_id, root_ts) VALUES (?, ?, ?)
+       ON CONFLICT (channel_id) DO UPDATE SET issue_id = excluded.issue_id, root_ts = excluded.root_ts
+       WHERE control_threads.issue_id != excluded.issue_id`,
+      issue.channelId,
+      issue.issueId,
+      root,
+    );
   }
 
   allIssues(): IssueRecord[] {
@@ -442,8 +464,8 @@ export class Store {
     this.#sql.exec(`UPDATE queue SET payload = ? WHERE id = ?`, JSON.stringify(payload), id);
   }
 
-  /** Remember the newest card revision. Agent-report edits carry the same answer digest. */
-  progressAnswerChanged(channel: string, ts: string, revision: string, digest: string): boolean {
+  /** Keep the newest Slack revision of a command, including edits that remove it. */
+  commandChanged(channel: string, ts: string, revision: string, digest: string): boolean {
     const prior = this.#sql.exec(
       `SELECT revision, answer_digest FROM progress_edits WHERE channel_id = ? AND message_ts = ?`,
       channel,

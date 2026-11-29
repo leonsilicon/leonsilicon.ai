@@ -152,12 +152,13 @@ function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConf
   if (event.subtype === "message_changed") {
     // People's edits, and Hermes's edits with a command (it can stream a reply by editing it).
     const edited = event.message;
-    if (edited?.user === config.hermesUserId) return hermesCommand(edited);
+    if (edited?.user === config.hermesUserId)
+      return Boolean(edited.thread_ts) || hermesCommand(edited);
     return !edited?.bot_id;
   }
+  if (event.user === config.hermesUserId) return hermesCommand(event);
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
     return false;
-  if (event.user === config.hermesUserId) return hermesCommand(event);
   return !event.bot_id;
 }
 
@@ -394,6 +395,51 @@ export class SyncObject {
       const { issueId } = (await request.json()) as { issueId: string };
       const issue = this.#store.issue(issueId);
       return json({ channel: issue && !issue.archived ? issue.channelId : null });
+    }
+    // Only the authenticated AutoLinear route forwards here. The first parent registered for
+    // an issue wins; Hermes can recover it even after losing its local relay database.
+    if (request.method === "POST" && url.pathname === "/control-threads") {
+      const { channels, register } = (await request.json()) as {
+        channels: string[];
+        register?: { channel: string; root: string };
+      };
+      if (register) {
+        const issue = this.#store.issueByChannel(register.channel);
+        if (!issue || issue.archived) return json({ error: "No open issue for this channel" }, 404);
+        this.#store.registerControlThread(issue, register.root);
+      }
+      const records = await Promise.all(
+        channels.map(async (channel) => {
+          const record = this.#store.issueByChannel(channel);
+          if (!record) return null;
+          let issue = this.#issueMetadata.get(channel);
+          if (!issue || issue.identifier !== record.identifier) {
+            const fresh = await new LinearClient(this.#env.LINEAR_API_KEY).issue(record.issueId);
+            if (fresh && this.#store.issueByChannel(channel)?.issueId === record.issueId) {
+              // A webhook can have supplied a newer snapshot while the lookup was in flight.
+              issue = this.#issueMetadata.get(channel);
+              if (!issue || issue.identifier !== record.identifier) {
+                this.#issueMetadata.save(channel, fresh);
+                issue = this.#issueMetadata.get(channel);
+              }
+            }
+          }
+          if (!issue || "deleted" in issue || issue.identifier !== record.identifier) return null;
+          const { identifier, url, statusName, dueDate, meta, priority, statusType } = issue;
+          return {
+            channel,
+            root: this.#store.controlThread(channel),
+            identifier,
+            url,
+            statusName,
+            statusType,
+            dueDate,
+            deadline: meta.due ?? null,
+            priority,
+          };
+        }),
+      );
+      return json({ records: records.filter((record) => record !== null) });
     }
     if (url.pathname === "/issue-metadata") {
       if (!this.#teamId) {

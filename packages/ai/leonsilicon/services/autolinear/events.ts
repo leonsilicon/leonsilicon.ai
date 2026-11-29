@@ -1,4 +1,5 @@
 import { CLIENT_MSG_ID_PREFIX } from "@-/ai.leonsilicon.services.slack-as-leon";
+import { commandLine } from "@-/ai.leonsilicon.services.slack22linear";
 import type { AutolinearConfig } from "#config";
 import type { IntakeMessage, SlackFileRef } from "#intake";
 
@@ -49,7 +50,7 @@ export function fastPathKind(
   if (!event.channel || !event.ts || !SLACK_TS.test(event.ts)) return null;
   if (config.skipChannels.includes(event.channel)) return null;
   const text = event.text ?? "";
-  if (/^\s*[/!]/.test(text)) return null;
+  if (/^\s*[/!]/.test(text) || commandLine(text, null) !== null) return null;
   for (const [, user] of text.matchAll(MENTION)) if (user !== config.hermesUserId) return null;
   if (event.channel_type === "im") return "dm";
   if (event.channel_type === "channel") return "channel";

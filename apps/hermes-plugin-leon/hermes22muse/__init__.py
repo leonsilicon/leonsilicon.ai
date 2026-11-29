@@ -10,11 +10,12 @@ import re
 import sys
 import time
 from contextlib import suppress
+from pathlib import Path
 
 from .._bridge import blocking, call
 from .muse import Muse
 from .museweb import ROUTES, MuseApiError, MuseLoginRequired, MuseWeb, MuseWebError
-from .progress import wire_progress_delivery
+from .progress import split_control_answer, wire_progress_delivery
 from .relay import Relay, Slack, Store, operation_id
 from .schedules import schedule_request
 from .turns import Turns
@@ -27,6 +28,25 @@ TOOLSET = "hermes22muse"
 WAIT = 330
 WAIT_SECONDS = {"type": "number", "minimum": 0, "maximum": WAIT,
                 "description": "Seconds to wait for a reply. Use 0 to queue the message and continue coordinating."}
+
+
+def update_control_thread_soul(home):
+    """Update the managed Slack section while preserving the profile's other instructions."""
+    soul = home / "SOUL.md"
+    if not soul.is_file():
+        return
+    text = soul.read_text(encoding="utf-8")
+    start = "<!-- leon-plugin:control-thread -->"
+    end = "<!-- /leon-plugin:control-thread -->"
+    rule = Path(__file__).with_name("SOUL.md").read_text(encoding="utf-8").strip()
+    section = f"{start}\n{rule}\n{end}"
+    pattern = rf"{re.escape(start)}.*?{re.escape(end)}"
+    if re.search(pattern, text, flags=re.DOTALL):
+        updated = re.sub(pattern, lambda _: section, text, count=1, flags=re.DOTALL)
+    else:
+        updated = text.rstrip() + "\n\n" + section + "\n"
+    if updated != text:
+        soul.write_text(updated, encoding="utf-8")
 
 HANDOFF_SCHEMA = {
     "name": "muse_handoff",
@@ -196,13 +216,10 @@ FILE_SCHEMA = {
 PROGRESS_SCHEMA = {
     "name": "slack_task_progress",
     "description": (
-        "Read the latest Hermes answer and the Grok Bot, Muse and Codex updates for this Slack task. "
-        "With quick_answer, show Leon your short first answer at the top of Task progress before you start the work. "
-        "With summary, post a brief progress reply in the task thread and update the card with checked milestones, "
-        "findings or blockers. During a later top-level follow-up, summary posts only in the thread. "
-        "Give your full answer as your final response so Hermes can save it to Task progress. "
-        "Only the request that opened Task progress and messages in its thread change it: Leon's later "
-        "messages at the top of the channel are answered there."
+        "Read the Control Thread and its agent updates. With quick_answer, post a short answer or important "
+        "update as a new channel message for Leon. With summary, post a coordination or progress note in "
+        "the Control Thread. With command, send Autolinear a status command in the Control Thread. "
+        "Give your full answer as your final response so it posts as a new channel message."
     ),
     "parameters": {
         "type": "object",
@@ -215,7 +232,9 @@ PROGRESS_SCHEMA = {
                                             "is done or confirmed unless you checked it. Set it before starting a "
                                             "new task, and again if Leon changes the task."},
             "summary": {"type": "string", "maxLength": 1200,
-                        "description": "A brief progress update for Leon about a new milestone, finding or blocker."},
+                        "description": "A brief working note for the Control Thread."},
+            "command": {"type": "string", "maxLength": 600,
+                        "description": "Autolinear command words, for example move leon, move executing --until 2h, or stay."},
         },
         "additionalProperties": False,
     },
@@ -492,7 +511,15 @@ def register(ctx):
         return run_tool("wait", args)
 
     def progress_tool(args, **_):
-        current = call(__file__, "slackTurn", session(), owner)
+        inbound = session()
+        current = call(__file__, "slackTurn", inbound, owner)
+        if (current is None and relay is not None and inbound.get("platform") == "slack"
+                and SLACK_TS.fullmatch(inbound.get("message_id") or "")
+                and relay.store.progress.is_control(
+                    (inbound.get("scope_id"), inbound.get("chat_id"), inbound.get("thread_id")))):
+            # A status reminder can start a turn as Autolinear. This grants access to the task
+            # outbox only, so Muse and other account tools still require Leon's own turn.
+            current = inbound
         if relay is None or current is None or not current["chat_id"].startswith(("C", "G")):
             return json.dumps({"error": "Open the Slack task channel to read or update its progress."})
         progress = relay.store.progress
@@ -506,26 +533,37 @@ def register(ctx):
         # Before 2.13.0 the quick answer was a plan; sessions that started then may still send `plan`.
         plan = args.get("quick_answer", args.get("plan"))
         summary = args.get("summary")
+        command = args.get("command")
+        control = entry is not None and entry.get("control") is not None
         follow_up = (plan is not None or summary is not None) and is_follow_up(current)
-        if follow_up and (plan is not None or root != current_root):
+        if follow_up and (root != current_root or (plan is not None and not control)):
             return json.dumps({"error": call(__file__, "followUpProgress")})
+        if command is not None:
+            if not control or root != current_root:
+                return json.dumps({"error": "Status commands require this task's Control Thread."})
+            if not isinstance(command, str) or len(command) > 600 or not re.fullmatch(
+                    r"(?:move\s+[^\r\n]+|stay|help)", command.strip(), re.IGNORECASE):
+                return json.dumps({"error": "Use one Autolinear command such as move leon or stay."})
+        if summary is not None and (not isinstance(summary, str) or not summary.strip() or len(summary) > 1200):
+            return json.dumps({"error": "Use a summary between 1 and 1200 characters."})
+        if (plan is not None or summary is not None) and root != current_root and entry is None:
+            return json.dumps({"error": "That collaboration thread is unknown in this channel."})
+        note_queued = False
         if plan is not None:
             if not isinstance(plan, str) or not plan.strip() or len(plan) > 600:
                 return json.dumps({"error": "Use a quick answer between 1 and 600 characters."})
-            if root != current_root and entry is None:
-                return json.dumps({"error": "That collaboration thread is unknown in this channel."})
+            if control:
+                note_queued = progress.queue_note(route, current["message_id"],
+                                                  relay.slack.adapter.format_message(plan.strip()),
+                                                  delivery="channel")
             progress.set_plan(route, plan.strip())
             entry = progress.read(route)
-        note_queued = False
         if summary is not None:
-            if not isinstance(summary, str) or not summary.strip() or len(summary) > 1200:
-                return json.dumps({"error": "Use a summary between 1 and 1200 characters."})
-            if root != current_root and entry is None:
-                return json.dumps({"error": "That collaboration thread is unknown in this channel."})
             # A live plugin reload can still be using the previous relay until the gateway restarts.
             queue_note = getattr(progress, "queue_note", None)
             if callable(queue_note):
-                note_queued = queue_note(route, current["message_id"], summary.strip(), thread_only=follow_up)
+                note_queued = queue_note(route, current["message_id"], summary.strip(),
+                                         thread_only=control or follow_up) or note_queued
             elif follow_up:
                 return json.dumps({"error": call(__file__, "followUpProgress")})
             else:
@@ -533,9 +571,13 @@ def register(ctx):
             entry = progress.read(route)
         if entry is None:
             return json.dumps({"thread_ts": root, "recent_tasks": progress.recent(team, channel)})
+        if command is not None:
+            note_queued = progress.queue_note(route, current["message_id"], command.strip(),
+                                              delivery="command") or note_queued
         return json.dumps({"thread_ts": root, "progress_ts": entry["card"], "quick_answer": entry["plan"],
                            "summary": entry["summary"], "latest_answer": entry["answer"],
-                           "reports": entry["reports"], "queued": note_queued or entry["published"] < entry["version"]})
+                           "issue": json.loads(entry.get("control") or "null"), "reports": entry["reports"],
+                           "queued": note_queued or entry["published"] < entry["version"]})
 
     def guide(**kwargs):
         if relay is None or (kwargs.get("platform") or "slack") != "slack":
@@ -641,8 +683,13 @@ def register(ctx):
             return
         from hermes_constants import get_hermes_home
 
-        keep_crash_log(get_hermes_home())
-        current = Relay(Store(get_hermes_home() / "hermes22muse"), Slack(adapter, muse_token), muse, owner, app(),
+        home = get_hermes_home()
+        try:
+            update_control_thread_soul(home)
+        except (OSError, UnicodeError):
+            LOG.exception("Could not update the Slack Control Thread section of SOUL.md")
+        keep_crash_log(home)
+        current = Relay(Store(home / "hermes22muse"), Slack(adapter, muse_token), muse, owner, app(),
                         turns=turns)
         unwire_progress = wire_progress_delivery(current.slack, current.store.progress, owner)
         worker = asyncio.create_task(current.run())
@@ -670,12 +717,17 @@ def register(ctx):
                             "scope_id": source.scope_id, "chat_id": source.chat_id,
                             "message_id": source.message_id, "user_id": source.user_id}
                 prefix = os.getenv("AUTOLINEAR_CHANNEL_PREFIX", "").strip() or "leon"
-                if not call(__file__, "startsTaskThread", turn.raw_message or {}, incoming, owner,
-                            source.chat_name or "", prefix):
+                if (not source.scope_id or not source.chat_id.startswith(("C", "G")) or
+                        not call(__file__, "isTaskChannel", source.chat_name or "", prefix)):
                     return turn
+                event = turn.raw_message or {}
+                if source.user_id == owner and split_control_answer(event.get("text") or "")[1]:
+                    return None  # Autolinear handles these directly, including rejecting stray commands.
+                starts = call(__file__, "startsTaskThread", event, incoming, owner, source.chat_name or "", prefix)
                 try:
                     root = await current.store.progress.open_thread(
-                        current.slack, source.scope_id, source.chat_id, source.message_id,
+                        current.slack, source.scope_id, source.chat_id, source.message_id if starts else None,
+                        lookup=current.control_threads,
                     )
                 except Exception:
                     LOG.exception("Could not open Slack task progress in %s", source.chat_id)

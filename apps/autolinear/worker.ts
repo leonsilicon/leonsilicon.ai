@@ -9,15 +9,13 @@ import type {
   SlackMessageEvent,
 } from "@-/ai.leonsilicon.services.autolinear";
 import {
-  commandUsage,
   LinearClient,
-  parseCommand,
   readMuseAnswer,
   readSnapshot,
   readTurns,
   verifySlack,
 } from "@-/ai.leonsilicon.services.slack22linear";
-import type { Adoption, CommandJob } from "@-/ai.leonsilicon.services.slack22linear";
+import type { Adoption } from "@-/ai.leonsilicon.services.slack22linear";
 import { sessionClient } from "@-/ai.leonsilicon.services.slack-as-leon";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 
@@ -219,6 +217,33 @@ export default {
       return startIntake(env, message);
     }
 
+    if (request.method === "POST" && url.pathname === "/control-threads") {
+      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      const body = (await request.json().catch(() => null)) as {
+        channels?: unknown;
+        register?: { channel?: unknown; root?: unknown };
+      } | null;
+      const isChannel = (id: unknown): id is string =>
+        typeof id === "string" && /^[CG][A-Z0-9]{2,30}$/.test(id);
+      if (
+        !Array.isArray(body?.channels) ||
+        body.channels.length > 100 ||
+        !body.channels.every(isChannel) ||
+        (body.register !== undefined &&
+          (!isChannel(body.register?.channel) ||
+            !body.channels.includes(body.register.channel) ||
+            typeof body.register.root !== "string" ||
+            !/^\d{10,12}\.\d{6}$/.test(body.register.root)))
+      )
+        return json({ error: "Invalid Control Thread request" }, 400);
+      return env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
+        new Request("https://sync/control-threads", {
+          method: "POST",
+          body: JSON.stringify({ channels: [...new Set(body.channels)], register: body.register }),
+        }),
+      );
+    }
+
     // Leon's routines as Muse has them, from the hermes22muse relay on Hermes Cloud every few
     // minutes. slack22linear's queue keeps the Routine projects in step with them.
     if (request.method === "POST" && url.pathname === "/routines") {
@@ -261,8 +286,8 @@ export default {
       return queueSync(env, { id: `muse-answer:${body.id}`, kind: "muse-answer", payload: answer });
     }
 
-    // Leon's /autolinear: the commands Hermes gives Autolinear by mention, for the issue channel he
-    // types it in. slack22linear's queue carries it out and answers him privately.
+    // Slack app slash commands run from the channel composer. Status commands belong in the
+    // registered Control Thread, so acknowledge the old entry point without queueing work.
     if (request.method === "POST" && url.pathname === "/slack/commands") {
       const body = await request.text();
       if (!env.AUTOLINEAR_SLACK_SIGNING_SECRET) return json({ error: "not configured" }, 503);
@@ -274,34 +299,7 @@ export default {
         Date.now(),
       );
       if (!verified) return json({ error: "bad signature" }, 401);
-      const form = new URLSearchParams(body);
-      const privately = (text: string) => json({ response_type: "ephemeral", text });
-      const config = loadConfig(env as Record<string, string | undefined>);
-      if (form.get("user_id") !== config.leonUserId)
-        return privately("Only Leon gives me commands this way.");
-      const text = form.get("text") ?? "";
-      const parsed = parseCommand(text);
-      if (!parsed.ok || parsed.command.verb === "help")
-        return privately(
-          `${parsed.ok ? "In an issue's channel:" : `I couldn't do that: ${parsed.error}.`}\n${commandUsage("/autolinear")}`,
-        );
-      const trigger = form.get("trigger_id") || String(Date.now());
-      const job: CommandJob = {
-        channel: form.get("channel_id") ?? "",
-        ts: `slash-${trigger}`,
-        text,
-        by: "leon",
-        responseUrl: form.get("response_url") ?? undefined,
-      };
-      const queued = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
-        new Request("https://sync/enqueue", {
-          method: "POST",
-          body: JSON.stringify({ id: `command:${job.ts}`, kind: "command", payload: job }),
-        }),
-      );
-      log("slash_command", { channel: job.channel, text, status: queued.status });
-      // The outcome comes from the queue, through the response URL.
-      return queued.ok ? new Response(null, { status: 200 }) : privately("I couldn't queue that.");
+      return new Response(null, { status: 200 });
     }
 
     // The autolinear Slack app's user events: every message in Leon's DMs and public channels. One

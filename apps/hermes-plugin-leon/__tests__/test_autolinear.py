@@ -257,7 +257,7 @@ async def test_anyones_turn_in_an_issue_channel_gets_the_rule_with_autolinears_m
     assert intake.requests == []
     turn = _turn(adapter)
     assert turn.source.chat_id == ISSUE
-    assert "Start that line with <@U0AUTOLIN01>, written exactly so" in turn.channel_prompt
+    assert "separate <@U0AUTOLIN01> reply under the Control Thread" in turn.channel_prompt
     assert "Choose and coordinate agents as the work requires" in turn.channel_prompt
     assert "`move executing --until <45m, 2h or an RFC 3339 time, at most 24h>` (a delegated agent is still working on it" in turn.channel_prompt
     assert '`move watching --who "<who>"`' in turn.channel_prompt
@@ -293,7 +293,7 @@ async def test_delegated_reports_only_get_a_command_for_a_status_change(adapter,
 
 def test_without_the_bots_id_the_rule_asks_for_a_plain_mention(monkeypatch):
     monkeypatch.delenv(plugin.BOT_ENV, raising=False)
-    assert "Start that line with @Autolinear, written exactly so" in plugin.call(plugin.__file__, "taskPrompt", True, False, "")
+    assert "separate @Autolinear reply under the Control Thread" in plugin.call(plugin.__file__, "taskPrompt", True, False, "")
 
 
 @pytest.mark.parametrize("answers", [

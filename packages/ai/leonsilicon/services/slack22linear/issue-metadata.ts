@@ -67,6 +67,14 @@ export class IssueMetadata {
     return `[${rows.map(({ data }) => data).join(",")}]`;
   }
 
+  get(channelId: string): MatrixIssueRecord | null {
+    const row = this.#sql.exec(
+      `SELECT data FROM matrix_issue_metadata WHERE channel_id = ?`,
+      channelId,
+    )[0];
+    return row ? (JSON.parse(row.data as string) as MatrixIssueRecord) : null;
+  }
+
   #put(record: MatrixIssueRecord): void {
     this.#sql.exec(
       `INSERT INTO matrix_issue_metadata (channel_id, data) VALUES (?, ?)

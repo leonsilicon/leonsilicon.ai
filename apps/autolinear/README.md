@@ -2,7 +2,7 @@
 
 Runs [autolinear](../../packages/ai/leonsilicon/services/autolinear/README.md) as a Cloudflare Worker (since 2026-11-21): each of Leon's Slack messages that Hermes answers in his DM or a project channel (`project-…`, or a Watcher project's `watcher-…`; replies in task channels stay put, Leon 2026-11-26) gets a Linear issue in Awaiting Init and its own channel the moment it arrives, his message is edited to link the channel, and Hermes answers him there. Slack's own events, through the autolinear Slack app, start it as soon as Leon sends a message; Hermes's [autolinear plugin](../hermes-plugin-leon/autolinear/README.md) calls it too, and gets the same issue. [slack22linear](../slack22linear/README.md) takes the channel over.
 
-Since 2026-11-23 the autolinear Slack app is also a bot, **Autolinear** (Leon's rule): Hermes ends every turn in an issue channel with a line that tells it what to do with the channel (`@Autolinear move done`, `@Autolinear move leon`, `@Autolinear stay`…), and nothing moves on Hermes's answer otherwise. When a turn ends without one, Autolinear reminds Hermes. slack22linear reads the commands and posts as Autolinear ([Autolinear's commands](../../packages/ai/leonsilicon/services/slack22linear/README.md#autolinears-commands)); this Worker answers Leon's `/autolinear` with the same commands and hands them to slack22linear's queue.
+Hermes and Leon give **Autolinear** status commands as replies to the issue channel's **Control Thread**. slack22linear reads the commands and updates the issue. This Worker authenticates Hermes's requests to register each Control Thread parent and read its Linear status, deadline and priority. [Autolinear's commands](../../packages/ai/leonsilicon/services/slack22linear/README.md#autolinears-commands)
 
 ```text
 Slack Events (autolinear app, Leon's messages) ── POST /slack/events ─┐
@@ -11,7 +11,7 @@ Hermes (autolinear plugin) ─────────────────�
                                                           ├─▶ Slack as Leon: conversations.create
                                                           ├─▶ Slack: chat.postMessage (copy) → chat.update (channel link)
                                                           └─▶ slack22linear's SyncObject /adopt (runs alongside the copy)
-Slack's /autolinear (Leon) ──────────────────── POST /slack/commands ──▶ Worker ─▶ slack22linear's SyncObject /enqueue (job `command`)
+Hermes's Control Thread relay ──────────────── POST /control-threads ─▶ Worker ─▶ slack22linear's SyncObject
 hermes22muse relay (Muse's routines, every 10 min) ── POST /routines ──▶ Worker ─▶ slack22linear's SyncObject /enqueue (job `routines`)
 hermes22muse relay (running turns, every minute) ──── POST /turns ─────▶ Worker ─▶ slack22linear's SyncObject /enqueue (job `turns`)
 hermes22muse relay (a Muse answer nobody read) ────── POST /muse-answer ▶ Worker ─▶ slack22linear's SyncObject /enqueue (job `muse-answer`)
@@ -55,7 +55,7 @@ slack22linear must already have `/adopt` (deployed with it on 2026-11-21): autol
 
 ## Operating it
 
-- **`/autolinear`:** Leon types it in an issue channel with a command (`/autolinear move done`, `/autolinear help`). The Worker checks the signature and that Leon sent it, answers a command it can't read at once, and queues the rest in slack22linear's Durable Object (`/enqueue`, job `command`), which answers him privately through Slack's response URL. Logs: `slash_command`.
+- **Control Thread:** Hermes's bearer token authenticates registration and metadata lookup. To change a status, reply with `@Autolinear` to the registered parent in Slack.
 - **Turn it off:** remove `AUTOLINEAR_TOKEN` from Hermes's env (or disable the plugin), and uninstall the autolinear Slack app (or remove `AUTOLINEAR_SLACK_SIGNING_SECRET` from Infisical and deploy): Hermes answers messages where they are again. With only the app gone, it still works, a little later, through Hermes's call.
 - **Skip a channel:** add its ID to `AUTOLINEAR_SKIP_CHANNELS` in `.env.schema`, deploy, and set the same value in Hermes's env, so neither path starts on it.
 - **A message that should have moved didn't:** the gateway log says why (`autolinear: left … alone (<reason>)`, or a warning with the error); `vpx wrangler tail autolinear` shows `intake` or `intake_failed`.

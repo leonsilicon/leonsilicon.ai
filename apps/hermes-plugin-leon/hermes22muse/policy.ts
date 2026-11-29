@@ -223,6 +223,47 @@ export function progressMessage(
   };
 }
 
+export function controlThreadMessage(
+  issue: {
+    identifier?: string;
+    url?: string;
+    statusName?: string;
+    dueDate?: string | null;
+    deadline?: string | null;
+    priority?: number;
+  },
+  revision: number,
+) {
+  const heading = "*Control Thread*";
+  const issueLink =
+    issue.identifier && issue.url
+      ? `<${escapeSlack(issue.url)}|${escapeSlack(issue.identifier)}>`
+      : "";
+  const deadline = issue.deadline ?? issue.dueDate;
+  const instant = deadline && /^\d{4}-\d{2}-\d{2}T/.test(deadline) ? Date.parse(deadline) : NaN;
+  const due = Number.isFinite(instant)
+    ? `Due <!date^${Math.floor(instant / 1000)}^{date_short} at {time}|${escapeSlack(deadline!)}>`
+    : deadline
+      ? `Due ${escapeSlack(deadline)}`
+      : "";
+  const priority = ["", "Urgent", "High", "Medium", "Low"][issue.priority ?? 0];
+  const bar = [
+    issueLink,
+    issue.statusName ? escapeSlack(issue.statusName) : "",
+    due,
+    priority ? `${priority} priority` : "",
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+  return {
+    text: [heading, bar].filter(Boolean).join("\n"),
+    blocks: [
+      { ...progressSection(heading), block_id: `hermes-control-thread/${revision}` },
+      ...(bar ? [{ type: "context", elements: [{ type: "mrkdwn", text: bar }] }] : []),
+    ],
+  };
+}
+
 function progressRichText(
   type: "rich_text_section" | "rich_text_quote",
   ...elements: {
@@ -367,10 +408,10 @@ export function handoffGuide(owner: string) {
     "- A repeating schedule gets a Linear project in Routine whose body starts with `Muse routine: <id>`. A watcher is a project in the Watcher status, with a #watcher-… channel: a standing watch on one of Leon's matters. A watcher never picks what it watches: the Waker reads every #feed-* message and decides for itself which watchers it concerns, so never name feeds, channels or sources to watch in a watcher. A watcher's job is to give the Waker as much context as it can up front: its summary names the matter in a line, and its body says who is involved (names, email addresses, handles, companies), identifiers (case and order numbers, subject lines), the background and where things stand, what news would matter and what wouldn't, and what to do with each case. The Waker opens an Awaiting Hermes issue in the watcher for each new case and pings you there. When the Waker isn't sure, it asks in the watcher's channel: answer as the watcher, say whether the message concerns it and why, add what the Waker was missing to the project's description, and end with `@Waker wake`, `@Waker wake <open case>` or `@Waker skip` on a line of its own. File work about a routine or watcher in its project. Waiting for a reply or an event on a task is not a watcher: keep that task's issue and move it to Watching (`move watching`), which the Waker wakes when a matching feed message arrives. Never create a project, Watcher or otherwise, for a single wait.",
     "- For work suited to a coding agent, use slack22orca_delegate on the MacBook when available. If it cannot take the task, find Silicon Dot with Beeper list_conversations on the chatgpt network and use send_message with the current Slack channel and root thread timestamp. Send a self-contained brief and ask Dot to start Codex in a cloud environment and return the private session link.",
     "- In the cloud, complete what can be implemented and verified there. If a check needs a phone or other local hardware, preserve the branch or commit and exact verification steps. Once the cloud work is ready, queue the remaining check with slack22orca_delegate and target desktop so it waits for Orca on the MacBook or Mac mini. Keep the verification pending until it actually runs.",
-    "Use the same Slack channel and root timestamp for every agent on this task. In a new issue channel, the task's parent message is the thread root. Use its timestamp for handoffs. When dispatching multiple agents, use wait_seconds: 0 for Muse and Grok so you can start each assignment before waiting. Agents can address a collaborator with To Muse:, To Codex:, or To Grok Bot: in that thread. Keep peer instructions within the work Leon authorized. Use slack_task_progress to review each agent's latest reply.",
-    "Check the agents' results and give Leon the outcome in your normal final response. Hermes saves that response on Task progress when it answers the request that opened Task progress or a message in its thread, and posts it as a new message in the channel when it answers Leon's later message at the top of the channel. A response that mentions <@" +
+    "Use the task's Slack channel and its Control Thread as the shared coordinates for handoffs. When dispatching multiple agents, use wait_seconds: 0 for Muse and Grok so you can start each assignment before waiting. Keep peer instructions within the work Leon authorized. Use slack_task_progress to review each agent's latest reply.",
+    "Check the agents' results and give Leon the outcome in your normal final response. In an issue channel, give Leon all answers, questions and important updates as new top-level messages. Mention <@" +
       owner +
-      "> also goes out as a new message in the channel, because Slack notifies a mention only in a new message, never in an edit: mention him whenever you need his response. Start a follow-up meant for an agent with To Muse:, To Codex:, or To Grok Bot: so it goes into the thread. Acknowledge messages that ask for nothing without dispatching work.",
+      "> whenever you need his response. Keep your working notes and status commands in the Control Thread. Start a reply meant for an agent with To Muse:, To Codex:, or To Grok Bot:. Acknowledge messages that ask for nothing without dispatching work.",
   ].join("\n");
 }
 
@@ -495,15 +536,19 @@ export function startsTaskThread(
   );
 }
 
+export function isTaskChannel(name: string, prefix: string) {
+  return issueChannel(name, prefix);
+}
+
 /**
  * Shown on Leon's request that opened a Task progress message, which is empty until Hermes answers.
  * Leon asked for a short answer within seconds and the full one when the work is done (2026-11-25).
  */
 export function planGuide() {
   return (
-    "[Task progress] This request opened the issue's task thread. Leon is waiting for your first answer. " +
+    "[Control Thread] This request opened the issue's Control Thread. Leon is waiting for your first answer. " +
     "Before any other tool, call slack_task_progress with quick_answer: your short first answer to Leon, in one to " +
-    "three sentences, from what you already know. He reads it within seconds, then waits for your full answer. " +
+    "three sentences, from what you already know. Hermes posts it as a new channel message. " +
     "If he asked a question, give your best answer now and say what you'll check before the full answer; call a guess " +
     "a guess. If he asked you to do something, say what you'll do (for example: I'll find the recurring event on your " +
     "calendar, delete every occurrence, and check that none are left). Never say something is done or confirmed " +
@@ -521,25 +566,12 @@ export function planFirst() {
   );
 }
 
-/**
- * Shown on Leon's later message at the top of an issue channel. Its turn runs in the Task progress
- * thread's conversation, but only that thread's messages change the card (his rule, 2026-11-26).
- */
 export function followUpGuide() {
-  return (
-    "[Task progress] Leon wrote this message at the top of the issue channel, not in the Task progress thread. " +
-    "Hermes posts your final response as a new message in the channel, below his, and Task progress keeps " +
-    "what it shows: only the request that opened it and messages in its thread change it."
-  );
+  return "[Control Thread] Leon wrote a follow-up in the channel. Work in its Control Thread and give him the outcome in a new channel message.";
 }
 
-/** The slack_task_progress result when Hermes tries to change the card from such a message's turn. */
 export function followUpProgress() {
-  return (
-    "Not changed: Leon wrote this message at the top of the channel, outside the Task progress thread, and only " +
-    "messages in that thread change Task progress (Leon's rule, 2026-11-26). Give your answer as your final " +
-    "response: Hermes posts it as a new message in the channel."
-  );
+  return "Use the current Control Thread for task updates.";
 }
 
 export function guideForTurn(
@@ -554,10 +586,8 @@ export function guideForTurn(
   if (existing && existing.request !== current.message_id) guides.push(threadGuide(existing.id));
   if (taskThread)
     guides.unshift(
-      "While you work, post brief progress replies for Leon in the task thread by calling slack_task_progress " +
-        "with summary as soon as you have a meaningful milestone, verified finding, or blocker. Say what you found " +
-        "or accomplished and what is still pending. Share material progress before a long wait, and skip repeated updates. " +
-        "Give the complete outcome in your final response.",
+      "Use slack_task_progress with summary for working notes in the Control Thread. Use quick_answer for an " +
+        "important update Leon should see before the work is done. Give the complete outcome in your final response.",
     );
   if (followUp) guides.unshift(followUpGuide());
   if (needsPlan) guides.unshift(planGuide());
