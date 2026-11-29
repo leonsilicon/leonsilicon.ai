@@ -60,7 +60,7 @@ Other tasks:
 
 ## Waker
 
-The [Waker](../../packages/ai/leonsilicon/services/waker/README.md) (Autotrigger until 2026-11-28) wakes Watching issues and Leon's Watcher projects for new Slack feed messages. It uses this Worker's issue-channel map and posts as the slack22linear bot under the name Waker. Its decisions and delivery retries run in `WakerObject`, outside the sync queue. Its questions to watchers go through the sync queue (`waker-ask`), since the sync reads Hermes's answers in the watchers' channels.
+The [Waker](../../packages/ai/leonsilicon/services/waker/README.md) (Autotrigger until 2026-11-28) wakes Watching issues and Leon's Watcher projects for new Slack feed messages. It uses this Worker's issue-channel map and posts as the slack22linear bot under the name Waker. [FeedWaker](../feedwaker/README.md) selects matches. `WakerObject` requests a decision, saves the result and retries deliveries outside the sync queue. Its questions to watchers go through the sync queue (`waker-ask`), since the sync reads Hermes's answers in the watchers' channels.
 
 ## autolinear
 

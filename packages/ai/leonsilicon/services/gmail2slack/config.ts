@@ -23,7 +23,7 @@ const number = (value: string | undefined, fallback: number): number => {
 
 /**
  * Reads the Worker's env: the `#gmail2slack` items of the root .env.schema (Gmail's OAuth client and
- * refresh token, the admin token), plus the feed bot's Slack token, the OpenAI key and the held channels.
+ * refresh token, the admin token), plus the feed bot's Slack token and the OpenAI key.
  */
 export function loadConfig(env: Record<string, string | undefined>): GmailFeedConfig {
   const wake = (env.GMAIL_FEED_WAKE ?? "screened").trim() as FeedWake;
@@ -39,8 +39,6 @@ export function loadConfig(env: Record<string, string | undefined>): GmailFeedCo
     openaiApiKey: required(env, "OPENAI_API_KEY"),
     feed: {
       channel: (env.GMAIL_FEED_CHANNEL ?? "feed-gmail").trim().replace(/^#/, "") || "feed-gmail",
-      flaggedChannel: required(env, "FEED_FLAGGED_CHANNEL"),
-      spamChannel: env.GMAIL_FEED_SPAM_CHANNEL?.trim() || required(env, "FEED_SPAM_CHANNEL"),
       hermesUserId: required(env, "HERMES_SLACK_USER_ID"),
       invite: (env.FEED_INVITE ?? "")
         .split(",")

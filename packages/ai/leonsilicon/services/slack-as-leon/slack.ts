@@ -35,14 +35,27 @@ const MAX_RETRY_AFTER_SECONDS = 10;
  * made with any app's user token (`xoxp-`). One retry after a short 429.
  */
 export function sessionClient(session: SlackSession, fetchImpl: typeof fetch = fetch): SlackCall {
+  return slackClient({ Cookie: `d=${session.cookie}` }, session.token, fetchImpl);
+}
+
+/** Slack's Web API with a bot token. */
+export function botClient(token: string, fetchImpl: typeof fetch = fetch): SlackCall {
+  return slackClient({ Authorization: `Bearer ${token}` }, undefined, fetchImpl);
+}
+
+function slackClient(
+  headers: Record<string, string>,
+  token: string | undefined,
+  fetchImpl: typeof fetch,
+): SlackCall {
   const call = async (method: string, params: SlackParams = {}, retried = false) => {
-    const body = new URLSearchParams({ token: session.token });
+    const body = new URLSearchParams(token === undefined ? undefined : { token });
     for (const [key, value] of Object.entries(params))
       if (value !== undefined) body.set(key, String(value));
     const response = await fetchImpl(`https://slack.com/api/${method}`, {
       method: "POST",
       body,
-      headers: { Cookie: `d=${session.cookie}` },
+      headers,
       signal: AbortSignal.timeout(20_000),
     });
     if (response.status === 429) {

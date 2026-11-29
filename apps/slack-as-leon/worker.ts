@@ -1,4 +1,5 @@
 import {
+  botClient,
   createHandler,
   loadConfig,
   sessionClient,
@@ -29,6 +30,9 @@ interface Env {
   SLACK_AS_LEON_GROK_MAX_PER_HOUR?: string;
   SLACK_AS_LEON_CODEX_TOKEN?: string;
   SLACK_AS_LEON_CODEX_MAX_PER_HOUR?: string;
+  SLACK22GROK_BOT_TOKEN?: string;
+  SLACK22CODEX_BOT_TOKEN?: string;
+  SLACK_HERMES_USER_ID?: string;
 }
 
 function kvRateStore(kv: KVNamespace, prefix = "post"): RateStore {
@@ -49,6 +53,11 @@ function build(env: Env): (request: Request) => Promise<Response> {
   const service = new SlackAsLeon(config, sessionClient(config.session), kvRateStore(RATE), {
     grokRate: kvRateStore(RATE, "grok"),
     codexRate: kvRateStore(RATE, "codex"),
+    botWriters: {
+      grok: env.SLACK22GROK_BOT_TOKEN ? botClient(env.SLACK22GROK_BOT_TOKEN) : undefined,
+      codex: env.SLACK22CODEX_BOT_TOKEN ? botClient(env.SLACK22CODEX_BOT_TOKEN) : undefined,
+    },
+    hermesUserId: env.SLACK_HERMES_USER_ID,
   });
   return createHandler(config, service);
 }

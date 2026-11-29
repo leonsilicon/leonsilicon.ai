@@ -9,8 +9,6 @@ const env = {
   SLACK_BOT_TOKEN: "xoxb-1",
   OPENAI_API_KEY: "sk-1",
   HERMES_SLACK_USER_ID: "UHERMES",
-  FEED_FLAGGED_CHANNEL: "CFLAGGED1",
-  FEED_SPAM_CHANNEL: "CSPAM0001",
   FEED_INVITE: " ULEON , ",
 };
 
@@ -32,8 +30,4 @@ test("missing secrets and bad settings fail loudly", () => {
   const { OPENAI_API_KEY: _, ...noKey } = env;
   assert.throws(() => loadConfig(noKey), /OPENAI_API_KEY is not set/);
   assert.throws(() => loadConfig({ ...env, GMAIL_FEED_WAKE: "sometimes" }), /screened or none/);
-  assert.equal(
-    loadConfig({ ...env, GMAIL_FEED_SPAM_CHANNEL: "CGMAILSPAM" }).feed.spamChannel,
-    "CGMAILSPAM",
-  );
 });

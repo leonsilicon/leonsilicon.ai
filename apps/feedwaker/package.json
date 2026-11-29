@@ -1,0 +1,15 @@
+{
+  "name": "@-apps/feedwaker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+    "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
+    "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
+    "@-/ai.leonsilicon.services.waker": "workspace:*"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#feedwaker"
+  }
+}

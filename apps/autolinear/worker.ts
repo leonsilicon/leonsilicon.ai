@@ -221,6 +221,12 @@ export default {
 
     // Leon's routines as Muse has them, from the hermes22muse relay on Hermes Cloud every few
     // minutes. slack22linear's queue keeps the Routine projects in step with them.
+    if (request.method === "GET" && url.pathname === "/routine-channels") {
+      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      return env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
+        new Request("https://sync/routine-channels"),
+      );
+    }
     if (request.method === "POST" && url.pathname === "/routines") {
       if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
       const snapshot = readSnapshot(await request.json().catch(() => null));

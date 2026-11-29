@@ -109,7 +109,7 @@ func TestPostsToSlackWithPreviewsOff(t *testing.T) {
 		return &slackAnswer{body: `{"ok":true,"ts":"1700000000.000100"}`}
 	}
 	var slept []time.Duration
-	if err := slack.bot(&slept).post(context.Background(), "C0123456", "hi &lt;!channel&gt; ~*x*~\nline two · 你好"); err != nil {
+	if _, err := slack.bot(&slept).post(context.Background(), "C0123456", "hi &lt;!channel&gt; ~*x*~\nline two · 你好", ""); err != nil {
 		t.Fatal(err)
 	}
 	equal(t, slack.calls, []slackCall{{
@@ -140,7 +140,7 @@ func TestSlackRefusalsCarrySlacksErrorCode(t *testing.T) {
 		slack := newFakeSlack(t)
 		slack.answer = func(slackCall, url.Values) *slackAnswer { return &c.answer }
 		var slept []time.Duration
-		err := slack.bot(&slept).post(context.Background(), "C0123456", "hi")
+		_, err := slack.bot(&slept).post(context.Background(), "C0123456", "hi", "")
 		equal(t, slackCode(err), c.code, c.answer.body)
 		if err.Error() != "Slack chat.postMessage: "+c.code {
 			t.Errorf("the error reads %q", err)
@@ -180,7 +180,7 @@ func TestWaitsOutAShortSlackRateLimitOnce(t *testing.T) {
 			return answer
 		}
 		var slept []time.Duration
-		err := slack.bot(&slept).post(context.Background(), "C0123456", "hi")
+		_, err := slack.bot(&slept).post(context.Background(), "C0123456", "hi", "")
 		equal(t, slackCode(err), c.code, c.about)
 		equal(t, len(slack.calls), c.calls, c.about)
 		equal(t, slept, c.slept, c.about)
@@ -191,7 +191,7 @@ func TestASlackCallIsGivenUpAfterTwentySeconds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		bot := &slackBot{token: "xoxb-test", baseURL: slackURL, sleep: time.Sleep, http: &http.Client{Transport: neverAnswers{}}}
 		started := time.Now()
-		err := bot.post(t.Context(), "C0123456", "hi")
+		_, err := bot.post(t.Context(), "C0123456", "hi", "")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("the call ended with %v", err)
 		}

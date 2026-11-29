@@ -6,7 +6,7 @@
     <meta name="robots" content="noindex" />
     <meta
       name="description"
-      content="Mirrors Leon’s incoming Gmail into Slack, with separate channels for flagged messages and spam."
+      content="Mirrors Leon’s incoming Gmail into Slack, with one Slack thread per Gmail conversation."
     />
     <title>Gmail2Slack · gmail2slack.leonsilicon.ai</title>
   </head>
@@ -25,8 +25,7 @@
           <p class="host">gmail2slack.leonsilicon.ai</p>
           <h1>Gmail2Slack</h1>
           <p class="summary">
-            Mirrors Leon’s incoming Gmail into Slack, with separate channels for flagged messages
-            and spam.
+            Mirrors Leon’s incoming Gmail into Slack, with one Slack thread per Gmail conversation.
           </p>
           <div class="hero-actions">
             <a class="primary" href="#setup">Setup guide <span aria-hidden="true">↓</span></a>
@@ -37,8 +36,8 @@
         </div>
         <ol class="flow" role="list" aria-label="Service flow">
           <li><strong>Gmail history</strong><small>Read-only mailbox history</small></li>
-          <li><strong>Screening and routing</strong><small>Safety and urgency checks</small></li>
-          <li><strong>Slack feeds</strong><small>Gmail, flagged mail, or spam</small></li>
+          <li><strong>Screening</strong><small>Safety and urgency checks</small></li>
+          <li><strong>Slack feed</strong><small>One thread per conversation</small></li>
         </ol>
       </div>
 
@@ -47,9 +46,9 @@
         <div class="guide-body">
           <p>
             Gmail can notify the feed of mailbox changes through Pub/Sub. A Cloudflare Durable
-            Object reads the new history and queues messages in SQLite. Gmail spam goes straight to
-            the spam feed. Other messages go through safety and urgency checks using OpenAI before
-            the feed bot posts them.
+            Object reads the new history and queues messages in SQLite. Gmail spam is labeled in the
+            feed. Other messages go through safety and urgency checks using OpenAI before the feed
+            bot posts them, with flagged mail labeled in the same channel.
           </p>
           <p>
             Slack receives the message as plain text with a link back to Gmail. Attachments stay in

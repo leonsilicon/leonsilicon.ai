@@ -1,6 +1,6 @@
 # @-/ai.leonsilicon.configs.deploy-targets
 
-Decides which Cloudflare Workers a push needs to redeploy for the [Deploy workflow](../../../../../.github/workflows/deploy.yml). Each Worker app has a `wrangler.jsonc` and a `deploy:<app>` task in the root `vite.config.ts`. The apps are `autolinear`, `cronometer`, `dailylinear`, `gmail2slack`, `grok-bot-roster`, `slack-as-leon` (served as slack-puppet) and `slack22linear`.
+Decides which Cloudflare Workers a push needs to redeploy for the [Deploy workflow](../../../../../.github/workflows/deploy.yml). Each Worker app has a `wrangler.jsonc` and a `deploy:<app>` task in the root `vite.config.ts`. The apps are `autolinear`, `cronometer`, `dailylinear`, `feedwaker`, `gmail2slack`, `grok-bot-roster`, `slack-as-leon` (served as slack-puppet) and `slack22linear`.
 
 A changed file affects a Worker when it is in the Worker's app or in a library the app reaches through `workspace:*` dependencies. Every Worker builds the sites in `www/` into its assets, so the site files and their library dependencies affect all Workers. The lockfile, root config, `.env.schema` and the deploy workflow are also shared inputs. The graph is read from the `package.json` files each time, so new dependencies are picked up automatically.
 

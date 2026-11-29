@@ -389,6 +389,9 @@ func (ib *Inbox) SendMessage(ctx context.Context, args map[string]any, fromGrokR
 			return nil, toolError("bad_argument", "This is Silicon Dot's chat. "+err.Error())
 		}
 		body = handoff.TrimSpace(given) + "\n\n" + handoff.CodexBlock(thread)
+		if args["slack_follow_up"] == true {
+			body = handoff.TrimSpace(given) + "\n\n" + handoff.CodexFollowUp(thread)
+		}
 		handoffInfo = map[string]string{"slack_identifier": handoff.Identifier(thread), "codex_session_title": handoff.TaskName(thread)}
 	}
 	if utf16Length(body) > MaxSendChars {

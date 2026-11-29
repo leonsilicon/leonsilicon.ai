@@ -161,14 +161,21 @@ test("accepts new bot messages and replies, and skips edits and held channels", 
   const slack =
     (name: string, extra = {}): SlackCall =>
     async () => ({ ok: true, channel: { name, ...extra } });
-  assert.deepEqual(await feedMessage(parsed, slack("feed-gmail"), new Map(), []), message);
-  assert.equal(await feedMessage(parsed, slack("general"), new Map(), []), null);
-  assert.equal(await feedMessage(parsed, slack("feed-flagged"), new Map(), []), null);
-  assert.equal(await feedMessage(parsed, slack("feed-gmail"), new Map(), [SOURCE]), null);
+  assert.deepEqual(await feedMessage(parsed, slack("feed-gmail"), new Map()), message);
+  assert.equal(await feedMessage(parsed, slack("general"), new Map()), null);
+  assert.equal(await feedMessage(parsed, slack("feed-flagged"), new Map()), null);
   assert.equal(
-    await feedMessage(parsed, slack("feed-gmail", { is_ext_shared: true }), new Map(), []),
+    await feedMessage(parsed, slack("feed-gmail", { is_ext_shared: true }), new Map()),
     null,
   );
+  for (const text of [
+    "🚫 *Flagged unsafe* (scam, by screener) · from someone",
+    ":wastebasket: *Spam* (promotion, by screener) · from someone",
+    "[Spam · promotion] WhatsApp contact · whatsapp · Alice",
+    "_Continued (2 of 3)_\n> continued email text",
+    "*New email* from someone · _copied late, Hermes not woken_",
+  ])
+    assert.equal(feedEvent({ ...event, text }), null);
 });
 
 test("matches a fresh reply using its thread and posts one link to the mapped issue channel", async () => {

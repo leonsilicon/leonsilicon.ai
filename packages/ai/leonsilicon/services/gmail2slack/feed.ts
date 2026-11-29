@@ -1,4 +1,9 @@
-import { FAIL_CLOSED, type Screener, type Verdict } from "@-/ai.leonsilicon.services.feed-common";
+import {
+  FAIL_CLOSED,
+  SlackError,
+  type Screener,
+  type Verdict,
+} from "@-/ai.leonsilicon.services.feed-common";
 import { emailPost, outageText, recoveredText, type PostVerdict } from "#format";
 import { GmailError, type GmailApi } from "#gmail";
 import { parseEmail, pendingParts, type GmailMessage } from "#mime";
@@ -12,11 +17,8 @@ export type Logger = (level: LogLevel, message: string, fields?: Record<string, 
 export type FeedWake = "screened" | "none";
 
 export interface FeedConfig {
-  /** Where safe emails go, created when missing: `feed-gmail`. */
+  /** Where emails go, created when missing: `feed-gmail`. */
   channel: string;
-  /** Where unsafe and spam emails are held (IDs or names of existing private channels). */
-  flaggedChannel: string;
-  spamChannel: string;
   hermesUserId: string;
   /** Added to the channel when the bot creates it, besides Hermes. */
   invite: string[];
@@ -37,7 +39,7 @@ export interface GmailFeedDeps {
 }
 
 export const FEED_LIMITS = {
-  /** A message the screener still can't judge after this long is held in #feed-flagged. */
+  /** A message the screener still can't judge after this long is marked flagged. */
   screenGiveUpMs: 15 * 60_000,
   /** Gmail unreachable for this long gets one notice in the feed channel. */
   outageNoticeMs: 30 * 60_000,
@@ -52,7 +54,7 @@ export const FEED_LIMITS = {
 };
 
 const PURPOSE =
-  "Every email that reaches Leon's Gmail, copied by the Gmail2Slack (gmail2slack.leonsilicon.ai). Screened first: unsafe ones are held in #feed-flagged and spam in #feed-spam.";
+  "Incoming Gmail, grouped by conversation. Copied and screened by gmail2slack.leonsilicon.ai.";
 
 /** Inbound mail: not a draft, not chat, and not something Leon sent unless it also reached a folder. */
 export function isInbound(labelIds: string[]): boolean {
@@ -247,7 +249,7 @@ export class GmailFeed {
           verdict = await this.#screener.screen(screenInput(email, labels, this.#c.maxBody));
         } catch (error) {
           if (this.#now() - queued.firstSeen < FEED_LIMITS.screenGiveUpMs) throw error;
-          this.#log("warn", "screener unavailable, holding", { id: email.id });
+          this.#log("warn", "screener unavailable, flagging", { id: email.id });
           verdict = FAIL_CLOSED;
         }
       this.#store.saveVerdict(queued.id, JSON.stringify(verdict), verdict.route);
@@ -278,13 +280,33 @@ export class GmailFeed {
 
     let channel = queued.channel;
     let ts = queued.ts;
+    let root: string | null = null;
     if (!channel || !ts) {
-      channel = await this.#routeChannel(verdict.route);
-      ts = (await this.#slack.post(channel, post.text)).ts;
+      channel = await this.#feedChannel();
+      const key = this.#threadKey(channel, email.threadId || email.id);
+      root = this.#store.get(key);
+      try {
+        ts = (await this.#slack.post(channel, post.text, root ?? undefined)).ts;
+      } catch (error) {
+        if (
+          !(
+            root &&
+            error instanceof SlackError &&
+            (error.code === "thread_not_found" || error.code === "message_not_found")
+          )
+        )
+          throw error;
+        this.#store.set(key, null);
+        ts = (await this.#slack.post(channel, post.text)).ts;
+        root = null;
+      }
       this.#store.posted(queued.id, channel, ts);
+      if (!root) this.#store.set(key, ts);
     }
+    // Resumed deliveries may have been posted before conversation grouping was enabled.
+    root ??= this.#store.get(this.#threadKey(channel, email.threadId || email.id)) ?? ts;
     for (let i = queued.chunksDone; i < post.thread.length; i++) {
-      await this.#slack.post(channel, post.thread[i], ts);
+      await this.#slack.post(channel, post.thread[i], root);
       this.#store.chunkPosted(queued.id, i + 1);
     }
     this.#store.finish(queued.id, "done", this.#now());
@@ -332,19 +354,8 @@ export class GmailFeed {
     return result.id;
   }
 
-  async #routeChannel(route: Verdict["route"]): Promise<string> {
-    if (route === "safe") return this.#feedChannel();
-    const wanted = route === "spam" ? this.#c.spamChannel : this.#c.flaggedChannel;
-    const key = `channel:${wanted}`;
-    const cached = this.#store.get(key);
-    if (cached) return cached;
-    const { id } = await this.#slack.ensureChannel(wanted, {
-      create: false,
-      purpose: "",
-      invite: [],
-    });
-    this.#store.set(key, id);
-    return id;
+  #threadKey(channel: string, threadId: string): string {
+    return `thread:${channel}:${threadId}`;
   }
 
   /** For /healthz and /admin/status: freshness and counts, never email content. */

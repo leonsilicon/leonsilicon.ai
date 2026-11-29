@@ -210,7 +210,7 @@ test("held posts never mention Hermes and say why", () => {
     flagged.text,
     /^🚫 \*Flagged unsafe\* \(phishing or a suspicious link, by screener\)/,
   );
-  assert.match(flagged.text, /Held back from Hermes/);
+  assert.match(flagged.text, /No automatic wake/);
   assert.doesNotMatch(flagged.text, /<@/);
 });
 
@@ -253,7 +253,7 @@ test("no message Slack would split, however hostile the email", () => {
   for (const text of [post.text, ...post.thread])
     assert.ok(stored(text) <= MESSAGE_LIMIT + 200, `${stored(text)}`);
   assert.match(post.text, /\+40 more/);
-  assert.match(post.text, /Held back from Hermes/);
+  assert.match(post.text, /No automatic wake/);
 });
 
 test("the screener gets the headers that matter and the body as one contact message", () => {

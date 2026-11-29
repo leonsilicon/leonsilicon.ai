@@ -33,5 +33,5 @@ export type {
   SentRecord,
   ServiceOptions,
 } from "#service";
-export { SlackError, sessionClient } from "#slack";
+export { botClient, SlackError, sessionClient } from "#slack";
 export type { SlackCall, SlackParams, SlackResponse, SlackSession } from "#slack";

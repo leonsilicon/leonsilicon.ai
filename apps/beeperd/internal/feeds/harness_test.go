@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -249,6 +250,7 @@ type harness struct {
 
 	mu           sync.Mutex
 	posts        []slackPost
+	postThreads  []string
 	destinations []slackDestination
 	screened     []string
 	failures     map[string]bool
@@ -328,15 +330,13 @@ func (h *harness) logLines() []map[string]any {
 func (h *harness) make(network string, roomIDs ...string) *feed {
 	h.t.Helper()
 	options := feedOptions{
-		network:        network,
-		host:           h,
-		slack:          h,
-		screener:       h,
-		flaggedChannel: "feed-flagged",
-		spamChannel:    "feed-spam",
-		stateFile:      filepath.Join(h.home, network+".json"),
-		now:            h.clock.now,
-		after:          h.clock.after,
+		network:   network,
+		host:      h,
+		slack:     h,
+		screener:  h,
+		stateFile: filepath.Join(h.home, network+".json"),
+		now:       h.clock.now,
+		after:     h.clock.after,
 	}
 	if len(roomIDs) > 0 {
 		options.roomIDs = map[string]bool{}
@@ -528,7 +528,7 @@ func (h *harness) ensureChannel(_ context.Context, channel string, options chann
 	return channel, nil
 }
 
-func (h *harness) post(ctx context.Context, channel, text string) error {
+func (h *harness) post(ctx context.Context, channel, text, threadTS string) (string, error) {
 	h.mu.Lock()
 	hold := h.hold
 	h.mu.Unlock()
@@ -539,10 +539,11 @@ func (h *harness) post(ctx context.Context, channel, text string) error {
 	defer h.mu.Unlock()
 	h.postContexts = append(h.postContexts, ctx.Err())
 	if h.failures[channel] {
-		return errors.New("temporary Slack failure")
+		return "", errors.New("temporary Slack failure")
 	}
 	h.posts = append(h.posts, slackPost{channel, text})
-	return nil
+	h.postThreads = append(h.postThreads, threadTS)
+	return fmt.Sprintf("%d.%06d", testNow/1000, len(h.posts)), nil
 }
 
 // The screener: a message that starts with "spam:" or "unsafe:" is routed that way.

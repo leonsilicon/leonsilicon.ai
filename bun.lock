@@ -45,6 +45,15 @@
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
+    "apps/feedwaker": {
+      "name": "@-apps/feedwaker",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
+        "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
+        "@-/ai.leonsilicon.services.waker": "workspace:*",
+      },
+    },
     "apps/gmail2slack": {
       "name": "@-apps/gmail2slack",
       "dependencies": {
@@ -344,6 +353,12 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/feedwaker": {
+      "name": "@-apps/ai.leonsilicon.feedwaker",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "www/ai/leonsilicon/gmail2slack": {
       "name": "@-apps/ai.leonsilicon.gmail2slack",
       "dependencies": {
@@ -470,6 +485,8 @@
 
     "@-apps/ai.leonsilicon.dailylinear": ["@-apps/ai.leonsilicon.dailylinear@workspace:www/ai/leonsilicon/dailylinear"],
 
+    "@-apps/ai.leonsilicon.feedwaker": ["@-apps/ai.leonsilicon.feedwaker@workspace:www/ai/leonsilicon/feedwaker"],
+
     "@-apps/ai.leonsilicon.gmail2slack": ["@-apps/ai.leonsilicon.gmail2slack@workspace:www/ai/leonsilicon/gmail2slack"],
 
     "@-apps/ai.leonsilicon.grokbot-admin": ["@-apps/ai.leonsilicon.grokbot-admin@workspace:www/ai/leonsilicon/grokbot-admin"],
@@ -493,6 +510,8 @@
     "@-apps/cronometer": ["@-apps/cronometer@workspace:apps/cronometer"],
 
     "@-apps/dailylinear": ["@-apps/dailylinear@workspace:apps/dailylinear"],
+
+    "@-apps/feedwaker": ["@-apps/feedwaker@workspace:apps/feedwaker"],
 
     "@-apps/gmail2slack": ["@-apps/gmail2slack@workspace:apps/gmail2slack"],
 

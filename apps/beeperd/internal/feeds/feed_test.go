@@ -108,12 +108,13 @@ func TestKeepsFeedDeliveryAndScreeningWithinTheSelectedNetwork(t *testing.T) {
 	h.tick(whatsapp)
 	h.tick(instagram)
 
-	equal(t, h.channels(), []string{"feed-whatsapp", "feed-instagram", "feed-spam", "feed-flagged"})
+	equal(t, h.channels(), []string{"feed-whatsapp", "feed-instagram", "feed-instagram", "feed-instagram"})
 	var created []bool
 	for _, destination := range h.destinations {
 		created = append(created, destination.create)
 	}
-	equal(t, created, []bool{true, true, false, false})
+	equal(t, created, []bool{true, true})
+	equal(t, h.postThreads, []string{"", "", "1795294800.000002", "1795294800.000002"})
 	posts := h.sent()
 	for _, part := range []string{"whatsapp contact · whatsapp · Alice", "&lt;!channel&gt; and &lt;@U123&gt;"} {
 		if !strings.Contains(posts[0].text, part) {
@@ -134,6 +135,24 @@ func TestKeepsFeedDeliveryAndScreeningWithinTheSelectedNetwork(t *testing.T) {
 	})
 	equal[any](t, whatsapp.status()["posted"], int64(1))
 	equal[any](t, instagram.status()["posted"], int64(3))
+}
+
+func TestAConversationKeepsItsThreadAcrossRestarts(t *testing.T) {
+	h := setup(t)
+	family := h.directory["!whatsapp:example.test"]
+	family.RoomID = "!family:example.test"
+	h.directory[family.RoomID] = family
+	feed := h.make("whatsapp")
+	h.tick(feed)
+	h.record("first-flagged", "unsafe: first")
+	h.record("family-first", "different conversation", inRoom("family"))
+	h.tick(feed)
+
+	feed = h.make("whatsapp")
+	h.record("follow-up", "ordinary reply")
+	h.record("family-follow-up", "different reply", inRoom("family"))
+	h.tick(feed)
+	equal(t, h.postThreads, []string{"", "", "1795294800.000001", "1795294800.000002"})
 }
 
 func TestAllConfiguredNetworksUseTheirOwnChannelsAndIgnoreMessagesFromOtherNetworks(t *testing.T) {

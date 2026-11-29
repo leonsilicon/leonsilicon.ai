@@ -50,6 +50,12 @@ func newBridgeServices(env map[string]string, client httpDoer) (bridgeServices, 
 	return bridgeServices{slack: services, roster: services}, nil
 }
 
+func (s *httpServices) wakeBox(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+	return s.request(ctx, s.roster+"/sandbox/ensure", s.rosterToken, struct{}{}, &struct{}{})
+}
+
 // request posts JSON and reads the JSON answer into result. A refusal carries the service's own
 // "error" text when it gives one.
 func (s *httpServices) request(ctx context.Context, url, token string, body, result any) error {
@@ -68,6 +74,7 @@ func (s *httpServices) request(ctx context.Context, url, token string, body, res
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("User-Agent", "beeperd-slack22grokbot/1.0")
 	response, err := s.client.Do(request)
 	if err != nil {
 		return err

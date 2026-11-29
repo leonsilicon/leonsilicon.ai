@@ -124,8 +124,6 @@ function setup(screen: (text: string) => Promise<Verdict> = async () => safe(tru
   };
   const config: FeedConfig = {
     channel: "feed-gmail",
-    flaggedChannel: "CFLAGGED1",
-    spamChannel: "CSPAM0001",
     hermesUserId: HERMES,
     invite: ["ULEON"],
     wake: "screened",
@@ -183,7 +181,7 @@ test("the first poll only records where to start; later mail is posted once, in 
   assert.equal(store.stats(T0).pending, 0);
 });
 
-test("routes: Gmail's spam skips the screener; unsafe and spam are held; quiet ones don't wake", async () => {
+test("spam and flagged mail stay labeled in the Gmail feed without a mention", async () => {
   const { feed, gmail, slack, screened } = setup(async (text) =>
     text.includes("phish")
       ? { route: "unsafe", reason: "phishing_or_malicious_link", by: "model", wake: false }
@@ -203,15 +201,32 @@ test("routes: Gmail's spam skips the screener; unsafe and spam are held; quiet o
 
   assert.equal(screened.length, 5, "Gmail's spam isn't screened");
   const by = (id: string) => slack.posts.find((p) => p.text.includes(`subject ${id}`));
-  assert.equal(by("s")?.channel, "CSPAM0001");
+  assert.ok(slack.posts.every((post) => post.channel === "C_FEED-GMAIL"));
   assert.match(by("s")?.text ?? "", /Gmail filed it as spam/);
-  assert.equal(by("p")?.channel, "CFLAGGED1");
-  assert.equal(by("r")?.channel, "CSPAM0001");
-  assert.equal(by("q")?.channel, "C_FEED-GMAIL");
+  assert.match(by("p")?.text ?? "", /Flagged unsafe/);
+  assert.match(by("r")?.text ?? "", /Spam/);
   assert.match(by("q")?.text ?? "", /Hermes not woken/);
   assert.match(by("u")?.text ?? "", /^<@UHERMES>/);
   assert.doesNotMatch(by("me")?.text ?? "", /<@/, "Leon's own mail never wakes Hermes");
   assert.equal(slack.posts.filter((p) => p.text.includes("<@")).length, 1);
+});
+
+test("Gmail conversations share one Slack parent, including long email continuations", async () => {
+  const { feed, gmail, slack } = setup();
+  await feed.poll();
+  gmail.deliver(mail("first", ["SPAM"]));
+  gmail.deliver(mail("other", ["INBOX"]));
+  await feed.poll();
+  await feed.process();
+  gmail.deliver({ ...mail("reply", ["INBOX"], "More details. ".repeat(650)), threadId: "t-first" });
+  await feed.poll();
+  await feed.process();
+
+  assert.equal(slack.posts[0]?.thread, undefined);
+  assert.equal(slack.posts[1]?.thread, undefined);
+  assert.match(slack.posts[2]?.text ?? "", /subject reply/);
+  assert.match(slack.posts[3]?.text ?? "", /^_Continued/);
+  assert.ok(slack.posts.slice(2).every(({ thread }) => thread === "1.000"));
 });
 
 test("a failed post is retried without screening again, and given up after a day", async () => {
@@ -262,7 +277,7 @@ test("a long email's thread replies resume where they stopped", async () => {
   assert.equal(new Set(replies.map((p) => p.text)).size, replies.length, "no reply posted twice");
 });
 
-test("the screener being down holds mail for a while, then in #feed-flagged", async () => {
+test("the screener being down defers mail briefly, then flags it in the Gmail feed", async () => {
   const { feed, gmail, slack, advance } = setup(async () => {
     throw new Error("openai 503");
   });
@@ -274,7 +289,7 @@ test("the screener being down holds mail for a while, then in #feed-flagged", as
   advance(FEED_LIMITS.screenGiveUpMs + 1);
   await feed.process();
   assert.equal(slack.posts.length, 1);
-  assert.equal(slack.posts[0].channel, "CFLAGGED1");
+  assert.equal(slack.posts[0].channel, "C_FEED-GMAIL");
   assert.match(slack.posts[0].text, /couldn't check it/);
 });
 

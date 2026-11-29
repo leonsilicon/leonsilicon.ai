@@ -69,6 +69,7 @@ export default defineConfig({
           `${ai}/configs/silicon-dot/hermes-thread/__tests__/*.test.ts`,
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
+          "apps/feedwaker/__tests__/*.test.ts",
           ...[
             "autolinear",
             "dailylinear",
@@ -132,6 +133,11 @@ export default defineConfig({
         // Like deploy:slack-as-leon: varlock-wrangler uploads the #dailylinear items.
         command:
           "tsc --noEmit && vp build && cd apps/dailylinear && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:feedwaker": {
+        cache: false,
+        command:
+          "tsc --noEmit && vp build && cd apps/feedwaker && varlock-wrangler deploy -c wrangler.jsonc",
       },
       "deploy:gmail2slack": {
         cache: false,

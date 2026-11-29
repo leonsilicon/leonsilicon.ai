@@ -598,6 +598,23 @@ func TestTheFirstPeerWithTheBoxsNameDecidesWhetherItIsOnline(t *testing.T) {
 	}
 }
 
+func TestTheKeeperWakesTheBoxBeforeMarkingARepairFailed(t *testing.T) {
+	w := newBoxWorld(t)
+	w.keeper.state.VerifyAt = w.now
+	wakes := 0
+	w.keeper.deps.wake = func(context.Context) error {
+		wakes++
+		w.healthy = true
+		return nil
+	}
+	if err := w.keeper.tick(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, wakes, 1)
+	mustEqual(t, w.keeper.state.Result, "ok")
+	mustEqual(t, *w.keeper.state.Failures, 0)
+}
+
 func TestTheKeepersStateSurvivesARestartAndItsStatusFileIsForThePlugin(t *testing.T) {
 	w := newBoxWorld(t)
 	ctx := context.Background()

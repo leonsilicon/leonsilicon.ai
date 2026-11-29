@@ -2,6 +2,8 @@ package feeds
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,7 +12,7 @@ import (
 )
 
 const (
-	// A message the screener can't check is tried again for this long, then held as flagged.
+	// A message the screener can't check is tried again for this long, then labeled flagged.
 	screenRetryMS = 15 * 60_000
 	// A pass that failed is run again after this long.
 	cycleRetryMS = 5_000
@@ -33,9 +35,6 @@ type feedOptions struct {
 	host     host.Host
 	slack    slackPoster
 	screener screener
-	// flaggedChannel and spamChannel hold what the screener doesn't pass.
-	flaggedChannel string
-	spamChannel    string
 	// invite is the Slack users added to the network's channel when the feed creates it.
 	invite    []string
 	stateFile string
@@ -50,8 +49,8 @@ type feed struct {
 	feedOptions
 	log         host.Logger
 	destination string
-	// channels is the Slack channel IDs already looked up, forgotten when a delivery fails.
-	channels             map[string]string
+	// channel is the resolved Slack channel ID, forgotten when a delivery fails.
+	channel              string
 	nextDirectoryRefresh int64
 
 	// mu guards what Status reads while a pass runs. Only passes write, one at a time.
@@ -71,7 +70,6 @@ func newFeed(options feedOptions) (*feed, error) {
 		feedOptions: options,
 		log:         options.host.Log(),
 		destination: "feed-" + options.network,
-		channels:    map[string]string{},
 		state:       saved,
 	}, nil
 }
@@ -407,8 +405,7 @@ func (f *feed) refreshedRooms(ctx context.Context, ids []string) ([]host.RoomInf
 	return f.host.Rooms(ctx, ids)
 }
 
-// post screens a message unless it already has a verdict, then delivers it to the channel the
-// verdict chooses.
+// post screens a message unless it already has a verdict, then mirrors it in its room's thread.
 func (f *feed) post(ctx context.Context, item pendingMessage, room host.RoomInfo, sender string) error {
 	message := item.Message
 	if item.Verdict == nil {
@@ -437,42 +434,52 @@ func (f *feed) post(ctx context.Context, item pendingMessage, room host.RoomInfo
 	}
 
 	decided := *item.Verdict
-	destination, create := f.flaggedChannel, false
-	switch decided.Route {
-	case routeSafe:
-		destination, create = f.destination, true
-	case routeSpam:
-		destination = f.spamChannel
-	}
-	if err := f.send(ctx, destination, create, room.Network, mirrorText(message, room, sender, decided)); err != nil {
+	root, err := f.send(ctx, room, mirrorText(message, room, sender, decided))
+	if err != nil {
 		// The channel may be gone or renamed, so it is looked up again next time.
-		delete(f.channels, destination)
+		f.channel = ""
 		if err := f.retry(item); err != nil {
 			return err
 		}
 		f.log("warn", "Slack delivery will retry", map[string]any{"route": decided.Route})
 		return nil
 	}
-	return f.finish(item, func(next *state) { next.Posted++ })
+	return f.finish(item, func(next *state) {
+		next.Posted++
+		if next.Threads[room.RoomID] == root {
+			return
+		}
+		next.Threads = maps.Clone(next.Threads)
+		if next.Threads == nil {
+			next.Threads = make(map[string]slackThread)
+		}
+		next.Threads[room.RoomID] = root
+	})
 }
 
-// send posts text to a channel named by ID or name. Only a network's own channel is created when
-// it is missing; the flagged and spam channels have to exist.
-func (f *feed) send(ctx context.Context, destination string, create bool, network, text string) error {
-	channel := f.channels[destination]
-	if channel == "" {
-		options := channelOptions{}
-		if create {
-			options = channelOptions{create: true, purpose: "Screened messages from Beeper · " + network, invite: f.invite}
-		}
-		id, err := f.slack.ensureChannel(ctx, destination, options)
+// send opens the first message in a room as a Slack thread, or replies to its saved parent.
+func (f *feed) send(ctx context.Context, room host.RoomInfo, text string) (slackThread, error) {
+	if f.channel == "" {
+		options := channelOptions{create: true, purpose: "Screened messages from Beeper · " + room.Network, invite: f.invite}
+		id, err := f.slack.ensureChannel(ctx, f.destination, options)
 		if err != nil {
-			return err
+			return slackThread{}, err
 		}
-		channel = id
-		f.channels[destination] = id
+		f.channel = id
 	}
-	return f.slack.post(ctx, channel, text)
+	root := f.state.Threads[room.RoomID]
+	if root.Channel == f.channel {
+		if _, err := f.slack.post(ctx, f.channel, text, root.TS); err == nil {
+			return root, nil
+		} else {
+			var slackErr *slackError
+			if !errors.As(err, &slackErr) || (slackErr.code != "thread_not_found" && slackErr.code != "message_not_found") {
+				return slackThread{}, err
+			}
+		}
+	}
+	ts, err := f.slack.post(ctx, f.channel, text, "")
+	return slackThread{Channel: f.channel, TS: ts}, err
 }
 
 // retry leaves a message pending and sets when to try it again.

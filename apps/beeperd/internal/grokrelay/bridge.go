@@ -36,9 +36,10 @@ type slackReply struct {
 }
 
 type slackThreadPage struct {
-	Channel string       `json:"channel"`
-	Cursor  string       `json:"cursor"`
-	Replies []slackReply `json:"replies"`
+	Channel   string       `json:"channel"`
+	Cursor    string       `json:"cursor"`
+	Replies   []slackReply `json:"replies"`
+	Dedicated bool         `json:"dedicated"`
 }
 
 // mirrorPost is one Grok message to copy into a Slack thread.
@@ -405,10 +406,11 @@ func (b *slackBridge) register(ctx context.Context, listed rosterBot, chatID str
 	if !ok {
 		return nil, errors.New("The Grok bot does not name a Slack task thread")
 	}
-	thread, err := b.validate(ctx, named)
+	root, err := b.services.slack.thread(ctx, named, "")
 	if err != nil {
 		return nil, err
 	}
+	thread := handoff.SlackThread{Channel: root.Channel, ThreadTS: named.ThreadTS}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, other := range b.state.Routes {
@@ -431,6 +433,9 @@ func (b *slackBridge) register(ctx context.Context, listed rosterBot, chatID str
 		BeeperCursor: b.state.JournalStart,
 		SlackCursor:  max(slackTS(fromMS), thread.ThreadTS),
 		Mirrors:      map[string]*mirrorState{},
+	}
+	if root.Dedicated {
+		registered.SlackCursor = thread.ThreadTS
 	}
 	b.state.Routes[listed.ID] = registered
 	if err := host.WriteJSONAtomic(b.stateFile, b.state); err != nil {

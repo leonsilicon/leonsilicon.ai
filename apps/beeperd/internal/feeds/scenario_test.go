@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,10 +16,8 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
 )
 
-// testdata/scenarios.json holds scenarios that were run through the TypeScript feed, with what it
-// did at every pass: messages arriving, edited and deleted, Slack, the screener and the room
-// directory failing and recovering, time passing up to the seven-day expiry, and restarts. The Go
-// feed has to do the same at every pass, down to its state file.
+// testdata/scenarios.json records feed behavior on each pass: messages arriving, edited and deleted, Slack, the screener and the room
+// directory failing and recovering, time passing up to the seven-day expiry, and restarts. The recorded results include the persisted Slack thread parents.
 
 type scenarioStep struct {
 	Op          string
@@ -69,6 +68,7 @@ type scenarioWorld struct {
 	refreshFails   bool
 
 	posts        []map[string]any
+	postCount    int
 	destinations []map[string]any
 	screened     []string
 	logs         []map[string]any
@@ -155,12 +155,13 @@ func (w *scenarioWorld) ensureChannel(_ context.Context, channel string, options
 	return "id-" + channel, nil
 }
 
-func (w *scenarioWorld) post(_ context.Context, channel, text string) error {
+func (w *scenarioWorld) post(_ context.Context, channel, text, threadTS string) (string, error) {
 	if w.slackFailures[channel] {
-		return errors.New("temporary Slack failure")
+		return "", errors.New("temporary Slack failure")
 	}
-	w.posts = append(w.posts, map[string]any{"channel": channel, "text": text})
-	return nil
+	w.posts = append(w.posts, map[string]any{"channel": channel, "text": text, "thread_ts": threadTS})
+	w.postCount++
+	return fmt.Sprintf("%d.%06d", testNow/1000, w.postCount), nil
 }
 
 func (w *scenarioWorld) screen(_ context.Context, input screenInput) (verdict, error) {
@@ -204,16 +205,14 @@ func (w *scenarioWorld) screen(_ context.Context, input screenInput) (verdict, e
 func (w *scenarioWorld) feed(t *testing.T, roomIDs []string) *feed {
 	t.Helper()
 	options := feedOptions{
-		network:        "whatsapp",
-		host:           w,
-		slack:          w,
-		screener:       w,
-		flaggedChannel: "feed-flagged",
-		spamChannel:    "C0SPAM0001",
-		invite:         []string{"U1", "U2"},
-		stateFile:      filepath.Join(w.home, "state.json"),
-		now:            w.clock.now,
-		after:          w.clock.after,
+		network:   "whatsapp",
+		host:      w,
+		slack:     w,
+		screener:  w,
+		invite:    []string{"U1", "U2"},
+		stateFile: filepath.Join(w.home, "state.json"),
+		now:       w.clock.now,
+		after:     w.clock.after,
 	}
 	if roomIDs != nil {
 		options.roomIDs = map[string]bool{}
@@ -256,7 +255,7 @@ func pendingOrder(t *testing.T, stateJSON string) []string {
 	return saved.Pending.order
 }
 
-func TestDoesWhatTheTypeScriptFeedDidInRecordedScenarios(t *testing.T) {
+func TestRecordedFeedScenarios(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("testdata", "scenarios.json"))
 	if err != nil {
 		t.Fatal(err)

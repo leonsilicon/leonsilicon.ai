@@ -272,6 +272,49 @@ test("slack22grokbot validates roots, deduplicates a lost post and skips its own
   assert.equal(page.cursor, "1794500000.999999");
 });
 
+test("dedicated Grok threads use the Grok bot for posts and edits and filter its own replies", async () => {
+  const { slack, messages } = fakeSlack({ t: 0 });
+  const wrote: string[] = [];
+  const grok: SlackCall = async (method, params = {}) => {
+    const posted = await slack(method, params);
+    const message = messages.get(TODO)!.find((entry) => entry.ts === posted.ts)!;
+    if (method === "chat.postMessage" || method === "chat.update") {
+      wrote.push(method);
+      message.user = "UGROK";
+      message.bot_id = "BGROK";
+      message.blocks = JSON.parse(String(params.blocks));
+      delete message.client_msg_id;
+    }
+    return posted;
+  };
+  const service = new SlackAsLeon(
+    { maxPerHour: 30, maxWaitSeconds: 150, blockedUsers: [] },
+    slack,
+    memoryRateStore(),
+    { hermesUserId: "UHERMES", botWriters: { grok } },
+  );
+  const root = "1794500000.000000";
+  messages.get(TODO)!.push({
+    ts: root,
+    user: "UHERMES",
+    bot_id: "BHERMES",
+    text: "Grok Bot conversation",
+    blocks: [{ block_id: "leonsilicon_agent_thread/grok" }],
+  });
+  const thread = { channel: TODO, threadTs: root };
+  const post = { ...thread, bot: `Task slack:${TODO}/${root}`, text: "Done", eventId: "$event" };
+  assert.deepEqual(await service.grokThread(thread), {
+    channel: TODO,
+    cursor: root,
+    replies: [],
+    dedicated: true,
+  });
+  const first = await service.mirrorGrok(post);
+  assert.deepEqual((await service.grokThread({ ...thread, after: root })).replies, []);
+  assert.deepEqual(await service.mirrorGrok({ ...post, retrySince: root, text: "Updated" }), first);
+  assert.deepEqual(wrote, ["chat.postMessage", "chat.update"]);
+});
+
 test("Hermes's gateway notices never reach a Grok bot or a Codex session as a reply", async () => {
   const { service, messages } = setup();
   const root = "1794500000.000000";

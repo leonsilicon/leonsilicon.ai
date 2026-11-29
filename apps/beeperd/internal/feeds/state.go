@@ -13,16 +13,21 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
 )
 
-// state is the feed's state file. Its JSON is exactly what the TypeScript feed wrote, so a feed
-// carries on from the file it finds.
+// state is the feed's state file. Older files can omit the Slack thread parents.
 type state struct {
 	// Since is when the feed first ran (Unix ms). Older messages are history, not news.
 	Since int64 `json:"since"`
 	// Cursor is the journal position the feed has read up to.
-	Cursor  int64 `json:"cursor"`
-	Pending queue `json:"pending"`
-	Posted  int64 `json:"posted"`
-	Expired int64 `json:"expired"`
+	Cursor  int64                  `json:"cursor"`
+	Pending queue                  `json:"pending"`
+	Posted  int64                  `json:"posted"`
+	Expired int64                  `json:"expired"`
+	Threads map[string]slackThread `json:"threads,omitempty"`
+}
+
+type slackThread struct {
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
 }
 
 // pendingMessage is a message waiting to be screened and posted.
@@ -138,11 +143,12 @@ func loadState(path string) (*state, error) {
 	}
 	// Pointers tell a missing or null field from a zero, which the TypeScript feed refused too.
 	var saved struct {
-		Since   *int64 `json:"since"`
-		Cursor  *int64 `json:"cursor"`
-		Pending *queue `json:"pending"`
-		Posted  *int64 `json:"posted"`
-		Expired *int64 `json:"expired"`
+		Since   *int64                 `json:"since"`
+		Cursor  *int64                 `json:"cursor"`
+		Pending *queue                 `json:"pending"`
+		Posted  *int64                 `json:"posted"`
+		Expired *int64                 `json:"expired"`
+		Threads map[string]slackThread `json:"threads"`
 	}
 	if err := json.Unmarshal(data, &saved); err != nil {
 		return nil, fmt.Errorf("invalid Slack feed state: %w", err)
@@ -156,5 +162,6 @@ func loadState(path string) (*state, error) {
 		Pending: *saved.Pending,
 		Posted:  *saved.Posted,
 		Expired: *saved.Expired,
+		Threads: saved.Threads,
 	}, nil
 }

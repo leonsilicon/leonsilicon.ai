@@ -4,6 +4,7 @@
   "type": "module",
   "imports": {
     "#events": "./events.ts",
+    "#feedwaker": "./feedwaker.ts",
     "#waker": "./waker.ts"
   },
   "exports": {

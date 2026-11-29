@@ -2,6 +2,7 @@ import {
   feedEvent,
   feedMessage,
   museRun,
+  selectWithFeedWaker,
   Waker,
   type Delivery,
   type FeedMessage,
@@ -14,6 +15,7 @@ import {
   IssueMetadata,
   LinearClient,
   loadConfig,
+  routineLink,
   Routines,
   Store,
   Sync,
@@ -68,9 +70,6 @@ interface WakerState {
 
 interface Env {
   WAKER: DurableObjectNamespace;
-  OPENAI_API_KEY?: string;
-  FEED_FLAGGED_CHANNEL?: string;
-  FEED_SPAM_CHANNEL?: string;
   SYNC: DurableObjectNamespace;
   /** The Vite build of www/ (dist/www): this Worker's page is www/ai/leonsilicon/linear-slack/index.html. */
   ASSETS: Assets;
@@ -223,12 +222,7 @@ export default {
           : wantedSlackEvent(payload.event, config)
             ? enqueue(env, `slack:${payload.event_id}`, "slack", payload.event)
             : undefined;
-        await Promise.all([
-          sync,
-          feed && (env.OPENAI_API_KEY || (event.bot_id && event.user === config.hermesUserId))
-            ? enqueueWaker(env, event)
-            : undefined,
-        ]);
+        await Promise.all([sync, feed ? enqueueWaker(env, event) : undefined]);
       }
       return json({ ok: true });
     }
@@ -361,6 +355,17 @@ export class SyncObject {
       return json({ queued });
     }
     if (url.pathname === "/status") return json(this.#store.stats());
+    if (request.method === "GET" && url.pathname === "/routine-channels") {
+      const config = loadConfig(this.#env as Record<string, string | undefined>);
+      const linear = new LinearClient(this.#env.LINEAR_API_KEY);
+      const projects = await linear.projectsInStatus(config.teamKey, config.routineProjectStatus);
+      const routes = new Map<string, string | null>();
+      for (const project of projects) {
+        const schedule = routineLink(project.content);
+        if (schedule) routes.set(schedule, routes.has(schedule) ? null : project.slackChannelId);
+      }
+      return json({ channels: Object.fromEntries(routes) });
+    }
     // Internal only, through the binding from AutoLinear or the signed Slack events handler.
     // `/autotrigger` is the route's name before the Waker (2026-11-28), for a rolling deploy.
     if (
@@ -371,13 +376,9 @@ export class SyncObject {
       const event = feedEvent(raw);
       if (!event || this.#store.issueByChannel(event.channel)) return json({ queued: false });
       const reader = this.#session() ?? botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN);
-      const source = await feedMessage(event, reader, this.#feedChannels, [
-        this.#env.FEED_FLAGGED_CHANNEL,
-        this.#env.FEED_SPAM_CHANNEL,
-      ]);
+      const source = await feedMessage(event, reader, this.#feedChannels);
       if (!source) return json({ queued: false });
       const run = museRun(source, raw, this.#env.SLACK_HERMES_USER_ID);
-      if (!run && !this.#env.OPENAI_API_KEY) return json({ queued: false });
       if (run) source.museRun = run;
       const binding = this.#env.WAKER;
       const key = run
@@ -462,7 +463,7 @@ export class SyncObject {
         } catch (error) {
           checks.autolinear = String(error);
         }
-      checks.waker = this.#env.OPENAI_API_KEY ? "configured" : "unconfigured";
+      checks.waker = this.#env.LINEAR_SYNC_ADMIN_TOKEN ? "feedwaker" : "unconfigured";
       const { queued, dead } = this.#store.stats();
       return json({
         ok:
@@ -521,7 +522,6 @@ function wakerFor(
   channelFor: (issueId: string) => Promise<string | null>,
 ): Waker {
   return new Waker({
-    apiKey: env.OPENAI_API_KEY ?? "",
     linear,
     // Leon's Watcher projects: each new case they're for becomes an issue in them, and a watcher
     // the Waker isn't sure about is asked in its channel, through the sync's queue.
@@ -608,7 +608,6 @@ export class WakerObject {
 
   async #run(job: Exclude<WakerJob, "done">): Promise<void> {
     const env = this.#env;
-    if (!env.OPENAI_API_KEY && !job.source.museRun) return;
     const config = loadConfig(env as Record<string, string | undefined>);
     const linear = new LinearClient(env.LINEAR_API_KEY);
     const waker = wakerFor(env, config, linear, async (issueId) => {
@@ -626,7 +625,7 @@ export class WakerObject {
     const resume = job.delivered ?? 0;
     let deliveries = saved;
     if (!deliveries) {
-      deliveries = await waker.select(job.source);
+      deliveries = await selectWithFeedWaker(env.LINEAR_SYNC_ADMIN_TOKEN, job.source);
       if (!deliveries.length) return;
       for (const delivery of deliveries)
         if (!delivery.kind || delivery.kind === "notify") delivery.startedAt = Date.now();

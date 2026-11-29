@@ -77,10 +77,10 @@ func TestHoldsAMessageTheScreenerCantCheckForFifteenMinutes(t *testing.T) {
 	h.record("edit-2", "last words", replacing("$unchecked"))
 	h.tick(feed)
 	equal(t, h.sent(), []slackPost{{
-		channel: "feed-flagged",
-		text:    "[Flagged · the screener couldn't check it, so it's held to be safe] whatsapp contact · whatsapp · Alice\n>>> last words\nChat `!whatsapp:example.test` · message `$unchecked`",
+		channel: "feed-whatsapp",
+		text:    "[Flagged · the screener couldn't check it] whatsapp contact · whatsapp · Alice\n>>> last words\nChat `!whatsapp:example.test` · message `$unchecked`",
 	}})
-	equal(t, h.destinations, []slackDestination{{channel: "feed-flagged", create: false}})
+	equal(t, h.destinations, []slackDestination{{channel: "feed-whatsapp", create: true}})
 	equal(t, h.logged(), []string{"warn: message screening will retry", "warn: message screening will retry"})
 }
 

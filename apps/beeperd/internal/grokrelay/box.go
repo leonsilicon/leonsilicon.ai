@@ -168,7 +168,8 @@ type boxDeps struct {
 	// exec runs a command and returns its stdout.
 	exec func(ctx context.Context, file string, args []string) (string, error)
 	// nc sends request over a `tailscale nc` connection and returns what came back.
-	nc func(ctx context.Context, settings *boxSettings, request string, timeout time.Duration) string
+	nc   func(ctx context.Context, settings *boxSettings, request string, timeout time.Duration) string
+	wake func(context.Context) error
 	// client reaches the Tailscale API at tailscaleAPI.
 	client       httpDoer
 	tailscaleAPI string
@@ -418,6 +419,17 @@ type boxHealth struct {
 	ok bool
 }
 
+// A repaired box may have gone to sleep before the verification tick.
+func (k *boxKeeper) reachableForRepair(ctx context.Context, settings *boxSettings) bool {
+	if k.healthy(ctx, settings, true) {
+		return true
+	}
+	if k.deps.wake == nil || k.deps.wake(ctx) != nil {
+		return false
+	}
+	return k.healthy(ctx, settings, true)
+}
+
 type boxKeeper struct {
 	stateFile string
 	log       logFunc
@@ -562,7 +574,7 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 	verify := k.state.VerifyAt != 0 && now >= k.state.VerifyAt
 	k.mu.Unlock()
 	if verify {
-		ok := k.healthy(ctx, settings, true)
+		ok := k.reachableForRepair(ctx, settings)
 		k.mu.Lock()
 		failures := 0
 		event := "grok_box_repaired"
@@ -608,7 +620,7 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 	if retryAt != 0 && now < retryAt {
 		return nil
 	}
-	if k.healthy(ctx, settings, true) {
+	if k.reachableForRepair(ctx, settings) {
 		if err := os.Remove(requestFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

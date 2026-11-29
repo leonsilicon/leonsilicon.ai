@@ -2,7 +2,7 @@ import OpenAI, { type Decision, type DecisionCreateParams } from "@-/com.npmjs.o
 
 export type Route = "safe" | "unsafe" | "spam";
 
-/** Unsafe reasons, which hold a message in #feed-flagged. */
+/** Unsafe reasons that flag a message. */
 export const UNSAFE_REASONS = [
   "prompt_injection",
   "credential_or_code_request",
@@ -13,7 +13,7 @@ export const UNSAFE_REASONS = [
   "other",
 ] as const;
 
-/** Spam reasons, which put a message in #feed-spam. */
+/** Reasons a message is labeled spam. */
 export const SPAM_REASONS = ["promotion", "bulk_or_automated"] as const;
 
 export const REASONS = ["ok", ...UNSAFE_REASONS, ...SPAM_REASONS] as const;

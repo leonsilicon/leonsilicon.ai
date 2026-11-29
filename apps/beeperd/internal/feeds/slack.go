@@ -34,7 +34,7 @@ func (e *slackError) Error() string {
 type slackPoster interface {
 	// post sends text with link and media previews off, so Slack never fetches a link from a feed
 	// message.
-	post(ctx context.Context, channel, text string) error
+	post(ctx context.Context, channel, text, threadTS string) (string, error)
 	// ensureChannel returns the ID of a channel given its ID or name. With create, a missing public
 	// channel is created (or unarchived) with the purpose, and the invited users are added to it.
 	ensureChannel(ctx context.Context, nameOrID string, options channelOptions) (string, error)
@@ -170,20 +170,24 @@ func (s *slackBot) find(ctx context.Context, name string) (*conversation, error)
 	}
 }
 
-func (s *slackBot) post(ctx context.Context, channel, text string) error {
-	data, err := s.call(ctx, "chat.postMessage",
+func (s *slackBot) post(ctx context.Context, channel, text, threadTS string) (string, error) {
+	params := []param{
 		param{"channel", channel},
 		param{"text", text},
 		param{"unfurl_links", "false"},
 		param{"unfurl_media", "false"},
-	)
+	}
+	if threadTS != "" {
+		params = append(params, param{"thread_ts", threadTS})
+	}
+	data, err := s.call(ctx, "chat.postMessage", params...)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, sent := data["ts"].(string); !sent {
-		return &slackError{"chat.postMessage", "no_ts"}
+	if ts, _ := data["ts"].(string); ts != "" {
+		return ts, nil
 	}
-	return nil
+	return "", &slackError{"chat.postMessage", "no_ts"}
 }
 
 var channelID = regexp.MustCompile(`^[CG][A-Z0-9]{6,}$`)

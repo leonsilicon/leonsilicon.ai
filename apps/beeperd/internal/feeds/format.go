@@ -33,7 +33,7 @@ var reasonLabels = map[string]string{
 	"promotion":                  "promotion",
 	"bulk_or_automated":          "bulk or automated",
 	"other":                      "other",
-	"screener_unavailable":       "the screener couldn't check it, so it's held to be safe",
+	"screener_unavailable":       "the screener couldn't check it",
 	"screener_refused":           "the screener refused to judge it",
 }
 

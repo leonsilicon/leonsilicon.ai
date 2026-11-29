@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Matches Slack feed messages to Linear watchers and waiting tasks."
+    />
+    <title>FeedWaker · feedwaker.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://leonsilicon.ai/">Leon's AI setup</a>
+    </header>
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">feedwaker.leonsilicon.ai</p>
+          <h1>FeedWaker</h1>
+          <p class="summary">
+            Matches Slack feed messages to Linear Watcher projects and tasks in Watching.
+          </p>
+          <div class="hero-actions">
+            <a
+              class="primary"
+              href="https://github.com/leonsilicon/leonsilicon.ai/tree/main/apps/feedwaker"
+              >Runbook</a
+            >
+            <span class="health"
+              >Health check <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="FeedWaker workflow">
+          <li>
+            <strong>Slack conversation</strong><small>A new message and its earlier replies</small>
+          </li>
+          <li>
+            <strong>OpenAI Decisions API</strong
+            ><small>Matches against Linear Watchers and waiting tasks</small>
+          </li>
+          <li>
+            <strong>slack22linear</strong><small>Delivers the wake or asks the Watcher</small>
+          </li>
+        </ol>
+      </div>
+    </main>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      void mountServicePage();
+    </script>
+  </body>
+</html>

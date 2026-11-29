@@ -28,6 +28,7 @@ export interface SentRecord {
   /** Set when it was posted as a reply in an existing thread. */
   threadTs?: string;
   clientMsgId: string;
+  botId?: string;
 }
 
 export interface Reply {
@@ -92,6 +93,8 @@ export interface ServiceOptions {
   grokRate?: RateStore;
   /** Counts Codex sessions' posts (default: in memory). */
   codexRate?: RateStore;
+  botWriters?: Partial<Record<Agent, SlackCall | undefined>>;
+  hermesUserId?: string;
 }
 
 type Settings = Pick<SlackAsLeonConfig, "maxPerHour" | "blockedUsers" | "maxWaitSeconds"> &
@@ -128,6 +131,35 @@ interface RawMessage {
   bot_profile?: { name?: string };
   username?: string;
   files?: { name?: string; title?: string; permalink?: string }[];
+}
+
+const AGENT_POST = "leonsilicon_agent_post/";
+
+function messageMarker(message: RawMessage): string | undefined {
+  if (isMarked(message.client_msg_id)) return message.client_msg_id;
+  return (
+    (message.bot_id
+      ? message.blocks
+          ?.find((block) => block.block_id?.startsWith(AGENT_POST))
+          ?.block_id?.slice(AGENT_POST.length)
+      : undefined) ?? message.client_msg_id
+  );
+}
+
+function botMessage(text: string, marker: string, mention: string) {
+  const parts = Array.from(text.matchAll(/[\s\S]{1,2800}/gu), ([part]) => part);
+  if (mention) parts.unshift(mention);
+  return {
+    text: mention ? `${mention}\n${text}` : text,
+    // Slack can omit client_msg_id on app-authored posts. Keep the marker in the first block too.
+    blocks: JSON.stringify(
+      parts.map((part, index) => ({
+        type: "section",
+        ...(index === 0 ? { block_id: AGENT_POST + marker } : {}),
+        text: { type: "mrkdwn", text: part },
+      })),
+    ),
+  };
 }
 
 /**
@@ -182,6 +214,8 @@ export class SlackAsLeon {
   readonly #settleMs: number;
   readonly #rate: RateStore;
   readonly #agentRates: Record<Agent, RateStore>;
+  readonly #botWriters: NonNullable<ServiceOptions["botWriters"]>;
+  readonly #hermesMention: string;
   #leon?: Promise<string>;
 
   constructor(settings: Settings, slack: SlackCall, rate: RateStore, options: ServiceOptions = {}) {
@@ -193,6 +227,10 @@ export class SlackAsLeon {
     this.#settleMs = options.settleMs ?? 8_000;
     this.directory = new Directory(slack, this.#now);
     this.#rate = rate;
+    this.#botWriters = options.botWriters ?? {};
+    this.#hermesMention = /^[UW][A-Z0-9]+$/.test(options.hermesUserId ?? "")
+      ? `<@${options.hermesUserId}>`
+      : "";
     this.#agentRates = {
       grok: options.grokRate ?? memoryRateStore(),
       codex: options.codexRate ?? memoryRateStore(),
@@ -293,9 +331,11 @@ export class SlackAsLeon {
       mentioned.some((u) => botIds.has(u));
 
     const clientMsgId = newClientMsgId(poster);
-    const posted = await this.#slack("chat.postMessage", {
+    const bot = agent && this.#botWriters[agent];
+    const posted = await (bot || this.#slack)("chat.postMessage", {
       channel: target.channel,
       text,
+      ...(bot ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
       thread_ts: threadTs,
       client_msg_id: clientMsgId,
     });
@@ -382,7 +422,12 @@ export class SlackAsLeon {
       const root = raw[0];
       if (root?.ts !== args.threadTs || (root.thread_ts && root.thread_ts !== root.ts))
         throw new Refused("Use the exact timestamp of the Slack thread's first message");
-      return { channel, cursor: args.threadTs, replies: [] };
+      const dedicated = Boolean(
+        this.#hermesMention &&
+        `<@${root.user}>` === this.#hermesMention &&
+        root.blocks?.some((block) => block.block_id === "leonsilicon_agent_thread/grok"),
+      );
+      return { channel, cursor: args.threadTs, replies: [], ...(dedicated ? { dedicated } : {}) };
     }
     const leon = await this.leonId();
     const replies = [];
@@ -392,7 +437,7 @@ export class SlackAsLeon {
         continue;
       if (later(message.ts, cursor)) cursor = message.ts;
       if (
-        agentOf(message.client_msg_id) === "grok" ||
+        agentOf(messageMarker(message)) === "grok" ||
         isGatewayNotice(message) ||
         isTaskProgressNote(message)
       )
@@ -458,7 +503,7 @@ export class SlackAsLeon {
           cursor,
         });
         slackTs = ((page.messages as RawMessage[] | undefined) ?? []).find(
-          (message) => message.client_msg_id === clientMsgId,
+          (message) => messageMarker(message) === clientMsgId,
         )?.ts;
         cursor =
           (page.response_metadata as { next_cursor?: string } | undefined)?.next_cursor ||
@@ -470,12 +515,23 @@ export class SlackAsLeon {
       const record = await this.#lookup(channel, slackTs);
       if (record?.threadTs !== args.threadTs || record.clientMsgId !== clientMsgId)
         throw new Refused("This Slack reply does not belong to the Grok message");
-      await this.#slack("chat.update", { channel, ts: slackTs, text, parse: "none" });
+      const bot = record.botId && this.#botWriters.grok;
+      if (record.botId && !bot)
+        throw new Refused("The Grok Bot Slack token is required to update its message");
+      await (bot || this.#slack)("chat.update", {
+        channel,
+        ts: slackTs,
+        text,
+        parse: "none",
+        ...(bot ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
+      });
       return { ts: slackTs };
     }
-    const posted = await this.#slack("chat.postMessage", {
+    const writer = this.#botWriters.grok;
+    const posted = await (writer || this.#slack)("chat.postMessage", {
       channel,
       text,
+      ...(writer ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
       thread_ts: args.threadTs,
       client_msg_id: clientMsgId,
       parse: "none",
@@ -596,17 +652,17 @@ export class SlackAsLeon {
     let author: string;
     let user: SlackUser | undefined;
     if (raw.user && !raw.bot_id) user = await this.directory.user(raw.user);
-    const kind: Poster | null =
-      agentOf(raw.client_msg_id) ?? (isMarked(raw.client_msg_id) ? "hermes" : null);
+    const marker = messageMarker(raw);
+    const kind: Poster | null = agentOf(marker) ?? (isMarked(marker) ? "hermes" : null);
     if (kind === poster) {
       from = "you";
-      author = "you (sent as Leon)";
+      author = raw.bot_id ? "you" : "you (sent as Leon)";
     } else if (kind === "grok") {
       from = "grok_bot";
-      author = "a Grok bot (sent as Leon)";
+      author = raw.bot_id ? "Grok Bot" : "a Grok bot (sent as Leon)";
     } else if (kind === "codex") {
       from = "codex";
-      author = "a Codex session (sent as Leon)";
+      author = raw.bot_id ? "Codex" : "a Codex session (sent as Leon)";
     } else if (kind === "hermes") {
       from = "hermes";
       author = "Hermes (sent as Leon)";
@@ -689,12 +745,15 @@ export class SlackAsLeon {
     let message = at(await this.#slack("conversations.history", { ...exact, limit: 1 }));
     // A reply inside a thread is not in the channel history.
     message ??= at(await this.#slack("conversations.replies", { ...exact, ts, limit: 5 }));
-    if (!message || !isMarked(message.client_msg_id)) return undefined;
+    if (!message) return undefined;
+    const marker = messageMarker(message);
+    if (!isMarked(marker)) return undefined;
     return {
       channel,
       ts,
       ...(message.thread_ts && message.thread_ts !== ts ? { threadTs: message.thread_ts } : {}),
-      clientMsgId: message.client_msg_id ?? "",
+      clientMsgId: marker ?? "",
+      ...(message.bot_id ? { botId: message.bot_id } : {}),
     };
   }
 }

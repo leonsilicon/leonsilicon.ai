@@ -18,7 +18,7 @@ import {
   type SlackCall,
   type WakerAsk,
 } from "@-/ai.leonsilicon.services.slack22linear";
-import { readMuseRun, type FeedMessage } from "#events";
+import { readMuseRun, skipFeedItem, type FeedMessage } from "#events";
 
 const NO_MATCH = "no_match";
 const MIN_CONFIDENCE = 0.9;
@@ -47,6 +47,48 @@ const INSTRUCTION_CHARS = 4_000;
 /** How much of a watcher's answer to the Waker goes with the case. */
 const NOTE_CHARS = 2_000;
 
+async function threadContext(read: SlackCall, source: FeedMessage): Promise<string[]> {
+  if (!source.threadTs) return [];
+  const params = { channel: source.channel, ts: source.threadTs, latest: source.ts, limit: 100 };
+  const readPage = (oldest?: string) =>
+    tolerate(read("conversations.replies", { ...params, oldest }), [
+      "thread_not_found",
+      "message_not_found",
+      "channel_not_found",
+      "not_in_channel",
+    ]);
+  const hasMore = (page: Awaited<ReturnType<typeof readPage>>) =>
+    page?.has_more || (page?.response_metadata as { next_cursor?: string })?.next_cursor;
+  const earlier = (page: Awaited<ReturnType<typeof readPage>>) => {
+    const messages = Array.isArray(page?.messages)
+      ? (page.messages as { ts?: string; text?: string }[])
+      : [];
+    return messages.filter(
+      (message): message is { ts: string; text: string } =>
+        Boolean(message.ts && message.ts < source.ts) &&
+        typeof message.text === "string" &&
+        !skipFeedItem(message.text),
+    );
+  };
+  const first = await readPage();
+  let messages = earlier(first);
+  if (hasMore(first)) {
+    // Slack pages from oldest first. Keep the parent and look near the new reply in a busy thread.
+    const since = (seconds: number) => (Number(source.ts) - seconds).toFixed(6);
+    const recent = await readPage(since(7 * 24 * 3600));
+    const page = hasMore(recent) ? await readPage(since(3600)) : recent;
+    const recentMessages = earlier(page).filter((message) => message.ts !== source.threadTs);
+    if (recentMessages.length)
+      messages = [
+        ...messages.filter((message) => message.ts === source.threadTs),
+        ...recentMessages,
+      ];
+  }
+  const root = messages.find((message) => message.ts === source.threadTs);
+  const replies = messages.filter((message) => message.ts !== source.threadTs).slice(-9);
+  return (root ? [root, ...replies] : replies).map((message) => message.text.slice(0, 1_200));
+}
+
 /**
  * Leon's watchers (his rule, 2026-11-25): projects in the Watcher status. A watcher never picks what
  * it watches (Leon, 2026-11-28): its summary and body give the Waker context about a matter, and the
@@ -72,7 +114,7 @@ export interface WatcherOptions {
 }
 
 export interface WakerOptions {
-  apiKey: string;
+  apiKey?: string;
   client?: DecisionsClient;
   linear: Pick<LinearClient, "issuesInState" | "issue">;
   channelFor: (issueId: string) => Promise<string | null>;
@@ -285,7 +327,10 @@ export class Waker {
    * concerns (a new case, or a follow-up in an open case), plus a question for each watcher it might
    * concern. A Muse run goes straight to its Watcher.
    */
-  async select(source: FeedMessage): Promise<Delivery[]> {
+  async select(
+    source: FeedMessage,
+    { askWatchers = Boolean(this.#options.watchers?.ask) } = {},
+  ): Promise<Delivery[]> {
     const { apiKey, linear, session, teamKey, state, bot } = this.#options;
     const watcherSide = this.#options.watchers;
     if (source.museRun && watcherSide) {
@@ -310,6 +355,7 @@ export class Waker {
       ];
     }
     if (source.name === "feed-muse" && readMuseRun(source.text)) return [];
+    if (skipFeedItem(source.text)) return [];
     const current = { from: "", owner: false, text: source.text, type: "TEXT" };
     if (
       ruleVerdict({
@@ -329,26 +375,9 @@ export class Waker {
       : [];
     if (!issues.length && !watchers.length) return [];
 
-    const read = session ?? bot;
-    const thread = source.threadTs
-      ? await tolerate(
-          read("conversations.replies", {
-            channel: source.channel,
-            ts: source.threadTs,
-            latest: source.ts,
-            limit: 10,
-          }),
-          ["thread_not_found", "message_not_found", "channel_not_found", "not_in_channel"],
-        )
-      : null;
-    const context = Array.isArray(thread?.messages)
-      ? (thread.messages as { ts?: string; text?: string }[])
-          .filter(
-            (message) => message.ts && message.ts < source.ts && typeof message.text === "string",
-          )
-          .map((message) => message.text!.slice(0, 1_200))
-      : [];
-    const client = this.#options.client ?? decisionsClient(apiKey, 20_000, 0);
+    const context = await threadContext(session ?? bot, source);
+    if (!this.#options.client && !apiKey) throw new Error("Decisions API key is required");
+    const client = this.#options.client ?? decisionsClient(apiKey ?? "", 20_000, 0);
     const message = {
       channel: source.name,
       message: source.text,
@@ -503,7 +532,7 @@ export class Waker {
             make: () => this.#notify(source, followed, watcher.id),
           });
         }
-      } else if (verdict.kind === "ask" && watcherSide.ask)
+      } else if (verdict.kind === "ask" && askWatchers)
         asks.push({
           relevance: verdict.relevance,
           make: () => this.#ask(source, watcher, verdict.guess),

@@ -12,6 +12,16 @@ const NEW_MESSAGES = new Set([
 ]);
 const MAX_TEXT = 4_000;
 
+/** Feed bot headers mark items that shouldn't trigger a case, even inside a source feed. */
+export function skipFeedItem(text: string): boolean {
+  const header = text.split("\n", 1)[0]?.trimStart() ?? "";
+  return (
+    /^(?:🗑️?\s+|🚫\s+|:[\w+-]+:\s+)?\*(?:Spam|Flagged unsafe)\*\s+\(/.test(header) ||
+    /^\[(?:Spam|Flagged) · |^_Continued \(\d+ of \d+\)_/.test(header) ||
+    /^\*New email\* .* · _copied late, Hermes not woken_$/.test(header)
+  );
+}
+
 export interface FeedEvent {
   channel: string;
   ts: string;
@@ -72,7 +82,7 @@ export function feedEvent(event?: Record<string, unknown>): FeedEvent | null {
         return typeof name === "string" ? [name.slice(0, 200)] : [];
       })
     : [];
-  if (!text && !files.length) return null;
+  if ((!text && !files.length) || skipFeedItem(text)) return null;
   return { channel, ts, threadTs: threadTs && threadTs !== ts ? threadTs : null, text, files };
 }
 
@@ -82,19 +92,12 @@ interface FeedChannel {
   is_ext_shared?: boolean;
 }
 
-/** Resolve by Slack's channel ID. Cache names briefly so renames and quarantines take effect. */
+/** Resolve by Slack's channel ID. Cache names briefly so renames and archives take effect. */
 export async function feedMessage(
   event: FeedEvent,
   slack: SlackCall,
   cache: Map<string, { channel: FeedChannel; until: number }>,
-  heldChannels: readonly (string | undefined)[],
 ): Promise<FeedMessage | null> {
-  const held = [
-    "feed-flagged",
-    "feed-spam",
-    ...heldChannels.map((value) => value?.trim().replace(/^#/, "")),
-  ];
-  if (held.includes(event.channel)) return null;
   const cached = cache.get(event.channel);
   let channel = cached?.channel;
   if (!cached || cached.until < Date.now()) {
@@ -112,7 +115,8 @@ export async function feedMessage(
     !FEED_NAME.test(name) ||
     channel?.is_archived ||
     channel?.is_ext_shared ||
-    held.includes(name)
+    name === "feed-flagged" ||
+    name === "feed-spam"
   )
     return null;
   return { ...event, name };

@@ -98,11 +98,15 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 	// Without its settings the Slack bridge stays off: Hermes can still list and read bots, and a
 	// handoff is refused.
 	options := relayOptions{stateDir: filepath.Join(home, "state"), backend: inbox, log: log, now: s.now}
+	box := s.box
 	settings, err := os.ReadFile(filepath.Join(home, serviceName+".env"))
 	if err == nil {
 		env := envfile.Parse(string(settings))
 		var services bridgeServices
 		if services, err = newBridgeServices(env, s.client); err == nil {
+			if roster, ok := services.roster.(*httpServices); ok && box.wake == nil {
+				box.wake = roster.wakeBox
+			}
 			run.bridge, err = newBridge(bridgeOptions{
 				backend:      inbox,
 				journal:      h.Journal(),
@@ -129,7 +133,7 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 		filepath.Join(home, "state", "grok-box.json"),
 		log,
 		func() *boxSettings { return loadBoxSettings(s.getenv) },
-		s.box,
+		box,
 	)
 	options.upkeep = func(ctx context.Context) (string, error) { return run.keeper.upkeep(ctx), nil }
 	run.relay = newRelay(options)

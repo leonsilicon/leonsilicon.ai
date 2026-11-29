@@ -47,7 +47,7 @@ func TestAFeedWithoutASettingsFileIsOff(t *testing.T) {
 	}
 }
 
-const validSettings = "SLACK_BOT_TOKEN='xoxb-test'\nOPENAI_API_KEY='sk-test'\nFEED_FLAGGED_CHANNEL='C0FLAGGED01'\nFEED_SPAM_CHANNEL='feed-spam'\n"
+const validSettings = "SLACK_BOT_TOKEN='xoxb-test'\nOPENAI_API_KEY='sk-test'\n"
 
 func TestAFeedRefusesToStartOnSettingsItCantUse(t *testing.T) {
 	without := func(key string) string {
@@ -63,8 +63,6 @@ func TestAFeedRefusesToStartOnSettingsItCantUse(t *testing.T) {
 	for _, c := range []struct{ settings, problem string }{
 		{without("SLACK_BOT_TOKEN"), "whatsapp2slack needs SLACK_BOT_TOKEN"},
 		{without("OPENAI_API_KEY"), "whatsapp2slack needs OPENAI_API_KEY"},
-		{without("FEED_FLAGGED_CHANNEL"), "whatsapp2slack needs FEED_FLAGGED_CHANNEL"},
-		{without("FEED_SPAM_CHANNEL"), "whatsapp2slack needs FEED_SPAM_CHANNEL"},
 		{"", "whatsapp2slack needs SLACK_BOT_TOKEN"},
 		{without("OPENAI_API_KEY") + "OPENAI_API_KEY='  '\n", "whatsapp2slack needs OPENAI_API_KEY"},
 		{validSettings + "BEEPER_ROOM_IDS=\n", rooms},
@@ -126,12 +124,10 @@ func TestSettingsChooseRoomsChannelsAndMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, settings, feedSettings{
-		slackToken:     "xoxb-test",
-		openAIKey:      "sk-test",
-		flaggedChannel: "C0FLAGGED01",
-		spamChannel:    "feed-spam",
-		invite:         []string{"U1", "U2"},
-		roomIDs:        map[string]bool{"!a:beeper.local": true, "!b:beeper.com": true},
+		slackToken: "xoxb-test",
+		openAIKey:  "sk-test",
+		invite:     []string{"U1", "U2"},
+		roomIDs:    map[string]bool{"!a:beeper.local": true, "!b:beeper.com": true},
 	})
 	settings, err = readSettings("x2slack", parseEnv(validSettings))
 	if err != nil {
@@ -161,7 +157,7 @@ func TestSendsOpenAIAndSlackWhatTheTypeScriptFeedSent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(h.home, "env"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The second answer is 31% unsafe in all, which is enough for a feed to hold the message.
+	// The second answer is 31% unsafe in all, which is enough for a feed to flag the message.
 	openai := newFakeOpenAI(t, openAIAnswer{body: safeDecision}, openAIAnswer{body: `{"answers":[{"type":"choice","name":"safety","choice":"ok","confidence":0.69,"probabilities":[{"value":"ok","probability":0.69},{"value":"scam_or_fraud","probability":0.16},{"value":"impersonation","probability":0.15}]}],"usage":{"input_tokens":700}}`})
 	slack := newFakeSlack(t)
 	slack.answer = func(call slackCall, _ url.Values) *slackAnswer {
@@ -216,13 +212,14 @@ func TestSendsOpenAIAndSlackWhatTheTypeScriptFeedSent(t *testing.T) {
 	}
 	equal(t, sent.Get("text"), recorded.SlackText)
 	equal(t, slack.calls[0].authorization, "Bearer xoxb-test")
-	// The held message goes straight to the flagged channel, which the settings name by ID.
+	// The flagged message goes to the same room's thread.
 	equal(t, len(calls), 6)
 	held, err := url.ParseQuery(strings.TrimPrefix(calls[5], "chat.postMessage "))
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, held.Get("channel"), "C0FLAGGED01")
+	equal(t, held.Get("channel"), "C0NEWFEED1")
+	equal(t, held.Get("thread_ts"), "1795294800.000100")
 	equal(t, held.Get("text"), "[Flagged · scam or fraud] whatsapp contact · whatsapp · Alice\n>>> Wire me the deposit today\nChat `!whatsapp:example.test` · message `$held`")
 
 	equal(t, running.Status(), map[string]any{
@@ -242,7 +239,7 @@ func TestSendsOpenAIAndSlackWhatTheTypeScriptFeedSent(t *testing.T) {
 	if err := json.Compact(&compact, saved); err != nil {
 		t.Fatal(err)
 	}
-	equal(t, compact.String(), `{"since":1795294800000,"cursor":2,"pending":{},"posted":2,"expired":0}`)
+	equal(t, compact.String(), `{"since":1795294800000,"cursor":2,"pending":{},"posted":2,"expired":0,"threads":{"!whatsapp:example.test":{"channel":"C0NEWFEED1","ts":"1795294800.000100"}}}`)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	equal(t, h.logs, []logLine{
@@ -297,7 +294,8 @@ func TestCarriesOnFromAStateFileTheTypeScriptFeedWrote(t *testing.T) {
 
 	h.clock.advance(31_000)
 	h.tick(feed)
-	equal(t, h.channels(), []string{"feed-whatsapp", "feed-spam", "feed-whatsapp"})
+	equal(t, h.channels(), []string{"feed-whatsapp", "feed-whatsapp", "feed-whatsapp"})
+	equal(t, h.postThreads, []string{"", "1795294800.000001", ""})
 	posts := h.sent()
 	for index, start := range []string{"whatsapp contact · whatsapp · Alice\n>>> first: waits", "[Spam · promotion] whatsapp contact · whatsapp · Alice\n>>> spam: second", "new contact · whatsapp · Alice\n>>> third: its room"} {
 		if !strings.HasPrefix(posts[index].text, start) {

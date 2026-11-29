@@ -1,46 +1,12 @@
-import { SlackError } from "@-/ai.leonsilicon.services.slack-as-leon";
+import { botClient, SlackError } from "@-/ai.leonsilicon.services.slack-as-leon";
 import type {
   SlackCall,
   SlackParams,
   SlackResponse,
 } from "@-/ai.leonsilicon.services.slack-as-leon";
 
-export { SlackError };
+export { botClient, SlackError };
 export type { SlackCall, SlackParams, SlackResponse };
-
-const MAX_RETRY_AFTER_SECONDS = 10;
-
-/** Slack's Web API with a bot token (`xoxb-`), form-encoded. One retry after a short 429. */
-export function botClient(token: string, fetchImpl: typeof fetch = fetch): SlackCall {
-  const call = async (method: string, params: SlackParams = {}, retried = false) => {
-    const body = new URLSearchParams();
-    for (const [key, value] of Object.entries(params))
-      if (value !== undefined) body.set(key, String(value));
-    const response = await fetchImpl(`https://slack.com/api/${method}`, {
-      method: "POST",
-      body,
-      headers: { authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (response.status === 429) {
-      const wait = Number(response.headers.get("retry-after") ?? "1");
-      if (!retried && wait <= MAX_RETRY_AFTER_SECONDS) {
-        await new Promise((resolve) => setTimeout(resolve, wait * 1000));
-        return call(method, params, true);
-      }
-      throw new SlackError(method, "ratelimited");
-    }
-    let data: SlackResponse;
-    try {
-      data = (await response.json()) as SlackResponse;
-    } catch {
-      throw new SlackError(method, `http_${response.status}`);
-    }
-    if (!data.ok) throw new SlackError(method, data.error ?? `http_${response.status}`);
-    return data;
-  };
-  return (method, params) => call(method, params);
-}
 
 /** Runs a call and treats the listed Slack error codes as success. */
 export async function tolerate(

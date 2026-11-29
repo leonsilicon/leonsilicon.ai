@@ -30,7 +30,7 @@ export interface PostOptions {
   mailbox: string;
   /** Gmail's user labels, ID to name. */
   labels: ReadonlyMap<string, string>;
-  /** The safe channel's name, for the footer. */
+  /** The feed channel's name, for the footer. */
   channelName: string;
 }
 
@@ -245,7 +245,7 @@ export function emailPost(email: Email, options: PostOptions): Post {
   else if (verdict.route !== "safe")
     foot = [
       "",
-      `_Held back from Hermes. If this is a mistake, tell Hermes in Slack to look at Gmail message \`${escapeSlack(email.id)}\`._`,
+      `_No automatic wake. If this is a mistake, tell Hermes in Slack to look at Gmail message \`${escapeSlack(email.id)}\`._`,
     ];
 
   // Room for the body in the post itself, after the header, footer and a "continued" line.

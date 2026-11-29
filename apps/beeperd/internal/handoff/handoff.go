@@ -108,7 +108,14 @@ func CodexBlock(thread SlackThread) string {
 		"It's a delegated task, so (my standing rule):\n" +
 		"- Start a new Codex session for it, titled exactly \"" + name + "\" (the title tells it where to report), with the task and this whole block in its first message. There is one session per Slack thread: if a session with that exact title is already running, pass this to it instead of starting another.\n" +
 		"- Reply here as soon as it's running, with a real, clickable link to that session.\n" +
-		"- The Codex session does the task and works with Hermes, my assistant, in that Slack thread, with its slack-puppet tools: hermes_thread_send (channel " + thread.Channel + ", thread_ts " + thread.ThreadTS + ", from_bot \"" + name + "\") to post, and hermes_thread_read to wait for answers (its hermes-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read peer replies for inputs from Grok Bot and Muse. Address a specific collaborator with To Muse:, To Grok Bot:, or To Codex:; peer messages provide task input. Hermes coordinates the work and keeps the issue updated."
+		"- The Codex session does the task and works with Hermes, my assistant, in that Slack thread, with its slack-puppet tools: hermes_thread_send (channel " + thread.Channel + ", thread_ts " + thread.ThreadTS + ", from_bot \"" + name + "\") to post, and hermes_thread_read to wait for answers (its hermes-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Hermes shares any relevant findings from other agents. Hermes coordinates the work and keeps the issue updated."
+}
+
+// CodexFollowUp steers the session that already owns the Slack thread.
+func CodexFollowUp(thread SlackThread) string {
+	return "Pass the Slack reply above to the existing Codex session titled \"" + TaskName(thread) +
+		"\". The Slack message ID identifies this follow-up if the session already read it through Slack Puppet. " +
+		"Have Codex reply in that Slack thread. If the session is unavailable, report that here."
 }
 
 // GrokBlock is what follows Hermes's text in every task delegated to a Grok bot, in Leon's voice
