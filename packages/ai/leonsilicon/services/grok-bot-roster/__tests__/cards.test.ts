@@ -550,6 +550,19 @@ test("a 1Password request that ran out, or was decided, is over", async () => {
   });
   assert.equal((await approved.cards.list([key])).cards[0]!.outcome, "Approved");
   assert.equal(approved.made("NudgeOnePasswordAccessRequest").length, 0);
+  // Grok Bot calls a request nobody answered in time "failed": that is "Expired" to Leon.
+  const lapsed = setup({
+    transcripts: {
+      [TASK]: [card("t1s1", brokered(NOW - MINUTE), { credentialResolution: "failed" })],
+    },
+  });
+  assert.equal((await lapsed.cards.list([key])).cards[0]!.outcome, "Expired");
+  const failed = setup({
+    transcripts: {
+      [TASK]: [card("t1s1", brokered(NOW + MINUTE), { credentialResolution: "failed" })],
+    },
+  });
+  assert.equal((await failed.cards.list([key])).cards[0]!.outcome, "Failed");
 });
 
 test("the 1Password links only ever open an access request", () => {

@@ -583,7 +583,7 @@ async function appSecrets(row: Row, context: Context): Promise<Draft | null> {
 const CREDENTIAL_ENDS: Record<string, string> = {
   approved: "Approved",
   denied: "Denied",
-  failed: "It failed or ran out of time",
+  failed: "Failed",
   filling: "Approved: Grok Bot is signing in",
 };
 
@@ -637,8 +637,11 @@ async function credentialRequest(row: Row, context: Context): Promise<Draft | nu
       ],
       ...(expires ? { expires_at: expires } : {}),
     });
-    if (resolution && resolution !== "retryable") return over(draft, ended || resolution);
-    if (expires !== undefined && context.now >= expires) return over(draft, "Expired");
+    // A request nobody answered in time ends as "failed" too.
+    const lapsed = expires !== undefined && context.now >= expires;
+    if (resolution && resolution !== "retryable")
+      return over(draft, resolution === "failed" && lapsed ? "Expired" : ended || resolution);
+    if (lapsed) return over(draft, "Expired");
     const appLink = text(request.appLink);
     const inApp = onePasswordAppUrl(context.origin, appLink);
     const onWeb = onePasswordWebUrl(appLink, accessRequestId);
