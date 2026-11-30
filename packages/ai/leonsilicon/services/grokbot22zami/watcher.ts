@@ -146,6 +146,13 @@ export class Watcher {
       data: { grokbot22zami: { key: request.key } },
       ...(request.expires_at ? { ttl: (request.expires_at - now) / 1000 } : {}),
     });
+    // For /healthz: when the last notification went out and how it went, never to whom.
+    await this.#storage.put("last_push", {
+      at: now,
+      sent: result.sent,
+      dead: result.dead.length,
+      errors: result.errors.slice(0, 5),
+    });
     if (result.dead.length) {
       for (const token of result.dead) delete devices[token];
       await this.#storage.put("devices", devices);
@@ -226,14 +233,23 @@ export class Watcher {
     return kept.length;
   }
 
-  /** For /healthz: counts and the last read, nothing that identifies a request or a device. */
-  async status(): Promise<{ polled_at: number | null; waiting: number; devices: number }> {
+  /** For /healthz: counts, the last read and the last push, nothing that identifies a request or a device. */
+  async status(): Promise<{
+    polled_at: number | null;
+    waiting: number;
+    devices: number;
+    last_push: { at: number; sent: number; dead: number; errors: string[] } | null;
+  }> {
     const known = (await this.#storage.get<Record<string, Known>>("requests")) ?? {};
     const devices = (await this.#storage.get<Record<string, StoredDevice>>("devices")) ?? {};
     return {
       polled_at: (await this.#storage.get<number>("polled_at")) ?? null,
       waiting: Object.values(known).filter((entry) => entry.request.state === "pending").length,
       devices: Object.keys(devices).length,
+      last_push:
+        (await this.#storage.get<{ at: number; sent: number; dead: number; errors: string[] }>(
+          "last_push",
+        )) ?? null,
     };
   }
 }

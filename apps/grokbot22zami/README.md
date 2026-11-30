@@ -14,4 +14,4 @@ Automatic on push to `main`; by hand `vpr -w deploy:grokbot22zami` (typecheck, b
 
 ## Health
 
-`GET /healthz` answers `{ polled_at, waiting, devices }`. `polled_at` older than a minute means the alarm stopped: the next cron re-arms it, and Workers observability has `poll_failed` lines when grokbot-admin didn't answer. `devices` is 0 until the Leon plugin in Zami has registered once.
+`GET /healthz` answers `{ polled_at, waiting, devices, last_push }`, where `last_push` is when the last notification went out, how many devices Expo took it for, how many tokens were dead, and Expo's error codes. `polled_at` older than a minute means the alarm stopped: the next cron re-arms it, and Workers observability has `poll_failed` lines when grokbot-admin didn't answer. `devices` is 0 until the Leon plugin in Zami has registered once.

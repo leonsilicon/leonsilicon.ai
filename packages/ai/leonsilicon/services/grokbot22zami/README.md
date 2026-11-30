@@ -25,12 +25,12 @@ Only `onepassword://grant-brokered-access?` links are handed out, which 1Passwor
 
 ## API
 
-| Request                                                 | Does                                                                                                |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `GET /healthz`                                          | Open. When Grok Bot was last read, and how many requests wait and devices are registered            |
-| `POST /zami/requests`                                   | The waiting requests, and those that ended in the last 10 minutes with how                          |
-| `POST /zami/recheck {key}`                              | Asks Grok Bot to check the request again, then answers as `/zami/requests`                          |
-| `POST /zami/devices {devices: [{token, app_id, name}]}` | Zami's Expo push tokens (from its Matrix pushers); a device not registered for 60 days is forgotten |
+| Request                                                 | Does                                                                                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`                                          | Open. When Grok Bot was last read, how many requests wait and devices are registered, and the last push |
+| `POST /zami/requests`                                   | The waiting requests, and those that ended in the last 10 minutes with how                              |
+| `POST /zami/recheck {key}`                              | Asks Grok Bot to check the request again, then answers as `/zami/requests`                              |
+| `POST /zami/devices {devices: [{token, app_id, name}]}` | Zami's Expo push tokens (from its Matrix pushers); a device not registered for 60 days is forgotten     |
 
 A request is `{ key, bot, title, logins: [{ website, reason }], app_link, web_link, asked_at, expires_at, state, outcome }`. The `/zami/*` routes allow any origin (Zami's web app runs at `zami://localhost` or `https://localhost`) and need `Authorization: Bearer <OpenID token>`.
 

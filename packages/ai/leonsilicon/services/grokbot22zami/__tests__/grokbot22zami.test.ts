@@ -139,6 +139,7 @@ test("a new request notifies every Zami device once, with its key and how long i
   assert.equal(pushes[0]!.message.ttl, 9 * 60);
   await watcher.poll();
   assert.equal(pushes.length, 1);
+  assert.deepEqual((await watcher.status()).last_push, { at: NOW, sent: 2, dead: 0, errors: [] });
   // Logs carry the request's key and counts, never a token.
   assert.doesNotMatch(JSON.stringify(logs), /ExponentPushToken/);
 });
