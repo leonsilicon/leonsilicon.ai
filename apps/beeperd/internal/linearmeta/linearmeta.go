@@ -20,10 +20,13 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
 )
 
+// SnapshotURL is slack22linear's read-only list of its issue records, one per issue channel. The
+// Grok relay reads it too, to tell when a task bot's issue is Done.
+const SnapshotURL = "https://linear-slack.leonsilicon.ai/matrix/issue-metadata"
+
 const (
-	defaultSnapshotURL = "https://linear-slack.leonsilicon.ai/matrix/issue-metadata"
-	pollEvery          = 10 * time.Second
-	directoryEvery     = 60 * time.Second
+	pollEvery      = 10 * time.Second
+	directoryEvery = 60 * time.Second
 )
 
 var (
@@ -46,7 +49,7 @@ type service struct {
 
 // Service returns the Linear publisher.
 func Service() host.Service {
-	return &service{snapshotURL: defaultSnapshotURL, client: &http.Client{Timeout: 15 * time.Second}, pollEvery: pollEvery}
+	return &service{snapshotURL: SnapshotURL, client: &http.Client{Timeout: 15 * time.Second}, pollEvery: pollEvery}
 }
 
 func (s *service) Name() string         { return "linear-issue-metadata" }

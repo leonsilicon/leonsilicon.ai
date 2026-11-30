@@ -406,20 +406,27 @@ export class SlackAsLeon {
     return { ok: true, channel, ts, ...(await this.#follow(record, after, wait, dmUser, poster)) };
   }
 
-  /** Reads one page of replies for the server-side Grok bridge, or validates its root. */
+  /**
+   * Reads one page of replies for the server-side Grok bridge, or validates its root. Validating
+   * also says whether the channel is archived: the bridge deletes a task bot only once its
+   * issue's channel is (Leon's rule, 2026-11-30).
+   */
   async grokThread(args: { channel: string; threadTs: string; after?: string }) {
     const { channel } = await this.#grokTarget(args.channel, args.threadTs);
     if (args.after !== undefined && !TS.test(args.after))
       throw new Refused("after must be a Slack timestamp");
-    const response = await this.#slack("conversations.replies", {
+    const thread = this.#slack("conversations.replies", {
       channel,
       ts: args.threadTs,
       oldest: args.after,
       limit: args.after === undefined ? 1 : 100,
     });
-    const raw = (response.messages as RawMessage[] | undefined) ?? [];
     if (args.after === undefined) {
-      const root = raw[0];
+      const [response, info] = await Promise.all([
+        thread,
+        this.#slack("conversations.info", { channel }),
+      ]);
+      const root = ((response.messages as RawMessage[] | undefined) ?? [])[0];
       if (root?.ts !== args.threadTs || (root.thread_ts && root.thread_ts !== root.ts))
         throw new Refused("Use the exact timestamp of the Slack thread's first message");
       const dedicated = Boolean(
@@ -427,8 +434,17 @@ export class SlackAsLeon {
         `<@${root.user}>` === this.#hermesMention &&
         root.blocks?.some((block) => block.block_id === "leonsilicon_agent_thread/grok"),
       );
-      return { channel, cursor: args.threadTs, replies: [], ...(dedicated ? { dedicated } : {}) };
+      const archived =
+        (info.channel as { is_archived?: boolean } | undefined)?.is_archived === true;
+      return {
+        channel,
+        cursor: args.threadTs,
+        replies: [],
+        ...(dedicated ? { dedicated } : {}),
+        ...(archived ? { archived } : {}),
+      };
     }
+    const raw = ((await thread).messages as RawMessage[] | undefined) ?? [];
     const leon = await this.leonId();
     const replies = [];
     let cursor = args.after;

@@ -11,7 +11,7 @@ It is a service inside [beeperd](../../README.md) on Hermes Cloud and uses its i
 | `grok_bots`          | Lists the bots: the one-to-one chats on Beeper's Grok Bot network, with when each was last active and how many messages are queued for it.                                                                                                                                                                        |
 | `grok_bot_send`      | Sends one task as Leon, with its Slack thread (`slack_channel`, `slack_thread_ts`, both required) and the handoff below, and waits up to `wait_seconds` (default 90, at most 150) for the reply, stopping 20 s after the bot goes quiet. A message to a bot that is still working is queued instead (see Policy). |
 | `grok_bot_read`      | The latest messages of one bot's chat, oldest first, with Hermes's own shown as "Hermes (as Leon)". `after` takes the cursor a send or an earlier read returned.                                                                                                                                                  |
-| `grok_task_complete` | After Hermes verifies the result, drains pending Grok replies and retires the bot named for that exact Slack thread.                                                                                                                                                                                              |
+| `grok_task_complete` | After Hermes verifies the result, drains pending Grok replies and marks the bot named for that exact Slack thread for deletion. The bot is deleted once the thread's issue is Done and its channel archived ([Retiring a task bot](#retiring-a-task-bot)).                                                        |
 
 A refused call comes back as `{ ok: false, error: { code: "slack22grokbot_error", message } }`, with a message written for Hermes: an unknown bot lists the ones there are, and a reached budget says what to ask Leon. The tool descriptions and the server instructions in `tools.json` carry Leon's rules (how to write as him, what Hermes may approve for him, how to save Grok usage), so they change only when he changes a rule.
 
@@ -22,13 +22,22 @@ Every delegation carries the channel and root timestamp. The service validates t
 Hermes opens a dedicated Grok Bot discussion for the handoff and passes its exact Slack root to the relay. Hermes brings relevant findings from other agent threads into that conversation.
 
 - Beeper's [official Grok Bot connector](https://help.beeper.com/en_US/quick-references/ai-assistants-in-beeper) delivers the task bot's messages to the inbox journal. `slack22grokbot` copies them to Slack as marked Grok replies, about two seconds after the bot stops writing (a new message in a task bot's chat starts the next cycle 1.5 s later; otherwise the cycle runs every 15 s) and applies Beeper edits to the same Slack message. Slack replies go back to the bot's Beeper conversation. Hermes writes to the bot for Leon (his rule, 2026-11-27), so Hermes's and Leon's replies go as plain messages from Leon, without a leading `To Grok Bot:`; Codex's, Muse's and anyone else's start with `Slack reply from <name>:`, so the bot can tell peer input from Leon's directions. The bridge skips its own messages in both directions. Attachment messages carry their text or a file reference. Binary files and interactive cards stay in their source app.
-- Hermes starts every Grok request with `grok_bot_send`, sign-ins and setup included, so each one gets a new task bot; the primary Grok Bot only creates task bots (and runs the relay's own Grok box repairs, below). Hermes then answers the task bot in Slack. Once Hermes has verified the final result, it calls `grok_task_complete` with the same thread. The service drains pending Grok replies and asks [grokbot-admin](../../../../packages/ai/leonsilicon/services/grok-bot-roster/README.md) to delete the task bot by its pinned roster ID. A failed deletion stays pending for retry.
+- Hermes starts every Grok request with `grok_bot_send`, sign-ins and setup included, so each one gets a new task bot; the primary Grok Bot only creates task bots (and runs the relay's own Grok box repairs, below). Hermes then answers the task bot in Slack. Once Hermes has verified the final result, it calls `grok_task_complete` with the same thread. The service drains pending Grok replies and marks the task bot for deletion; it is deleted only once its task is closed ([Retiring a task bot](#retiring-a-task-bot)).
 - Task bot names use the channel ID. Ambiguous routes and missing Slack roots show up in status. The service picks up new activity after installation and uses persisted cursors on restart.
 - Hermes's Slack guard plugin recognizes the same Grok marker for mirrored posts.
 
+### Retiring a task bot
+
+Leon's rule (2026-11-30): Hermes doesn't delete a task bot until the task of its collaboration thread is marked Done and the thread is archived. A task thread lives in its Linear issue's Slack channel, and [slack22linear](../../../../packages/ai/leonsilicon/services/slack22linear/README.md) archives that channel when the issue closes, so the bot is deleted only when both hold:
+
+- **The issue is Done.** The channel's issue, in slack22linear's issue list (`/matrix/issue-metadata`, the list the Linear publisher reads, with `LINEAR_ISSUE_METADATA_TOKEN`), has a status of Linear's `completed` type. Canceled, Duplicate and deleted issues don't count.
+- **The channel is archived.** Slack Puppet says so when it checks the thread's root.
+
+`grok_task_complete` marks the route (`closing` in `slack22grokbot.json`), copies what the bot still has for Slack, and deletes the bot at once only if its task is already closed. Otherwise it answers `deleted: false` with what it is waiting for (`kept`), and the bot keeps working in its thread, so a follow-up still reaches it. Every two minutes a cycle checks each marked route again (one read of the issue list serves them all for 30 seconds) and deletes the bot through [grokbot-admin](../../../../packages/ai/leonsilicon/services/grok-bot-roster/README.md), by its pinned roster ID, once both hold. Its channel is archived by then, so nothing more goes to Slack. Whatever it can't tell keeps the bot: no token, a channel that isn't an issue's, a list or a Slack check that fails (that one is retried two minutes later). `status.extensions.slack22grokbot.kept` lists each kept bot and why, and `daemon.log` has `slack22grokbot_task_kept` when the reason changes and `slack22grokbot_task_closed` when the bot is deleted. Hermes never calls grokbot-admin itself.
+
 ### Enable on Hermes Cloud
 
-Render `vpx _env-file slack22grokbot` into `/opt/data/beeperd/slack22grokbot/slack22grokbot.env` with mode 600. The settings use the Slack Puppet and Grok Bot admin tokens. Hermes's MCP registration is `grok`: `command: /opt/data/beeperd/bin/beeperd`, `args: [mcp, slack22grokbot]`. Restart the daemon (`beeperd restart`) to load changed settings, and check `status.extensions.slack22grokbot`.
+Render `vpx _env-file slack22grokbot` into `/opt/data/beeperd/slack22grokbot/slack22grokbot.env` with mode 600. The settings use the Slack Puppet and Grok Bot admin tokens, and slack22linear's `LINEAR_ISSUE_METADATA_TOKEN`, without which no task bot is deleted. Hermes's MCP registration is `grok`: `command: /opt/data/beeperd/bin/beeperd`, `args: [mcp, slack22grokbot]`. Restart the daemon (`beeperd restart`) to load changed settings, and check `status.extensions.slack22grokbot`.
 
 ## Approvals in Slack
 
@@ -100,7 +109,7 @@ Under the service's directory, `/opt/data/beeperd/slack22grokbot/state/` on Herm
 | `hermes-sent.json` | The last 2,000 message IDs Hermes sent, so reads can tell it from Leon |
 | `approvals.json`   | The cards posted in Slack: where each message is, and whether it waits |
 
-`slack22grokbot.json` in the service's directory holds the Slack routes, delivery cursors, and pending retirements. Events go to the inbox's `logs/daemon.log` tagged `slack22grokbot`: bot names, counts and reasons, never message text.
+`slack22grokbot.json` in the service's directory holds the Slack routes, delivery cursors, and the routes marked for deletion (`closing`). Events go to the inbox's `logs/daemon.log` tagged `slack22grokbot`: bot names, counts and reasons, never message text.
 
 ## Test
 

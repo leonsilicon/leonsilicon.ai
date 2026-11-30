@@ -31,6 +31,7 @@ Since 2026-11-21 (v2.2.0, Codex since v2.3.0) Leon's Grok Bot bots, and the Code
 - **Read back by Hermes**, an agent's post shows `from: "grok_bot"` or `"codex"`; read by the agent, Hermes's posts as Leon show `from: "hermes"`.
 - **No gateway notices.** What Hermes's gateway posts about itself (the "⚡ Interrupting current task. I'll respond to your message shortly." ack when a message reaches a busy session, the queued, steered and redirected acks, drain notices, the working heartbeat) is skipped in every read and never counts as an answer, so it reaches neither the [Grok relay](../slack22grokbot/README.md#slack-handoff) nor a Codex session (v2.4.1, Leon's rule, 2026-11-25). Relayed as Hermes's reply, it made a Grok bot stop and wait for Hermes, spending a run to say so.
 - **Task progress stays in Slack.** Hermes's marked progress replies remain visible in the original Slack thread. Slack Puppet skips them when the Grok relay or a delegated agent reads the thread, so they never satisfy a wait for an answer.
+- **Archived channels.** When the Grok relay checks a task thread's root (`/slack22grokbot/thread` without `after`), the answer carries `archived: true` if the thread's channel is archived (v2.5.0). The relay deletes a task bot only once its issue is Done and its channel is archived (Leon's rule, 2026-11-30).
 
 ## Limits
 

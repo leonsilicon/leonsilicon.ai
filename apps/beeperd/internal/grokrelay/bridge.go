@@ -40,6 +40,8 @@ type slackThreadPage struct {
 	Cursor    string       `json:"cursor"`
 	Replies   []slackReply `json:"replies"`
 	Dedicated bool         `json:"dedicated"`
+	// Archived is set when checking a thread's root, and only then: its channel is archived.
+	Archived bool `json:"archived"`
 }
 
 // mirrorPost is one Grok message to copy into a Slack thread.
@@ -68,9 +70,16 @@ type rosterService interface {
 	remove(ctx context.Context, id string) error
 }
 
+// issueService finds the Linear issue of a Slack channel.
+type issueService interface {
+	issue(ctx context.Context, channel string) (issue taskIssue, found bool, err error)
+}
+
 type bridgeServices struct {
 	slack  slackService
 	roster rosterService
+	// issues is nil without LINEAR_ISSUE_METADATA_TOKEN: then no task bot is deleted.
+	issues issueService
 }
 
 // mirrorState is how far one Grok message got on its way to Slack.
@@ -89,7 +98,9 @@ type route struct {
 	BeeperCursor int64                   `json:"beeperCursor"`
 	SlackCursor  string                  `json:"slackCursor"`
 	Mirrors      map[string]*mirrorState `json:"mirrors"`
-	Closing      bool                    `json:"closing,omitempty"`
+	// Closing is set once Hermes has called grok_task_complete. The bot is deleted when its issue is
+	// Done and its channel archived (Leon's rule, 2026-11-30); until then the route works as before.
+	Closing bool `json:"closing,omitempty"`
 }
 
 // bridgeState is slack22grokbot.json: the routes by roster ID, and the chats of retired task bots.
@@ -125,7 +136,14 @@ type slackBridge struct {
 	mu     sync.Mutex
 	state  *bridgeState
 	errors map[string]string
+	// checkedAt is when each closing route (by roster ID) last had its issue checked, and kept why
+	// each closing bot (by name) is still there.
+	checkedAt map[string]int64
+	kept      map[string]string
 }
+
+// closeCheckEvery is how often a closing route's issue and channel are checked.
+const closeCheckEvery = 2 * 60_000
 
 // slackTS writes a time in Unix milliseconds as a Slack ts.
 func slackTS(ms int64) string {
@@ -151,7 +169,7 @@ func messageText(entry host.JournalEntry) string {
 // newBridge reads the saved routes. A missing state file is a first start; any other failure to
 // read it is an error, so that progress is never silently thrown away.
 func newBridge(options bridgeOptions) (*slackBridge, error) {
-	b := &slackBridge{bridgeOptions: options, errors: map[string]string{}}
+	b := &slackBridge{bridgeOptions: options, errors: map[string]string{}, checkedAt: map[string]int64{}, kept: map[string]string{}}
 	data, err := os.ReadFile(options.stateFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return b, nil
@@ -193,7 +211,7 @@ func (b *slackBridge) status() map[string]any {
 	if b.state != nil {
 		active = len(b.state.Routes)
 	}
-	return map[string]any{"active": active, "errors": maps.Clone(b.errors)}
+	return map[string]any{"active": active, "errors": maps.Clone(b.errors), "kept": maps.Clone(b.kept)}
 }
 
 // hasNews reports whether the journal holds something from a task bot's chat that has not been
@@ -362,10 +380,25 @@ func (b *slackBridge) tick(ctx context.Context) error {
 func (b *slackBridge) serve(ctx context.Context, listed rosterBot, rooms []bot, sameName int) error {
 	b.mu.Lock()
 	existing := b.state.Routes[listed.ID]
-	closing := existing != nil && existing.Closing
+	due := existing != nil && existing.Closing && b.now()-b.checkedAt[listed.ID] >= closeCheckEvery
+	if due {
+		b.checkedAt[listed.ID] = b.now()
+	}
 	b.mu.Unlock()
-	if closing {
-		return b.close(ctx, listed, existing)
+	// A bot Hermes is done with keeps working in its thread until its task is closed.
+	if due {
+		root, err := b.services.slack.thread(ctx, existing.Thread, "")
+		if err != nil {
+			return err
+		}
+		why, err := b.openTask(ctx, root)
+		if err != nil {
+			return err
+		}
+		if why == "" {
+			return b.close(ctx, listed, existing)
+		}
+		b.keep(listed.Name, why)
 	}
 	if len(rooms) > 1 || sameName != 1 {
 		return errors.New("Multiple Grok bots or Beeper conversations use this task name")
@@ -566,30 +599,55 @@ func (b *slackBridge) forward(ctx context.Context, served *route) error {
 	return b.update(func() { served.SlackCursor = page.Cursor })
 }
 
-// close delivers what Grok still has for Slack, then deletes the task bot and retires its chat.
+// openTask says why a task bot's thread still belongs to an open task, or "" once the task is
+// closed: its channel's Linear issue is Done and the channel is archived (Leon's rule, 2026-11-30:
+// Hermes doesn't delete a task bot before then). root is the thread's root, as checked with Slack.
+// Anything it can't tell keeps the bot.
+func (b *slackBridge) openTask(ctx context.Context, root slackThreadPage) (string, error) {
+	if b.services.issues == nil {
+		return "slack22grokbot can't read Linear issues (LINEAR_ISSUE_METADATA_TOKEN isn't set)", nil
+	}
+	issue, found, err := b.services.issues.issue(ctx, root.Channel)
+	switch {
+	case err != nil:
+		return "", err
+	case !found:
+		return "its Slack channel isn't a Linear issue's channel", nil
+	case issue.Deleted:
+		return issue.Identifier + " was deleted, not marked Done", nil
+	case issue.StatusType != "completed":
+		return fmt.Sprintf("%s is %s, not Done", issue.Identifier, issue.StatusName), nil
+	case !root.Archived:
+		return issue.Identifier + " is Done, but its Slack channel isn't archived yet", nil
+	}
+	return "", nil
+}
+
+// keep notes why a closing bot is still there, and logs it when that changes.
+func (b *slackBridge) keep(name, why string) {
+	b.mu.Lock()
+	changed := b.kept[name] != why
+	b.kept[name] = why
+	b.mu.Unlock()
+	if changed {
+		b.log("slack22grokbot_task_kept", map[string]any{"bot": name, "reason": why})
+	}
+}
+
+// close deletes the task bot of a closed task and retires its chat. Its channel is archived by
+// then, so there is nothing left to copy to Slack.
 func (b *slackBridge) close(ctx context.Context, listed rosterBot, served *route) error {
 	if served.Name != listed.Name {
 		return errors.New("The Grok task bot was renamed before cleanup")
 	}
-	if _, err := b.mirror(ctx, served); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	after := served.BeeperCursor
-	b.mu.Unlock()
-	pending, _, err := b.journal.Changes(ctx, host.ChangesOptions{RoomID: served.ChatID, After: after, Limit: 1})
-	if err != nil {
-		return err
-	}
-	if len(pending) > 0 {
-		return errors.New("Still copying Grok messages to Slack before cleanup")
-	}
 	if err := b.services.roster.remove(ctx, listed.ID); err != nil {
 		return err
 	}
-	err = b.update(func() {
+	err := b.update(func() {
 		b.state.Retired = append(b.state.Retired, served.ChatID)
 		delete(b.state.Routes, listed.ID)
+		delete(b.checkedAt, listed.ID)
+		delete(b.kept, listed.Name)
 	})
 	if err != nil {
 		return err
@@ -598,17 +656,20 @@ func (b *slackBridge) close(ctx context.Context, listed rosterBot, served *route
 	return nil
 }
 
-// complete retires the task bot of a Slack thread, once Hermes has reviewed its final result.
+// complete marks the task bot of a Slack thread for deletion, once Hermes has reviewed its final
+// result, and copies what the bot still has for Slack. The bot is deleted now if its task is
+// closed, and otherwise by a later cycle once it is.
 func (b *slackBridge) complete(ctx context.Context, thread handoff.SlackThread) (map[string]any, error) {
 	b.work.Lock()
 	defer b.work.Unlock()
 	if err := b.initialize(); err != nil {
 		return nil, err
 	}
-	target, err := b.validate(ctx, thread)
+	root, err := b.services.slack.thread(ctx, thread, "")
 	if err != nil {
 		return nil, err
 	}
+	target := handoff.SlackThread{Channel: root.Channel, ThreadTS: thread.ThreadTS}
 	roster, err := b.services.roster.list(ctx)
 	if err != nil {
 		return nil, err
@@ -648,8 +709,32 @@ func (b *slackBridge) complete(ctx context.Context, thread handoff.SlackThread) 
 	if err := b.update(func() { served.Closing = true }); err != nil {
 		return nil, err
 	}
-	if err := b.close(ctx, listed, served); err != nil {
+	why, err := b.openTask(ctx, root)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "deleted": listed.Name}, nil
+	if why == "" {
+		if err := b.close(ctx, listed, served); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "deleted": listed.Name}, nil
+	}
+	b.mu.Lock()
+	b.checkedAt[listed.ID] = b.now()
+	b.mu.Unlock()
+	b.keep(listed.Name, why)
+	// Hermes's summary comes after the bot's last messages. Slack takes no posts in an archived
+	// channel.
+	if !root.Archived {
+		if _, err := b.mirror(ctx, served); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{
+		"ok":       true,
+		"deleted":  false,
+		"task_bot": listed.Name,
+		"kept":     why,
+		"note":     "The task bot stays until its issue is Done and the issue's Slack channel is archived, then it is deleted without another call. Until then, follow-ups in this Slack thread still reach it.",
+	}, nil
 }

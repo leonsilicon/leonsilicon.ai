@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/handoff"
+	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/linearmeta"
 )
 
 // httpDoer is the part of *http.Client the relay uses, so tests can stand in for the network.
@@ -31,7 +33,9 @@ type httpServices struct {
 	rosterToken string
 }
 
-// newBridgeServices reads the four settings the bridge can't run without from slack22grokbot.env.
+// newBridgeServices reads the four settings the bridge can't run without from slack22grokbot.env,
+// and LINEAR_ISSUE_METADATA_TOKEN, without which no task bot is ever deleted (its issue's status
+// can't be read).
 func newBridgeServices(env map[string]string, client httpDoer) (bridgeServices, error) {
 	services := &httpServices{client: client}
 	for _, setting := range []struct {
@@ -47,7 +51,11 @@ func newBridgeServices(env map[string]string, client httpDoer) (bridgeServices, 
 			return bridgeServices{}, errors.New("slack22grokbot needs " + setting.key)
 		}
 	}
-	return bridgeServices{slack: services, roster: services}, nil
+	found := bridgeServices{slack: services, roster: services}
+	if token := handoff.TrimSpace(env["LINEAR_ISSUE_METADATA_TOKEN"]); token != "" {
+		found.issues = &linearIssues{client: client, url: linearmeta.SnapshotURL, token: token, now: time.Now}
+	}
+	return found, nil
 }
 
 func (s *httpServices) wakeBox(ctx context.Context) error {
@@ -187,4 +195,76 @@ func (s *httpServices) list(ctx context.Context) ([]rosterBot, error) {
 func (s *httpServices) remove(ctx context.Context, id string) error {
 	_, err := s.rosterCall(ctx, "grok_bot_delete", map[string]any{"bot": id})
 	return err
+}
+
+// taskIssue is the Linear issue whose Slack channel holds a task thread, as slack22linear lists it.
+type taskIssue struct {
+	Identifier string `json:"identifier"`
+	ChannelID  string `json:"channelId"`
+	StatusName string `json:"statusName"`
+	// StatusType is Linear's kind of status: "completed" is Done.
+	StatusType string `json:"statusType"`
+	Deleted    bool   `json:"deleted"`
+}
+
+// issueSnapshotAge is how long one read of slack22linear's issue list answers for: the routes
+// waiting to be retired are checked together, with one read.
+const issueSnapshotAge = 30 * time.Second
+
+// linearIssues reads slack22linear's issue records (the list the Linear publisher reads), to find
+// the issue of a task thread's channel.
+type linearIssues struct {
+	client httpDoer
+	url    string
+	token  string
+	now    func() time.Time
+
+	// mu is held across a read, so that routes checked at once share it.
+	mu        sync.Mutex
+	readAt    time.Time
+	byChannel map[string]taskIssue
+}
+
+// issue is the issue whose channel is the given one; found is false when the channel is no issue's.
+func (l *linearIssues) issue(ctx context.Context, channel string) (issue taskIssue, found bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byChannel == nil || l.now().Sub(l.readAt) >= issueSnapshotAge {
+		if err := l.read(ctx); err != nil {
+			return taskIssue{}, false, err
+		}
+	}
+	issue, found = l.byChannel[channel]
+	return issue, found, nil
+}
+
+func (l *linearIssues) read(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, bridgeTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.url, nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+l.token)
+	request.Header.Set("User-Agent", "beeperd-slack22grokbot/1.0")
+	response, err := l.client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return fmt.Errorf("Linear issue list HTTP %d", response.StatusCode)
+	}
+	var snapshot struct {
+		Records []taskIssue `json:"records"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&snapshot); err != nil || snapshot.Records == nil {
+		return errors.New("invalid Linear issue list")
+	}
+	byChannel := make(map[string]taskIssue, len(snapshot.Records))
+	for _, record := range snapshot.Records {
+		byChannel[record.ChannelID] = record
+	}
+	l.byChannel, l.readAt = byChannel, l.now()
+	return nil
 }

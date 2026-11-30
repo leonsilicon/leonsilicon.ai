@@ -36,6 +36,8 @@ interface Message {
 /** A tiny Slack: users, channels, DMs, and a clock that bots answer on. */
 function fakeSlack(clock: { t: number }) {
   const calls: { method: string; params: SlackParams }[] = [];
+  /** Channels Slack reports as archived. */
+  const archived = new Set<string>();
   const messages = new Map<string, Message[]>([
     [TODO, []],
     [TASK_DM, []],
@@ -87,7 +89,12 @@ function fakeSlack(clock: { t: number }) {
       case "conversations.info": {
         const user =
           params.channel === TASK_DM ? TASK_BOT : params.channel === FRIEND_DM ? FRIEND : undefined;
-        return { ok: true, channel: user ? { is_im: true, user } : { is_im: false } };
+        return {
+          ok: true,
+          channel: user
+            ? { is_im: true, user }
+            : { is_im: false, is_archived: archived.has(String(params.channel)) },
+        };
       }
       case "chat.postMessage": {
         const channel = String(params.channel);
@@ -157,7 +164,7 @@ function fakeSlack(clock: { t: number }) {
         throw new SlackError(method, "unknown_method");
     }
   };
-  return { slack, calls, messages };
+  return { slack, calls, messages, archived };
 }
 
 function setup(overrides: { maxPerHour?: number } = {}) {
@@ -270,6 +277,23 @@ test("slack22grokbot validates roots, deduplicates a lost post and skips its own
     [{ text: "Thanks from Slack", from: "leon" }],
   );
   assert.equal(page.cursor, "1794500000.999999");
+});
+
+test("validating a Grok thread says when its channel is archived, and only then", async () => {
+  const { service, messages, archived } = setup();
+  const root = "1794500000.000000";
+  messages.get(TODO)!.push({ ts: root, user: LEON, text: "Task" });
+  const thread = { channel: TODO, threadTs: root };
+  assert.equal("archived" in (await service.grokThread(thread)), false);
+  archived.add(TODO);
+  assert.deepEqual(await service.grokThread(thread), {
+    channel: TODO,
+    cursor: root,
+    replies: [],
+    archived: true,
+  });
+  // A page of replies stays as it was.
+  assert.equal("archived" in (await service.grokThread({ ...thread, after: root })), false);
 });
 
 test("dedicated Grok threads use the Grok bot for posts and edits and filter its own replies", async () => {

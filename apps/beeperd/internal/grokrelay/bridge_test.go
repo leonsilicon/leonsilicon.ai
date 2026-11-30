@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/handoff"
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
@@ -32,9 +34,10 @@ type fakeSlack struct {
 	t       *testing.T
 	replies []slackReply
 
-	mu     sync.Mutex
-	copies []mirrorPost
-	fail   bool
+	mu       sync.Mutex
+	copies   []mirrorPost
+	fail     bool
+	archived bool
 }
 
 func (s *fakeSlack) thread(_ context.Context, target handoff.SlackThread, after string) (slackThreadPage, error) {
@@ -42,7 +45,11 @@ func (s *fakeSlack) thread(_ context.Context, target handoff.SlackThread, after 
 		return slackThreadPage{}, errors.New("thread_not_found")
 	}
 	page := slackThreadPage{Channel: target.Channel, Cursor: target.ThreadTS, Replies: []slackReply{}}
-	if after != "" {
+	if after == "" {
+		s.mu.Lock()
+		page.Archived = s.archived
+		s.mu.Unlock()
+	} else {
 		page.Cursor = after
 		for _, reply := range s.replies {
 			if reply.TS > after {
@@ -59,6 +66,9 @@ func (s *fakeSlack) mirror(_ context.Context, target handoff.SlackThread, post m
 	defer s.mu.Unlock()
 	if target != taskThread {
 		s.t.Errorf("mirrored to %v", target)
+	}
+	if s.archived {
+		return "", errors.New("Slack chat.postMessage failed: is_archived")
 	}
 	s.copies = append(s.copies, post)
 	if s.fail {
@@ -84,6 +94,26 @@ func (r *fakeRoster) remove(_ context.Context, id string) error {
 	defer r.mu.Unlock()
 	r.bots = slices.DeleteFunc(r.bots, func(listed rosterBot) bool { return listed.ID == id })
 	return nil
+}
+
+// fakeIssues is slack22linear's issue list.
+type fakeIssues struct {
+	mu        sync.Mutex
+	byChannel map[string]taskIssue
+	err       error
+}
+
+func (f *fakeIssues) issue(_ context.Context, channel string) (taskIssue, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	issue, found := f.byChannel[channel]
+	return issue, found, f.err
+}
+
+func (f *fakeIssues) set(channel string, issue taskIssue) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.byChannel[channel] = issue
 }
 
 func (r *fakeRoster) ids() []string {
@@ -119,6 +149,7 @@ func (c *fakeGrokChats) live() live { return nil }
 
 func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTheCompletedBot(t *testing.T) {
 	ctx := context.Background()
+	clock := bridgeStart
 	var entries []host.JournalEntry
 	entry := func(rev int64, text string, isMe bool) host.JournalEntry {
 		return host.JournalEntry{
@@ -160,14 +191,21 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 		{Name: taskBotName, ChatID: "!grok:test"},
 		{Name: handoff.TaskName(wrongThread), ChatID: "!other:test"},
 	}}
+	issue := taskIssue{Identifier: "LEON-42", ChannelID: taskThread.Channel, StatusName: "Executing", StatusType: "started"}
+	issues := &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: issue}}
+	var logged []string
 	options := bridgeOptions{
 		stateFile:    filepath.Join(t.TempDir(), "state.json"),
-		now:          func() int64 { return bridgeStart },
+		now:          func() int64 { return clock },
 		hermesUserID: "UHERMES",
 		journal:      journal,
-		services:     bridgeServices{slack: slack, roster: roster},
+		services:     bridgeServices{slack: slack, roster: roster, issues: issues},
 		backend:      chats,
-		log:          func(string, map[string]any) {},
+		log: func(event string, fields map[string]any) {
+			if event != "slack22grokbot_route_error" {
+				logged = append(logged, event+" "+asJSON(t, fields))
+			}
+		},
 	}
 	open := func() *slackBridge {
 		t.Helper()
@@ -240,20 +278,65 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 	owner := entry(3, "Slack reply copied into Grok", true)
 	owner.EventID = "$owner"
 	entries = append(entries, owner)
+	// Hermes is done with the bot while its issue is still open (Leon's rule, 2026-11-30): it copies
+	// what the bot still has for Slack, and stays.
 	result, err := bridge.complete(ctx, taskThread)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := map[string]any{"ok": true, "deleted": taskBotName}; !reflect.DeepEqual(result, want) {
-		t.Errorf("complete = %v, want %v", result, want)
-	}
+	mustEqual(t, result["deleted"], any(false))
+	mustEqual(t, result["kept"], any("LEON-42 is Executing, not Done"))
+	mustMatch(t, result["note"].(string), `^The task bot stays until its issue is Done and the issue's Slack channel is archived`)
 	mustEqual(t, slack.copies[2].SlackTS, "1795280002.123000")
 	mustEqual(t, slack.copies[2].Text, "Edited final Grok result")
 	mustEqual(t, len(slack.copies), 3)
+	mustEqual(t, len(roster.ids()), 2)
+	mustEqual(t, bridge.status()["kept"].(map[string]string)[taskBotName], "LEON-42 is Executing, not Done")
+
+	// It keeps working in its thread: a follow-up in Slack still reaches it.
+	slack.replies = append(slack.replies, slackReply{TS: "1795280002.005000", From: "leon", Author: "Leon", Files: []string{}, Text: "One more page, please."})
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, chats.sends[len(chats.sends)-1].text, "One more page, please.")
+	mustEqual(t, len(roster.ids()), 2)
+
+	// Done isn't enough while the channel is open, and the check waits its turn.
+	issue.StatusName, issue.StatusType = "Done", "completed"
+	issues.set(taskThread.Channel, issue)
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, bridge.status()["kept"].(map[string]string)[taskBotName], "LEON-42 is Executing, not Done")
+	clock += closeCheckEvery
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, bridge.status()["kept"].(map[string]string)[taskBotName], "LEON-42 is Done, but its Slack channel isn't archived yet")
+	mustEqual(t, len(roster.ids()), 2)
+
+	// Done and archived: the next check deletes it, even after a restart, with nothing left to copy.
+	slack.mu.Lock()
+	slack.archived = true
+	slack.mu.Unlock()
+	clock += closeCheckEvery
+	bridge = open()
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if ids := roster.ids(); !reflect.DeepEqual(ids, []string{"2"}) {
 		t.Errorf("roster = %v", ids)
 	}
 	mustEqual(t, open().retired("!grok:test"), true)
+	mustEqual(t, len(bridge.status()["kept"].(map[string]string)), 0)
+	wantLogged := []string{
+		`slack22grokbot_task_kept {"bot":"` + taskBotName + `","reason":"LEON-42 is Executing, not Done"}`,
+		`slack22grokbot_task_kept {"bot":"` + taskBotName + `","reason":"LEON-42 is Done, but its Slack channel isn't archived yet"}`,
+		`slack22grokbot_task_closed {"bot":"` + taskBotName + `","id":"1"}`,
+	}
+	if !reflect.DeepEqual(logged, wantLogged) {
+		t.Errorf("logged = %q", logged)
+	}
 
 	// Asked again, it has nothing left to close.
 	result, err = bridge.complete(ctx, taskThread)
@@ -356,7 +439,10 @@ type scriptedRequest struct {
 }
 
 func (h *scriptedHTTP) Do(request *http.Request) (*http.Response, error) {
-	body, _ := io.ReadAll(request.Body)
+	var body []byte
+	if request.Body != nil {
+		body, _ = io.ReadAll(request.Body)
+	}
 	asked := scriptedRequest{
 		url:           request.URL.String(),
 		authorization: request.Header.Get("Authorization"),
@@ -501,4 +587,129 @@ func TestOnlyALeadingGrokAddressIsDropped(t *testing.T) {
 	} {
 		mustEqual(t, withoutGrokAddress(text), want)
 	}
+}
+
+// Leon's rule (2026-11-30): a task bot is deleted only once its issue is Done and the issue's channel
+// is archived. Whatever else is true, or can't be read, keeps it.
+func TestATaskBotIsDeletedOnlyOnceItsIssueIsDoneAndItsChannelArchived(t *testing.T) {
+	ctx := context.Background()
+	done := taskIssue{Identifier: "LEON-42", ChannelID: taskThread.Channel, StatusName: "Done", StatusType: "completed"}
+	for _, c := range []struct {
+		name     string
+		issues   issueService
+		archived bool
+		kept     string
+	}{
+		{"no issue list", nil, true, "slack22grokbot can't read Linear issues (LINEAR_ISSUE_METADATA_TOKEN isn't set)"},
+		{"no issue", &fakeIssues{byChannel: map[string]taskIssue{}}, true, "its Slack channel isn't a Linear issue's channel"},
+		{"canceled", &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: {Identifier: "LEON-42", StatusName: "Canceled", StatusType: "canceled"}}}, true, "LEON-42 is Canceled, not Done"},
+		{"deleted", &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: {Identifier: "LEON-42", Deleted: true}}}, true, "LEON-42 was deleted, not marked Done"},
+		{"open channel", &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: done}}, false, "LEON-42 is Done, but its Slack channel isn't archived yet"},
+		{"closed", &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: done}}, true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			roster := &fakeRoster{bots: []rosterBot{{ID: "1", Name: taskBotName}}}
+			bridge, err := newBridge(bridgeOptions{
+				stateFile: filepath.Join(t.TempDir(), "state.json"),
+				now:       func() int64 { return bridgeStart },
+				journal:   &stubJournal{changes: func(host.ChangesOptions) ([]host.JournalEntry, int64, error) { return nil, 0, nil }},
+				services:  bridgeServices{slack: &fakeSlack{t: t, archived: c.archived}, roster: roster, issues: c.issues},
+				backend:   &fakeGrokChats{rooms: []bot{{Name: taskBotName, ChatID: "!grok:test"}}},
+				log:       func(string, map[string]any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := bridge.complete(ctx, taskThread)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.kept == "" {
+				if want := map[string]any{"ok": true, "deleted": taskBotName}; !reflect.DeepEqual(result, want) {
+					t.Errorf("complete = %v, want %v", result, want)
+				}
+				mustEqual(t, len(roster.ids()), 0)
+				return
+			}
+			mustEqual(t, result["kept"], any(c.kept))
+			mustEqual(t, len(roster.ids()), 1)
+			mustEqual(t, bridge.state.Routes["1"].Closing, true)
+		})
+	}
+
+	// A list that can't be read keeps the bot and says why; a later cycle tries again.
+	roster := &fakeRoster{bots: []rosterBot{{ID: "1", Name: taskBotName}}}
+	issues := &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: done}, err: errors.New("Linear issue list HTTP 503")}
+	clock := bridgeStart
+	bridge, err := newBridge(bridgeOptions{
+		stateFile: filepath.Join(t.TempDir(), "state.json"),
+		now:       func() int64 { return clock },
+		journal:   &stubJournal{changes: func(host.ChangesOptions) ([]host.JournalEntry, int64, error) { return nil, 0, nil }},
+		services:  bridgeServices{slack: &fakeSlack{t: t, archived: true}, roster: roster, issues: issues},
+		backend:   &fakeGrokChats{rooms: []bot{{Name: taskBotName, ChatID: "!grok:test"}}},
+		log:       func(string, map[string]any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = bridge.complete(ctx, taskThread)
+	mustRefuse(t, err, `^Linear issue list HTTP 503$`)
+	mustEqual(t, len(roster.ids()), 1)
+	issues.mu.Lock()
+	issues.err = nil
+	issues.mu.Unlock()
+	if err := bridge.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, len(roster.ids()), 0)
+}
+
+func TestTheIssueListIsReadWithItsOwnTokenAndSharedForHalfAMinute(t *testing.T) {
+	ctx := context.Background()
+	client := &scriptedHTTP{}
+	env := maps.Clone(bridgeEnv)
+	services, err := newBridgeServices(env, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if services.issues != nil {
+		t.Error("an issue list without LINEAR_ISSUE_METADATA_TOKEN")
+	}
+	env["LINEAR_ISSUE_METADATA_TOKEN"] = " linear-token "
+	if services, err = newBridgeServices(env, client); err != nil {
+		t.Fatal(err)
+	}
+	list := services.issues.(*linearIssues)
+	now := time.Unix(1_795_280_000, 0)
+	list.now = func() time.Time { return now }
+
+	client.answer = func(scriptedRequest) (int, string) {
+		return 200, `{"teamId":"T0TEAM","records":[{"version":1,"identifier":"LEON-42","channelId":"C0TASKS001","title":"Task","statusName":"Done","statusType":"completed","priority":0,"url":"https://linear.app/x","dueDate":null,"meta":{}},{"version":1,"identifier":"LEON-7","channelId":"C0GONE0001","deleted":true}]}`
+	}
+	issue, found, err := services.issues.issue(ctx, "C0TASKS001")
+	if err != nil || !found {
+		t.Fatalf("issue = %v, %v", found, err)
+	}
+	mustEqual(t, issue, taskIssue{Identifier: "LEON-42", ChannelID: "C0TASKS001", StatusName: "Done", StatusType: "completed"})
+	issue, _, _ = services.issues.issue(ctx, "C0GONE0001")
+	mustEqual(t, issue.Deleted, true)
+	if _, found, _ := services.issues.issue(ctx, "C0OTHER001"); found {
+		t.Error("a channel with no issue was found")
+	}
+	mustEqual(t, len(client.requests), 1)
+	mustEqual(t, client.requests[0], scriptedRequest{"https://linear-slack.leonsilicon.ai/matrix/issue-metadata", "Bearer linear-token", "", ""})
+
+	now = now.Add(30 * time.Second)
+	for _, c := range []struct {
+		status        int
+		body, pattern string
+	}{
+		{401, `{"error":"unauthorized"}`, `^Linear issue list HTTP 401$`},
+		{200, `{"teamId":"T0TEAM"}`, `^invalid Linear issue list$`},
+	} {
+		client.answer = func(scriptedRequest) (int, string) { return c.status, c.body }
+		_, _, err := services.issues.issue(ctx, "C0TASKS001")
+		mustRefuse(t, err, c.pattern)
+	}
+	mustEqual(t, len(client.requests), 3)
 }

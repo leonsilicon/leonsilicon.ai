@@ -258,7 +258,7 @@ func TestTheServiceIsTheMCPServerTheTypeScriptExtensionServed(t *testing.T) {
 	mustEqual(t, service.Name(), "slack22grokbot")
 	server := service.Server()
 	mustEqual(t, server.Name, "slack22grokbot")
-	mustEqual(t, server.Version, "1.9.0")
+	mustEqual(t, server.Version, "1.10.0")
 	mustMatch(t, server.Instructions, `^This server reaches Leon's Grok Bot and the task bots it creates`)
 	mustMatch(t, server.Instructions, `Grok Bot is only for browser work`)
 	var names []string
