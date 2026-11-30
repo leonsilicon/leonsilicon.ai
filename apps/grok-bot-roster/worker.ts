@@ -1,4 +1,5 @@
 import {
+  Cards,
   createHandler,
   GrokBotApi,
   loadConfig,
@@ -40,7 +41,8 @@ function build(env: Env) {
   const config = loadConfig(vars);
   const api = new GrokBotApi(kvSessionStore(STATE));
   const roster = new Roster(api);
-  return { api, handler: createHandler(config, roster, api) };
+  const cards = new Cards(api, { origin: config.publicOrigin });
+  return { api, handler: createHandler(config, roster, api, cards) };
 }
 
 export default {

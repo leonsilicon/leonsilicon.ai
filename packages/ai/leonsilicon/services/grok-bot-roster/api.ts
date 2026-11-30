@@ -82,13 +82,16 @@ export class GrokBotApi {
     this.now = options.now ?? Date.now;
   }
 
-  /** Calls one unary method of GrokBotService with a JSON body (Connect protocol). */
-  async call<T>(method: string, body: object = {}): Promise<T> {
+  /**
+   * Calls one unary method with a JSON body (Connect protocol): of GrokBotService, or of another
+   * `aiserver.v1` service when `service` names one.
+   */
+  async call<T>(method: string, body: object = {}, service: string = SERVICE): Promise<T> {
     let session = await this.session();
-    let response = await this.post(method, body, session.accessToken);
+    let response = await this.post(method, body, session.accessToken, service);
     if (response.status === 401) {
       session = await this.refresh(session);
-      response = await this.post(method, body, session.accessToken);
+      response = await this.post(method, body, session.accessToken, service);
     }
     const text = await response.text();
     if (!response.ok) {
@@ -124,8 +127,13 @@ export class GrokBotApi {
     }
   }
 
-  private post(method: string, body: object, accessToken: string): Promise<Response> {
-    return this.fetchImpl(`${API_ORIGIN}/${SERVICE}/${method}`, {
+  private post(
+    method: string,
+    body: object,
+    accessToken: string,
+    service: string,
+  ): Promise<Response> {
+    return this.fetchImpl(`${API_ORIGIN}/${service}/${method}`, {
       method: "POST",
       headers: {
         ...CLIENT_HEADERS,

@@ -17,7 +17,7 @@ Services for Leon's agents (Hermes Cloud and others), each a Cloudflare Worker o
 | [slack22linear](https://linear-slack.leonsilicon.ai/)   | Syncs Slack issue channels and Linear comments                      |
 | [AutoLinear](https://autolinear.leonsilicon.ai/)        | Makes a Linear issue and channel for eligible Slack messages        |
 | [DailyLinear](https://dailylinear.leonsilicon.ai/)      | Creates the day's Linear project and Slack channel                  |
-| [Grok Bot Admin](https://grokbot-admin.leonsilicon.ai/) | Lists and deletes bots through MCP                                  |
+| [Grok Bot Admin](https://grokbot-admin.leonsilicon.ai/) | Lists and deletes bots through MCP; reads and answers a bot's cards |
 | [Gmail2Slack](https://gmail2slack.leonsilicon.ai/)      | Mirrors incoming email into Slack                                   |
 
 The [FeedWaker integration](apps/feedwaker/README.md) routes relevant Slack feed messages to Watching issue channels. It also decides on its own which of Leon's [Watcher projects](packages/ai/leonsilicon/services/slack22linear/README.md#routine-and-watcher-projects) a message concerns, opens an issue for each new case, and asks a watcher in its channel when it isn't sure. Routine projects follow his routines in Muse.

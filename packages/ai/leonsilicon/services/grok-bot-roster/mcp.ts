@@ -1,8 +1,10 @@
 import { GrokBotApiError, type GrokBotApi } from "#api";
+import { CardRefused, type Cards } from "#cards";
 import type { RosterConfig } from "#config";
+import { onePasswordPage } from "#pages";
 import { Refused, type Roster } from "#roster";
 
-export const VERSION = "2.1.0";
+export const VERSION = "2.2.0";
 
 export const instructions = `This server is an admin for Leon's Grok Bot account: it lists his bots and deletes any of them, with his own Grok Bot sign-in. The Grok Bot app gives bots tools to create, rename and message bots, but not to delete one; this fills that gap.
 
@@ -103,14 +105,50 @@ interface RpcRequest {
   params?: { name?: unknown; arguments?: unknown; protocolVersion?: unknown };
 }
 
+/** `POST /cards` and `POST /cards/answer`, for Hermes's grok-bot-cards. Never logs a request. */
+async function serveCards(cards: Cards, path: string, raw: string): Promise<Response> {
+  let body: { track?: unknown; key?: unknown; option?: unknown; values?: unknown };
+  try {
+    body = (raw ? JSON.parse(raw) : {}) as typeof body;
+  } catch {
+    return reply(400, { ok: false, error: "invalid_json" });
+  }
+  try {
+    if (path === "/cards") {
+      const track = Array.isArray(body.track)
+        ? body.track.filter((key): key is string => typeof key === "string").slice(0, 100)
+        : [];
+      return reply(200, { ok: true, ...(await cards.list(track)) });
+    }
+    const values: Record<string, string> = {};
+    if (body.values && typeof body.values === "object")
+      for (const [name, value] of Object.entries(body.values))
+        if (typeof value === "string") values[name] = value;
+    return reply(
+      200,
+      await cards.answer({ key: text(body.key), option: text(body.option), values }),
+    );
+  } catch (error) {
+    if (error instanceof CardRefused) return reply(200, { ok: false, error: error.message });
+    if (error instanceof GrokBotApiError && error.signedOut)
+      return reply(502, {
+        ok: false,
+        error: "grokbot-admin's Grok Bot sign-in has expired: it needs a new one.",
+      });
+    return reply(502, { ok: false, error: String((error as Error).message).slice(0, 300) });
+  }
+}
+
 /**
  * Stateless MCP over Streamable HTTP as a fetch handler. `POST /` (also `/mcp`) is the MCP endpoint
- * and needs the bearer token; `GET /healthz` is open and answers 503 when the sign-in is gone.
+ * and needs the bearer token, as do `/sandbox/ensure`, `/cards` and `/cards/answer`; `GET /healthz`
+ * and `GET /1password` are open, and `/healthz` answers 503 when the sign-in is gone.
  */
 export function createHandler(
   config: Pick<RosterConfig, "token" | "publicOrigin">,
   roster: Roster,
   api: Pick<GrokBotApi, "sessionState" | "call">,
+  cards?: Cards,
 ): (request: Request) => Promise<Response> {
   let health: { at: number; session: string } | undefined;
   return async (request) => {
@@ -127,7 +165,9 @@ export function createHandler(
         session: health.session,
       });
     }
-    if (path !== "/" && path !== "/mcp" && path !== "/sandbox/ensure")
+    if (path === "/1password" && request.method === "GET") return onePasswordPage();
+    const forCards = cards !== undefined && (path === "/cards" || path === "/cards/answer");
+    if (path !== "/" && path !== "/mcp" && path !== "/sandbox/ensure" && !forCards)
       return reply(404, { error: "not_found" });
     const authorization = request.headers.get("authorization") ?? "";
     const bearer = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
@@ -152,6 +192,7 @@ export function createHandler(
 
     const raw = await request.text();
     if (raw.length > 64 * 1024) return reply(413, { error: "request_too_large" });
+    if (forCards) return serveCards(cards, path, raw);
     let rpc: RpcRequest;
     try {
       rpc = JSON.parse(raw) as RpcRequest;

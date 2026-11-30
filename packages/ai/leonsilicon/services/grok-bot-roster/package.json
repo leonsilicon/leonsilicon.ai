@@ -1,13 +1,15 @@
 {
   "name": "@-/ai.leonsilicon.services.grok-bot-roster",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
-  "description": "Lets Leon's Grok Bot bots list and delete any of his bots (grokbot-admin.leonsilicon.ai), through his own Grok Bot sign-in held by a Cloudflare Worker.",
+  "description": "Leon's client of the Grok Bot API (grokbot-admin.leonsilicon.ai): lets his bots list and delete bots, and lets Hermes show a bot's cards in Slack and answer them, through his own Grok Bot sign-in held by a Cloudflare Worker.",
   "type": "module",
   "imports": {
     "#api": "./api.ts",
+    "#cards": "./cards.ts",
     "#config": "./config.ts",
     "#mcp": "./mcp.ts",
+    "#pages": "./pages.ts",
     "#roster": "./roster.ts"
   },
   "exports": {

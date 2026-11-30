@@ -37,6 +37,7 @@ jobs:
             apps/hermes-plugin-autodeploy/__tests__ \
             apps/hermes-plugin-leon/__tests__/test_leon.py \
             apps/hermes-plugin-leon/__tests__/test_dropbox_task_memory.py \
+            apps/hermes-plugin-leon/__tests__/test_grok_bot_cards.py \
             apps/hermes-plugin-leon/__tests__/test_grok_box_browser.py \
             apps/hermes-plugin-leon/__tests__/test_slack22orca.py \
             apps/hermes-plugin-leon/__tests__/test_hermes22muse.py \
