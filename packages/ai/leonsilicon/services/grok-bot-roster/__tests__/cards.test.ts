@@ -77,8 +77,8 @@ interface Setup {
   transcripts?: Record<string, Row[]>;
   /** Minutes since each bot last worked (default: 1 for MAIN and TASK, a day for QUIET). */
   idleMinutes?: Record<string, number>;
-  /** What an answering call returns, by method. */
-  answers?: Record<string, Row>;
+  /** What an answering call returns, by method: a body, or a function for one that changes things. */
+  answers?: Record<string, Row | (() => Response | Row)>;
   vault?: Row[];
   onePasswordItems?: Row[];
 }
@@ -134,23 +134,30 @@ function setup(options: Setup = {}) {
         return Response.json({ credentials: options.vault ?? [] });
       case "GetOnePasswordState":
         return Response.json({ items: options.onePasswordItems ?? [] });
-      default:
-        return Response.json(
-          options.answers?.[method!] ?? { accepted: true, ok: true, dispatched: true },
-        );
+      default: {
+        const answer = options.answers?.[method!];
+        const given = typeof answer === "function" ? answer() : answer;
+        return given instanceof Response
+          ? given
+          : Response.json(given ?? { accepted: true, ok: true, dispatched: true });
+      }
     }
   }) as typeof fetch;
   const store = memorySessionStore({ accessToken: sessionToken(), refreshToken: sessionToken() });
   const api = new GrokBotApi(store, { fetch: fetchImpl, now: () => NOW });
   const logs: Row[] = [];
   let now = NOW;
+  const slept: number[] = [];
   const cards = new Cards(api, {
     now: () => now,
     origin: "https://grokbot-admin.test",
     log: (event, fields) => logs.push({ event, ...fields }),
+    sleep: async (ms) => {
+      slept.push(ms);
+    },
   });
   const made = (method: string) => calls.filter((call) => call.method === method);
-  return { cards, api, calls, made, logs, advance: (ms: number) => (now += ms) };
+  return { cards, api, calls, made, logs, slept, advance: (ms: number) => (now += ms) };
 }
 
 test("a waiting question is listed with its choices and the Slack thread its bot is named for", async () => {
@@ -365,6 +372,64 @@ test("a secret goes to Grok Bot as typed and is never logged", async () => {
     cards.answer({ key: found!.key, option: "submit", values: { value: "  " } }),
     /Type the value/,
   );
+});
+
+test("a secret for the cloud computer wakes it first, and a dropped answer that landed still counts", async () => {
+  const secret = (extra: Row = {}) =>
+    card(
+      "t1s1",
+      {
+        type: "secret-request",
+        secretRequest: { label: "DEMO_TOKEN", target: { kind: "box-env", name: "DEMO_TOKEN" } },
+      },
+      extra,
+    );
+  const key = `${TASK}/t1s1`;
+  const args = { key, option: "submit", values: { value: "sk_live_123" } };
+
+  // Grok Bot saves it but answers HTTP 502; a moment later the card says it was provided.
+  const transcripts = { [TASK]: [secret()] };
+  const dropped = setup({
+    transcripts,
+    answers: {
+      EnsureSandBox: () => new Response("error code: 502", { status: 502 }),
+      SubmitGrokBotSecret: () => {
+        transcripts[TASK] = [secret({ secretProvided: true })];
+        return new Response("error code: 502", { status: 502 });
+      },
+    },
+  });
+  assert.deepEqual(await dropped.cards.answer(args), { ok: true, done: true });
+  assert.deepEqual(
+    dropped.calls.filter((call) => /^(Ensure|Submit)/.test(call.method)).map((call) => call.method),
+    ["EnsureSandBox", "SubmitGrokBotSecret"],
+  );
+  assert.deepEqual(dropped.slept, [2000]);
+  assert.doesNotMatch(JSON.stringify(dropped.logs), /sk_live/);
+
+  // Still saving when the wait runs out: the card stays open and Leon is told why.
+  const slow = setup({
+    transcripts: { [TASK]: [secret()] },
+    answers: {
+      SubmitGrokBotSecret: {
+        refusal: { message: "This secret is still being saved. Try again in a moment." },
+      },
+    },
+  });
+  const waiting = await slow.cards.answer(args);
+  assert.deepEqual([waiting.ok, waiting.done], [true, false]);
+  assert.match(waiting.note!, /closes by itself once it has/);
+  assert.equal(slow.slept.length, 6);
+
+  // A plain refusal is still a refusal.
+  const refused = setup({
+    transcripts: { [TASK]: [secret()] },
+    answers: {
+      SubmitGrokBotSecret: () =>
+        Response.json({ code: "invalid_argument", message: "no" }, { status: 400 }),
+    },
+  });
+  await assert.rejects(refused.cards.answer(args), /HTTP 400/);
 });
 
 test("a form's values are keyed by field, with a pick list's choice mapped back", async () => {

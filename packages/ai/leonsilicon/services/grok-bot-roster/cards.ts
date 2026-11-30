@@ -7,7 +7,7 @@
  * the card's outcome in sibling fields (`respondedValue`, `credentialResolution`, …) or in the
  * card's own `status`. Shapes and calls are from Grok Bot 1.3.0 (2026-11-30).
  */
-import type { GrokBotApi } from "#api";
+import { GrokBotApiError, type GrokBotApi } from "#api";
 import type { ApiBot } from "#roster";
 
 /** A button that answers a card in one click. */
@@ -78,6 +78,8 @@ interface Call {
   service?: string;
   /** The response field that must be true for the call to count. */
   expect?: "accepted" | "ok" | "dispatched";
+  /** A call made to help the next one, whose failure doesn't matter. */
+  optional?: boolean;
 }
 
 interface Step {
@@ -152,6 +154,10 @@ const TAIL = 60;
 const PAGE = 200;
 const MAX_PAGES = 3;
 const NUDGE_EVERY_MS = 8000;
+/** How long an answer waits for a card to close after Grok Bot took it without saying so. */
+const SETTLE_MS = 12_000;
+const SETTLE_EVERY_MS = 2000;
+const STILL_SAVING = /still being saved/i;
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const record = (value: unknown): Json =>
@@ -385,6 +391,9 @@ function secretRequest(row: Row, context: Context): Draft | null {
     if (!value.trim()) throw new CardRefused("Type the value first.");
     return {
       calls: [
+        // Grok Bot pauses the cloud computer when no bot uses it, and a secret written into a paused
+        // one took over a minute to save (2026-11-30). The app wakes it whenever it opens.
+        ...(kind === "box-env" ? [{ method: "EnsureSandBox", body: {}, optional: true }] : []),
         {
           method: "SubmitGrokBotSecret",
           body: { agentId: context.bot.agentId ?? "", entryId: row.id ?? "", value },
@@ -937,6 +946,8 @@ export interface CardsOptions {
   /** This service's public origin, for the page that opens the 1Password app. */
   origin?: string;
   log?: (event: string, fields: Record<string, unknown>) => void;
+  /** Waits between looks at a card that Grok Bot may still be closing (the tests don't wait). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CardList {
@@ -967,6 +978,7 @@ export class Cards {
   private readonly now: () => number;
   private readonly origin: string;
   private readonly log: (event: string, fields: Record<string, unknown>) => void;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly nudged = new Map<string, number>();
 
   constructor(api: GrokBotApi, options: CardsOptions = {}) {
@@ -975,6 +987,7 @@ export class Cards {
     this.origin = options.origin ?? "https://grokbot-admin.leonsilicon.ai";
     this.log =
       options.log ?? ((event, fields) => console.log(JSON.stringify({ event, ...fields })));
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   /**
@@ -1061,10 +1074,23 @@ export class Cards {
     if (!found.act)
       throw new CardRefused(found.card.unsupported ?? "That card can't be answered here.");
     const step = found.act(option, values);
+    const taken = { agent_id: agentId, entry_id: entryId, type: found.card.type, option };
     for (const call of step.calls) {
-      const response = await this.api.call<Json>(call.method, call.body, call.service);
+      let response: Json;
+      try {
+        response = await this.api.call<Json>(call.method, call.body, call.service);
+      } catch (error) {
+        if (call.optional) continue;
+        // Grok Bot can take an answer and still drop the connection: a secret for a paused cloud
+        // computer came back as HTTP 502 and was saved a minute later (2026-11-30). So look at the
+        // card before calling it a failure.
+        if (!(error instanceof GrokBotApiError) || error.status < 500) throw error;
+        this.log("card_unconfirmed", { ...taken, status: error.status });
+        return this.settle(bot, entryId, step);
+      }
       const refusal = record(response.refusal);
       const refused = list(response.refused).map(record)[0];
+      if (STILL_SAVING.test(text(refusal.message))) return this.settle(bot, entryId, step);
       if (text(refusal.message) || text(refusal.failureCode))
         throw new CardRefused(text(refusal.message) || text(refusal.failureCode));
       if (refused)
@@ -1075,17 +1101,31 @@ export class Cards {
         );
     }
     // Never the values: an answer can be a password.
-    this.log("card_answered", {
-      agent_id: agentId,
-      entry_id: entryId,
-      type: found.card.type,
-      option,
-    });
+    this.log("card_answered", taken);
     return {
       ok: true,
       done: step.done !== false,
       ...(step.outcome ? { outcome: step.outcome } : {}),
       ...(step.note ? { note: step.note } : {}),
+    };
+  }
+
+  /**
+   * After an answer Grok Bot didn't confirm: watches the card for a few seconds. Closed means the
+   * answer landed. Still open, Leon is told it may yet close, and that he can answer again.
+   */
+  private async settle(bot: Bot, entryId: string, step: Step): Promise<Answered> {
+    for (let waited = 0; waited < SETTLE_MS; waited += SETTLE_EVERY_MS) {
+      await this.sleep(SETTLE_EVERY_MS);
+      const drafts = await this.read(bot, new Set([entryId]), this.now(), this.lookups());
+      const card = drafts.find((draft) => draft.card.entry_id === entryId)?.card;
+      if (card && card.state !== "pending")
+        return { ok: true, done: true, ...(step.outcome ? { outcome: step.outcome } : {}) };
+    }
+    return {
+      ok: true,
+      done: false,
+      note: "Grok Bot is slow to take that. The card closes by itself once it has; if it's still open in a few minutes, answer it again.",
     };
   }
 
