@@ -158,6 +158,8 @@ const NUDGE_EVERY_MS = 8000;
 const SETTLE_MS = 12_000;
 const SETTLE_EVERY_MS = 2000;
 const STILL_SAVING = /still being saved/i;
+/** How long an answering call may take before the card is watched instead. */
+const ANSWER_TIMEOUT_MS = 10_000;
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const record = (value: unknown): Json =>
@@ -948,6 +950,8 @@ export interface CardsOptions {
   log?: (event: string, fields: Record<string, unknown>) => void;
   /** Waits between looks at a card that Grok Bot may still be closing (the tests don't wait). */
   sleep?: (ms: number) => Promise<void>;
+  /** How long an answering call may take before the card is watched instead (default 10 s). */
+  answerTimeoutMs?: number;
 }
 
 export interface CardList {
@@ -979,6 +983,7 @@ export class Cards {
   private readonly origin: string;
   private readonly log: (event: string, fields: Record<string, unknown>) => void;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly answerTimeoutMs: number;
   private readonly nudged = new Map<string, number>();
 
   constructor(api: GrokBotApi, options: CardsOptions = {}) {
@@ -988,6 +993,7 @@ export class Cards {
     this.log =
       options.log ?? ((event, fields) => console.log(JSON.stringify({ event, ...fields })));
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.answerTimeoutMs = options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
   }
 
   /**
@@ -1078,7 +1084,12 @@ export class Cards {
     for (const call of step.calls) {
       let response: Json;
       try {
-        response = await this.api.call<Json>(call.method, call.body, call.service);
+        response = await this.api.call<Json>(
+          call.method,
+          call.body,
+          call.service,
+          this.answerTimeoutMs,
+        );
       } catch (error) {
         if (call.optional) continue;
         // Grok Bot can take an answer and still drop the connection: a secret for a paused cloud

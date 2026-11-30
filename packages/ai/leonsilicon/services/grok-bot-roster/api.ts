@@ -86,12 +86,26 @@ export class GrokBotApi {
    * Calls one unary method with a JSON body (Connect protocol): of GrokBotService, or of another
    * `aiserver.v1` service when `service` names one.
    */
-  async call<T>(method: string, body: object = {}, service: string = SERVICE): Promise<T> {
+  async call<T>(
+    method: string,
+    body: object = {},
+    service: string = SERVICE,
+    timeoutMs?: number,
+  ): Promise<T> {
     let session = await this.session();
-    let response = await this.post(method, body, session.accessToken, service);
-    if (response.status === 401) {
-      session = await this.refresh(session);
-      response = await this.post(method, body, session.accessToken, service);
+    const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+    let response: Response;
+    try {
+      response = await this.post(method, body, session.accessToken, service, signal);
+      if (response.status === 401) {
+        session = await this.refresh(session);
+        response = await this.post(method, body, session.accessToken, service, signal);
+      }
+    } catch (error) {
+      // A call with a deadline that ran out reads as a gateway timeout, like any other 5xx.
+      if (signal?.aborted)
+        throw new GrokBotApiError(`${method} didn't answer in ${timeoutMs} ms`, 504);
+      throw error;
     }
     const text = await response.text();
     if (!response.ok) {
@@ -132,9 +146,11 @@ export class GrokBotApi {
     body: object,
     accessToken: string,
     service: string,
+    signal?: AbortSignal,
   ): Promise<Response> {
     return this.fetchImpl(`${API_ORIGIN}/${service}/${method}`, {
       method: "POST",
+      ...(signal ? { signal } : {}),
       headers: {
         ...CLIENT_HEADERS,
         "content-type": "application/json",

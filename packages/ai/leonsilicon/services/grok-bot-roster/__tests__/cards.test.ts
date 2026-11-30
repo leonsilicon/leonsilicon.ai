@@ -78,7 +78,7 @@ interface Setup {
   /** Minutes since each bot last worked (default: 1 for MAIN and TASK, a day for QUIET). */
   idleMinutes?: Record<string, number>;
   /** What an answering call returns, by method: a body, or a function for one that changes things. */
-  answers?: Record<string, Row | (() => Response | Row)>;
+  answers?: Record<string, Row | ((init?: RequestInit) => Response | Row | Promise<Response>)>;
   vault?: Row[];
   onePasswordItems?: Row[];
 }
@@ -136,7 +136,7 @@ function setup(options: Setup = {}) {
         return Response.json({ items: options.onePasswordItems ?? [] });
       default: {
         const answer = options.answers?.[method!];
-        const given = typeof answer === "function" ? answer() : answer;
+        const given = typeof answer === "function" ? await answer(init) : answer;
         return given instanceof Response
           ? given
           : Response.json(given ?? { accepted: true, ok: true, dispatched: true });
@@ -155,6 +155,7 @@ function setup(options: Setup = {}) {
     sleep: async (ms) => {
       slept.push(ms);
     },
+    answerTimeoutMs: 30,
   });
   const made = (method: string) => calls.filter((call) => call.method === method);
   return { cards, api, calls, made, logs, slept, advance: (ms: number) => (now += ms) };
@@ -420,6 +421,23 @@ test("a secret for the cloud computer wakes it first, and a dropped answer that 
   assert.deepEqual([waiting.ok, waiting.done], [true, false]);
   assert.match(waiting.note!, /closes by itself once it has/);
   assert.equal(slow.slept.length, 6);
+
+  // Grok Bot never answers: the call is given up at its deadline, and the card is watched instead.
+  const silent = setup({
+    transcripts: { [TASK]: [secret()] },
+    answers: {
+      SubmitGrokBotSecret: (init) =>
+        new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason as Error));
+        }),
+    },
+  });
+  const unanswered = await silent.cards.answer(args);
+  assert.deepEqual([unanswered.ok, unanswered.done], [true, false]);
+  assert.deepEqual(
+    silent.logs.map((entry) => [entry.event, entry.status]),
+    [["card_unconfirmed", 504]],
+  );
 
   // A plain refusal is still a refusal.
   const refused = setup({
