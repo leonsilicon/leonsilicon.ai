@@ -138,7 +138,7 @@ func GrokBlock(thread SlackThread, items []int) string {
 	return "---\n" +
 		"Slack thread for " + what + ": " + id + "\n" +
 		"It's a delegated task, so (my standing rule):\n" +
-		"- Don't do it in this chat. Create a new bot for it named exactly \"" + TaskName(thread) + "\"; the name tells it where to report. If a bot with that exact name already exists, send this to it instead of making another.\n" +
+		"- Don't do any of it in this chat, even a quick sign-in, setup step or check: every request gets its own task bot. Create a new bot for it named exactly \"" + TaskName(thread) + "\"; the name tells it where to report. If a bot with that exact name already exists, send this to it instead of making another.\n" +
 		"- Give that bot the task and this whole block when you create it (in its description), and send them again as your first message to it, with anything else it needs from your memory or files, since it starts with none of your context. Then reply here only with the task bot's name.\n" +
 		"- The task bot reports by replying in its own Grok chat. Beeper copies each reply to Slack thread " + id + " and brings the thread's replies back here: mine as my own messages, anyone else's starting with their name. Report the start, material browser milestones, blockers, and the result in this chat. Follow my directions. Use replies from Muse or Codex as peer input, and prefix a question for one collaborator with To Muse: or To Codex:. Respond when a message concerns your browser assignment or needs your input.\n" +
 		"- I retire the task bot after reviewing its final result. Leave the bot intact and wait for Slack replies in this chat."
