@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Brings a Grok bot’s 1Password requests to Zami, where they open in the 1Password app."
+    />
+    <title>grokbot22zami · grokbot22zami.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://github.com/leonsilicon/leonsilicon.ai">Leon's AI setup</a>
+      <nav aria-label="On this page">
+        <a href="#how-it-works">How it works</a>
+      </nav>
+    </header>
+
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">grokbot22zami.leonsilicon.ai</p>
+          <h1>grokbot22zami</h1>
+          <p class="summary">
+            Brings a Grok bot’s 1Password requests to Zami, where they open in the 1Password app.
+          </p>
+          <div class="hero-actions">
+            <a class="primary" href="#how-it-works"
+              >How it works <span aria-hidden="true">↓</span></a
+            >
+            <span class="health"
+              >Health check <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="Service flow">
+          <li><strong>Grok Bot</strong><small>A bot asks 1Password for a login</small></li>
+          <li><strong>grokbot22zami</strong><small>Watches, then notifies Zami</small></li>
+          <li><strong>Zami</strong><small>Opens the request in 1Password</small></li>
+        </ol>
+      </div>
+
+      <section class="guide" id="how-it-works">
+        <h2>How it works</h2>
+        <div class="guide-body">
+          <p>
+            The Worker reads Grok Bot’s requests through Grok Bot Admin. A new 1Password request
+            sends Zami a notification, and the Leon plugin in Zami shows it with a button that opens
+            the 1Password app, where it is approved or denied.
+          </p>
+          <p>
+            Zami proves who it is with a Matrix OpenID token of the account it is signed in to,
+            which the Worker checks with that account’s homeserver. Only one account is let in.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shell site-footer">
+      <a
+        href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/packages/ai/leonsilicon/services/grokbot22zami/README.md"
+        >Source and runbook</a
+      >
+      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/DEVELOPMENT.md#deploying"
+        >Deployment workflow</a
+      >
+    </footer>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      void mountServicePage();
+    </script>
+  </body>
+</html>

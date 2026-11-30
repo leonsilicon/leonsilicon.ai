@@ -3,8 +3,9 @@
 //
 // It queues messages for bots that are still working, keeps Hermes's hourly budget, waits for
 // replies through the journal, copies each task bot's chat to its Slack thread and back, retires
-// finished task bots through the Grok Bot admin service, and keeps Hermes's browser service in the
-// Grok Bot cloud computer set up. It reaches Beeper only through the inbox's own tools and journal,
+// finished task bots through the Grok Bot admin service, posts the bots' approvals and questions in
+// Slack and answers them (approvals.go), and keeps Hermes's browser service in the Grok Bot cloud
+// computer set up. It reaches Beeper only through the inbox's own tools and journal,
 // so the inbox's send ledger applies to it too.
 package grokrelay
 
@@ -100,9 +101,10 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 	options := relayOptions{stateDir: filepath.Join(home, "state"), backend: inbox, log: log, now: s.now}
 	box := s.box
 	settings, err := os.ReadFile(filepath.Join(home, serviceName+".env"))
+	env := map[string]string{}
+	var services bridgeServices
 	if err == nil {
-		env := envfile.Parse(string(settings))
-		var services bridgeServices
+		env = envfile.Parse(string(settings))
 		if services, err = newBridgeServices(env, s.client); err == nil {
 			if roster, ok := services.roster.(*httpServices); ok && box.wake == nil {
 				box.wake = roster.wakeBox
@@ -149,15 +151,48 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 		run.background.Go(run.cycle)
 	}
 	run.background.Go(run.keepBox)
+
+	// Grok Bot's approvals in Slack, through the Grok Bot Slack app (approvals.go).
+	bot, app, owner, problem := approvalSettings(env)
+	admin, ok := services.roster.(cardsService)
+	switch {
+	case run.bridge == nil:
+		run.approvalsOff = "the Slack bridge is off"
+	case problem != "":
+		run.approvalsOff = problem
+	case !ok:
+		run.approvalsOff = "no grokbot-admin client"
+	default:
+		run.approvals = newApprovals(approvalsOptions{
+			admin:     admin,
+			slack:     &slackWebAPI{client: s.client, token: bot},
+			owner:     owner,
+			stateFile: filepath.Join(home, "state", "approvals.json"),
+			log:       log,
+			now:       s.now,
+		})
+		run.socket = &socketMode{
+			open:   openSocket(&slackWebAPI{client: s.client, token: app}),
+			dial:   dialSocket,
+			handle: run.approvals.handle,
+			log:    log,
+		}
+		run.background.Go(func() { run.approvals.run(ctx) })
+		run.background.Go(func() { run.socket.run(ctx) })
+	}
 	return run, nil
 }
 
 // running is the started relay.
 type running struct {
-	relay  *relay
-	bridge *slackBridge
-	keeper *boxKeeper
-	log    logFunc
+	relay     *relay
+	bridge    *slackBridge
+	keeper    *boxKeeper
+	approvals *approvals
+	socket    *socketMode
+	// approvalsOff says why the approvals aren't running, when they aren't.
+	approvalsOff string
+	log          logFunc
 	// ctx ends when the service stops.
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -260,7 +295,12 @@ func (r *running) call(ctx context.Context, name string, args map[string]any) (m
 		}
 		return map[string]any{"ok": true, "bots": bots}, nil
 	case "grok_bot_send":
-		return r.relay.send(ctx, args)
+		result, err := r.relay.send(ctx, args)
+		// A bot that just got work may stop on a card within seconds.
+		if r.approvals != nil {
+			r.approvals.nudge()
+		}
+		return result, err
 	case "grok_bot_read":
 		return r.relay.read(ctx, args)
 	case "grok_task_complete":
@@ -280,6 +320,13 @@ func (r *running) Status() map[string]any {
 	}
 	r.mu.Unlock()
 	status["grokBox"] = r.keeper.status()
+	if r.approvals != nil {
+		approvals := r.approvals.status()
+		approvals["socket"] = r.socket.status()
+		status["approvals"] = approvals
+	} else {
+		status["approvals"] = map[string]any{"off": r.approvalsOff}
+	}
 	return status
 }
 

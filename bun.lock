@@ -68,6 +68,13 @@
         "@-/ai.leonsilicon.services.grok-bot-roster": "workspace:*",
       },
     },
+    "apps/grokbot22zami": {
+      "name": "@-apps/grokbot22zami",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*",
+      },
+    },
     "apps/hermes-plugin-autodeploy": {
       "name": "@-/com.leonsilicon.hermes.plugins.autodeploy",
       "version": "2.0.0",
@@ -245,7 +252,11 @@
     },
     "packages/ai/leonsilicon/services/grok-bot-roster": {
       "name": "@-/ai.leonsilicon.services.grok-bot-roster",
-      "version": "2.0.0",
+      "version": "2.3.0",
+    },
+    "packages/ai/leonsilicon/services/grokbot22zami": {
+      "name": "@-/ai.leonsilicon.services.grokbot22zami",
+      "version": "1.0.0",
     },
     "packages/ai/leonsilicon/services/orca-bridge": {
       "name": "@-/ai.leonsilicon.services.orca-bridge",
@@ -371,6 +382,12 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/grokbot22zami": {
+      "name": "@-apps/ai.leonsilicon.grokbot22zami",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "www/ai/leonsilicon/linear-slack": {
       "name": "@-apps/ai.leonsilicon.linear-slack",
       "dependencies": {
@@ -447,6 +464,8 @@
 
     "@-/ai.leonsilicon.services.grok-bot-roster": ["@-/ai.leonsilicon.services.grok-bot-roster@workspace:packages/ai/leonsilicon/services/grok-bot-roster"],
 
+    "@-/ai.leonsilicon.services.grokbot22zami": ["@-/ai.leonsilicon.services.grokbot22zami@workspace:packages/ai/leonsilicon/services/grokbot22zami"],
+
     "@-/ai.leonsilicon.services.orca-bridge": ["@-/ai.leonsilicon.services.orca-bridge@workspace:packages/ai/leonsilicon/services/orca-bridge"],
 
     "@-/ai.leonsilicon.services.orcahermes-device": ["@-/ai.leonsilicon.services.orcahermes-device@workspace:packages/ai/leonsilicon/services/orcahermes-device"],
@@ -491,6 +510,8 @@
 
     "@-apps/ai.leonsilicon.grokbot-admin": ["@-apps/ai.leonsilicon.grokbot-admin@workspace:www/ai/leonsilicon/grokbot-admin"],
 
+    "@-apps/ai.leonsilicon.grokbot22zami": ["@-apps/ai.leonsilicon.grokbot22zami@workspace:www/ai/leonsilicon/grokbot22zami"],
+
     "@-apps/ai.leonsilicon.linear-slack": ["@-apps/ai.leonsilicon.linear-slack@workspace:www/ai/leonsilicon/linear-slack"],
 
     "@-apps/ai.leonsilicon.orcahermes": ["@-apps/ai.leonsilicon.orcahermes@workspace:www/ai/leonsilicon/orcahermes"],
@@ -516,6 +537,8 @@
     "@-apps/gmail2slack": ["@-apps/gmail2slack@workspace:apps/gmail2slack"],
 
     "@-apps/grok-bot-roster": ["@-apps/grok-bot-roster@workspace:apps/grok-bot-roster"],
+
+    "@-apps/grokbot22zami": ["@-apps/grokbot22zami@workspace:apps/grokbot22zami"],
 
     "@-apps/landing": ["@-apps/landing@workspace:apps/landing"],
 

@@ -1,6 +1,6 @@
 # grokrelay (slack22grokbot)
 
-The `slack22grokbot` service delivers Hermes’s browser work, including work in signed-in sessions, in the bot's Beeper chat as Leon and connects the resulting task bot to its Slack thread.
+The `slack22grokbot` service delivers Hermes’s browser work, including work in signed-in sessions, in the bot's Beeper chat as Leon and connects the resulting task bot to its Slack thread. It also posts the bots' approvals, questions and secret forms in Slack and answers them from there ([Approvals in Slack](#approvals-in-slack)).
 
 It is a service inside [beeperd](../../README.md) on Hermes Cloud and uses its inbox to reach Grok Bot over Matrix. It was ported from TypeScript on 2026-11-26; what it sends to Grok and to Slack is byte for byte what the TypeScript relay sent (`testdata/text.json`), except where Leon changed a rule since (2026-11-27: Hermes's Slack replies reach Grok as his own messages; 2026-11-30: every request, sign-ins included, gets its own task bot).
 
@@ -29,6 +29,32 @@ Hermes opens a dedicated Grok Bot discussion for the handoff and passes its exac
 ### Enable on Hermes Cloud
 
 Render `vpx _env-file slack22grokbot` into `/opt/data/beeperd/slack22grokbot/slack22grokbot.env` with mode 600. The settings use the Slack Puppet and Grok Bot admin tokens. Hermes's MCP registration is `grok`: `command: /opt/data/beeperd/bin/beeperd`, `args: [mcp, slack22grokbot]`. Restart the daemon (`beeperd restart`) to load changed settings, and check `status.extensions.slack22grokbot`.
+
+## Approvals in Slack
+
+A Grok bot that needs Leon stops on a card in the Grok Bot app: a question, an approval of something its safety rules hold back, a secret or a form to fill in, a login to allow. Since 2026-11-30 (Leon: the approvals belong to slack22grokbot, so he can work without the Grok Bot app) the **Grok Bot** Slack app posts each one in Slack, and Leon answers it there. 1Password access requests are left out: only 1Password can approve one, and [grokbot22zami](../../../../packages/ai/leonsilicon/services/grokbot22zami/README.md) brings them to Zami.
+
+```text
+Grok Bot ◀─ grokbot-admin (/cards, /cards/answer) ◀─ slack22grokbot ─▶ Slack (Grok Bot app)
+                                                          ▲
+                                   Leon's clicks ─────────┘ Socket Mode
+```
+
+- **Reading.** [grokbot-admin](../../../../packages/ai/leonsilicon/services/grok-bot-roster/README.md#cards), which holds Leon's Grok Bot sign-in, reads the bots' transcripts. slack22grokbot asks it for the waiting cards, and the state of the ones it has on screen, every 4 seconds while a bot works or a card waits, for 10 minutes after each `grok_bot_send`, and every 20 seconds otherwise.
+- **Posting.** Each waiting card is posted once, at the top level of the channel of the bot's Slack thread, pinging Leon, or in the Grok Bot app's DM with him when the bot has no thread or the app can't post there. A bot's text is escaped, so it can't mention anyone or make a link. A card more than 12 hours old when first seen isn't posted.
+- **Answering.** A choice or an approval is one click. Anything typed (a secret, a form, a free answer) opens a Slack form whose values go to grokbot-admin and on to Grok Bot: never into Slack, the log or a state file. Slack closes a form 3 seconds after it is sent, so the form waits 2.3 seconds for Grok Bot; a slower answer finishes after the form closed, and a refusal or a note reaches Leon as a message only he sees, in the card's channel. Only Leon's clicks count (`SLACK_LEON_USER_ID`).
+- **Ending.** When a card ends, in Slack, in the app or by running out of time, its message is rewritten to say how, without buttons or a ping. A closed card's record is kept for a day, so a late read can't post it again.
+- **Clicks reach Hermes Cloud** over Socket Mode: slack22grokbot holds a WebSocket to Slack open with the app's app-level token (`apps.connections.open`), opens another when Slack ends one, and acknowledges each click within 3 seconds.
+
+The Slack app is the **Grok Bot** app ([manifest](../../../hermes-plugin-leon/agent_threads/@assets/grok-slack-app.json)): bot scopes `chat:write`, `chat:write.public` and `im:write`, Socket Mode, interactivity. Its settings in `slack22grokbot.env`:
+
+| Key                              | Value                                                                   |
+| -------------------------------- | ----------------------------------------------------------------------- |
+| `SLACK22GROKBOT_SLACK_BOT_TOKEN` | The app's bot token (`xoxb-`), for posting, rewriting and opening forms |
+| `SLACK22GROKBOT_SLACK_APP_TOKEN` | Its app-level token (`xapp-`, `connections:write`), for Socket Mode     |
+| `SLACK_LEON_USER_ID`             | Leon's Slack user ID: the only one who may answer                       |
+
+Without all three the approvals stay off and `status.extensions.slack22grokbot.approvals.off` says what is missing. When they run, `approvals` shows how many cards wait, the last read and the Socket Mode connection (`connected`, `connecting`, or why the last one failed). `cards.go` builds the messages and decides what to post; `approvals.go` talks to Slack and grokbot-admin; `socketmode.go` is the connection.
 
 ## Policy
 
@@ -72,6 +98,7 @@ Under the service's directory, `/opt/data/beeperd/slack22grokbot/state/` on Herm
 | `outbox.json`      | Messages queued for busy bots                                          |
 | `budget.json`      | The last hour's sends and Leon's approvals                             |
 | `hermes-sent.json` | The last 2,000 message IDs Hermes sent, so reads can tell it from Leon |
+| `approvals.json`   | The cards posted in Slack: where each message is, and whether it waits |
 
 `slack22grokbot.json` in the service's directory holds the Slack routes, delivery cursors, and pending retirements. Events go to the inbox's `logs/daemon.log` tagged `slack22grokbot`: bot names, counts and reasons, never message text.
 
@@ -81,4 +108,4 @@ Under the service's directory, `/opt/data/beeperd/slack22grokbot/state/` on Herm
 go -C apps/beeperd test ./internal/grokrelay/ ./internal/handoff/
 ```
 
-Offline, with fakes for the inbox, the journal, Slack Puppet, the admin service and `tailscale`: the policy, the queue and its merged flush, a flush retried with the same key, the budget and its extension, waiting for a reply that is still being edited, cursors, the Slack bridge both ways, the Grok box upkeep, and the state files the TypeScript relay saved.
+Offline, with fakes for the inbox, the journal, Slack Puppet, the admin service, Slack's Web API and Socket Mode, and `tailscale`: the policy, the queue and its merged flush, a flush retried with the same key, the budget and its extension, waiting for a reply that is still being edited, cursors, the Slack bridge both ways, the Grok box upkeep, the state files the TypeScript relay saved, and the approvals: what is posted where and when it is rewritten, Leon's clicks and forms (and nobody else's), a secret that reaches nothing but grokbot-admin, slow and refused answers, and the acknowledgements Slack gets.

@@ -1,6 +1,6 @@
 # @-/ai.leonsilicon.services.grok-bot-roster
 
-Leon's own client of the Grok Bot API, with two jobs: an MCP server that lets his Grok Bot bots list his bots and delete any of them, and the [card endpoints](#cards) Hermes uses to show a bot's approvals, questions and secret forms in Slack and answer them. The Grok Bot app gives bots tools to create, rename and message bots, but not to delete one: only Leon can, by right-clicking it in the sidebar. So a bot that spins up a helper for one task (to work in parallel, or to answer in one place) had no way to clean up, and the roster fills toward its limit of about 50 bots. It is served as `grokbot-admin.leonsilicon.ai` (named `grokbot-admin` in Grok Bot) and runs as a Cloudflare Worker; the package, app and Worker kept their first name, grok-bot-roster. Deployment is in [`apps/grok-bot-roster`](../../../../../apps/grok-bot-roster/README.md).
+Leon's own client of the Grok Bot API, with two jobs: an MCP server that lets his Grok Bot bots list his bots and delete any of them, and the [card endpoints](#cards) through which slack22grokbot shows a bot's approvals, questions and secret forms in Slack and answers them, and grokbot22zami brings its 1Password requests to Zami. It is the only holder of Leon's Grok Bot sign-in. The Grok Bot app gives bots tools to create, rename and message bots, but not to delete one: only Leon can, by right-clicking it in the sidebar. So a bot that spins up a helper for one task (to work in parallel, or to answer in one place) had no way to clean up, and the roster fills toward its limit of about 50 bots. It is served as `grokbot-admin.leonsilicon.ai` (named `grokbot-admin` in Grok Bot) and runs as a Cloudflare Worker; the package, app and Worker kept their first name, grok-bot-roster. Deployment is in [`apps/grok-bot-roster`](../../../../../apps/grok-bot-roster/README.md).
 
 ## How it reaches Grok Bot
 
@@ -29,15 +29,14 @@ It is in Leon's account-wide MCP config, which every bot uses, as `grokbot-admin
 
 ## Cards
 
-A bot that needs Leon stops and shows a card in the Grok Bot app: a question, an approval, a secret or a form to fill in, a login to allow. Hermes's [grok-bot-cards](../../../../../apps/hermes-plugin-leon/grok_bot_cards/README.md) shows them in Slack and answers them through two endpoints here, with the same bearer token (`cards.ts`):
+A bot that needs Leon stops and shows a card in the Grok Bot app: a question, an approval, a secret or a form to fill in, a login to allow. Two services read and answer them through two endpoints here, with the same bearer token (`cards.ts`): [slack22grokbot](../../../../../apps/beeperd/internal/grokrelay/README.md#approvals-in-slack) posts them in Slack, and [grokbot22zami](../grokbot22zami/README.md) takes the 1Password requests to Zami (Leon's split, 2026-11-30).
 
-| Request                                         | Does                                                                                                                                                                                                                                                    |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /cards {track?: [key]}`                   | The cards waiting for Leon, plus the current state of each card in `track` (the ones Hermes has on screen). Answers `{ ok, cards, gone, hot }`: `gone` lists tracked cards whose bot was deleted, and `hot` says a bot is working or a card is waiting. |
-| `POST /cards/answer {key, option, values?}`     | Answers one card: `option` is one of the card's `options[].id`, or `submit` with `values` keyed by its `fields[].key`. Answers `{ ok: true, done, outcome? }`, or `{ ok: false, error }` with a reason written for Leon.                                |
-| `GET /1password#l=<onepassword:// link>` (open) | A page that opens a 1Password access request in the 1Password app, because Slack buttons only open web links. The link stays in the fragment, which browsers don't send, and the page opens nothing but a `grant-brokered-access` link.                 |
+| Request                                     | Does                                                                                                                                                                                                                                                        |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /cards {track?: [key]}`               | The cards waiting for Leon, plus the current state of each card in `track` (the ones the caller has on screen). Answers `{ ok, cards, gone, hot }`: `gone` lists tracked cards whose bot was deleted, and `hot` says a bot is working or a card is waiting. |
+| `POST /cards/answer {key, option, values?}` | Answers one card: `option` is one of the card's `options[].id`, or `submit` with `values` keyed by its `fields[].key`. Answers `{ ok: true, done, outcome? }`, or `{ ok: false, error }` with a reason written for Leon.                                    |
 
-A card is `{ key, bot, type, title, lines, code?, options, fields, links, state, outcome?, unsupported?, asked_at?, expires_at?, slack? }`. `key` is `<agent ID>/<entry ID>`, and `slack` is the thread the bot works for: the one a task bot is named for (`Task slack:<channel>/<thread_ts>`), or the one named in the last handoff the bot got.
+A card is `{ key, bot, type, title, lines, code?, options, fields, links, state, outcome?, unsupported?, asked_at?, expires_at?, slack?, onepassword? }`. `onepassword` marks a 1Password access request: `{ access_request_id, app_link, logins: [{ website, reason }] }`, where `app_link` is the `onepassword://grant-brokered-access?…` link that opens it in the 1Password app. `key` is `<agent ID>/<entry ID>`, and `slack` is the thread the bot works for: the one a task bot is named for (`Task slack:<channel>/<thread_ts>`), or the one named in the last handoff the bot got.
 
 **Reading.** `ListGrokBotAgents`, then `ListGrokBotAgentStatuses`, then `ListGrokBotTranscriptEntries` for each bot that worked in the last half hour or has a tracked card (the last 60 rows, further back for a tracked card). A row is JSON, `{ kind: "send-message", id, message: { type, … } }`, and the card's outcome is in the row (`respondedValue`, `credentialResolution`, `formResolution`, …) or in the card's own `status`. A poll with nothing to read is two calls and about 0.4 s.
 
@@ -50,13 +49,13 @@ A card is `{ key, bot, type, title, lines, code?, options, fields, links, state,
 | `user-form`                                      | `SubmitGrokBotUserForm`, `DismissGrokBotUserForm` (a phone call's question)          |
 | `app-secrets-request`                            | `AppPublishService/CreateAppSecret`, `DeclineAppSecrets`                             |
 | `credential-request`, `browser-login`            | `ApproveOnePasswordCredentialRequest`, `DenyOnePasswordCredentialRequest`            |
-| `credential-request`, `brokered-login`           | None: approved in 1Password. `NudgeOnePasswordAccessRequest` while it is tracked     |
+| `credential-request`, `brokered-login`           | None: approved in 1Password. Option `recheck`: `NudgeOnePasswordAccessRequest`       |
 | `auto-review-approval`, `meeting-join-consent`   | `ResolveGrokBotAutoReviewApproval`                                                   |
 | `connector-grant`                                | `ResolveGrokBotConnectorGrant`                                                       |
 | `local-tool-permission`, `virtual-card-approval` | Deny only (`ResolveGrokBotLocalToolPermission`, `ResolveGrokBotVirtualCardApproval`) |
 | `wallet-approval`                                | None: a link to its approval page                                                    |
 
-**An answer Grok Bot doesn't confirm.** Grok Bot can take an answer and still drop the connection: on 2026-11-30 a secret for the cloud computer, which was paused, came back as HTTP 502 and was saved a minute later. So before a secret that is written into the cloud computer, the service wakes it (`EnsureSandBox`), and after a 5xx, no answer within 10 seconds, or a refusal that says the secret is still being saved, it watches the card for 12 seconds. A card that closed means the answer landed. One that is still open answers `{ ok: true, done: false, note }`: Hermes leaves the card up and tells Leon it may yet close.
+**An answer Grok Bot doesn't confirm.** Grok Bot can take an answer and still drop the connection: on 2026-11-30 a secret for the cloud computer, which was paused, came back as HTTP 502 and was saved a minute later. So before a secret that is written into the cloud computer, the service wakes it (`EnsureSandBox`), and after a 5xx, no answer within 10 seconds, or a refusal that says the secret is still being saved, it watches the card for 12 seconds. A card that closed means the answer landed. One that is still open answers `{ ok: true, done: false, note }`: slack22grokbot leaves the card up and tells Leon it may yet close.
 
 The shapes and calls were read from Grok Bot 1.3.0's desktop app on 2026-11-30 and checked against Leon's own transcripts; a newer app can change them. The app answers this way for bots on the `temporal` harness, which all of Leon's are. A card of a type this doesn't know is ignored, and one it can't read is logged as `card_unreadable`.
 
@@ -72,7 +71,6 @@ The shapes and calls were read from Grok Bot 1.3.0's desktop app on 2026-11-30 a
 - `Roster(api, options?)`: `list()`, `delete({ bot })`.
 - `Cards(api, options?)`: `list(track?)`, `answer({ key, option, values? })`. A refused answer throws `CardRefused`.
 - `createHandler(config, roster, api, cards?)`: stateless MCP over Streamable HTTP as a `(Request) => Promise<Response>`. `POST /` or `/mcp` needs the bearer token, as do `/sandbox/ensure` and, with `cards`, `/cards` and `/cards/answer`; `GET /healthz` answers 503 when the sign-in is gone.
-- `onePasswordAppUrl(origin, appLink)`, `onePasswordWebUrl(appLink, accessRequestId)`, `onePasswordPage()`.
 - `loadConfig(env)`, `TOOLS`, `instructions`, `jwtExpiryMs(token)`.
 
 ## Test
@@ -81,4 +79,4 @@ The shapes and calls were read from Grok Bot 1.3.0's desktop app on 2026-11-30 a
 node --test packages/ai/leonsilicon/services/grok-bot-roster/__tests__/*.test.ts
 ```
 
-Offline, with a fake GrokBotService: the list, deleting any bot by ID or agent ID, no hourly limit, refusals that delete nothing, refreshing near expiry and after a 401, the fallback to the newest token, and the MCP endpoint. For the cards: which are listed, the Slack thread each belongs to, every kind's answer as the app sends it, refusals, the 1Password links and nudges, and the endpoints.
+Offline, with a fake GrokBotService: the list, deleting any bot by ID or agent ID, no hourly limit, refusals that delete nothing, refreshing near expiry and after a 401, the fallback to the newest token, and the MCP endpoint. For the cards: which are listed, the Slack thread each belongs to, every kind's answer as the app sends it, refusals, 1Password requests and their recheck, and the endpoints.

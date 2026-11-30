@@ -41,7 +41,7 @@ function build(env: Env) {
   const config = loadConfig(vars);
   const api = new GrokBotApi(kvSessionStore(STATE));
   const roster = new Roster(api);
-  const cards = new Cards(api, { origin: config.publicOrigin });
+  const cards = new Cards(api);
   return { api, handler: createHandler(config, roster, api, cards) };
 }
 

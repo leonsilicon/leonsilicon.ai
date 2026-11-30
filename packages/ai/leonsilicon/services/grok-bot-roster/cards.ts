@@ -1,7 +1,8 @@
 /**
  * Grok Bot's cards: what a bot shows Leon when it needs him (a question, an approval, a secret or a
  * form to fill in, a login to allow), read from the bots' transcripts and answered with the calls
- * the Grok Bot desktop app makes. Hermes shows them in Slack (the leon plugin's grok-bot-cards).
+ * the Grok Bot desktop app makes. slack22grokbot shows them in Slack; grokbot22zami takes the 1Password
+ * requests to Zami.
  *
  * A transcript row is JSON: `{ kind: "send-message", id, message: { type, … }, timestampMs }`, with
  * the card's outcome in sibling fields (`respondedValue`, `credentialResolution`, …) or in the
@@ -49,8 +50,13 @@ export interface Card {
   fields: CardField[];
   /** The label of the button that opens the form for `fields`. */
   input_label?: string;
-  /** Approvals that happen somewhere else, such as in 1Password. */
+  /** Approvals that happen somewhere else, such as a payment page. */
   links: { label: string; url: string }[];
+  /**
+   * A 1Password access request (Grok Bot's `brokered-login`), which only 1Password can approve.
+   * grokbot22zami brings these to Zami; slack22grokbot leaves them out of Slack.
+   */
+  onepassword?: OnePasswordRequest;
   state: "pending" | "done";
   /** How it ended, once `state` is `done`. */
   outcome?: string;
@@ -60,6 +66,14 @@ export interface Card {
   expires_at?: number;
   /** The Slack thread the bot works for. */
   slack?: { channel: string; thread_ts: string };
+}
+
+/** What 1Password is asked for: the request, its link for the 1Password app, and the logins. */
+export interface OnePasswordRequest {
+  access_request_id: string;
+  /** `onepassword://grant-brokered-access?…`: opens the request in the 1Password app. */
+  app_link: string;
+  logins: { website: string; reason: string }[];
 }
 
 /** A refused answer, with a message written for Leon. */
@@ -95,8 +109,6 @@ type Act = (option: string, values: Record<string, string>) => Step;
 
 interface Draft extends Omit<Card, "key" | "agent_id" | "entry_id" | "bot" | "slack"> {
   act?: Act;
-  /** A 1Password access request the server should check again while Leon is deciding. */
-  nudge?: Json;
 }
 
 interface Row extends Json {
@@ -140,12 +152,9 @@ interface Context {
   /** A later message from Leon, or a later answered question: the app drops an open question then. */
   movedOn: boolean;
   lookups: Lookups;
-  origin: string;
 }
 
 const APP_PUBLISH = "aiserver.v1.AppPublishService";
-/** Where the Grok Bot app sends a 1Password approval when the 1Password app isn't installed. */
-const ONE_PASSWORD_WEB = "https://cursor.com/bot/1password/approve";
 const VAULT_CONNECTION = "grok-bot-vault";
 /** A bot is read when it worked this recently, and polled fast while it did this recently. */
 const ACTIVE_MS = 30 * 60_000;
@@ -153,7 +162,6 @@ const HOT_MS = 10 * 60_000;
 const TAIL = 60;
 const PAGE = 200;
 const MAX_PAGES = 3;
-const NUDGE_EVERY_MS = 8000;
 /** How long an answer waits for a card to close after Grok Bot took it without saying so. */
 const SETTLE_MS = 12_000;
 const SETTLE_EVERY_MS = 2000;
@@ -201,7 +209,6 @@ const over = (draft: Draft, outcome: string): Draft => ({
   state: "done",
   outcome,
   act: undefined,
-  nudge: undefined,
   input_label: undefined,
 });
 
@@ -587,34 +594,6 @@ const CREDENTIAL_ENDS: Record<string, string> = {
   filling: "Approved: Grok Bot is signing in",
 };
 
-/** The link that opens a 1Password access request in the 1Password app, through our own page. */
-export function onePasswordAppUrl(origin: string, appLink: string): string | null {
-  if (appLink.length > 2600 || !appLink.startsWith("onepassword://grant-brokered-access?"))
-    return null;
-  return `${origin}/1password#${new URLSearchParams({ l: appLink }).toString()}`;
-}
-
-/** The same request on Grok Bot's own web page, as its app builds it (no 1Password app needed). */
-export function onePasswordWebUrl(appLink: string, accessRequestId: string): string | null {
-  let link: URL;
-  try {
-    link = new URL(appLink);
-  } catch {
-    return null;
-  }
-  if (link.protocol !== "onepassword:") return null;
-  const reference =
-    link.searchParams.get("access_request_reference") ??
-    new URLSearchParams(link.hash.slice(1)).get("access_request_reference");
-  if (!reference || !accessRequestId) return null;
-  const page = new URL(ONE_PASSWORD_WEB);
-  page.hash = new URLSearchParams({
-    access_request_reference: reference,
-    access_request_id: accessRequestId,
-  }).toString();
-  return page.toString();
-}
-
 async function credentialRequest(row: Row, context: Context): Promise<Draft | null> {
   const request = record(row.message?.credentialRequest);
   const agentId = context.bot.agentId ?? "";
@@ -643,15 +622,30 @@ async function credentialRequest(row: Row, context: Context): Promise<Draft | nu
       return over(draft, resolution === "failed" && lapsed ? "Expired" : ended || resolution);
     if (lapsed) return over(draft, "Expired");
     const appLink = text(request.appLink);
-    const inApp = onePasswordAppUrl(context.origin, appLink);
-    const onWeb = onePasswordWebUrl(appLink, accessRequestId);
-    draft.links = [
-      ...(inApp ? [{ label: "Approve in 1Password", url: inApp }] : []),
-      ...(onWeb ? [{ label: "Approve in a browser", url: onWeb }] : []),
-    ];
-    if (!draft.links.length)
-      draft.unsupported = "1Password sent no approval link: open the Grok Bot app for this one.";
-    if (accessRequestId) draft.nudge = { accessRequestId, agentId, entryId };
+    draft.onepassword = {
+      access_request_id: accessRequestId,
+      app_link: appLink.startsWith("onepassword://") ? appLink : "",
+      logins: entries.map((entry) => ({
+        website: text(entry.website),
+        reason: text(entry.reason),
+      })),
+    };
+    draft.unsupported = "Only 1Password can approve it.";
+    // 1Password tells Grok Bot nothing by itself: the app asks Grok Bot to check the request again
+    // when its window comes back. grokbot22zami does the same when Zami does.
+    if (accessRequestId)
+      draft.act = (option) => {
+        if (option !== "recheck") throw new CardRefused("Only 1Password can approve it.");
+        return {
+          calls: [
+            {
+              method: "NudgeOnePasswordAccessRequest",
+              body: { accessRequestId, agentId, entryId },
+            },
+          ],
+          done: false,
+        };
+      };
     return draft;
   }
 
@@ -948,8 +942,6 @@ function decode(body: string): Row | null {
 
 export interface CardsOptions {
   now?: () => number;
-  /** This service's public origin, for the page that opens the 1Password app. */
-  origin?: string;
   log?: (event: string, fields: Record<string, unknown>) => void;
   /** Waits between looks at a card that Grok Bot may still be closing (the tests don't wait). */
   sleep?: (ms: number) => Promise<void>;
@@ -983,16 +975,13 @@ export interface Answered {
 export class Cards {
   private readonly api: GrokBotApi;
   private readonly now: () => number;
-  private readonly origin: string;
   private readonly log: (event: string, fields: Record<string, unknown>) => void;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly answerTimeoutMs: number;
-  private readonly nudged = new Map<string, number>();
 
   constructor(api: GrokBotApi, options: CardsOptions = {}) {
     this.api = api;
     this.now = options.now ?? Date.now;
-    this.origin = options.origin ?? "https://grokbot-admin.leonsilicon.ai";
     this.log =
       options.log ?? ((event, fields) => console.log(JSON.stringify({ event, ...fields })));
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -1042,19 +1031,14 @@ export class Cards {
       read.map((bot) => this.read(bot, tracked.get(bot.agentId ?? "") ?? new Set(), now, lookups)),
     );
     const cards: Card[] = [];
-    const nudges: Promise<void>[] = [];
     for (const [index, drafts] of found.entries()) {
       const bot = read[index]!;
       const wanted = tracked.get(bot.agentId ?? "");
-      for (const { card, nudge } of drafts) {
-        const shown = wanted?.has(card.entry_id);
-        if (card.state !== "pending" && !shown) continue;
+      for (const { card } of drafts) {
+        if (card.state !== "pending" && !wanted?.has(card.entry_id)) continue;
         cards.push(card);
-        // 1Password tells Grok Bot nothing by itself: the app asks it to look when Leon comes back.
-        if (shown && nudge && card.state === "pending") nudges.push(this.nudge(nudge));
       }
     }
-    await Promise.all(nudges);
     // One line per poll that found something: how many cards wait, and how many Hermes has shown.
     if (cards.length)
       this.log("cards", {
@@ -1184,7 +1168,7 @@ export class Cards {
     now: number,
     lookups: Lookups,
     withActs = false,
-  ): Promise<{ card: Card; act?: Act; nudge?: Json }[]> {
+  ): Promise<{ card: Card; act?: Act }[]> {
     const agentId = bot.agentId ?? "";
     const rows: Row[] = [];
     const missing = new Set(wanted);
@@ -1226,7 +1210,7 @@ export class Cards {
       )
         later = true;
     }
-    const found: { card: Card; act?: Act; nudge?: Json }[] = [];
+    const found: { card: Card; act?: Act }[] = [];
     for (const [index, row] of rows.entries()) {
       if (!named && row.kind === "message" && row.role === "user") {
         const handoffs = [...text(row.content).matchAll(HANDOFF)];
@@ -1243,7 +1227,6 @@ export class Cards {
           now,
           movedOn: movedOn[index]!,
           lookups,
-          origin: this.origin,
         });
       } catch (error) {
         this.log("card_unreadable", {
@@ -1255,7 +1238,7 @@ export class Cards {
         continue;
       }
       if (!draft) continue;
-      const { act, nudge, ...shown } = draft;
+      const { act, ...shown } = draft;
       const asked = number(row.timestampMs);
       found.push({
         card: {
@@ -1271,24 +1254,9 @@ export class Cards {
           ...(thread ? { slack: thread } : {}),
         },
         ...(withActs && act ? { act } : {}),
-        ...(nudge ? { nudge } : {}),
       });
     }
     return found;
-  }
-
-  /** Has Grok Bot check a 1Password access request again, at most once every few seconds. */
-  private async nudge(request: Json): Promise<void> {
-    const id = text(request.accessRequestId);
-    const now = this.now();
-    if (now - (this.nudged.get(id) ?? 0) < NUDGE_EVERY_MS) return;
-    if (this.nudged.size > 200) this.nudged.clear();
-    this.nudged.set(id, now);
-    try {
-      await this.api.call("NudgeOnePasswordAccessRequest", request);
-    } catch {
-      // The next poll asks again.
-    }
   }
 }
 

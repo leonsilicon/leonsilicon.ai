@@ -287,7 +287,8 @@ func TestWithNothingConfiguredTheRelayStillListsAndReadsAndRefusesHandoffs(t *te
 	h := newFakeHost(t)
 	running := start(t, testService(t.TempDir(), &scriptedHTTP{}, boxDeps{}), h)
 	defer running.Stop()
-	wantStatus := map[string]any{"running": false, "problem": "no settings file", "grokBox": map[string]any{"configured": false}}
+	wantStatus := map[string]any{"running": false, "problem": "no settings file", "grokBox": map[string]any{"configured": false},
+		"approvals": map[string]any{"off": "the Slack bridge is off"}}
 	if status := running.Status(); !reflect.DeepEqual(status, wantStatus) {
 		t.Errorf("status = %v, want %v", status, wantStatus)
 	}

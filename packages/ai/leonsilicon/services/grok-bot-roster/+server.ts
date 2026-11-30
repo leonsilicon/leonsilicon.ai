@@ -7,7 +7,7 @@ export {
   memorySessionStore,
 } from "#api";
 export type { GrokBotApiOptions, Session, SessionStore } from "#api";
-export { CardRefused, Cards, onePasswordAppUrl, onePasswordWebUrl } from "#cards";
+export { CardRefused, Cards } from "#cards";
 export type {
   AnswerArgs,
   Answered,
@@ -16,10 +16,10 @@ export type {
   CardList,
   CardOption,
   CardsOptions,
+  OnePasswordRequest,
 } from "#cards";
 export { loadConfig } from "#config";
 export type { RosterConfig } from "#config";
 export { createHandler, instructions, TOOLS, VERSION } from "#mcp";
-export { onePasswordPage } from "#pages";
 export { Refused, Roster } from "#roster";
 export type { ApiBot, Bot, DeleteArgs, RosterOptions } from "#roster";

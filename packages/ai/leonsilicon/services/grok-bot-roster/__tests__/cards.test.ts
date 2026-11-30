@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GrokBotApi, memorySessionStore } from "#api";
-import { CardRefused, Cards, onePasswordAppUrl, onePasswordWebUrl } from "#cards";
+import { CardRefused, Cards } from "#cards";
 import { createHandler } from "#mcp";
 import { Roster } from "#roster";
 
@@ -150,7 +150,6 @@ function setup(options: Setup = {}) {
   const slept: number[] = [];
   const cards = new Cards(api, {
     now: () => now,
-    origin: "https://grokbot-admin.test",
     log: (event, fields) => logs.push({ event, ...fields }),
     sleep: async (ms) => {
       slept.push(ms);
@@ -503,8 +502,8 @@ test("a form's values are keyed by field, with a pick list's choice mapped back"
   );
 });
 
-test("a 1Password request carries links to approve it, and Grok Bot is asked to look again", async () => {
-  const { cards, made, advance } = setup({
+test("a 1Password request carries what 1Password is asked, and can only be rechecked", async () => {
+  const { cards, made } = setup({
     transcripts: { [TASK]: [card("t1s1", brokered(NOW + 5 * MINUTE))] },
   });
   const [found] = (await cards.list()).cards;
@@ -514,28 +513,27 @@ test("a 1Password request carries links to approve it, and Grok Bot is asked to 
     "It asks 1Password for:",
     "• https://accounts.google.com: Billing",
   ]);
-  assert.deepEqual(
-    found!.links.map((link) => link.label),
-    ["Approve in 1Password", "Approve in a browser"],
-  );
-  assert.equal(found!.links[0]!.url, onePasswordAppUrl("https://grokbot-admin.test", APP_LINK));
-  assert.equal(found!.links[1]!.url, onePasswordWebUrl(APP_LINK, "request-1"));
-  // Nothing is asked of 1Password until Leon has the card in front of him.
+  assert.deepEqual(found!.onepassword, {
+    access_request_id: "request-1",
+    app_link: APP_LINK,
+    logins: [{ website: "https://accounts.google.com", reason: "Billing" }],
+  });
+  assert.deepEqual([found!.links, found!.options], [[], []]);
+  // Listing it asks nothing of 1Password: grokbot22zami asks for a recheck when Leon is back.
+  await cards.list([found!.key]);
   assert.equal(made("NudgeOnePasswordAccessRequest").length, 0);
-  await cards.list([found!.key]);
-  await cards.list([found!.key]);
-  assert.equal(made("NudgeOnePasswordAccessRequest").length, 1);
+  assert.deepEqual(await cards.answer({ key: found!.key, option: "recheck" }), {
+    ok: true,
+    done: false,
+  });
   assert.deepEqual(made("NudgeOnePasswordAccessRequest")[0]!.body, {
     accessRequestId: "request-1",
     agentId: TASK,
     entryId: "t1s1",
   });
-  advance(10_000);
-  await cards.list([found!.key]);
-  assert.equal(made("NudgeOnePasswordAccessRequest").length, 2);
   await assert.rejects(
     cards.answer({ key: found!.key, option: "approve" }),
-    /can't be answered here/,
+    /Only 1Password can approve it/,
   );
 });
 
@@ -563,29 +561,6 @@ test("a 1Password request that ran out, or was decided, is over", async () => {
     },
   });
   assert.equal((await failed.cards.list([key])).cards[0]!.outcome, "Failed");
-});
-
-test("the 1Password links only ever open an access request", () => {
-  const app = onePasswordAppUrl("https://grokbot-admin.test", APP_LINK)!;
-  assert.match(
-    app,
-    /^https:\/\/grokbot-admin\.test\/1password#l=onepassword%3A%2F%2Fgrant-brokered-access/,
-  );
-  assert.equal(onePasswordAppUrl("https://grokbot-admin.test", "https://evil.test/"), null);
-  assert.equal(
-    onePasswordAppUrl("https://grokbot-admin.test", "onepassword://view-item?x=1"),
-    null,
-  );
-  const web = new URL(onePasswordWebUrl(APP_LINK, "request-1")!);
-  assert.equal(`${web.origin}${web.pathname}`, "https://cursor.com/bot/1password/approve");
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(web.hash.slice(1))), {
-    access_request_reference: "r".repeat(40),
-    access_request_id: "request-1",
-  });
-  assert.equal(
-    onePasswordWebUrl("https://evil.test/?access_request_reference=x", "request-1"),
-    null,
-  );
 });
 
 test("a saved login is allowed or denied with what the card names", async () => {
@@ -755,7 +730,7 @@ test("cards that need the app say so, and a payment can only be denied", async (
   });
 });
 
-test("the card endpoints need the token; the 1Password page doesn't, and holds no link", async () => {
+test("the card endpoints need the token", async () => {
   const { cards, api } = setup({ transcripts: { [TASK]: [card("t1s1", question(["A"]))] } });
   const handler = createHandler(
     { token: TOKEN, publicOrigin: "https://grokbot-admin.test" },
@@ -791,14 +766,8 @@ test("the card endpoints need the token; the 1Password page doesn't, and holds n
   assert.equal(((await refused.json()) as { ok: boolean }).ok, false);
   assert.equal((await post("/cards", "not json{")).status, 200);
 
-  const page = await handler(new Request("https://grokbot-admin.test/1password"));
-  assert.equal(page.status, 200);
-  assert.match(page.headers.get("content-type") ?? "", /text\/html/);
-  assert.match(page.headers.get("content-security-policy") ?? "", /default-src 'none'/);
-  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
-  const html = await page.text();
-  assert.match(html, /onepassword:\/\/grant-brokered-access\?/);
-  assert.doesNotMatch(html, /access_request_reference/);
+  // The 1Password page moved to grokbot22zami.
+  assert.equal((await handler(new Request("https://grokbot-admin.test/1password"))).status, 404);
 
   // Without a Cards, the endpoints don't exist.
   const bare = createHandler(

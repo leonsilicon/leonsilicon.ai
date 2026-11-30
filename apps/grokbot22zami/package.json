@@ -1,0 +1,14 @@
+{
+  "name": "@-apps/grokbot22zami",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+    "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#grokbot22zami"
+  }
+}

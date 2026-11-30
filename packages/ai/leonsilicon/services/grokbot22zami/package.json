@@ -1,0 +1,18 @@
+{
+  "name": "@-/ai.leonsilicon.services.grokbot22zami",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Brings Leon's Grok Bot 1Password requests to Zami (grokbot22zami.leonsilicon.ai): a push notification and the request, which Zami opens in the 1Password app.",
+  "type": "module",
+  "imports": {
+    "#config": "./config.ts",
+    "#handler": "./handler.ts",
+    "#matrix": "./matrix.ts",
+    "#push": "./push.ts",
+    "#requests": "./requests.ts",
+    "#watcher": "./watcher.ts"
+  },
+  "exports": {
+    ".": "./+server.ts"
+  }
+}

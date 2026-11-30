@@ -1,0 +1,27 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "grokbot22zami",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  // A Custom Domain; Cloudflare creates its DNS record and certificate on the first deploy.
+  "routes": [{ "pattern": "grokbot22zami.leonsilicon.ai", "custom_domain": true }],
+  // One watcher: the 1Password requests it follows and the Zami devices to notify.
+  "durable_objects": { "bindings": [{ "name": "WATCHER", "class_name": "WatcherObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WatcherObject"] }],
+  // Re-arms the watcher's alarm if a deploy or an eviction dropped it.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  // The Vite build of www/ (vp build). The Worker runs first and serves a page only to browsers; see
+  // @-/ai.leonsilicon.configs.cloudflare.
+  "assets": {
+    "directory": "../../dist/www",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none",
+  },
+  // No vars here: every var and secret comes from the root .env.schema (#grokbot22zami, values in
+  // Infisical), uploaded by `varlock-wrangler deploy`, which replaces whatever the Worker had.
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+}

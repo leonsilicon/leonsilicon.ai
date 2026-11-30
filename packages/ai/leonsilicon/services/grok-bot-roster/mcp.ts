@@ -1,10 +1,9 @@
 import { GrokBotApiError, type GrokBotApi } from "#api";
 import { CardRefused, type Cards } from "#cards";
 import type { RosterConfig } from "#config";
-import { onePasswordPage } from "#pages";
 import { Refused, type Roster } from "#roster";
 
-export const VERSION = "2.2.0";
+export const VERSION = "2.3.0";
 
 export const instructions = `This server is an admin for Leon's Grok Bot account: it lists his bots and deletes any of them, with his own Grok Bot sign-in. The Grok Bot app gives bots tools to create, rename and message bots, but not to delete one; this fills that gap.
 
@@ -105,7 +104,7 @@ interface RpcRequest {
   params?: { name?: unknown; arguments?: unknown; protocolVersion?: unknown };
 }
 
-/** `POST /cards` and `POST /cards/answer`, for Hermes's grok-bot-cards. Never logs a request. */
+/** `POST /cards` and `POST /cards/answer`, for slack22grokbot and grokbot22zami. Never logs a request. */
 async function serveCards(cards: Cards, path: string, raw: string): Promise<Response> {
   let body: { track?: unknown; key?: unknown; option?: unknown; values?: unknown };
   try {
@@ -142,7 +141,7 @@ async function serveCards(cards: Cards, path: string, raw: string): Promise<Resp
 /**
  * Stateless MCP over Streamable HTTP as a fetch handler. `POST /` (also `/mcp`) is the MCP endpoint
  * and needs the bearer token, as do `/sandbox/ensure`, `/cards` and `/cards/answer`; `GET /healthz`
- * and `GET /1password` are open, and `/healthz` answers 503 when the sign-in is gone.
+ * is open and answers 503 when the sign-in is gone.
  */
 export function createHandler(
   config: Pick<RosterConfig, "token" | "publicOrigin">,
@@ -165,7 +164,6 @@ export function createHandler(
         session: health.session,
       });
     }
-    if (path === "/1password" && request.method === "GET") return onePasswordPage();
     const forCards = cards !== undefined && (path === "/cards" || path === "/cards/answer");
     if (path !== "/" && path !== "/mcp" && path !== "/sandbox/ensure" && !forCards)
       return reply(404, { error: "not_found" });

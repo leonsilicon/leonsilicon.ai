@@ -75,6 +75,7 @@ export default defineConfig({
             "dailylinear",
             "gmail2slack",
             "grok-bot-roster",
+            "grokbot22zami",
             "orca-bridge",
             "orcahermes-device",
             "slack-as-leon",
@@ -150,6 +151,12 @@ export default defineConfig({
         // Like deploy:slack-as-leon: varlock-wrangler uploads the #grok-bot-roster items.
         command:
           "tsc --noEmit && vp build && cd apps/grok-bot-roster && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:grokbot22zami": {
+        cache: false,
+        // Like deploy:slack-as-leon: varlock-wrangler uploads the #grokbot22zami items.
+        command:
+          "tsc --noEmit && vp build && cd apps/grokbot22zami && varlock-wrangler deploy -c wrangler.jsonc",
       },
       "deploy:landing": {
         cache: false,
