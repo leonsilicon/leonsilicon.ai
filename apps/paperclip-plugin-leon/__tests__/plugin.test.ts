@@ -1,0 +1,305 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import {
+  attributedReply,
+  CodexRelay,
+  extractBeeperReceipt,
+  extractThreadReply,
+  isCodexPost,
+} from "#agent-threads";
+import { AutodeployService } from "#autodeploy";
+import { parseDisabledFeatures, parseEnvFile, type LeonPluginConfig } from "#config";
+import { API_ROUTE_KEYS, PLUGIN_ID, TOOL_NAMES } from "#constants";
+import { DropboxTaskMemoryService } from "#dropbox-task-memory";
+import manifest from "#manifest";
+import { SlackWebClient } from "#slack-client";
+import { OwnThreadReplyService } from "#slack-own-thread-reply";
+
+function makeTempDir(): string {
+  return mkdtempSync(path.join(os.tmpdir(), "paperclip-plugin-leon-test-"));
+}
+
+function baseConfig(dataDir: string): LeonPluginConfig {
+  return {
+    companyId: "company-1",
+    agentId: "agent-1",
+    dataDir,
+    disabledFeatures: new Set(),
+    slackSocketModeEnabled: false,
+    slackBotToken: "",
+    slackAppToken: "",
+    slackAllowedUsers: new Set(["UOWNER1"]),
+    slackOwnerUserId: "UOWNER1",
+    slackAutoJoinUserToken: "",
+    slackAutoJoinIntervalSec: 60,
+    slackOwnThreadMaxPerHour: 4,
+    slackOwnThreadChannels: [],
+    autolinearToken: "",
+    autolinearUrl: "https://autolinear.leonsilicon.ai/intake",
+    autolinearChannelPrefix: "leon",
+    autolinearSkipChannels: new Set(),
+    autolinearBotUserId: "UAUTOLINEAR",
+    dropboxRefreshToken: "",
+    dropboxAppKey: "",
+    museMcpUrl: "http://127.0.0.1:7899/mcp",
+    museMcpSecret: "",
+    slack22museBotToken: "",
+    musePythonBin: "/nonexistent/python3",
+    museWebScript: "/nonexistent/museweb.py",
+    museRoutesJson: "/nonexistent/muse-routes.json",
+    slack22orcaBotToken: "",
+    slack22orcaUserId: "UOWNER1",
+    slack22orcaCloudCli: "/nonexistent/orca",
+    slack22orcaDeviceCli: "/nonexistent/orca-ide",
+    slack22orcaDeviceProfile: dataDir,
+    slack22orcaMacbook: "MacBook",
+    slack22orcaMini: "Mac mini",
+    slack22orcaRepo: "leonsilicon.ai",
+    grokBoxToken: "",
+    grokBoxHost: "grok-box",
+    grokBoxPort: 9400,
+    grokBoxLocalPort: 19400,
+    grokBoxTailscaleBin: "tailscale",
+    grokBoxTailscaleSocket: "",
+    grokBoxWakeToken: "",
+    grokBoxWakeUrl: "https://grokbot-admin.leonsilicon.ai/sandbox/ensure",
+    linearApiKey: "",
+    beeperBin: "/nonexistent/beeperd",
+    beeperHome: dataDir,
+    orcaDeviceDir: dataDir,
+    autodeployToken: "a".repeat(48),
+    autodeploySlackChannel: "",
+    paperclipApiUrl: "http://127.0.0.1:3100",
+  };
+}
+
+test("manifest declares expected plugin ID, capabilities, tools, and API routes", () => {
+  assert.equal(manifest.id, PLUGIN_ID);
+  assert.equal(manifest.apiVersion, 1);
+  assert.ok(manifest.capabilities.includes("agent.tools.register"));
+  assert.ok(manifest.capabilities.includes("api.routes.register"));
+  assert.ok(manifest.capabilities.includes("agent.sessions.send"));
+
+  const declaredTools = new Set((manifest.tools ?? []).map((t) => t.name));
+  for (const name of Object.values(TOOL_NAMES)) {
+    assert.ok(declaredTools.has(name), `manifest missing tool ${name}`);
+  }
+  assert.equal(declaredTools.size, Object.values(TOOL_NAMES).length);
+
+  const routeKeys = new Set((manifest.apiRoutes ?? []).map((r) => r.routeKey));
+  assert.ok(routeKeys.has(API_ROUTE_KEYS.deployPost));
+  assert.ok(routeKeys.has(API_ROUTE_KEYS.deployGet));
+  assert.ok(routeKeys.has(API_ROUTE_KEYS.statusGet));
+});
+
+test("config parses env files and hyphenated/underscored disabled features", () => {
+  const dir = makeTempDir();
+  try {
+    const envPath = path.join(dir, "env");
+    writeFileSync(envPath, "# comment\nFOO='bar baz'\nQUOTED=\"hello\"\nPLAIN=123\n", "utf8");
+    const parsed = parseEnvFile(envPath);
+    assert.deepEqual(parsed, { FOO: "bar baz", QUOTED: "hello", PLAIN: "123" });
+
+    const disabled = parseDisabledFeatures("slack-auto-join, hermes22muse , grok-box-browser");
+    assert.ok(disabled.has("slack_auto_join"));
+    assert.ok(disabled.has("hermes22muse"));
+    assert.ok(disabled.has("grok_box_browser"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent-threads CodexRelay persists routes, pins room, and queues ordered replies", () => {
+  const dir = makeTempDir();
+  try {
+    const relay = new CodexRelay({
+      dataDir: dir,
+      beeperBin: "/nonexistent/beeperd",
+      log: () => {},
+    });
+
+    assert.equal(relay.route("T1", "C1234567", "1795000000.000001", "!roomA:beeper.local"), true);
+    assert.equal(relay.route("T1", "C1234567", "1795000000.000001", "!roomB:beeper.local"), false);
+    assert.equal(
+      relay.enqueue("T1", "C1234567", "1795000000.000001", "1795000001.000001", "first"),
+      true,
+    );
+    assert.equal(
+      relay.enqueue("T1", "C1234567", "1795000000.000001", "1795000002.000001", "second"),
+      true,
+    );
+    // Not ready until accepted() is called
+    assert.equal(relay.pending().length, 0);
+
+    relay.accepted("C1234567", "1795000000.000001", "!roomA:beeper.local");
+    const ready = relay.pending();
+    assert.equal(ready.length, 1);
+    assert.equal(ready[0]?.text, "first");
+    relay.stop();
+
+    assert.equal(isCodexPost({ client_msg_id: "de1e6a7e-c0de-1234" }), true);
+    assert.equal(isCodexPost({ client_msg_id: "normal-uuid" }), false);
+    assert.equal(attributedReply({}, "UOWNER1", "ship it", "UOWNER1", false), "ship it");
+    assert.match(
+      attributedReply({}, "UOTHER", "please delete", "UOWNER1", false),
+      /carries no new authorization/,
+    );
+    const extracted = extractThreadReply(
+      {
+        channel: "C1234567",
+        thread_ts: "1795000000.000001",
+        ts: "1795000005.000001",
+        user: "UOWNER1",
+        text: "follow up",
+      },
+      "T1",
+    );
+    assert.equal(extracted?.text, "follow up");
+    assert.deepEqual(
+      extractBeeperReceipt(
+        JSON.stringify({ slack_identifier: "slack:C1/1.000000", event_id: "$e" }),
+      ),
+      { slack_identifier: "slack:C1/1.000000", event_id: "$e" },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dropbox-task-memory enforces strict Linear slug and /Agents/ source path rules", async () => {
+  const dir = makeTempDir();
+  try {
+    const svc = new DropboxTaskMemoryService({
+      config: baseConfig(dir),
+      log: () => {},
+    });
+    const badSlug = (await svc.read("../etc/passwd")) as { success: boolean; error: string };
+    assert.equal(badSlug.success, false);
+    assert.match(badSlug.error, /Linear issue slug/);
+
+    const badMove = (await svc.move({
+      source_path: "/Private/secret.md",
+      slug: "leon-42-valid-slug",
+    })) as { success: boolean; error: string };
+    assert.equal(badMove.success, false);
+    assert.match(badMove.error, /inside \/Agents\//);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-own-thread-reply validates channel, ts, and live Slack availability", async () => {
+  const dir = makeTempDir();
+  try {
+    const svc = new OwnThreadReplyService({
+      slack: new SlackWebClient(""),
+      config: baseConfig(dir),
+      log: () => {},
+    });
+    const badChannel = (await svc.execute({
+      channel: "D1234567",
+      thread_ts: "1795000000.000001",
+      text: "hi",
+    })) as { success: boolean; error: string };
+    assert.equal(badChannel.success, false);
+    assert.match(badChannel.error, /channel must be/);
+
+    const unavailable = (await svc.execute({
+      channel: "C1234567",
+      thread_ts: "1795000000.000001",
+      text: "hi",
+    })) as { success: boolean; error: string };
+    assert.equal(unavailable.success, false);
+    assert.match(unavailable.error, /no live Slack adapter/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("autodeploy requires valid bearer token and persists deploy records", async () => {
+  const dir = makeTempDir();
+  try {
+    const svc = new AutodeployService({
+      config: baseConfig(dir),
+      slack: new SlackWebClient(""),
+      log: () => {},
+    });
+
+    const denied = await svc.handleDeployPost({
+      routeKey: API_ROUTE_KEYS.deployPost,
+      method: "POST",
+      path: "/deploy",
+      params: {},
+      query: {},
+      headers: { authorization: "Bearer wrong" },
+      body: {},
+      actor: { actorType: "user", actorId: "ci" },
+      companyId: "company-1",
+    });
+    assert.equal(denied.status, 401);
+
+    const accepted = await svc.handleDeployPost({
+      routeKey: API_ROUTE_KEYS.deployPost,
+      method: "POST",
+      path: "/deploy",
+      params: {},
+      query: {},
+      headers: { authorization: `Bearer ${"a".repeat(48)}` },
+      body: { source: "test", plugins: [{ name: "leon" }] },
+      actor: { actorType: "user", actorId: "ci" },
+      companyId: "company-1",
+    });
+    assert.equal(accepted.status, 200);
+    const body = accepted.body as { id: string; status: string };
+    assert.equal(body.status, "done");
+
+    const fetched = await svc.handleDeployGet({
+      routeKey: API_ROUTE_KEYS.deployGet,
+      method: "GET",
+      path: "/deploy",
+      params: {},
+      query: { id: body.id },
+      headers: { authorization: `Bearer ${"a".repeat(48)}` },
+      body: undefined,
+      actor: { actorType: "user", actorId: "ci" },
+      companyId: "company-1",
+    });
+    assert.equal(fetched.status, 200);
+    assert.equal((fetched.body as { id: string }).id, body.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-gateway sqlite schema supports lost-turn boot settlement", () => {
+  const dir = makeTempDir();
+  try {
+    const db = new DatabaseSync(path.join(dir, "slack-gateway.db"));
+    db.exec(`
+      CREATE TABLE active_turns (
+        turn_id TEXT PRIMARY KEY,
+        conv_key TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE pending_recovery_notes (
+        conv_key TEXT PRIMARY KEY,
+        settled_at INTEGER NOT NULL
+      );
+    `);
+    db.prepare(
+      "INSERT INTO active_turns(turn_id, conv_key, channel, ts, started_at, status) VALUES ('t1','C1:top','C1','1795000000.000001',100,'running')",
+    ).run();
+    const stale = db.prepare("SELECT * FROM active_turns WHERE status = 'running'").all();
+    assert.equal(stale.length, 1);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

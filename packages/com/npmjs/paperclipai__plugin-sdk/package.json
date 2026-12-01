@@ -1,0 +1,12 @@
+{
+  "name": "@-/com.npmjs.paperclipai__plugin-sdk",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@paperclipai/plugin-sdk": "catalog:"
+  }
+}

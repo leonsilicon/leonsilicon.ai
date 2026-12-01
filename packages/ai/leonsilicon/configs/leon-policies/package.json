@@ -1,0 +1,28 @@
+{
+  "name": "@-/ai.leonsilicon.configs.leon-policies",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shared TypeScript policy modules for Leon's Paperclip and Hermes plugins.",
+  "type": "module",
+  "imports": {
+    "#autodeploy": "./autodeploy.ts",
+    "#autolinear": "./autolinear.ts",
+    "#dropbox_task_memory": "./dropbox_task_memory.ts",
+    "#grok_box_browser": "./grok_box_browser.ts",
+    "#hermes22muse": "./hermes22muse.ts",
+    "#index": "./index.ts",
+    "#slack": "@-/ai.leonsilicon.configs.hermes-mirrors/slack",
+    "#slack22orca": "./slack22orca.ts",
+    "#slack_always_react": "./slack_always_react.ts",
+    "#slack_as_leon_guard": "./slack_as_leon_guard.ts",
+    "#slack_auto_join": "./slack_auto_join.ts",
+    "#slack_flat_replies": "./slack_flat_replies.ts",
+    "#slack_own_thread_reply": "./slack_own_thread_reply.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*"
+  }
+}

@@ -1,0 +1,685 @@
+import type { PaperclipPluginManifestV1 } from "@-/com.npmjs.paperclipai__plugin-sdk";
+import { API_ROUTE_KEYS, PLUGIN_ID, PLUGIN_VERSION, TOOL_NAMES } from "#constants";
+
+const manifest: PaperclipPluginManifestV1 = {
+  id: PLUGIN_ID,
+  apiVersion: 1,
+  version: PLUGIN_VERSION,
+  displayName: "Leon (Hermes Setup Port)",
+  description:
+    "Full port of Leon's Hermes Cloud setup: Slack Socket Mode gateway (autolinear, always-react, flat-replies, as-leon-guard, auto-join, lost-turns, agent-threads), Dropbox task memory, Muse side chats & app client, Orca delegation, Grok box browser, Beeper/Grok/Orca daemon tool bridges, and CI autodeploy.",
+  author: "Leon Si",
+  categories: ["connector", "automation"],
+  capabilities: [
+    "companies.read",
+    "agents.read",
+    "agent.sessions.create",
+    "agent.sessions.list",
+    "agent.sessions.send",
+    "agent.sessions.close",
+    "issues.read",
+    "issues.create",
+    "issues.update",
+    "issue.comments.read",
+    "issue.comments.create",
+    "plugin.state.read",
+    "plugin.state.write",
+    "events.subscribe",
+    "events.emit",
+    "jobs.schedule",
+    "http.outbound",
+    "secrets.read-ref",
+    "agent.tools.register",
+    "api.routes.register",
+    "instance.settings.register",
+    "activity.log.write",
+  ],
+  entrypoints: {
+    worker: "./dist/worker.js",
+  },
+  instanceConfigSchema: {
+    type: "object",
+    properties: {
+      companyId: {
+        type: "string",
+        title: "Paperclip Company ID",
+        description: "Company ID that receives Slack sessions and tool events.",
+      },
+      agentId: {
+        type: "string",
+        title: "Primary Agent ID",
+        description: "Agent ID (e.g. Chief of staff) that handles Slack turns.",
+      },
+      dataDir: {
+        type: "string",
+        title: "Persistent Data Directory",
+        default: "/paperclip/leon-plugin",
+        description: "Directory for env overrides, SQLite state DBs, and deploy logs.",
+      },
+      slackSocketModeEnabled: {
+        type: "boolean",
+        title: "Enable Slack Socket Mode",
+        default: false,
+        description:
+          "Connect to Slack Socket Mode. Keep false until Hermes Cloud's Slack gateway is stopped to avoid splitting events.",
+      },
+      disabledFeatures: {
+        type: "string",
+        title: "Disabled Features (CSV)",
+        default: "",
+        description: "Comma-separated feature names to disable (mirrors LEON_PLUGIN_DISABLED).",
+      },
+    },
+  },
+  apiRoutes: [
+    {
+      routeKey: API_ROUTE_KEYS.deployPost,
+      method: "POST",
+      path: "/deploy",
+      auth: "webhook",
+      capability: "api.routes.register",
+      companyResolution: { from: "query", key: "companyId" },
+    },
+    {
+      routeKey: API_ROUTE_KEYS.deployGet,
+      method: "GET",
+      path: "/deploy",
+      auth: "webhook",
+      capability: "api.routes.register",
+      companyResolution: { from: "query", key: "companyId" },
+    },
+    {
+      routeKey: API_ROUTE_KEYS.statusGet,
+      method: "GET",
+      path: "/status",
+      auth: "board",
+      capability: "api.routes.register",
+      companyResolution: { from: "query", key: "companyId" },
+    },
+  ],
+  tools: [
+    // ── Dropbox Task Memory (4) ──────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.dropboxList,
+      displayName: "Dropbox Task Memory: List",
+      description: "List per-issue task memory notes stored in Dropbox under /Agents/Memory.",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.dropboxRead,
+      displayName: "Dropbox Task Memory: Read",
+      description:
+        "Read a per-issue task memory note from Dropbox /Agents/Memory/<slug>.md, returning its content and rev.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          slug: {
+            type: "string",
+            description: "Linear issue slug, e.g. leon-330-my-task",
+          },
+        },
+        required: ["slug"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.dropboxWrite,
+      displayName: "Dropbox Task Memory: Write",
+      description:
+        "Create, append to, or replace a per-issue task note in Dropbox /Agents/Memory/<slug>.md. Leon pre-authorized writes inside /Agents/Memory (2026-11-11); do not ask for extra confirmation here. All other Dropbox changes still go through Dropbox MCP.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          slug: { type: "string", description: "Linear issue slug." },
+          content: { type: "string", description: "Markdown content to write." },
+          mode: {
+            type: "string",
+            enum: ["create", "append", "replace"],
+            description: "create (fails if exists), append, or replace (requires rev).",
+          },
+          rev: {
+            type: "string",
+            description: "Required when mode=replace: rev returned by dropbox_task_memory_read.",
+          },
+        },
+        required: ["slug", "content", "mode"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.dropboxMove,
+      displayName: "Dropbox Task Memory: Move",
+      description:
+        "Move an existing file inside /Agents/ into /Agents/Memory/<slug>.md. Pre-authorized by Leon (2026-11-11).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          source_path: {
+            type: "string",
+            description: "Existing file path inside /Agents/.",
+          },
+          slug: { type: "string", description: "Target Linear issue slug." },
+        },
+        required: ["source_path", "slug"],
+        additionalProperties: false,
+      },
+    },
+
+    // ── Slack Own Thread Reply (1) ───────────────────────────────────────────
+    {
+      name: TOOL_NAMES.slackReplyOwnThread,
+      displayName: "Slack: Reply in Own Thread",
+      description:
+        "Reply inside a Slack thread whose root message was posted by our own Slack bot (capped at 4 replies/hr/thread).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          channel: { type: "string", description: "Slack channel ID (C… or G…)." },
+          thread_ts: { type: "string", description: "Exact root timestamp of the thread." },
+          text: { type: "string", description: "Reply text (under 3500 chars)." },
+        },
+        required: ["channel", "thread_ts", "text"],
+        additionalProperties: false,
+      },
+    },
+
+    // ── hermes22muse (10) ────────────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.museHandoff,
+      displayName: "Muse: Handoff",
+      description:
+        "Start a Muse side chat for research or complex work, written in Leon's first person, and mirror it to a dedicated Muse Slack thread.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          task: { type: "string", description: "Complete self-contained brief written as Leon." },
+          channel: { type: "string", description: "Optional Slack channel ID override." },
+          message_ts: { type: "string", description: "Optional Slack message ts override." },
+          thread_ts: { type: "string", description: "Optional Slack thread ts override." },
+          wait_seconds: {
+            type: "number",
+            description: "Seconds to wait for Muse's reply (0 to return immediately).",
+          },
+        },
+        required: ["task"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museSchedule,
+      displayName: "Muse: Schedule",
+      description:
+        "Create or update a trigger-only Muse reminder or routine schedule (Muse only fires the trigger; work runs in Linear Watcher/Routine projects).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Short schedule title (1-200 chars)." },
+          when: {
+            type: "string",
+            description:
+              "Schedule time, time zone, and recurrence (omit when updating schedule_id).",
+          },
+          schedule_id: {
+            type: "string",
+            description: "Existing Muse schedule ID to convert/update in place.",
+          },
+          channel: { type: "string" },
+          message_ts: { type: "string" },
+          wait_seconds: { type: "number" },
+        },
+        required: ["title"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museReply,
+      displayName: "Muse: Reply",
+      description:
+        "Send a follow-up message to an existing Muse side-chat handoff, written as Leon.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Follow-up text written as Leon." },
+          handoff: { type: "string", description: "Handoff ID returned by muse_handoff." },
+          wait_seconds: { type: "number" },
+        },
+        required: ["text"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museWait,
+      displayName: "Muse: Wait",
+      description: "Wait for Muse's answer or pending approvals on an active handoff.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          handoff: { type: "string", description: "Handoff ID returned by muse_handoff." },
+          wait_seconds: { type: "number" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museApprovals,
+      displayName: "Muse: Approvals",
+      description: "List pending Muse approvals, optionally filtered to one side chat/handoff.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          handoff: { type: "string", description: "Optional side-chat/handoff ID." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museApprove,
+      displayName: "Muse: Approve",
+      description:
+        "Answer a pending Muse approval (allow_once, allow_always, deny, deny_always). Money/payments and *_always require leon_confirmed=true after Leon confirms.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          approval_id: { type: "string" },
+          decision: {
+            type: "string",
+            enum: ["allow_once", "allow_always", "deny", "deny_always"],
+          },
+          leon_confirmed: { type: "boolean" },
+        },
+        required: ["approval_id", "decision"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museAppMethods,
+      displayName: "Muse App: Search Methods",
+      description: "Search available Muse app RPC methods by keyword.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Keyword search (empty lists top methods)." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museApp,
+      displayName: "Muse App: Call Method",
+      description:
+        "Call a Muse app RPC method over the encrypted Noise XX gateway (destructive/sharing/security methods require leon_confirmed=true).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          method: { type: "string", description: "Method name from muse_app_methods." },
+          params: { type: "object", description: "Method parameters." },
+          leon_confirmed: { type: "boolean" },
+        },
+        required: ["method"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.museFile,
+      displayName: "Muse App: Download File",
+      description: "Download a file from Muse's workspace onto persistent storage.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File path on Muse." },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.slackTaskProgress,
+      displayName: "Slack: Task Progress",
+      description:
+        "Update the issue channel's Task Progress message (quick_answer or milestone summary) or post an @Autolinear status command (command, e.g. 'move leon', 'move done', 'move executing --until 2h', 'stay').",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          quick_answer: {
+            type: "string",
+            description: "Short 1-3 sentence immediate first answer shown at top of Task Progress.",
+          },
+          summary: {
+            type: "string",
+            description: "Concise milestone/progress update posted to the task thread and card.",
+          },
+          command: {
+            type: "string",
+            description:
+              "Autolinear status command posted as @Autolinear <command> in the Control/Task thread.",
+          },
+          channel: { type: "string", description: "Optional Slack channel ID." },
+          thread_ts: { type: "string", description: "Optional thread root ts." },
+        },
+        additionalProperties: false,
+      },
+    },
+
+    // ── slack22orca (1) ──────────────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.slack22orcaDelegate,
+      displayName: "Orca: Delegate Slack Task",
+      description:
+        "Delegate a coding task to Codex in a new Orca worktree (defaults to macbook; use desktop for queued hardware checks, mini, cloud, or auto) and open a dedicated Orca Slack thread.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          task: { type: "string", description: "Self-contained coding task brief." },
+          repo: { type: "string", description: "Registered Orca repo name or canonical remote." },
+          target: {
+            type: "string",
+            enum: ["macbook", "mini", "cloud", "desktop", "auto"],
+            description: "Target Orca host (default macbook).",
+          },
+          channel: { type: "string", description: "Slack channel ID." },
+          thread_ts: { type: "string", description: "Slack thread/message ts." },
+        },
+        required: ["task"],
+        additionalProperties: false,
+      },
+    },
+
+    // ── grok_box_browser (3) ─────────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.grokBoxSession,
+      displayName: "Grok Box Browser: Ensure Session",
+      description:
+        "Ensure a per-Linear-issue persistent Chrome session on the Grok cloud computer over Tailscale, returning its local CDP WebSocket URL.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description: "Issue channel name (e.g. leon-532-...) or task identifier.",
+          },
+          channel_id: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.grokBoxStatus,
+      displayName: "Grok Box Browser: Status",
+      description: "Check Grok box broker health, local Tailscale forwarder, and repair status.",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.grokBoxRetire,
+      displayName: "Grok Box Browser: Retire Profile",
+      description: "Retire a Grok box Chrome profile once its Linear issue is completed/canceled.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          task: { type: "string", description: "Task key such as leon-532." },
+        },
+        required: ["task"],
+        additionalProperties: false,
+      },
+    },
+
+    // ── beeperd inbox (9) ────────────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.beeperListConversations,
+      displayName: "Beeper: List Conversations",
+      description:
+        "Find Leon's existing Beeper conversations (WhatsApp, Instagram, iMessage, Signal, Discord, LinkedIn, chatgpt/Silicon Dot, etc.) directly over Matrix.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          network: { type: "string" },
+          direct_only: { type: "boolean" },
+          limit: { type: "integer", minimum: 1, maximum: 100 },
+          offset: { type: "integer", minimum: 0 },
+          refresh: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperGetConversation,
+      displayName: "Beeper: Get Conversation",
+      description: "Details of one Beeper conversation by Matrix room_id.",
+      parametersSchema: {
+        type: "object",
+        properties: { room_id: { type: "string" } },
+        required: ["room_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperListMessages,
+      displayName: "Beeper: List Messages",
+      description: "List decrypted recent messages in a Beeper conversation.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          limit: { type: "integer", minimum: 1, maximum: 100 },
+          cursor: { type: "string" },
+          direction: { type: "string", enum: ["backward", "forward"] },
+        },
+        required: ["room_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperGetMessage,
+      displayName: "Beeper: Get Message",
+      description: "Get one decrypted Beeper message by room_id and event_id.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          event_id: { type: "string" },
+        },
+        required: ["room_id", "event_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperDownloadAttachment,
+      displayName: "Beeper: Download Attachment",
+      description: "Download and decrypt a Beeper message attachment to persistent storage.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          event_id: { type: "string" },
+          attachment_index: { type: "integer", minimum: 0 },
+        },
+        required: ["room_id", "event_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperSendMessage,
+      displayName: "Beeper: Send Message",
+      description:
+        "Send a text message as Leon in an existing Beeper conversation. For Silicon Dot (chatgpt), pass slack_channel and slack_thread_ts; a dedicated Codex Slack thread is opened automatically and Slack replies are relayed back.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          text: { type: "string" },
+          reply_to: { type: "string" },
+          idempotency_key: { type: "string" },
+          slack_channel: { type: "string" },
+          slack_thread_ts: { type: "string" },
+        },
+        required: ["room_id", "text"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperSendFile,
+      displayName: "Beeper: Send File",
+      description: "Send a file as Leon in an existing Beeper conversation (up to 50 MB).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          path: { type: "string" },
+          filename: { type: "string" },
+          content_type: { type: "string" },
+          caption: { type: "string" },
+          send_as: { type: "string", enum: ["auto", "file"] },
+          idempotency_key: { type: "string" },
+        },
+        required: ["room_id", "path"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperSendReaction,
+      displayName: "Beeper: Send Reaction",
+      description: "React to a Beeper message with an emoji as Leon.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          room_id: { type: "string" },
+          event_id: { type: "string" },
+          key: { type: "string" },
+          idempotency_key: { type: "string" },
+        },
+        required: ["room_id", "event_id", "key"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.beeperInboxStatus,
+      displayName: "Beeper: Inbox Status",
+      description: "Health and sync status of the Beeper Matrix daemon (beeperd).",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+
+    // ── beeperd slack22grokbot (4) ───────────────────────────────────────────
+    {
+      name: TOOL_NAMES.grokBots,
+      displayName: "Grok Bot: List Bots",
+      description: "List Leon's Grok bots reachable through grok_bot_send.",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.grokBotSend,
+      displayName: "Grok Bot: Send Task",
+      description:
+        "Hand a browser-only task to Grok Bot (written as Leon in first person) bound to a dedicated Grok Bot Slack thread. Never use for non-browser work, Linear, or Todoist.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          bot: { type: "string" },
+          text: { type: "string" },
+          slack_channel: { type: "string" },
+          slack_thread_ts: { type: "string" },
+          wait_seconds: { type: "number", minimum: 0, maximum: 150 },
+          urgent: { type: "boolean" },
+          needs_bot_because: { type: "string" },
+          leon_approved_more: { type: "string" },
+        },
+        required: ["bot", "text", "slack_channel", "slack_thread_ts"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.grokBotRead,
+      displayName: "Grok Bot: Read Messages",
+      description: "Read recent messages in a Grok bot's chat (costs no Grok usage).",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          bot: { type: "string" },
+          after: { type: "string" },
+          limit: { type: "integer", minimum: 1, maximum: 30 },
+        },
+        required: ["bot"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.grokTaskComplete,
+      displayName: "Grok Bot: Complete Task",
+      description:
+        "Deliver pending Grok replies and mark the task bot bound to this Slack thread for deletion once its Linear issue is Done and archived.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          slack_channel: { type: "string" },
+          slack_thread_ts: { type: "string" },
+        },
+        required: ["slack_channel", "slack_thread_ts"],
+        additionalProperties: false,
+      },
+    },
+
+    // ── orcahermes-device (3) ────────────────────────────────────────────────
+    {
+      name: TOOL_NAMES.orcaCli,
+      displayName: "Orca: Run CLI",
+      description:
+        "Run an Orca CLI command against Mac mini (default) or --environment MacBook over Tailscale via orcahermes-device.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          args: {
+            type: "array",
+            items: { type: "string" },
+            description: "CLI arguments passed to `orca`, e.g. ['repo', 'list', '--json'].",
+          },
+          environment: {
+            type: "string",
+            description: "Optional Orca environment override (e.g. 'MacBook' or 'Mac mini').",
+          },
+          timeout_seconds: { type: "number", minimum: 1, maximum: 170 },
+        },
+        required: ["args"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.orcaGuide,
+      displayName: "Orca: Guide",
+      description: "Return Orca CLI usage guide and paired device status.",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.orcaProjects,
+      displayName: "Orca: List Projects",
+      description: "List registered Git repositories on Mac mini and/or MacBook.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          environment: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+    },
+  ],
+};
+
+export default manifest;

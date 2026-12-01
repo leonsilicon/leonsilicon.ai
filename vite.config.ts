@@ -25,6 +25,7 @@ export default defineConfig({
     ignorePatterns: [
       "apps/hermes-plugin-*/policy.cjs",
       "apps/hermes-plugin-*/*/policy.cjs",
+      "apps/paperclip-plugin-leon/dist/**",
       "**/bridge.cjs",
     ],
     options: { typeAware: true, typeCheck: true },
@@ -41,6 +42,7 @@ export default defineConfig({
       "patches.gen/**",
       "apps/hermes-plugin-*/policy.cjs",
       "apps/hermes-plugin-*/*/policy.cjs",
+      "apps/paperclip-plugin-leon/dist/**",
       "**/bridge.cjs",
       "**/@fixtures/**",
       // beeperd's tool contracts and test data were recorded from the TypeScript it replaced, and
@@ -69,6 +71,7 @@ export default defineConfig({
           `${ai}/configs/silicon-dot/hermes-thread/__tests__/*.test.ts`,
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
+          "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
           ...[
             "autolinear",
@@ -88,6 +91,10 @@ export default defineConfig({
       "build:hermes-plugins": {
         cache: false,
         command: `node ${ai}/configs/hermes-mirrors/_build-hermes-plugins.ts`,
+      },
+      "build:paperclip-plugin": {
+        cache: false,
+        command: "vp -C apps/paperclip-plugin-leon pack",
       },
       // beeperd is Go: its tests need a C compiler (SQLite), and goolm keeps Olm in pure Go.
       "test:beeperd": {

@@ -122,6 +122,19 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "apps/paperclip-plugin-leon": {
+      "name": "@-apps/paperclip-plugin-leon",
+      "version": "1.0.0",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
+        "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
+        "@-/com.npmjs.paperclipai__plugin-sdk": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "catalog:",
+        "vite-plus": "catalog:",
+      },
+    },
     "apps/slack-as-leon": {
       "name": "@-apps/slack-as-leon",
       "dependencies": {
@@ -175,6 +188,13 @@
       },
       "devDependencies": {
         "vite-plus": "catalog:",
+      },
+    },
+    "packages/ai/leonsilicon/configs/leon-policies": {
+      "name": "@-/ai.leonsilicon.configs.leon-policies",
+      "version": "1.0.0",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
       },
     },
     "packages/ai/leonsilicon/configs/patching/codemods/unsnooze": {
@@ -325,6 +345,12 @@
         "openai": "catalog:",
       },
     },
+    "packages/com/npmjs/paperclipai__plugin-sdk": {
+      "name": "@-/com.npmjs.paperclipai__plugin-sdk",
+      "dependencies": {
+        "@paperclipai/plugin-sdk": "catalog:",
+      },
+    },
     "packages/com/npmjs/vscode-jsonrpc": {
       "name": "@-/com.npmjs.vscode-jsonrpc",
       "dependencies": {
@@ -419,6 +445,7 @@
   "catalog": {
     "@krzysztofkobra/orca-mcp": "0.1.1",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@paperclipai/plugin-sdk": "2026.1117.0",
     "@todoist/automations-cli": "2.2.0",
     "@types/node": "24.19.2",
     "@varlock/cloudflare-integration": "1.6.3",
@@ -443,6 +470,8 @@
     "@-/ai.leonsilicon.configs.env-file": ["@-/ai.leonsilicon.configs.env-file@workspace:packages/ai/leonsilicon/configs/env-file"],
 
     "@-/ai.leonsilicon.configs.hermes-mirrors": ["@-/ai.leonsilicon.configs.hermes-mirrors@workspace:packages/ai/leonsilicon/configs/hermes-mirrors"],
+
+    "@-/ai.leonsilicon.configs.leon-policies": ["@-/ai.leonsilicon.configs.leon-policies@workspace:packages/ai/leonsilicon/configs/leon-policies"],
 
     "@-/ai.leonsilicon.configs.patching.codemods.unsnooze": ["@-/ai.leonsilicon.configs.patching.codemods.unsnooze@workspace:packages/ai/leonsilicon/configs/patching/codemods/unsnooze"],
 
@@ -489,6 +518,8 @@
     "@-/com.npmjs.modelcontextprotocol__sdk": ["@-/com.npmjs.modelcontextprotocol__sdk@workspace:packages/com/npmjs/modelcontextprotocol__sdk"],
 
     "@-/com.npmjs.openai": ["@-/com.npmjs.openai@workspace:packages/com/npmjs/openai"],
+
+    "@-/com.npmjs.paperclipai__plugin-sdk": ["@-/com.npmjs.paperclipai__plugin-sdk@workspace:packages/com/npmjs/paperclipai__plugin-sdk"],
 
     "@-/com.npmjs.vscode-jsonrpc": ["@-/com.npmjs.vscode-jsonrpc@workspace:packages/com/npmjs/vscode-jsonrpc"],
 
@@ -549,6 +580,8 @@
     "@-apps/orcahermes-device": ["@-apps/orcahermes-device@workspace:apps/orcahermes-device"],
 
     "@-apps/orcahermes-reference": ["@-apps/orcahermes-reference@workspace:apps/orcahermes-reference"],
+
+    "@-apps/paperclip-plugin-leon": ["@-apps/paperclip-plugin-leon@workspace:apps/paperclip-plugin-leon"],
 
     "@-apps/slack-as-leon": ["@-apps/slack-as-leon@workspace:apps/slack-as-leon"],
 
@@ -829,6 +862,10 @@
     "@oxlint/binding-win32-x64-msvc": ["@oxlint/binding-win32-x64-msvc@1.91.0", "", { "os": "win32", "cpu": "x64" }, "sha512-DmpK0PthG66Bcz5Y4JqNbzXltzyLQtg3ofYpd25+ejm7kQYUM78VL1uIP/ZFct2781mwUyBX37LatFPCTVp35A=="],
 
     "@oxlint/plugins": ["@oxlint/plugins@1.91.0", "", {}, "sha512-Fh+SOBxMu7/pbSk84WG4BN6npcxxlF4jWNQJ+S4IUNyvSVeQwOVTFQMD/Dx2EqBQ1lVeCADcJ+0rzT1BKQ9cUA=="],
+
+    "@paperclipai/plugin-sdk": ["@paperclipai/plugin-sdk@2026.1117.0", "", { "dependencies": { "@paperclipai/shared": "2026.1117.0", "zod": "^4.6.6" }, "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "paperclip-plugin-dev-server": "dist/dev-cli.js" } }, "sha512-Hje8Yd46Jv+VKRBzsMLGYX2XiJe4+6WqmGwhKaXX0W3Qhu5lopYsaPrxo2+e9TCLz/eCZW0bIPeR3UUf3JNfkg=="],
+
+    "@paperclipai/shared": ["@paperclipai/shared@2026.1117.0", "", { "dependencies": { "three": "0.185.1", "zod": "^4.6.6" } }, "sha512-rBitokOBiqaQcT8ujdMoAnsqqydi1piqy56+ns6SGp+hUz1h3GgpTT+hszNvFjXvIrgB4VAwMHMrTlQ0XCaC2A=="],
 
     "@polka/url": ["@polka/url@1.0.0-next.29", "", {}, "sha512-wwQAWhWSuHaag8c4q/KN/vCoeOJYshAIvMQwD4GpSb3OiZklFfvAgmj0VCBBImRpuF/aFgIRzllXlVX93Jevww=="],
 
@@ -1325,6 +1362,8 @@
     "std-env": ["std-env@4.3.0", "", {}, "sha512-OtU/EgQ1kIm5KwqQpBC6ZEMXrZRui11w8zgfTWp8cdO9B8OaPsbA8bTHO2P+HNo1VlUTGMVBwPhydu6poeXiag=="],
 
     "supports-color": ["supports-color@10.2.2", "", {}, "sha512-SS+jx45GF1QjgEXQx4NJZV9ImqmO2NPz5FNsIHrsDjh2YsHnawpan7SNQ1o8NuhrbHZy9AZhIoCUiCeaW/C80g=="],
+
+    "three": ["three@0.185.1", "", {}, "sha512-5aojFCXKwnjBRZvUnt3WFfEcvUJgkN5LlijRFN95hMy8WVkG4I0QNcJE+OuWvuJ0bOdStrbfXn0pkd6/QyiAlg=="],
 
     "tinybench": ["tinybench@6.2.3", "", {}, "sha512-Al01C2JIBnO2CXCAPbpAl6sUiOZHeThGtHYNTa51JRw9PyWOCdr+9Ong05R4qg/Sk3+H645E8ov1h2c58ityNw=="],
 

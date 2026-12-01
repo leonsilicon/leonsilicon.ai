@@ -1,0 +1,40 @@
+{
+  "name": "@-apps/paperclip-plugin-leon",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Paperclip plugin porting every feature of Leon's Hermes setup (all 12 leon features, autodeploy, and beeperd/orca bridges).",
+  "type": "module",
+  "imports": {
+    "#agent-threads": "./agent-threads.ts",
+    "#autodeploy": "./autodeploy.ts",
+    "#beeper-tools": "./beeper-tools.ts",
+    "#config": "./config.ts",
+    "#constants": "./constants.ts",
+    "#dropbox-task-memory": "./dropbox-task-memory.ts",
+    "#grok-box-browser": "./grok-box-browser.ts",
+    "#manifest": "./manifest.ts",
+    "#muse": "./muse.ts",
+    "#orca-tools": "./orca-tools.ts",
+    "#slack-client": "./slack-client.ts",
+    "#slack-gateway": "./slack-gateway.ts",
+    "#slack-own-thread-reply": "./slack-own-thread-reply.ts",
+    "#slack22orca": "./slack22orca.ts"
+  },
+  "exports": {},
+  "scripts": {
+    "build": "vp pack"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
+    "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
+    "@-/com.npmjs.paperclipai__plugin-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "paperclipPlugin": {
+    "manifest": "./dist/manifest.js",
+    "worker": "./dist/worker.js"
+  }
+}

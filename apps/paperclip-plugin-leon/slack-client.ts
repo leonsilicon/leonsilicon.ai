@@ -1,0 +1,274 @@
+export interface SlackApiResponse {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+  retryAfter?: string;
+  [key: string]: unknown;
+}
+
+export interface SlackIdentity {
+  userId: string;
+  botId: string;
+  teamId: string;
+  user?: string;
+}
+
+export class SlackWebClient {
+  readonly token: string;
+  private identityPromise: Promise<SlackIdentity> | null = null;
+  private channelNames = new Map<string, string>();
+  private channelInfoAt = new Map<string, number>();
+
+  constructor(token: string) {
+    this.token = token;
+  }
+
+  async call(
+    method: string,
+    params: Record<string, unknown> = {},
+    opts?: { timeoutMs?: number },
+  ): Promise<SlackApiResponse> {
+    if (!this.token) {
+      return { ok: false, error: "missing_slack_token" };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 15_000);
+    try {
+      const response = await fetch(`https://slack.com/api/${method}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify(params),
+        signal: controller.signal,
+      });
+      const retryAfter = response.headers.get("retry-after") ?? undefined;
+      if (response.status === 429) {
+        return { ok: false, error: "ratelimited", retryAfter };
+      }
+      const data = (await response.json()) as SlackApiResponse;
+      if (retryAfter) data.retryAfter = retryAfter;
+      return data;
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async authTest(): Promise<SlackIdentity> {
+    if (!this.identityPromise) {
+      this.identityPromise = (async () => {
+        const res = await this.call("auth.test");
+        if (!res.ok) {
+          this.identityPromise = null;
+          throw new Error(`Slack auth.test failed: ${res.error ?? "unknown"}`);
+        }
+        return {
+          userId: String(res.user_id ?? ""),
+          botId: String(res.bot_id ?? ""),
+          teamId: String(res.team_id ?? ""),
+          user: typeof res.user === "string" ? res.user : undefined,
+        };
+      })();
+    }
+    return this.identityPromise;
+  }
+
+  cacheChannelName(channelId: string, name: string): void {
+    if (channelId && name) {
+      this.channelNames.set(channelId, name);
+      this.channelInfoAt.set(channelId, Date.now());
+    }
+  }
+
+  async resolveChannelName(channelId: string): Promise<string> {
+    const cached = this.channelNames.get(channelId);
+    const cachedAt = this.channelInfoAt.get(channelId) ?? 0;
+    if (cached && Date.now() - cachedAt < 10 * 60_000) return cached;
+    if (channelId.startsWith("D")) return channelId;
+    const res = await this.call("conversations.info", { channel: channelId });
+    const channel = res.channel as { name?: string } | undefined;
+    if (res.ok && typeof channel?.name === "string" && channel.name) {
+      this.cacheChannelName(channelId, channel.name);
+      return channel.name;
+    }
+    return cached ?? channelId;
+  }
+
+  async postMessage(params: {
+    channel: string;
+    text: string;
+    thread_ts?: string;
+    blocks?: unknown[];
+    client_msg_id?: string;
+    unfurl_links?: boolean;
+    unfurl_media?: boolean;
+  }): Promise<SlackApiResponse> {
+    return this.call("chat.postMessage", {
+      unfurl_links: false,
+      unfurl_media: false,
+      ...params,
+    });
+  }
+
+  async updateMessage(params: {
+    channel: string;
+    ts: string;
+    text: string;
+    blocks?: unknown[];
+  }): Promise<SlackApiResponse> {
+    return this.call("chat.update", params);
+  }
+
+  async addReaction(channel: string, timestamp: string, name: string): Promise<SlackApiResponse> {
+    const res = await this.call("reactions.add", { channel, timestamp, name });
+    if (!res.ok && res.error === "already_reacted") return { ok: true };
+    return res;
+  }
+
+  async removeReaction(
+    channel: string,
+    timestamp: string,
+    name: string,
+  ): Promise<SlackApiResponse> {
+    const res = await this.call("reactions.remove", { channel, timestamp, name });
+    if (!res.ok && res.error === "no_reaction") return { ok: true };
+    return res;
+  }
+}
+
+export interface SocketEnvelope {
+  envelope_id?: string;
+  type: string;
+  payload?: Record<string, unknown>;
+  accepts_response_payload?: boolean;
+  reason?: string;
+}
+
+export class SlackSocketModeClient {
+  private readonly appClient: SlackWebClient;
+  private readonly onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
+  private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
+  private ws: WebSocket | null = null;
+  private stopped = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  connected = false;
+
+  constructor(opts: {
+    appToken: string;
+    onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
+    log: (level: "info" | "warn" | "error", msg: string) => void;
+  }) {
+    this.appClient = new SlackWebClient(opts.appToken);
+    this.onEnvelope = opts.onEnvelope;
+    this.log = opts.log;
+  }
+
+  start(): void {
+    this.stopped = false;
+    void this.connect();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.connected = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore close error
+      }
+      this.ws = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delayMs = Math.min(30_000, 1_500 * 2 ** Math.min(this.reconnectAttempt, 5));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, delayMs);
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) return;
+    const opened = await this.appClient.call("apps.connections.open", {});
+    const url = typeof opened.url === "string" ? opened.url : "";
+    if (!opened.ok || !url) {
+      this.log("warn", `slack-socket: apps.connections.open failed (${opened.error ?? "no url"})`);
+      this.scheduleReconnect();
+      return;
+    }
+    try {
+      const ws = new WebSocket(url);
+      this.ws = ws;
+      ws.addEventListener("open", () => {
+        this.reconnectAttempt = 0;
+        this.connected = true;
+        this.log("info", "slack-socket: connected to Slack Socket Mode");
+      });
+      ws.addEventListener("message", (event) => {
+        void this.handleMessage(ws, String(event.data ?? ""));
+      });
+      ws.addEventListener("close", () => {
+        this.connected = false;
+        if (this.ws === ws) this.ws = null;
+        if (!this.stopped) {
+          this.log("warn", "slack-socket: disconnected; scheduling reconnect");
+          this.scheduleReconnect();
+        }
+      });
+      ws.addEventListener("error", () => {
+        this.connected = false;
+      });
+    } catch (err) {
+      this.log(
+        "warn",
+        `slack-socket: WebSocket init error (${err instanceof Error ? err.message : String(err)})`,
+      );
+      this.scheduleReconnect();
+    }
+  }
+
+  private async handleMessage(ws: WebSocket, raw: string): Promise<void> {
+    let envelope: SocketEnvelope;
+    try {
+      envelope = JSON.parse(raw) as SocketEnvelope;
+    } catch {
+      return;
+    }
+    if (envelope.envelope_id && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
+    }
+    if (envelope.type === "disconnect") {
+      this.log("info", `slack-socket: server requested disconnect (${envelope.reason ?? ""})`);
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (envelope.type === "hello") return;
+    try {
+      await this.onEnvelope(envelope);
+    } catch (err) {
+      this.log(
+        "error",
+        `slack-socket: handler error (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+}
