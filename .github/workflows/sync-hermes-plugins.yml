@@ -41,8 +41,11 @@ jobs:
 
   # Hermes Cloud installs what the mirrors now hold, then restarts its gateway once it is idle
   # (apps/hermes-plugin-autodeploy). The run follows the deploy to its end.
+  # Only while a Hermes host is set: Hermes Cloud was stopped on 2026-12-01 when Paperclip replaced
+  # it, and a request to its dashboard could start it again. Set HERMES_URL to deploy to one.
   deploy:
     needs: mirror
+    if: vars.HERMES_URL != ''
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
