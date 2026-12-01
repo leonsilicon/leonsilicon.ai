@@ -319,28 +319,32 @@ export class MuseService {
       };
     }
     const runner = `
-import json, pathlib, sys
+import base64, hashlib, json, pathlib, sys
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
 import museweb
 action = sys.argv[2]
 payload = json.loads(sys.argv[3])
-client = museweb.MuseWeb(pathlib.Path(sys.argv[4]), pathlib.Path(sys.argv[5]))
+data_dir = pathlib.Path(sys.argv[4])
+client = museweb.MuseWeb(data_dir)
 if action == "call":
-    print(json.dumps(client.call(payload["method"], payload.get("params") or {})))
+    ans = client.call(payload["method"], payload.get("params") or None)
+    if isinstance(ans.get("body"), (bytes, bytearray)):
+        ans = {**ans, "body_base64": base64.b64encode(ans["body"]).decode("ascii"), "body": f"<{len(ans['body'])} bytes>"}
+    print(json.dumps(ans))
 elif action == "file":
-    print(json.dumps(client.download_file(payload["path"], pathlib.Path(sys.argv[4]) / "files")))
+    ctype, data = client.download(payload["path"])
+    out_dir = data_dir / "files"
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw_name = pathlib.Path(str(payload["path"]).split("?")[0]).name or "download"
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in raw_name)[:80]
+    digest = hashlib.sha256(data).hexdigest()[:10]
+    dest = out_dir / f"{digest}-{safe}"
+    dest.write_bytes(data)
+    print(json.dumps({"saved_to": str(dest), "content_type": ctype, "bytes": len(data)}))
 `;
     const { stdout } = await execFileAsync(
       this.config.musePythonBin,
-      [
-        "-c",
-        runner,
-        this.config.museWebScript,
-        action,
-        JSON.stringify(payload),
-        this.dataDir,
-        this.config.museRoutesJson,
-      ],
+      ["-c", runner, this.config.museWebScript, action, JSON.stringify(payload), this.dataDir],
       { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
     );
     return JSON.parse(stdout.trim());
