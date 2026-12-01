@@ -12,6 +12,7 @@ import {
 } from "@-/ai.leonsilicon.configs.leon-policies";
 import { attributedReply, CodexRelay, extractThreadReply, isCodexPost } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
+import { PLUGIN_ID } from "#constants";
 import { SlackSocketModeClient, SlackWebClient, type SocketEnvelope } from "#slack-client";
 
 export interface SlackTurnContext {
@@ -782,6 +783,8 @@ export class SlackGateway {
     });
     if (outcome.accepted) return outcome.accepted;
     if (outcome.error) this.log("warn", `autolinear: ${outcome.error}`);
+    else if (outcome.skipped)
+      this.log("info", `autolinear: skipped ${channel}/${ts} (${outcome.skipped})`);
     return null;
   }
 
@@ -789,17 +792,20 @@ export class SlackGateway {
     convKey: string,
     channel: string,
     threadKey: string,
+    forceNew = false,
   ): Promise<string> {
-    const existing = this.db
-      .prepare("SELECT session_id FROM slack_sessions WHERE conv_key = ?")
-      .get(convKey) as { session_id?: string } | undefined;
-    if (existing?.session_id) return existing.session_id;
+    if (!forceNew) {
+      const existing = this.db
+        .prepare("SELECT session_id FROM slack_sessions WHERE conv_key = ?")
+        .get(convKey) as { session_id?: string } | undefined;
+      if (existing?.session_id) return existing.session_id;
+    }
 
     const session = await this.ctx.agents.sessions.create(
       this.config.agentId,
       this.config.companyId,
       {
-        taskKey: `slack:${convKey}`,
+        taskKey: `plugin:${PLUGIN_ID}:session:slack:${convKey}`,
         reason: `Slack conversation ${channel}/${threadKey}`,
       },
     );
@@ -901,45 +907,61 @@ export class SlackGateway {
         "\n\n",
       );
 
-      const sessionId = await this.getOrCreatePaperclipSession(
-        convKey,
-        channel,
-        threadTs ?? (replyFlat ? "top" : ts),
-      );
+      const sendOnce = async (forceNew: boolean): Promise<string> => {
+        const sessionId = await this.getOrCreatePaperclipSession(
+          convKey,
+          channel,
+          threadTs ?? (replyFlat ? "top" : ts),
+          forceNew,
+        );
 
-      const finalText = await new Promise<string>((resolve, reject) => {
-        let settled = false;
-        const finish = (fn: () => void) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(watchdog);
-          fn();
-        };
-        const watchdog = setTimeout(() => {
-          finish(() => reject(new Error("Paperclip agent turn timed out after 10m")));
-        }, 600_000);
+        return new Promise<string>((resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(watchdog);
+            fn();
+          };
+          const watchdog = setTimeout(() => {
+            finish(() => reject(new Error("Paperclip agent turn timed out after 10m")));
+          }, 600_000);
 
-        void this.ctx.agents.sessions
-          .sendMessage(sessionId, this.config.companyId, {
-            prompt,
-            reason: `Slack message in #${turnContext.channel_name}`,
-            onEvent: (ev: AgentSessionEvent) => {
-              this.activeTurnChats.set(channel, Date.now());
-              if (ev.eventType === "done") {
-                finish(() => resolve((ev.message ?? "").trim()));
-              } else if (ev.eventType === "error") {
-                finish(() => reject(new Error(ev.message ?? "Paperclip agent run failed")));
-              }
-            },
-          })
-          .then((sent) => {
-            activeRunId = sent.runId;
-            this.activeTurnsByRun.set(sent.runId, turnContext);
-          })
-          .catch((err) => {
-            finish(() => reject(err));
-          });
-      });
+          void this.ctx.agents.sessions
+            .sendMessage(sessionId, this.config.companyId, {
+              prompt,
+              reason: `Slack message in #${turnContext.channel_name}`,
+              onEvent: (ev: AgentSessionEvent) => {
+                this.activeTurnChats.set(channel, Date.now());
+                if (ev.eventType === "done") {
+                  finish(() => resolve((ev.message ?? "").trim()));
+                } else if (ev.eventType === "error") {
+                  finish(() => reject(new Error(ev.message ?? "Paperclip agent run failed")));
+                }
+              },
+            })
+            .then((sent) => {
+              activeRunId = sent.runId;
+              this.activeTurnsByRun.set(sent.runId, turnContext);
+            })
+            .catch((err) => {
+              finish(() => reject(err));
+            });
+        });
+      };
+
+      let finalText: string;
+      try {
+        finalText = await sendOnce(false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("Session not found")) {
+          this.db.prepare("DELETE FROM slack_sessions WHERE conv_key = ?").run(convKey);
+          finalText = await sendOnce(true);
+        } else {
+          throw err;
+        }
+      }
 
       succeeded = true;
       const trimmed = finalText.trim();

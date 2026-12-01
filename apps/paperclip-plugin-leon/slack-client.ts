@@ -13,6 +13,17 @@ export interface SlackIdentity {
   user?: string;
 }
 
+const GET_METHODS = new Set([
+  "conversations.info",
+  "conversations.list",
+  "conversations.history",
+  "conversations.replies",
+  "conversations.members",
+  "users.conversations",
+  "users.info",
+  "users.list",
+]);
+
 export class SlackWebClient {
   readonly token: string;
   private identityPromise: Promise<SlackIdentity> | null = null;
@@ -34,15 +45,38 @@ export class SlackWebClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 15_000);
     try {
-      const response = await fetch(`https://slack.com/api/${method}`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          "Content-Type": "application/json; charset=utf-8",
-        },
-        body: JSON.stringify(params),
-        signal: controller.signal,
-      });
+      let url = `https://slack.com/api/${method}`;
+      let init: RequestInit;
+      if (GET_METHODS.has(method)) {
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(params)) {
+          if (v === undefined || v === null) continue;
+          qs.set(
+            k,
+            typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+              ? String(v)
+              : JSON.stringify(v),
+          );
+        }
+        const q = qs.toString();
+        if (q) url += `?${q}`;
+        init = {
+          method: "GET",
+          headers: { Authorization: `Bearer ${this.token}` },
+          signal: controller.signal,
+        };
+      } else {
+        init = {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": "application/json; charset=utf-8",
+          },
+          body: JSON.stringify(params),
+          signal: controller.signal,
+        };
+      }
+      const response = await fetch(url, init);
       const retryAfter = response.headers.get("retry-after") ?? undefined;
       if (response.status === 429) {
         return { ok: false, error: "ratelimited", retryAfter };
