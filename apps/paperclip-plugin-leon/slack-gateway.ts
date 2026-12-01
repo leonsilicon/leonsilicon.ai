@@ -13,7 +13,12 @@ import {
 import { attributedReply, CodexRelay, extractThreadReply, isCodexPost } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID } from "#constants";
-import { SlackSocketModeClient, SlackWebClient, type SocketEnvelope } from "#slack-client";
+import {
+  SlackSocketModeClient,
+  SlackWebClient,
+  splitSlackMrkdwn,
+  type SocketEnvelope,
+} from "#slack-client";
 
 export interface SlackTurnContext {
   platform: "slack";
@@ -973,7 +978,7 @@ export class SlackGateway {
         }
         if (!handledByProgress) {
           const replyThreadTs = replyFlat ? undefined : (threadTs ?? ts);
-          const chunks = hermes22muse.slackChunks(trimmed);
+          const chunks = splitSlackMrkdwn(trimmed, 3500);
           for (const chunk of chunks) {
             await this.slack.postMessage({
               channel,

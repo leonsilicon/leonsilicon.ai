@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { hermes22muse } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
-import { SlackWebClient } from "#slack-client";
+import { SlackWebClient, splitSlackMrkdwn } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
@@ -610,7 +610,7 @@ elif action == "file":
       text: string;
       ts: string;
     }[];
-    const answerParts = card.answer ? hermes22muse.slackChunks(card.answer) : [""];
+    const answerParts = card.answer ? splitSlackMrkdwn(card.answer, 2800) : [""];
     const rendered = hermes22muse.progressMessage(
       channel,
       null,

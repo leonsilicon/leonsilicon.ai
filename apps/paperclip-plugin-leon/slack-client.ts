@@ -1,3 +1,20 @@
+export function splitSlackMrkdwn(text: string, maxChars = 3500): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+  const chunks: string[] = [];
+  let rest = trimmed;
+  while (rest.length > maxChars) {
+    let cut = rest.lastIndexOf("\n", maxChars);
+    if (cut < maxChars * 0.4) cut = rest.lastIndexOf(" ", maxChars);
+    if (cut < maxChars * 0.2) cut = maxChars;
+    chunks.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
 export interface SlackApiResponse {
   ok: boolean;
   error?: string;
