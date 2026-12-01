@@ -1708,7 +1708,7 @@ async function leonWrites(t: ReturnType<typeof setup>, channel: string, text: st
 const hermesPosts = (t: ReturnType<typeof setup>, channel: string, text: string) =>
   t.sync.run("slack", hermesSays(channel, text, { ts: tsAt(t.clock.now), thread_ts: undefined }));
 
-/** Hermes reacts to Leon's message; the answer is judged once the settle time has passed. */
+/** Hermes reacts to a message, then any jobs due after the settle time run. */
 async function hermesReacts(
   t: ReturnType<typeof setup>,
   channel: string,
@@ -1846,7 +1846,7 @@ async function hermesCommands(
 const autolinearPosts = (t: ReturnType<typeof setup>, from = 0) =>
   t.slack.posts.slice(from).filter((p) => p.user === AUTO);
 
-test("Hermes's answer moves nothing; Autolinear reminds it, and its command moves the issue", async () => {
+test("Hermes can finish without a reminder and still move the issue with a command", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const thanks = await leonWrites(t, channel.id, "thanks");
@@ -1858,29 +1858,19 @@ test("Hermes's answer moves nothing; Autolinear reminds it, and its command move
   await hermesReacts(t, channel.id, thanks);
   assert.equal(issue.state.name, "Executing", "the answer alone moves nothing");
   assert.equal(channel.archived, false);
-  const [reminder, ...more] = autolinearPosts(t, posts);
-  assert.equal(more.length, 0);
-  assert.ok(
-    reminder!.text.startsWith(
-      `<@${HERMES}> Your turn here is over, but you haven't told me what to do with LEON-427, which is *Executing*. Before your :eyes: it was *Awaiting Init*. Answer with a line of its own that starts with my mention:\n`,
-    ),
-    reminder!.text,
-  );
-  assert.ok(
-    reminder!.text.includes("• `@Autolinear move done`: only once Leon has said it's done"),
-  );
-  assert.equal(reminder!.thread_ts, undefined, "at the top of the channel");
-  assert.ok(channel.members.has(AUTO), "Autolinear's bot is in the channel");
+  assert.equal(t.slack.posts.length, posts);
 
-  // Hermes's turn on the reminder ends with a command: the issue is done.
+  // Jobs queued before the check was disabled are discarded.
+  await t.sync.run("answered", { channel: channel.id, ts: thanks, failed: false });
+  assert.equal(t.slack.posts.length, posts);
+  assert.ok(!t.logs.some(([event]) => event === "unknown_job"));
+
   t.clock.now += 5000;
   const command = await hermesCommands(t, channel.id, "move done", "Nothing left here.");
   assert.equal(issue.state.name, "Done");
   assert.equal(channel.archived, true);
   assert.deepEqual(autolinearReactions(t, command), []);
-  assert.equal(t.slack.posts.length, posts + 1, "only the reminder was posted");
-  await hermesReacts(t, channel.id, reminder!.ts);
-  assert.equal(autolinearPosts(t, posts).length, 1, "no second reminder");
+  assert.equal(t.slack.posts.length, posts);
 });
 
 test("Hermes moves an issue and updates workflow details without renaming it", async () => {
@@ -2118,7 +2108,7 @@ test("a command that doesn't work is answered under it, and reminders stop after
     answer!.text,
   );
   assert.equal(issue.state.name, "Awaiting Init");
-  // Hermes's turn on Leon's message said something to Autolinear, so it isn't reminded too.
+  // The turn ending adds no message to the command error.
   await hermesReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t, posts).length, 1);
 
@@ -2143,11 +2133,9 @@ test("a command that doesn't work is answered under it, and reminders stop after
 
   // Leon writing again starts the count over.
   t.clock.now += 60_000;
-  const again = await leonWrites(t, channel.id, "hello?");
-  await hermesReacts(t, channel.id, again);
-  assert.ok(
-    autolinearPosts(t, posts).at(-1)!.text.startsWith(`<@${HERMES}> Your turn here is over`),
-  );
+  await leonWrites(t, channel.id, "hello?");
+  const retry = await hermesCommands(t, channel.id, "move lion");
+  assert.equal(autolinearPosts(t, posts).at(-1)!.thread_ts, retry);
 });
 
 test("a turn the gateway stopped running gets a reminder; one that ends or is reported running doesn't", async () => {
@@ -2298,49 +2286,14 @@ test("the gateway's reports are checked before they're queued", () => {
   assert.equal(readMuseAnswer({ ...answer, channel: "D0DM12345" }), null);
 });
 
-test("a failed turn gets a reminder too, and nothing moves", async () => {
+test("a failed turn leaves the issue in Executing without a reminder", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const message = await leonWrites(t, channel.id, "book the dentist");
   await hermesReacts(t, channel.id, message, "eyes");
   await hermesReacts(t, channel.id, message, "x");
   assert.equal(issue.state.name, "Executing");
-  assert.ok(
-    autolinearPosts(t)
-      .at(-1)!
-      .text.startsWith(
-        `<@${HERMES}> Your turn here failed, so I still don't know what to do with LEON-427`,
-      ),
-  );
-});
-
-test("a message Hermes only answered with a gateway notice owes no command", async () => {
-  // LEON-494, 2026-11-26: Hermes's conversation was paused after a restart, so "mark as done" got
-  // the pause notice and ✅ but no turn; Autolinear's reminder then got `stay` from a fresh thread.
-  const t = setup();
-  const { issue, channel } = await issueChannel(t, "Awaiting Leon");
-  const message = await leonWrites(t, channel.id, "mark as done");
-  await hermesReacts(t, channel.id, message, "eyes");
-  t.clock.now += 1000;
-  await hermesPosts(
-    t,
-    channel.id,
-    ":double_vertical_bar: This conversation is paused: a previous turn did not finish when Hermes restarted, and only you know whether to send it again.",
-  );
-  await hermesReacts(t, channel.id, message);
-  assert.equal(autolinearPosts(t).length, 0, "no turn ran, so none is owed a reminder");
-  assert.ok(t.logs.some(([event]) => event === "autolinear_no_turn"));
-  assert.equal(issue.state.name, "Executing");
-
-  // A real turn after it still owes a command.
-  t.clock.now += 60_000;
-  const again = await leonWrites(t, channel.id, "mark as done");
-  await hermesReacts(t, channel.id, again, "eyes");
-  t.clock.now += 2000;
-  await hermesPosts(t, channel.id, "Marked it done.");
-  await hermesReacts(t, channel.id, again);
-  assert.equal(autolinearPosts(t).length, 1);
-  assert.ok(autolinearPosts(t)[0]!.text.startsWith(`<@${HERMES}> Your turn here is over`));
+  assert.equal(autolinearPosts(t).length, 0);
 });
 
 test("Leon's message that never reached Hermes is handed to it once the gateway reports again", async () => {
@@ -2425,21 +2378,6 @@ test("of two messages that never reached Hermes, the newer is handed over", asyn
   assert.ok(handoffs[0]!.text.includes("anything else he wrote here"));
 });
 
-test("a turn Leon wrote after is skipped: the turn on his newer message counts", async () => {
-  const t = setup();
-  const { issue, channel } = await issueChannel(t);
-  const first = await leonWrites(t, channel.id, "thanks");
-  t.clock.now += 1000;
-  const second = await leonWrites(t, channel.id, "oh and one more thing");
-  await hermesReacts(t, channel.id, first);
-  assert.equal(autolinearPosts(t).length, 0, "the turn on his newer message counts");
-  t.clock.now += 3000;
-  await hermesCommands(t, channel.id, "move executing", "On it.");
-  await hermesReacts(t, channel.id, second);
-  assert.equal(autolinearPosts(t).length, 0);
-  assert.equal(issue.state.name, "Executing");
-});
-
 test("Autolinear rejects a handoff to Hermes without changing the issue", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
@@ -2486,7 +2424,7 @@ test("a handoff in Linear pings Hermes and starts Executing when Hermes takes it
   assert.deepEqual(autolinearReactions(t, ping.ts), ["gear"]);
 });
 
-test("Hermes's turn on a bot's ping owes a command as well", async () => {
+test("Hermes can finish its turn on a bot's ping without a reminder", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Awaiting Date");
   // slack22linear pings Hermes when the issue's start comes (Awaiting Start).
@@ -2505,7 +2443,8 @@ test("Hermes's turn on a bot's ping owes a command as well", async () => {
   );
   t.clock.now += ANSWER_SETTLE_MS;
   await t.drain();
-  assert.ok(autolinearPosts(t).at(-1)!.text.includes("which is *Awaiting Start*."));
+  assert.equal(autolinearPosts(t).length, 0);
+  assert.equal(issue.state.name, "Awaiting Start");
 });
 
 test("Leon's /autolinear moves the issue and answers him privately", async () => {
@@ -2526,7 +2465,7 @@ test("Leon's /autolinear moves the issue and answers him privately", async () =>
   assert.deepEqual(t.responses, [
     { url: "https://hooks.slack.com/commands/1", text: "LEON-427 is now *Watching*." },
   ]);
-  // It's the turn's command: Hermes's answer after it isn't reminded.
+  // Hermes's reply adds no public acknowledgement of Leon's command.
   t.clock.now += 2000;
   await hermesPosts(t, channel.id, "Okay.");
   await hermesReacts(t, channel.id, message);
@@ -2546,8 +2485,7 @@ test("Autolinear's bot is invited when it isn't in an older channel", async () =
   const t = setup();
   const { channel } = await issueChannel(t);
   channel.members.delete(AUTO);
-  const message = await leonWrites(t, channel.id, "hi");
-  await hermesReacts(t, channel.id, message);
+  await hermesCommands(t, channel.id, "move nowhere");
   assert.ok(channel.members.has(AUTO));
   assert.equal(autolinearPosts(t).length, 1);
 });

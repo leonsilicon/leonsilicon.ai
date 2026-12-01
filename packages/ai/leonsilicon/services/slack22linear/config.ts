@@ -43,15 +43,13 @@ export interface SyncConfig {
   intakeState: string;
   /**
    * Hermes's reactions (Slack's names, no colons) to the message it took up once its turn is over
-   * (✅), or once its turn failed (❌). Hermes then owes Autolinear a command (`Sync.onAnswered`).
+   * (✅), or once its turn failed (❌).
    */
   hermesAnsweredReaction: string;
   hermesFailedReaction: string;
   /**
-   * Autolinear's bot user (Leon's rule, 2026-11-23): Hermes ends every turn in an issue channel with
-   * a line mentioning it that says what to do with the channel (`#command`), and it reminds Hermes
-   * when a turn ends without one. Null until the bot exists: then no reminders are sent, and only a
-   * plain-text `@Autolinear` line is read as a command.
+   * Autolinear's bot user, whose mention starts a command (`#command`). When null, only a
+   * plain-text `@Autolinear` line is read as a command and bot reminders are unavailable.
    */
   autolinearUserId: string | null;
   /** Time zone for bare dates in title metadata, and for Linear's own due dates, which have no time. */

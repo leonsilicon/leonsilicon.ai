@@ -162,15 +162,6 @@ interface SlackMessage {
   text?: string;
 }
 
-/** Hermes finished a turn on a message in an issue channel (`Sync.onAnswered`). */
-interface Answer {
-  channel: string;
-  /** The message Hermes took up. */
-  ts: string;
-  /** Hermes reacted ❌: the turn failed. */
-  failed: boolean;
-}
-
 /** A turn Hermes took up (👀) whose end is overdue (`Sync.onStuck`). */
 interface Stuck {
   channel: string;
@@ -341,8 +332,8 @@ export const isAutolinearIssue = (issueId: string) =>
 export const ADOPT_WAIT_MS = 2 * 60_000;
 
 /**
- * How long after Hermes's ✅ (or ❌) its turn is checked for a command to Autolinear: Hermes reacts
- * right after its last post, and that post can reach the queue after the reaction does.
+ * How long after Hermes's ✅ (or ❌) to check for its answer to the Waker. The final post can
+ * reach the queue after the reaction.
  */
 export const ANSWER_SETTLE_MS = 10_000;
 
@@ -380,16 +371,6 @@ export const REPORTS_MS = 3 * 60_000;
 export const UNSEEN_MS = 3 * 60_000;
 /** How long Autolinear waits for a gateway that reports nothing before it stops asking about a message. */
 export const UNSEEN_GIVE_UP_MS = 6 * 3600_000;
-
-/**
- * What Hermes's gateway posts instead of running a turn on a message: the conversation is paused,
- * the message is saved to run later, or it was turned away (`gateway/session_ingress.py`,
- * `gateway/run_busy.py`). Each opens with an emoji that Slack may spell as a `:shortcode:`. Hermes
- * still swaps its 👀 for ✅, but no turn ended, so it owes Autolinear nothing (LEON-494, 2026-11-26:
- * the pause notice got a reminder, and the reminder's thread answered `stay` for "mark as done").
- */
-const NO_TURN_NOTICE =
-  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}️?)\s*(?:This conversation is paused|Hermes is restarting|Your message is saved|Too many messages are already waiting|Hermes already received a different message|Hermes refused this message|Hermes did not answer this message|Gateway is \S+ and is not accepting new work|This agent is draining|Another turn is still running|Turn setup stalled)/u;
 
 /**
  * Executing is a lease (Leon's rule, 2026-11-25: nothing may sit in Executing with no one working on
@@ -491,8 +472,6 @@ const askedKey = (channel: string, ts = "") => `asked:${channel}:${ts}`;
 const stuckKey = (channel: string, ts = "") => `stuck:${channel}:${ts}`;
 /** The timer of Leon's message that Hermes hasn't taken up (`Sync.onUnseen`). */
 const unseenKey = (channel: string, ts: string) => `unseen:${channel}:${ts}`;
-/** Recorded when Hermes answers a message with a notice instead of a turn (`NO_TURN_NOTICE`). */
-const noticeKey = (channel: string, ts = "") => `notice:${channel}:${ts}`;
 /** When the gateway last reported its running turns (`Sync.onTurns`). */
 const TURNS_REPORTED = "turns-reported";
 // Ignore late Slack deliveries of continuation messages sent before the command was retired.
@@ -575,7 +554,7 @@ export class Sync {
       else await this.onSlackMessage(event as SlackMessageEvent);
     } else if (kind === "timer") await this.onTimer((payload as { id: string }).id);
     else if (kind === "adopted") await this.onAdopted(payload as Adoption);
-    else if (kind === "answered") await this.onAnswered(payload as Answer);
+    else if (kind === "answered") return; // Discard reply checks already in the durable queue.
     else if (kind === "command") await this.onCommand(payload as CommandJob);
     else if (kind === "stuck") await this.onStuck(payload as Stuck);
     else if (kind === "unseen") await this.onUnseen(payload as Unseen);
@@ -1115,9 +1094,7 @@ export class Sync {
    * the turn failed.
    *
    * - 👀 on Leon's message or a handoff ping in an issue channel moves the issue to Executing.
-   * - ✅ or ❌ on any message in an issue channel (Leon's, a bot's ping, Autolinear's reminder) ends
-   *   a turn, after which Hermes owes Autolinear a command. `onAnswered` checks a few seconds later,
-   *   once Hermes's last posts are in. The answer itself moves nothing (Leon's rule, 2026-11-23).
+   * - ✅ or ❌ on a message in an issue channel clears the timer for an unfinished turn.
    * - A turn that never ends, because its gateway stopped running it, gets a reminder (`onStuck`).
    * - Any of them says the message reached Hermes, so Autolinear won't hand it over (`onUnseen`).
    */
@@ -1137,7 +1114,7 @@ export class Sync {
       if (ended) await this.#onWatcherTurnEnded(channel, ts, event.item_user);
       return;
     }
-    // The turn now owes an end. Its gateway pushes the timer on while it runs (`onTurns`).
+    // The gateway pushes the unfinished-turn timer while the turn runs (`onTurns`).
     this.#store.setTimer(
       stuckKey(channel, ts),
       "stuck",
@@ -1145,23 +1122,13 @@ export class Sync {
       ended ? null : now + STUCK_MS,
       now,
     );
-    if (!ended) {
-      this.#workedIn(channel);
-      if (event.item_user === this.#c.leonUserId) return this.onHermesAck(rec, ts);
-      if (!event.item_user || !this.#c.pingHermesStates.includes(rec.stateName)) return;
-      if (event.item_user !== (await this.#botUser())) return;
-      const ping = await this.#reactionMessage(channel, ts);
-      if (ping?.text && mentions(ping.text, this.#c.hermesUserId)) await this.onHermesAck(rec, ts);
-      return;
-    }
-    const answer: Answer = { channel, ts, failed: event.reaction === hermesFailedReaction };
-    this.#store.enqueue(
-      `answered:${channel}:${ts}`,
-      "answered",
-      answer,
-      now,
-      now + ANSWER_SETTLE_MS,
-    );
+    if (ended) return;
+    this.#workedIn(channel);
+    if (event.item_user === this.#c.leonUserId) return this.onHermesAck(rec, ts);
+    if (!event.item_user || !this.#c.pingHermesStates.includes(rec.stateName)) return;
+    if (event.item_user !== (await this.#botUser())) return;
+    const ping = await this.#reactionMessage(channel, ts);
+    if (ping?.text && mentions(ping.text, this.#c.hermesUserId)) await this.onHermesAck(rec, ts);
   }
 
   /**
@@ -1203,38 +1170,6 @@ export class Sync {
       "message_not_found",
     ]);
     return result?.message as SlackMessage | undefined;
-  }
-
-  /**
-   * Hermes's turn in an issue channel is over. Leon's rule (2026-11-23): every turn ends with Hermes
-   * telling Autolinear what to do with the channel, in a line that starts with Autolinear's mention
-   * (`onCommand`), and nothing moves on what Hermes answered. A turn that ended without a command, or
-   * failed, gets a reminder from Autolinear, which mentions Hermes and so starts another turn. A turn
-   * on a message Leon has written after is skipped: Hermes's turn on his newer message counts. So is
-   * a "turn" in which the gateway only posted a notice (`NO_TURN_NOTICE`): no turn ran on it.
-   */
-  async onAnswered(answer: Answer): Promise<void> {
-    const issue = await this.#openIssueIn(answer.channel);
-    if (!issue) return;
-    if (this.#store.spokeAfter(answer.channel, answer.ts)) return;
-    if (this.#store.firedSince(saidKey(answer.channel), slackTsMs(answer.ts)).length) return;
-    if (this.#store.firedSince(noticeKey(answer.channel), slackTsMs(answer.ts)).length)
-      return this.#log("autolinear_no_turn", { issue: issue.identifier, ts: answer.ts });
-    const status = issue.state.name;
-    const ack = this.#store.ack(issue.id);
-    const before =
-      ack && status === this.#c.hermesAckState && ack.fromState !== status
-        ? ` Before your :${this.#c.hermesAckReaction}: it was *${ack.fromState}*.`
-        : "";
-    const opening = answer.failed
-      ? "Your turn here failed, so I still don't know"
-      : "Your turn here is over, but you haven't told me";
-    await this.#askHermes(
-      issue,
-      answer.channel,
-      `${opening} what to do with ${issue.identifier}, which is *${status}*.${before} Answer with a line of its own that starts with my mention:\n${commandUsage("@Autolinear")}`,
-    );
-    this.#log("autolinear_reminded", { issue: issue.identifier, failed: answer.failed });
   }
 
   /**
@@ -1436,10 +1371,6 @@ export class Sync {
     const rec = this.#store.issueByChannel(channelId);
     if (!rec || rec.archived) return this.#onWatcherAnswer(channelId, message, editedAt);
     const { ts, thread_ts: threadTs } = message;
-    if (!editedAt && NO_TURN_NOTICE.test(message.text ?? "")) {
-      this.#store.markFired(noticeKey(channelId, ts), this.#now());
-      return this.#log("hermes_no_turn_notice", { issue: rec.issueId, ts });
-    }
     const content = hermesCommandContent(message);
     if (!content) return;
     const { text, progress } = content;

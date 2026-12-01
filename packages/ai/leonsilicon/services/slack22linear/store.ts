@@ -52,8 +52,7 @@ export interface ProjectAppearance {
 
 /**
  * Hermes's 👀 moved an issue to Executing: the status it had before, and when the move was
- * done (ms; null while it's under way). Autolinear's reminder names that status, so Hermes can put
- * the issue back with a command.
+ * done (ms; null while it's under way). Autolinear uses the previous status for `stay`.
  */
 export interface AckRecord {
   issueId: string;
