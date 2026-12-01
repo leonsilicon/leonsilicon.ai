@@ -205,6 +205,7 @@ export class SlackSocketModeClient {
   private async connect(): Promise<void> {
     if (this.stopped) return;
     const opened = await this.appClient.call("apps.connections.open", {});
+    if (this.stopped) return;
     const url = typeof opened.url === "string" ? opened.url : "";
     if (!opened.ok || !url) {
       this.log("warn", `slack-socket: apps.connections.open failed (${opened.error ?? "no url"})`);
@@ -215,11 +216,20 @@ export class SlackSocketModeClient {
       const ws = new WebSocket(url);
       this.ws = ws;
       ws.addEventListener("open", () => {
+        if (this.stopped || this.ws !== ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         this.reconnectAttempt = 0;
         this.connected = true;
         this.log("info", "slack-socket: connected to Slack Socket Mode");
       });
       ws.addEventListener("message", (event) => {
+        if (this.stopped || this.ws !== ws) return;
         void this.handleMessage(ws, String(event.data ?? ""));
       });
       ws.addEventListener("close", () => {

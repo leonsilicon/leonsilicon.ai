@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   definePlugin,
   runWorker,
@@ -32,8 +33,32 @@ interface Runtime {
   autodeploy: AutodeployService;
 }
 
+// Capture an empty AsyncLocalStorage snapshot at module load time (outside any host RPC
+// invocation). Starting background services (WebSockets, intervals) inside runDetached()
+// ensures proactive worker->host calls (like ctx.agents.sessions.create from Slack Socket
+// Mode) do not carry an expired setup()/onConfigChanged() paperclipInvocationId and are
+// authorized through Paperclip's proactiveCompanyScopes instead.
+const runDetached = AsyncLocalStorage.snapshot();
+
 let runtime: Runtime | null = null;
+let runtimeFingerprint = "";
 let pluginCtx: PluginContext | null = null;
+let lifecycleChain: Promise<void> = Promise.resolve();
+
+function configFingerprint(cfg: LeonPluginConfig): string {
+  return JSON.stringify({
+    ...cfg,
+    slackAllowedUsers: [...cfg.slackAllowedUsers].sort(),
+    disabledFeatures: [...cfg.disabledFeatures].sort(),
+    autolinearSkipChannels: [...cfg.autolinearSkipChannels].sort(),
+  });
+}
+
+function enqueueLifecycle(fn: () => Promise<void>): Promise<void> {
+  const next = lifecycleChain.catch(() => {}).then(fn);
+  lifecycleChain = next;
+  return next;
+}
 
 function asToolResult(value: unknown): ToolResult {
   const rec =
@@ -104,10 +129,12 @@ async function startRuntime(
   const orca = new OrcaToolsService(config);
   const autodeploy = new AutodeployService({ config, slack: gateway.slack, log });
 
-  gateway.start();
-  if (!config.disabledFeatures.has("hermes22muse")) muse.start();
-  if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
-  if (!config.disabledFeatures.has("grok_box_browser")) grokBox.start();
+  runDetached(() => {
+    gateway.start();
+    if (!config.disabledFeatures.has("hermes22muse")) muse.start();
+    if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
+    if (!config.disabledFeatures.has("grok_box_browser")) grokBox.start();
+  });
 
   log(
     "info",
@@ -346,18 +373,29 @@ const plugin = definePlugin({
   async setup(ctx) {
     pluginCtx = ctx;
     registerTools(ctx);
-    runtime = await startRuntime(ctx);
+    await enqueueLifecycle(async () => {
+      stopRuntime(runtime);
+      runtime = await startRuntime(ctx);
+      runtimeFingerprint = configFingerprint(runtime.config);
+    });
   },
 
   async onConfigChanged(newConfig) {
-    if (!pluginCtx) return;
-    stopRuntime(runtime);
-    runtime = await startRuntime(
-      pluginCtx,
-      typeof newConfig === "object" && newConfig !== null
-        ? (newConfig as Record<string, unknown>)
-        : undefined,
-    );
+    await enqueueLifecycle(async () => {
+      if (!pluginCtx) return;
+      const override =
+        typeof newConfig === "object" && newConfig !== null
+          ? (newConfig as Record<string, unknown>)
+          : undefined;
+      const candidate = await loadConfig(pluginCtx, override);
+      const fp = configFingerprint(candidate);
+      if (runtime && fp === runtimeFingerprint) {
+        return;
+      }
+      stopRuntime(runtime);
+      runtime = await startRuntime(pluginCtx, override);
+      runtimeFingerprint = fp;
+    });
   },
 
   async onHealth() {
@@ -399,8 +437,11 @@ const plugin = definePlugin({
   },
 
   async onShutdown() {
-    stopRuntime(runtime);
-    runtime = null;
+    await enqueueLifecycle(async () => {
+      stopRuntime(runtime);
+      runtime = null;
+      runtimeFingerprint = "";
+    });
   },
 });
 

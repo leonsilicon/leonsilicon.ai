@@ -218,6 +218,7 @@ export class MuseService {
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
 
     this.db = new DatabaseSync(path.join(this.dataDir, "relay.db"));
+    this.migrateLegacyHermesSchema();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS handoffs (
@@ -284,6 +285,89 @@ export class MuseService {
         PRIMARY KEY (schedule_id, run_id)
       );
     `);
+  }
+
+  private tableColumns(table: string): Set<string> {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name?: string }[];
+    return new Set(rows.map((r) => String(r.name ?? "")).filter(Boolean));
+  }
+
+  private migrateLegacyHermesSchema(): void {
+    const handoffCols = this.tableColumns("handoffs");
+    if (handoffCols.size > 0 && !handoffCols.has("next_poll")) {
+      this.db.exec(`
+        BEGIN;
+        ALTER TABLE handoffs RENAME TO handoffs_hermes_legacy;
+        CREATE TABLE handoffs (
+          id TEXT PRIMARY KEY,
+          team TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          request TEXT NOT NULL,
+          root TEXT,
+          actor TEXT NOT NULL,
+          busy INTEGER NOT NULL DEFAULT 0,
+          polled REAL NOT NULL DEFAULT 0,
+          changed REAL NOT NULL DEFAULT 0,
+          next_poll REAL NOT NULL DEFAULT 0,
+          approvals_count INTEGER,
+          approvals_checked REAL NOT NULL DEFAULT 0,
+          approvals_wanted REAL NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO handoffs(
+          id, team, channel, request, root, actor, busy, polled, changed,
+          next_poll, approvals_count, approvals_checked, approvals_wanted
+        )
+        SELECT
+          id, COALESCE(team, ''), COALESCE(channel, ''), COALESCE(request, ''), root,
+          COALESCE(actor, ''), COALESCE(busy, 0), COALESCE(polled, 0), COALESCE(changed, 0),
+          COALESCE(due, 0), approvals, COALESCE(approvals_at, 0), COALESCE(approvals_wanted, 0)
+        FROM handoffs_hermes_legacy;
+        COMMIT;
+      `);
+      this.log("info", "hermes22muse: migrated legacy handoffs table");
+    }
+
+    const inboundCols = this.tableColumns("inbound");
+    if (inboundCols.size > 0 && !inboundCols.has("handoff_id")) {
+      this.db.exec(`
+        BEGIN;
+        ALTER TABLE inbound RENAME TO inbound_hermes_legacy;
+        CREATE TABLE inbound (
+          handoff_id TEXT NOT NULL,
+          ts TEXT NOT NULL,
+          text TEXT NOT NULL,
+          attempted INTEGER NOT NULL DEFAULT 0,
+          receipt TEXT,
+          due REAL NOT NULL DEFAULT 0,
+          PRIMARY KEY (handoff_id, ts)
+        );
+        INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, receipt, due)
+        SELECT handoff, ts, COALESCE(text, ''), COALESCE(attempted, 0), receipt, 0
+        FROM inbound_hermes_legacy;
+        COMMIT;
+      `);
+      this.log("info", "hermes22muse: migrated legacy inbound table");
+    }
+
+    const transcriptCols = this.tableColumns("transcript");
+    if (transcriptCols.size > 0 && !transcriptCols.has("handoff_id")) {
+      this.db.exec(`
+        BEGIN;
+        ALTER TABLE transcript RENAME TO transcript_hermes_legacy;
+        CREATE TABLE transcript (
+          handoff_id TEXT NOT NULL,
+          msg_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          text TEXT NOT NULL,
+          PRIMARY KEY (handoff_id, msg_id)
+        );
+        INSERT OR IGNORE INTO transcript(handoff_id, msg_id, role, text)
+        SELECT handoff, id, role, text
+        FROM transcript_hermes_legacy;
+        COMMIT;
+      `);
+      this.log("info", "hermes22muse: migrated legacy transcript table");
+    }
   }
 
   start(): void {
@@ -1134,14 +1218,17 @@ elif action == "file":
   private async pollSchedules(): Promise<void> {
     if (!this.hasMuseApp()) return;
     try {
-      const listRes = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
+      const listRaw = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
+        body?: { jobs?: Record<string, unknown>[]; tasks?: Record<string, unknown>[] };
         jobs?: Record<string, unknown>[];
         tasks?: Record<string, unknown>[];
       };
-      const runsRes = (await this.callMuseWeb("call", {
+      const listRes = listRaw.body ?? listRaw;
+      const runsRaw = (await this.callMuseWeb("call", {
         method: "tasks.runs",
         params: { limit: 40 },
-      })) as { runs?: Record<string, unknown>[] };
+      })) as { body?: { runs?: Record<string, unknown>[] }; runs?: Record<string, unknown>[] };
+      const runsRes = runsRaw.body ?? runsRaw;
       const schedules = listRes.jobs ?? listRes.tasks ?? [];
       const runs = runsRes.runs ?? [];
       const now = Date.now() / 1000;
@@ -1269,10 +1356,12 @@ elif action == "file":
   private async syncRoutinesToAutolinear(): Promise<void> {
     if (!this.hasMuseApp() || !this.config.autolinearToken) return;
     try {
-      const listRes = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
+      const listRaw = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
+        body?: { jobs?: Record<string, unknown>[]; tasks?: Record<string, unknown>[] };
         jobs?: Record<string, unknown>[];
         tasks?: Record<string, unknown>[];
       };
+      const listRes = listRaw.body ?? listRaw;
       const base = this.config.autolinearUrl.replace(/\/intake\/?$/, "");
       await fetch(`${base}/routines`, {
         method: "POST",

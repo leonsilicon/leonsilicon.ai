@@ -662,6 +662,10 @@ export class SlackGateway {
     ) {
       const intakeResult = await this.runAutolinearIntake(event, channel, ts, targetChannelName);
       if (intakeResult) {
+        this.log(
+          "info",
+          `autolinear: moved ${channel}/${ts} -> #${intakeResult.channel.name} (${intakeResult.issue.identifier})`,
+        );
         targetChannel = intakeResult.channel.id;
         targetTs = intakeResult.ts;
         targetChannelName = intakeResult.channel.name;
