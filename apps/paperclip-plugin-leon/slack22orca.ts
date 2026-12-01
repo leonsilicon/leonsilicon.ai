@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { slack22orca } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
+import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
 import { SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
@@ -157,11 +158,11 @@ export class Slack22OrcaService {
     }
     try {
       const { stdout } = await execFileAsync(cli, finalArgs, {
-        env: {
-          ...process.env,
+        env: childEnv({
+          ORCA_DEVICE_HOME: this.config.orcaDeviceDir,
           ORCA_USER_DATA: this.config.slack22orcaDeviceProfile,
           ORCA_USER_DATA_PATH: this.config.slack22orcaDeviceProfile,
-        },
+        }),
         timeout: timeoutSec * 1000,
         maxBuffer: 8 * 1024 * 1024,
       });

@@ -8,6 +8,7 @@
     "#agent-threads": "./agent-threads.ts",
     "#autodeploy": "./autodeploy.ts",
     "#beeper-tools": "./beeper-tools.ts",
+    "#child-env": "./child-env.ts",
     "#config": "./config.ts",
     "#constants": "./constants.ts",
     "#dropbox-task-memory": "./dropbox-task-memory.ts",

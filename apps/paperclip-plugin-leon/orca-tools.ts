@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
 
 const execFileAsync = promisify(execFile);
@@ -35,11 +36,12 @@ export class OrcaToolsService {
     const timeoutMs = Math.min(170, Math.max(5, params.timeout_seconds ?? 60)) * 1000;
     try {
       const { stdout, stderr } = await execFileAsync(cli, args, {
-        env: {
-          ...process.env,
+        // The CLI is a wrapper that finds its Node and pairing store under ORCA_DEVICE_HOME.
+        env: childEnv({
+          ORCA_DEVICE_HOME: this.config.orcaDeviceDir,
           ORCA_USER_DATA: path.join(this.config.orcaDeviceDir, "data"),
           ORCA_USER_DATA_PATH: path.join(this.config.orcaDeviceDir, "data"),
-        },
+        }),
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
       });
