@@ -131,10 +131,10 @@ export default defineConfig({
       },
       "deploy:cronometer": {
         cache: false,
-        // A Python Worker: pywrangler puts its Python packages in python_modules (it needs uv 0.13.4
-        // or newer), then varlock-wrangler deploys and uploads the #cronometer items, as for the others.
+        // The Worker only: Cronometer's MCP server itself runs on the Paperclip host and is deployed with
+        // apps/cronometer/_deploy-cronometer-host.sh. varlock-wrangler uploads the #cronometer items.
         command:
-          "vp build && cd apps/cronometer && uv run pywrangler sync && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/cronometer && varlock-wrangler deploy -c wrangler.jsonc",
       },
       "deploy:dailylinear": {
         cache: false,

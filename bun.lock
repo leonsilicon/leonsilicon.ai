@@ -35,6 +35,9 @@
     },
     "apps/cronometer": {
       "name": "@-apps/cronometer",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
     },
     "apps/dailylinear": {
       "name": "@-apps/dailylinear",

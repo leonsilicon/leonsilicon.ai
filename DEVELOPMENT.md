@@ -81,7 +81,8 @@ CI deploys the Cloudflare Workers (see Deploying). Its credentials are in the Gi
 | `autolinear` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:autolinear` (after `slack22linear` when `/adopt` changes)                                    |
 | `dailylinear` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:dailylinear` (with `slack22linear` when day projects change)                                 |
 | `gmail2slack` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:gmail2slack`                                                                                 |
-| `cronometer` Worker (Python)  | Automatic on push to `main`; by hand `vpr -w deploy:cronometer`, which needs uv 0.13.4 or newer                                                  |
+| `cronometer` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:cronometer`                                                                                  |
+| Cronometer server (Paperclip) | By hand: `apps/cronometer/_deploy-cronometer-host.sh`; see [its README](apps/cronometer/README.md#deploy)                                        |
 | `grok-bot-roster` Worker      | Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster`. Its sign-in lives in KV; see [its README](apps/grok-bot-roster/README.md)  |
 | Hermes skills                 | Install a skill from its repository path. See [Hermes skills](#hermes-skills).                                                                   |
 | Hermes plugins                | Automatic on push to `main`: the mirrors publish, then CI has [autodeploy](apps/hermes-plugin-autodeploy/README.md) install them on Hermes Cloud |

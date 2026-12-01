@@ -1,16 +1,17 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "cronometer",
-  "main": "src/entry.py",
+  "main": "worker.ts",
   "compatibility_date": "2026-11-08",
-  "compatibility_flags": ["python_workers"],
+  // node:crypto's timingSafeEqual, for the bearer token.
+  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
   // A Custom Domain; Cloudflare issues its certificate. Until 2026-11-21 this hostname belonged to the
   // ai-edge Worker (since removed), which forwarded it to the Mac mini.
   "routes": [{ "pattern": "cronometer.leonsilicon.ai", "custom_domain": true }],
-  // The Vite build of www/ (vp build). The Worker runs first and serves a page only to browsers, as
-  // @-/ai.leonsilicon.configs.cloudflare does for the TypeScript Workers.
+  // The Vite build of www/ (vp build). The Worker runs first and serves a page only to browsers; see
+  // @-/ai.leonsilicon.configs.cloudflare.
   "assets": {
     "directory": "../../dist/www",
     "binding": "ASSETS",
@@ -18,9 +19,18 @@
     "html_handling": "none",
     "not_found_handling": "none",
   },
-  // The Cronometer session key, kept between requests so the Worker doesn't sign in again.
-  "kv_namespaces": [{ "binding": "SESSION", "id": "52aae9cdc5ff4f15b1e0b29f67c98d6a" }],
-  // No vars here: every var and secret comes from the root .env.schema (#cronometer, values in
-  // Infisical), uploaded by `varlock-wrangler deploy`, which replaces whatever the Worker had.
+  // Workers VPC service "paperclip-cronometer": HTTP to 127.0.0.1:7901 (src/serve.py) on the Paperclip
+  // host, through Cloudflare Tunnel "paperclip-host" (3cae68bd-b634-4b60-953d-3d6196f9735e). The tunnel
+  // has no public hostname: this binding is the only way in.
+  "vpc_services": [
+    {
+      "binding": "PAPERCLIP",
+      "service_id": "01a233cd-d3f8-76a3-a441-d893cda21e5d",
+      "remote": true,
+    },
+  ],
+  // No vars here: the Worker's one secret, CRONOMETER_HTTP_TOKEN, comes from the root .env.schema
+  // (#cronometer, value in Infisical), uploaded by `varlock-wrangler deploy`, which replaces whatever the
+  // Worker had.
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 }
