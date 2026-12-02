@@ -2,7 +2,13 @@
   "name": "@-/ai.leonsilicon.services.slack22chatgpt",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#handoff": "./handoff.ts",
+    "#relay": "./relay.ts",
+    "#slack-reader": "./slack-reader.ts",
+    "#store": "./store.ts",
+    "#types": "./types.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
