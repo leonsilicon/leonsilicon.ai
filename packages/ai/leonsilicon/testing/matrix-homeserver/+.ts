@@ -1,1 +1,11 @@
-// oxlint-disable unicorn/no-empty-file -- Reserved for this package's public exports.
+export {
+  createFakeHomeserver,
+  FakeHomeserver,
+  type FakeFault,
+  type FakeHomeserverOptions,
+  type FakeSend,
+  type RequestMatcher,
+} from "#homeserver";
+export type { ToDeviceEvent } from "#keys";
+export type { FakeBridgeStatus, FakeRedaction, FakeRoomOptions, FakeTimelineInput } from "#rooms";
+export type { SyncWire } from "#stream";
