@@ -4,7 +4,15 @@ import { defineConfig } from "vite-plus";
 import flatcap from "eslint-plugin-flatcap";
 
 const www = fileURLToPath(new URL("www", import.meta.url));
+const workspace = fileURLToPath(new URL(".", import.meta.url));
 const ai = "packages/ai/leonsilicon";
+const serviceTests = globSync(
+  [
+    `${ai}/{services,testing}/**/__tests__/*.test.ts`,
+    "apps/{beeper-inbox,beeper-to-slack,slack22grokbot}/__tests__/*.test.ts",
+  ],
+  { cwd: workspace },
+).sort();
 
 // Build each site's HTML entrypoint at its reverse-hostname path in dist/www.
 const pages = globSync("**/*.html", {
@@ -55,6 +63,10 @@ export default defineConfig({
       "**/pylock.toml",
     ],
   },
+  test: {
+    root: workspace,
+    include: [`${ai}/testing/beeper-integrations/__tests__/workspace.vitest.ts`],
+  },
   run: {
     tasks: {
       test: {
@@ -73,18 +85,7 @@ export default defineConfig({
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
-          ...[
-            "autolinear",
-            "dailylinear",
-            "gmail2slack",
-            "grok-bot-roster",
-            "grokbot22zami",
-            "orca-bridge",
-            "orcahermes-device",
-            "slack-as-leon",
-            "slack22linear",
-            "waker",
-          ].map((service) => `${ai}/services/${service}/__tests__/*.test.ts`),
+          ...serviceTests,
         ].join(" "),
       },
       typecheck: { command: "tsc --noEmit" },

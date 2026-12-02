@@ -1,0 +1,1 @@
+# @-/com.npmjs.fake-indexeddb

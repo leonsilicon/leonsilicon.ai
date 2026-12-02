@@ -1,0 +1,16 @@
+{
+  "name": "@-/ai.leonsilicon.services.reddit2slack",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

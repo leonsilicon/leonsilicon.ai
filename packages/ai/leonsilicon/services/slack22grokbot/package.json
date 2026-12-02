@@ -1,0 +1,17 @@
+{
+  "name": "@-/ai.leonsilicon.services.slack22grokbot",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-slack-approvals": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

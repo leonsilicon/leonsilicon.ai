@@ -1,0 +1,12 @@
+{
+  "name": "@-/com.npmjs.fake-indexeddb",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "fake-indexeddb": "catalog:"
+  }
+}

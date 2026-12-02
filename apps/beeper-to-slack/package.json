@@ -1,0 +1,23 @@
+{
+  "name": "@-apps/beeper-to-slack",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+    "@-/ai.leonsilicon.services.discord2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.instagram2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.linkedin2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.reddit2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.wechat2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.whatsapp2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.x2slack": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@matrix-org/matrix-sdk-crypto-wasm": "catalog:"
+  }
+}

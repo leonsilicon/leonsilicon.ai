@@ -1,0 +1,10 @@
+{
+  "name": "@-apps/ai.leonsilicon.beeper-inbox",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {},
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"
+  }
+}
