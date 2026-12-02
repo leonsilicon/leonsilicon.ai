@@ -2,7 +2,10 @@
   "name": "@-apps/slack22grokbot",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#worker": "./worker.ts",
+    "#bindings": "./worker-configuration.d.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
@@ -12,6 +15,11 @@
     "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#slack22grokbot"
   }
 }
