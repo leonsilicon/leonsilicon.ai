@@ -17,6 +17,7 @@ test("the Workers are the apps with a wrangler.jsonc, each with a deploy task", 
     "gmail2slack",
     "grok-bot-roster",
     "grokbot22zami",
+    "kvm-pilot",
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
@@ -40,7 +41,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grokbot22zami",
   ]);
   // A Python Worker: its entry, the upstream source it carries and its Python lockfile.
-  assert.deepEqual(affected("apps/cronometer/src/entry.py"), ["cronometer"]);
+  assert.deepEqual(affected("apps/cronometer/src/serve.py"), ["cronometer"]);
   assert.deepEqual(affected("apps/cronometer/src/cronometer_mcp/client.py"), ["cronometer"]);
   assert.deepEqual(affected("apps/cronometer/uv.lock"), ["cronometer"]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/autolinear/intake.ts"), [
@@ -73,6 +74,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "gmail2slack",
     "grok-bot-roster",
     "grokbot22zami",
+    "kvm-pilot",
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
@@ -86,6 +88,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "gmail2slack",
     "grok-bot-roster",
     "grokbot22zami",
+    "kvm-pilot",
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
@@ -99,6 +102,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "gmail2slack",
     "grok-bot-roster",
     "grokbot22zami",
+    "kvm-pilot",
     "landing",
     "orcahermes-reference",
     "slack-as-leon",

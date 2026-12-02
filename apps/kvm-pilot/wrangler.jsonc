@@ -1,0 +1,34 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "kvm-pilot",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-08",
+  // node:crypto's timingSafeEqual, for the bearer token.
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  // A Custom Domain; Cloudflare creates its DNS record and certificate on the first deploy.
+  "routes": [{ "pattern": "kvm-pilot.leonsilicon.ai", "custom_domain": true }],
+  // The Vite build of www/ (vp build). The Worker runs first and serves a page only to browsers; see
+  // @-/ai.leonsilicon.configs.cloudflare.
+  "assets": {
+    "directory": "../../dist/www",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none",
+  },
+  // Workers VPC service "paperclip-kvm-pilot": HTTP to 127.0.0.1:7902 (src/serve.py) on the Paperclip
+  // host, through Cloudflare Tunnel "paperclip-host" (3cae68bd-b634-4b60-953d-3d6196f9735e), which
+  // apps/cronometer shares. The tunnel has no public hostname: this binding is the only way in.
+  "vpc_services": [
+    {
+      "binding": "PAPERCLIP",
+      "service_id": "01a23748-b141-7782-a037-1b6a3150f0e7",
+      "remote": true,
+    },
+  ],
+  // No vars here: the Worker's one secret, KVM_PILOT_HTTP_TOKEN, comes from the root .env.schema
+  // (#kvm-pilot, value in Infisical), uploaded by `varlock-wrangler deploy`.
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+}

@@ -136,6 +136,13 @@ export default defineConfig({
         command:
           "tsc --noEmit && vp build && cd apps/cronometer && varlock-wrangler deploy -c wrangler.jsonc",
       },
+      "deploy:kvm-pilot": {
+        cache: false,
+        // The Worker only: kvm-pilot's MCP server runs on the Paperclip host and is deployed with
+        // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. varlock-wrangler uploads the #kvm-pilot items.
+        command:
+          "tsc --noEmit && vp build && cd apps/kvm-pilot && varlock-wrangler deploy -c wrangler.jsonc",
+      },
       "deploy:dailylinear": {
         cache: false,
         // Like deploy:slack-as-leon: varlock-wrangler uploads the #dailylinear items.

@@ -1,0 +1,15 @@
+[project]
+name = "kvm-pilot-host"
+version = "1.0.0"
+description = "kvm-pilot's MCP server for Leon's GL.iNet Comet, on the Paperclip host behind a Cloudflare Worker."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+  # https://github.com/DustinTrap/kvm-pilot (Apache-2.0); 1.0.1's wheel was reviewed on 2026-12-01.
+  "kvm-pilot==1.0.1",
+  # kvm-pilot supports mcp 1.x and 2.x; src/serve.py uses 1.x's StreamableHTTPSessionManager, as
+  # apps/cronometer does.
+  "mcp>=1.30.0,<2",
+  # src/serve.py's HTTP server; the version apps/cronometer runs (0.55.0 was days old on 2026-12-02).
+  "uvicorn==0.54.0",
+]

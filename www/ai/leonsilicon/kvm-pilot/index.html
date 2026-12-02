@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Gives Leon’s authorized agents out-of-band control of his Mac mini through a GL.iNet Comet KVM: screenshots, keyboard, mouse, and power."
+    />
+    <title>kvm-pilot MCP · kvm-pilot.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://github.com/leonsilicon/leonsilicon.ai">Leon's AI setup</a>
+      <nav aria-label="On this page">
+        <a href="#how-it-works">How it works</a>
+        <a href="#setup">Setup</a>
+      </nav>
+    </header>
+
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">kvm-pilot.leonsilicon.ai</p>
+          <h1>kvm-pilot MCP</h1>
+          <p class="summary">
+            Gives Leon’s authorized agents out-of-band control of his Mac mini through a GL.iNet
+            Comet KVM: screenshots, keyboard, mouse, and power.
+          </p>
+          <div class="hero-actions">
+            <a class="primary" href="#setup">Setup guide <span aria-hidden="true">↓</span></a>
+            <span class="health"
+              >Health check <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="Service flow">
+          <li><strong>MCP client</strong><small>Streamable HTTP with a bearer token</small></li>
+          <li><strong>Worker</strong><small>Bearer check, then a private tunnel</small></li>
+          <li><strong>kvm-pilot</strong><small>On Leon’s Paperclip host</small></li>
+          <li>
+            <strong>Comet KVM</strong><small>HDMI capture and USB input on the Mac mini</small>
+          </li>
+        </ol>
+      </div>
+
+      <section class="guide" id="how-it-works">
+        <h2>How it works</h2>
+        <div class="guide-body">
+          <p>
+            <a href="https://github.com/DustinTrap/kvm-pilot">kvm-pilot</a> drives the Comet over
+            its PiKVM-style API. A small Python server on Leon’s Paperclip host serves kvm-pilot’s
+            tools over HTTP and reaches the Comet over the tailnet. This Worker checks the bearer
+            token and reaches the server through a Workers VPC service and a Cloudflare Tunnel with
+            no public hostname.
+          </p>
+          <p>
+            The tools work even when the Mac mini’s own network is down: they see its screen and
+            type and click as a USB keyboard and mouse. The public health check reports Worker
+            availability. An authenticated call to <code>info</code> checks the Comet.
+          </p>
+        </div>
+      </section>
+
+      <section class="guide" id="setup">
+        <h2>Setup</h2>
+        <div class="guide-body">
+          <p>
+            To connect an authorized client, add a Streamable HTTP MCP server at this URL. Set the
+            <code>Authorization</code> header to <code>Bearer &lt;token&gt;</code> using the token
+            issued by the operator.
+          </p>
+          <div class="snippet">
+            <code id="mcp-endpoint">https://kvm-pilot.leonsilicon.ai/mcp</code>
+            <button
+              type="button"
+              aria-describedby="mcp-endpoint"
+              data-copy
+              aria-live="polite"
+              hidden
+            >
+              Copy
+            </button>
+          </div>
+          <ol>
+            <li>
+              <strong>Configure your own deployment.</strong> Use the <code>#kvm-pilot</code> and
+              <code>#kvm-pilot-host</code> groups in the
+              <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/.env.schema"
+                >environment schema</a
+              >. Set your KVM’s address and password and <code>KVM_PILOT_HTTP_TOKEN</code> in
+              Infisical, and point the Worker’s VPC binding at your own tunnel.
+            </li>
+            <li>
+              <strong>Build and deploy.</strong> Deploy the server with
+              <code>apps/kvm-pilot/_deploy-kvm-pilot-host.sh</code> and the Worker with the command
+              below from the repository root, then connect your client and call <code>info</code>.
+              <div class="snippet">
+                <code id="deploy-command">vpr -w deploy:kvm-pilot</code>
+                <button
+                  type="button"
+                  aria-describedby="deploy-command"
+                  data-copy
+                  aria-live="polite"
+                  hidden
+                >
+                  Copy
+                </button>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shell site-footer">
+      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/kvm-pilot/README.md"
+        >Source and runbook</a
+      >
+      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/DEVELOPMENT.md#deploying"
+        >Deployment workflow</a
+      >
+    </footer>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      void mountServicePage();
+    </script>
+  </body>
+</html>

@@ -94,6 +94,12 @@
         "vite-plus": "1.5.0",
       },
     },
+    "apps/kvm-pilot": {
+      "name": "@-apps/kvm-pilot",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "apps/landing": {
       "name": "@-apps/landing",
     },
@@ -417,6 +423,12 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/kvm-pilot": {
+      "name": "@-apps/ai.leonsilicon.kvm-pilot",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "www/ai/leonsilicon/linear-slack": {
       "name": "@-apps/ai.leonsilicon.linear-slack",
       "dependencies": {
@@ -546,6 +558,8 @@
 
     "@-apps/ai.leonsilicon.grokbot22zami": ["@-apps/ai.leonsilicon.grokbot22zami@workspace:www/ai/leonsilicon/grokbot22zami"],
 
+    "@-apps/ai.leonsilicon.kvm-pilot": ["@-apps/ai.leonsilicon.kvm-pilot@workspace:www/ai/leonsilicon/kvm-pilot"],
+
     "@-apps/ai.leonsilicon.linear-slack": ["@-apps/ai.leonsilicon.linear-slack@workspace:www/ai/leonsilicon/linear-slack"],
 
     "@-apps/ai.leonsilicon.orcahermes": ["@-apps/ai.leonsilicon.orcahermes@workspace:www/ai/leonsilicon/orcahermes"],
@@ -573,6 +587,8 @@
     "@-apps/grok-bot-roster": ["@-apps/grok-bot-roster@workspace:apps/grok-bot-roster"],
 
     "@-apps/grokbot22zami": ["@-apps/grokbot22zami@workspace:apps/grokbot22zami"],
+
+    "@-apps/kvm-pilot": ["@-apps/kvm-pilot@workspace:apps/kvm-pilot"],
 
     "@-apps/landing": ["@-apps/landing@workspace:apps/landing"],
 

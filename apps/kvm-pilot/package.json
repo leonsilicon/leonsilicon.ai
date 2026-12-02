@@ -1,0 +1,13 @@
+{
+  "name": "@-apps/kvm-pilot",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#kvm-pilot"
+  }
+}

@@ -37,7 +37,11 @@
         </div>
         <ol class="flow" role="list" aria-label="Service flow">
           <li><strong>MCP client</strong><small>Streamable HTTP with a bearer token</small></li>
-          <li><strong>Python Worker</strong><small>Authentication and session reuse</small></li>
+          <li><strong>Worker</strong><small>Bearer check, then a private tunnel</small></li>
+          <li>
+            <strong>Python server</strong
+            ><small>On Leon’s Paperclip host, with session reuse</small>
+          </li>
           <li><strong>Cronometer</strong><small>Diary, food database, and account data</small></li>
         </ol>
       </div>
@@ -46,10 +50,11 @@
         <h2>How it works</h2>
         <div class="guide-body">
           <p>
-            A Python Worker wraps the unofficial
+            A small Python server on Leon’s Paperclip host wraps the unofficial
             <a href="https://github.com/rollecode/cronometer-mcp">cronometer-mcp connector</a>,
-            which talks to Cronometer’s mobile API. The Worker stores the upstream session in
-            Cloudflare KV to avoid signing in for each request.
+            which talks to Cronometer’s mobile API, and keeps the upstream session on disk to avoid
+            signing in for each request. This Worker checks the bearer token and reaches the server
+            through a Workers VPC service and a Cloudflare Tunnel with no public hostname.
           </p>
           <p>
             The tools can look up foods and read the diary, as well as add, edit, or delete entries.
@@ -85,13 +90,16 @@
               in the
               <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/.env.schema"
                 >environment schema</a
-              >. Set your Cronometer login and <code>CRONOMETER_HTTP_TOKEN</code> in Infisical, and
-              set the public hostname and KV binding for your Worker.
+              >
+              and its <code>#cronometer-host</code> group for the server. Set your Cronometer login
+              and <code>CRONOMETER_HTTP_TOKEN</code> in Infisical, and point the Worker’s VPC
+              binding at your own tunnel.
             </li>
             <li>
-              <strong>Build and deploy.</strong> Install the repository toolchain and
-              <code>uv</code> for the Python dependencies. Run the command below from the repository
-              root, then connect your client and call <code>get_profile</code>.
+              <strong>Build and deploy.</strong> Deploy the server with
+              <code>apps/cronometer/_deploy-cronometer-host.sh</code> and the Worker with the
+              command below from the repository root, then connect your client and call
+              <code>get_profile</code>.
               <div class="snippet">
                 <code id="deploy-command">vpr -w deploy:cronometer</code>
                 <button

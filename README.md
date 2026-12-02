@@ -13,6 +13,7 @@ Services for Leon's agents (Hermes Cloud and others), each a Cloudflare Worker o
 | Live service                                            | What it does                                                        |
 | ------------------------------------------------------- | ------------------------------------------------------------------- |
 | [Cronometer MCP](https://cronometer.leonsilicon.ai/)    | Gives authorized agents access to Leon's Cronometer food diary      |
+| [kvm-pilot MCP](https://kvm-pilot.leonsilicon.ai/)      | Out-of-band control of Leon's Mac mini through his Comet KVM        |
 | [Slack Puppet](https://slack-puppet.leonsilicon.ai/)    | Lets Hermes post as Leon and delegated agents reply in task threads |
 | [slack22linear](https://linear-slack.leonsilicon.ai/)   | Syncs Slack issue channels and Linear comments                      |
 | [AutoLinear](https://autolinear.leonsilicon.ai/)        | Makes a Linear issue and channel for eligible Slack messages        |
