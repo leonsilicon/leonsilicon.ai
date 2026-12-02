@@ -157,6 +157,7 @@ export class SlackGateway {
       ? new CodexRelay({
           dataDir: opts.config.dataDir,
           beeperBin: opts.config.beeperBin,
+          beeperHome: opts.config.beeperHome,
           log: (level, msg) => this.log(level, msg),
         })
       : null;

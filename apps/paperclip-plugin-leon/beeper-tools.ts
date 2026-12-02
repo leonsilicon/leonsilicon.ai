@@ -8,6 +8,7 @@ import {
   type AgentLabel,
   type CodexRelay,
 } from "#agent-threads";
+import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
 import type { SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
@@ -43,7 +44,7 @@ export class BeeperAndGrokTools {
     }
     try {
       const { stdout } = await execFileAsync(this.config.beeperBin, args, {
-        env: { ...process.env, BEEPERD_HOME: this.config.beeperHome },
+        env: childEnv({ BEEPERD_HOME: this.config.beeperHome }),
         timeout: 175_000,
         maxBuffer: 8 * 1024 * 1024,
       });

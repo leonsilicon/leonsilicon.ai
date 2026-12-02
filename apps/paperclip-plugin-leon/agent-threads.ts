@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { slackPermalink } from "@-/ai.leonsilicon.configs.hermes-mirrors/slack";
+import { childEnv } from "#child-env";
 import type { SlackWebClient } from "#slack-client";
 
 const execFileAsync = promisify(execFile);
@@ -206,6 +207,7 @@ interface PendingCodexReply {
 export class CodexRelay {
   private readonly db: DatabaseSync;
   private readonly beeperBin: string;
+  private readonly beeperHome: string;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = false;
@@ -213,6 +215,8 @@ export class CodexRelay {
   constructor(opts: {
     dataDir: string;
     beeperBin: string;
+    // Without it beeperd looks in /opt/data/beeperd (Hermes Cloud's path), which doesn't exist here.
+    beeperHome: string;
     log: (level: "info" | "warn" | "error", msg: string) => void;
   }) {
     const dir = path.join(opts.dataDir, "agent-threads");
@@ -239,6 +243,7 @@ export class CodexRelay {
       );
     `);
     this.beeperBin = opts.beeperBin;
+    this.beeperHome = opts.beeperHome;
     this.log = opts.log;
   }
 
@@ -331,7 +336,11 @@ export class CodexRelay {
     const { stdout } = await execFileAsync(
       this.beeperBin,
       ["tool", "send_message", JSON.stringify(args)],
-      { timeout: 175_000, maxBuffer: 4 * 1024 * 1024 },
+      {
+        env: childEnv({ BEEPERD_HOME: this.beeperHome }),
+        timeout: 175_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
     );
     const rec = extractBeeperReceipt(stdout);
     return rec.slack_identifier === `slack:${row.channel}/${row.root}` && Boolean(rec.event_id);

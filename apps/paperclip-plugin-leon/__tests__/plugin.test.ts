@@ -120,6 +120,7 @@ test("agent-threads CodexRelay persists routes, pins room, and queues ordered re
     const relay = new CodexRelay({
       dataDir: dir,
       beeperBin: "/nonexistent/beeperd",
+      beeperHome: dir,
       log: () => {},
     });
 
