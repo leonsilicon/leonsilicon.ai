@@ -14,6 +14,7 @@ import { attributedReply, CodexRelay, extractThreadReply, isCodexPost } from "#a
 import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID } from "#constants";
 import {
+  markdownToSlack,
   SlackSocketModeClient,
   SlackWebClient,
   splitSlackMrkdwn,
@@ -979,7 +980,7 @@ export class SlackGateway {
         }
         if (!handledByProgress) {
           const replyThreadTs = replyFlat ? undefined : (threadTs ?? ts);
-          const chunks = splitSlackMrkdwn(trimmed, 3500);
+          const chunks = splitSlackMrkdwn(markdownToSlack(trimmed));
           for (const chunk of chunks) {
             await this.slack.postMessage({
               channel,

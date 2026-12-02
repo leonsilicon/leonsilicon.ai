@@ -1,6 +1,6 @@
 import { slackOwnThreadReply } from "@-/ai.leonsilicon.configs.leon-policies";
 import type { LeonPluginConfig } from "#config";
-import type { SlackWebClient } from "#slack-client";
+import { markdownToSlack, type SlackWebClient } from "#slack-client";
 
 const CHAR_LIMIT = 3500;
 
@@ -72,7 +72,7 @@ export class OwnThreadReplyService {
           const res = await this.slack.postMessage({
             channel,
             thread_ts: thread,
-            text: body,
+            text: markdownToSlack(body),
           });
           if (!res.ok) {
             return { success: false, error: res.error ?? "chat.postMessage failed" };

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { hermes22muse } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
-import { SlackWebClient, splitSlackMrkdwn } from "#slack-client";
+import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
@@ -643,7 +643,7 @@ elif action == "file":
     if (hermes22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
       const res = await this.slack.postMessage({
         channel: turn.chat_id,
-        text: finalText,
+        text: markdownToSlack(finalText),
       });
       const postedTs = typeof res.ts === "string" ? res.ts : undefined;
       const note = hermes22muse.pingedOwnerNote(turn.chat_id, postedTs);
@@ -678,13 +678,14 @@ elif action == "file":
       text: string;
       ts: string;
     }[];
-    const answerParts = card.answer ? splitSlackMrkdwn(card.answer, 2800) : [""];
+    const answer = markdownToSlack(card.answer);
+    const answerParts = splitSlackMrkdwn(answer, 2800);
     const rendered = hermes22muse.progressMessage(
       channel,
       null,
       card.summary,
       reports,
-      card.answer,
+      answer,
       card.quick_answer,
       card.revision,
       answerParts,
@@ -740,7 +741,7 @@ elif action == "file":
         const res = await this.slack.postMessage({
           channel,
           thread_ts: params.thread_ts || turn?.thread_id || turn?.message_id,
-          text: params.summary,
+          text: markdownToSlack(params.summary),
         });
         return { ok: res.ok, ts: res.ts };
       }
@@ -761,7 +762,7 @@ elif action == "file":
       await this.slack.postMessage({
         channel,
         thread_ts: card.root_ts,
-        text: params.summary.trim(),
+        text: markdownToSlack(params.summary.trim()),
       });
     }
     await this.renderProgressCard(channel);

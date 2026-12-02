@@ -17,7 +17,8 @@ import { API_ROUTE_KEYS, PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
 import manifest from "#manifest";
 import { isMuseChatId, MuseService, operationId } from "#muse";
-import { SlackWebClient } from "#slack-client";
+import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
+import type { SlackTurnContext } from "#slack-gateway";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
 
 function makeTempDir(): string {
@@ -220,6 +221,108 @@ test("slack-own-thread-reply validates channel, ts, and live Slack availability"
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Paperclip Markdown becomes Slack formatting without changing native mentions or code", () => {
+  const markdown = [
+    "<@UOWNER1> **Two missing submissions**",
+    "",
+    "- **Overdue:** [Scaffolding #3](https://example.test/assignments/3?x=1&y=2)",
+    "- **Friday — [Tutorial Set 6](https://example.test/Set_(6)):** review <#C1234567|course>",
+    "> Already formatted with *Slack bold* and <https://example.test|a Slack link>.",
+    "`**literal** <@UOWNER1>`",
+    "```",
+    "- **example**",
+    "```",
+    "<@UAUTOLINEAR> move executing --until 45m",
+  ].join("\n");
+  assert.equal(
+    markdownToSlack(markdown),
+    [
+      "<@UOWNER1> *Two missing submissions*",
+      "",
+      "• *Overdue:* <https://example.test/assignments/3?x=1&amp;y=2|Scaffolding #3>",
+      "• *Friday — <https://example.test/Set_(6)|Tutorial Set 6>:* review <#C1234567|course>",
+      "> Already formatted with *Slack bold* and <https://example.test|a Slack link>.",
+      "`**literal** &lt;@UOWNER1&gt;`",
+      "```",
+      "- **example**",
+      "```",
+      "<@UAUTOLINEAR> move executing --until 45m",
+    ].join("\n"),
+  );
+});
+
+test("splitting a long Slack reply keeps labeled links intact", () => {
+  const prefix = "Read the latest details at";
+  const link = "<https://example.test/course|the course assignment>";
+  assert.deepEqual(splitSlackMrkdwn(`${prefix} ${link} tomorrow`, 60), [
+    prefix,
+    `${link} tomorrow`,
+  ]);
+});
+
+test("Task Progress formats stored answers and posts an owner mention as a new message", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const channel = "C1234567";
+  const progressTs = "1795000001.000001";
+  const postedTs = "1795000002.000001";
+  const slack = new SlackWebClient("");
+  const call = t.mock.method(
+    slack,
+    "call",
+    async (_method: string, params: Record<string, unknown> = {}) => ({
+      ok: true,
+      ts: params.blocks ? progressTs : postedTs,
+    }),
+  );
+  const muse = new MuseService({
+    config: baseConfig(dir),
+    slack,
+    getActiveTurn: () => undefined,
+    log: () => undefined,
+  });
+  const turn: SlackTurnContext = {
+    platform: "slack",
+    user_id: "UOWNER1",
+    scope_id: "T1",
+    chat_id: channel,
+    channel_name: "leon-661-course-deadlines",
+    message_id: "1795000000.000001",
+    is_dm: false,
+    is_issue_channel: true,
+    is_agent_report: false,
+  };
+  await muse.onStartTaskThread(turn);
+
+  const answer = "**Friday:** [Tutorial Set 6](https://example.test/assignment)";
+  const formatted = "*Friday:* <https://example.test/assignment|Tutorial Set 6>";
+  await muse.onTaskTurnFinished(turn, answer);
+  const [update, card] = call.mock.calls[1]!.arguments;
+  assert.equal(update, "chat.update");
+  assert.ok(card);
+  assert.equal(card.ts, progressTs);
+  assert.equal(card.text, `*Update from Hermes*\n${formatted}`);
+  assert.deepEqual(card.blocks, [
+    {
+      type: "section",
+      block_id: "hermes-task-progress/answer/2",
+      text: { type: "mrkdwn", text: card.text, verbatim: true },
+    },
+  ]);
+
+  const result = await muse.onTaskTurnFinished(turn, `<@UOWNER1> ${answer}`);
+  assert.deepEqual(result, { handled: true, postedTs });
+  const [post, message] = call.mock.calls[2]!.arguments;
+  assert.equal(post, "chat.postMessage");
+  assert.ok(message);
+  assert.equal(message.channel, channel);
+  assert.equal(message.text, `<@UOWNER1> ${formatted}`);
+  assert.equal(message.thread_ts, undefined);
+  const [, note] = call.mock.calls[3]!.arguments;
+  assert.ok(note);
+  assert.match(String(note.text), /\|a new message>/);
 });
 
 test("autodeploy requires valid bearer token and persists deploy records", async () => {

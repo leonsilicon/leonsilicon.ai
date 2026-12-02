@@ -1,3 +1,42 @@
+const SLACK_CODE_OR_LINK =
+  /```[\s\S]*?(?:```|$)|`[^`\n]+`|<(?:@[UW][A-Z0-9]+|#[CGD][A-Z0-9]+|!(?:here|channel|everyone|subteam\^[A-Z0-9]+|date\^[^<>\n|]+)|(?:https?:\/\/|mailto:)[^<>\s|]+)(?:\|[^<>\n]*)?>/g;
+
+function escapeSlackText(text: string): string {
+  return text
+    .replace(/&(?!amp;|lt;|gt;)/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Agent replies can mix Markdown with Slack mentions, links, and single-marker formatting. */
+export function markdownToSlack(markdown: string): string {
+  const saved: string[] = [];
+  const hold = (text: string) => `\uE000${saved.push(text) - 1}\uE001`;
+  const restore = (text: string) =>
+    text.replace(/\uE000(\d+)\uE001/g, (token, index: string) => saved[Number(index)] ?? token);
+  const prose = markdown
+    .replace(/\r\n/g, "\n")
+    .replace(SLACK_CODE_OR_LINK, (token) =>
+      hold(token.startsWith("`") ? escapeSlackText(token) : token),
+    )
+    .replace(
+      /!?\[([^\]\n]*)\]\(((?:https?:\/\/|mailto:)(?:[^()\s<>]|\([^()\s<>]*\))+)(?:[ \t]+"[^"\n]*")?\)/g,
+      (_, label: string, url: string) =>
+        hold(
+          `<${escapeSlackText(url).replaceAll("|", "%7C")}|${escapeSlackText(restore(label || url))}>`,
+        ),
+    )
+    .replace(/^>+/gm, hold);
+  const formatted = escapeSlackText(prose)
+    .replace(/^([ \t]*)[-*+] +/gm, "$1• ")
+    .replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g, "*$1$2*")
+    .replace(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/gm, (_, heading: string) =>
+      /^\*[^*]+\*$/.test(heading) ? heading : `*${heading}*`,
+    )
+    .replace(/~~([^~\n]+)~~/g, "~$1~");
+  return restore(formatted);
+}
+
 export function splitSlackMrkdwn(text: string, maxChars = 3500): string[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
@@ -8,6 +47,15 @@ export function splitSlackMrkdwn(text: string, maxChars = 3500): string[] {
     let cut = rest.lastIndexOf("\n", maxChars);
     if (cut < maxChars * 0.4) cut = rest.lastIndexOf(" ", maxChars);
     if (cut < maxChars * 0.2) cut = maxChars;
+    for (const token of rest.matchAll(SLACK_CODE_OR_LINK)) {
+      if (token.index >= cut) break;
+      const end = token.index + token[0].length;
+      if (end <= cut) continue;
+      if (token[0].length <= maxChars) cut = token.index || end;
+      break;
+    }
+    // Keep Unicode surrogate pairs together when the text has no word boundary.
+    if (cut > 1 && /[\uD800-\uDBFF]/u.test(rest.charAt(cut - 1))) cut -= 1;
     chunks.push(rest.slice(0, cut).trimEnd());
     rest = rest.slice(cut).trimStart();
   }
