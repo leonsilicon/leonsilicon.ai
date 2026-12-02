@@ -2,7 +2,9 @@
   "name": "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#workers": "./workers.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
