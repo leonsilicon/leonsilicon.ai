@@ -1,1 +1,6 @@
-// oxlint-disable unicorn/no-empty-file -- Reserved for this package's public exports.
+export { authorized, grokCatalog, serveMcp, type ToolEndpoint } from "#mcp";
+export type { ApprovalRelay, RelayBox, RelayPorts, RepairHost } from "#ports";
+export { GrokRelayCore } from "#relay";
+export type { RelayStorage, SqlValue } from "#store";
+export type { ToolSnapshot } from "#tools";
+export { grokAdmin, linearIssues, slackPuppet, type Upstream } from "#upstreams";
