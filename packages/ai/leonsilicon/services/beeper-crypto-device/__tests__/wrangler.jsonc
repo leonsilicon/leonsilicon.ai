@@ -1,0 +1,11 @@
+{
+  "name": "beeper-crypto-test",
+  "main": "workerd-worker.ts",
+  "compatibility_date": "2026-11-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "dev": { "inspector_port": 0 },
+  "durable_objects": {
+    "bindings": [{ "name": "DEVICE", "class_name": "TestDevice" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestDevice"] }],
+}
