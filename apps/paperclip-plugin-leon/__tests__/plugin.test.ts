@@ -16,6 +16,7 @@ import { parseDisabledFeatures, parseEnvFile, type LeonPluginConfig } from "#con
 import { API_ROUTE_KEYS, PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
 import manifest from "#manifest";
+import { isMuseChatId, MuseService, operationId } from "#muse";
 import { SlackWebClient } from "#slack-client";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
 
@@ -299,6 +300,58 @@ test("slack-gateway sqlite schema supports lost-turn boot settlement", () => {
     const stale = db.prepare("SELECT * FROM active_turns WHERE status = 'running'").all();
     assert.equal(stale.length, 1);
     db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hermes22muse handoff IDs are UUIDs Muse accepts, matching Hermes's uuid5 scheme", () => {
+  // python3 -c 'import uuid;print(uuid.uuid5(uuid.NAMESPACE_URL,"hermes22muse/T1/C1/1.2"))'
+  assert.equal(operationId("T1", "C1", "1.2"), "b160b460-0471-54a5-8286-22f6ade6d4ab");
+  assert.ok(isMuseChatId(operationId("x")));
+  assert.ok(!isMuseChatId("h_00f018d479222ab3"));
+});
+
+test("hermes22muse re-keys legacy h_ handoffs to UUIDs across relay tables", () => {
+  const dir = makeTempDir();
+  try {
+    const dbDir = path.join(dir, "hermes22muse");
+    const first = new MuseService({
+      config: baseConfig(dir),
+      slack: new SlackWebClient(""),
+      getActiveTurn: () => undefined,
+      log: () => undefined,
+    });
+    first.stop();
+    const db = new DatabaseSync(path.join(dbDir, "relay.db"));
+    db.prepare(
+      "INSERT INTO handoffs(id, team, channel, request, root, actor) VALUES ('h_abc', 'T', 'C1', '1.1', '1.2', 'U')",
+    ).run();
+    db.prepare("INSERT INTO inbound(handoff_id, ts, text) VALUES ('h_abc', '1.1', 'hi')").run();
+    db.prepare("INSERT INTO posted(handoff_id, post_key) VALUES ('h_abc', 'k')").run();
+    db.close();
+
+    const logs: string[] = [];
+    const second = new MuseService({
+      config: baseConfig(dir),
+      slack: new SlackWebClient(""),
+      getActiveTurn: () => undefined,
+      log: (_l, m) => logs.push(m),
+    });
+    second.stop();
+    const check = new DatabaseSync(path.join(dbDir, "relay.db"));
+    const id = operationId("rekey", "h_abc");
+    assert.equal((check.prepare("SELECT id FROM handoffs").get() as { id: string }).id, id);
+    assert.equal(
+      (check.prepare("SELECT handoff_id FROM inbound").get() as { handoff_id: string }).handoff_id,
+      id,
+    );
+    assert.equal(
+      (check.prepare("SELECT handoff_id FROM posted").get() as { handoff_id: string }).handoff_id,
+      id,
+    );
+    check.close();
+    assert.ok(logs.some((m) => m.includes("re-keyed handoff h_abc")));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

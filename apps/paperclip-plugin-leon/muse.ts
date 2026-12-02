@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -50,6 +50,28 @@ function scheduleRequestText(title: string, when?: string, scheduleId?: string):
     "Set up the trigger only. Do not run it now. Do not add any work instructions or actions " +
     "to the schedule. Return the schedule ID, title, prompt and timing so I can verify them."
   );
+}
+
+// Muse chat IDs must be UUIDs: Muse answers HTTP 400 for anything else (the
+// 2026-12-01 port used "h_<hex>" and no handoff reached Muse). Same scheme as
+// Hermes's relay.operation_id, so a request keeps its side chat across both.
+const URL_NAMESPACE = Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex");
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function operationId(...parts: string[]): string {
+  const bytes = createHash("sha1")
+    .update(URL_NAMESPACE)
+    .update("hermes22muse/" + parts.join("/"))
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function isMuseChatId(id: string): boolean {
+  return UUID_RE.test(id);
 }
 
 class MuseMcpClient {
@@ -198,6 +220,7 @@ export class MuseService {
   private scheduleTimer: ReturnType<typeof setInterval> | null = null;
   private routineSyncTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  private rekeyed: { id: string; channel: string; root: string | null }[] = [];
   private routesCache: { method: string; http: string; path: string }[] | null = null;
 
   constructor(opts: {
@@ -285,6 +308,40 @@ export class MuseService {
         PRIMARY KEY (schedule_id, run_id)
       );
     `);
+    this.rekeyed = this.rekeyNonUuidHandoffs();
+  }
+
+  // Handoffs made before Muse chat IDs were UUIDs can never reach Muse; give
+  // each a UUID (stable per old ID) so its queued messages go out.
+  private rekeyNonUuidHandoffs(): { id: string; channel: string; root: string | null }[] {
+    const rows = this.db.prepare("SELECT id, channel, root FROM handoffs").all() as {
+      id: string;
+      channel: string;
+      root: string | null;
+    }[];
+    const moved: { id: string; channel: string; root: string | null }[] = [];
+    for (const row of rows) {
+      if (isMuseChatId(row.id)) continue;
+      const id = operationId("rekey", row.id);
+      this.db.exec("BEGIN");
+      try {
+        for (const [table, column] of [
+          ["handoffs", "id"],
+          ["inbound", "handoff_id"],
+          ["transcript", "handoff_id"],
+          ["posted", "handoff_id"],
+        ] as const) {
+          this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(id, row.id);
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+      this.log("info", `hermes22muse: re-keyed handoff ${row.id} → ${id}`);
+      moved.push({ id, channel: row.channel, root: row.root });
+    }
+    return moved;
   }
 
   private tableColumns(table: string): Set<string> {
@@ -371,6 +428,17 @@ export class MuseService {
   }
 
   start(): void {
+    for (const moved of this.rekeyed.splice(0)) {
+      if (!moved.root || !this.slack.token) continue;
+      void this.slack
+        .postMessage({
+          channel: moved.channel,
+          thread_ts: moved.root,
+          text: `Side chat (corrected): ${hermes22muse.sideChat(moved.id)}`,
+          unfurl_links: false,
+        })
+        .catch(() => undefined);
+    }
     if (this.mcp.available()) {
       this.pollTimer = setInterval(() => void this.pollTick(), 3_000);
     }
@@ -781,9 +849,8 @@ elif action == "file":
       find: async (team: string, channel: string, request?: string, thread?: string) =>
         this.findHandoff(team, channel, request, thread),
       handoffId: (team: string, channel: string, message: string) =>
-        "h_" +
-        createHash("sha256").update(`${team}/${channel}/${message}`).digest("hex").slice(0, 16),
-      newHandoffId: () => "h_" + randomBytes(8).toString("hex"),
+        operationId(team, channel, message),
+      newHandoffId: () => randomUUID(),
       create: async (
         team: string,
         channel: string,
@@ -794,7 +861,7 @@ elif action == "file":
         threadText: string,
         jobId?: string,
       ) => {
-        const id = jobId ?? "h_" + randomBytes(8).toString("hex");
+        const id = jobId ?? randomUUID();
         let root: string | null = thread;
         if (
           /^[CG]/.test(channel) &&
