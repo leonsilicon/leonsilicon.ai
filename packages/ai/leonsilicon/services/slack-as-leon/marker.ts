@@ -30,6 +30,23 @@ export const GROK_BOT_GROUP = AGENT_GROUPS.grok;
 
 /** Reserved UUID group for Grok messages delivered by slack22grokbot. */
 export const GROK_BRIDGE_GROUP = "4b22";
+export const AGENT_POST = "leonsilicon_agent_post/";
+
+/** Slack may omit client_msg_id on a bot post. Its first block then carries the same marker. */
+export function slackAgentMarker(message: {
+  client_msg_id?: unknown;
+  bot_id?: unknown;
+  blocks?: unknown;
+}): string | undefined {
+  if (typeof message.client_msg_id === "string" && isMarked(message.client_msg_id))
+    return message.client_msg_id;
+  if (!message.bot_id || !Array.isArray(message.blocks)) return undefined;
+  for (const block of message.blocks) {
+    const id: unknown = block?.block_id;
+    if (typeof id === "string" && id.startsWith(AGENT_POST)) return id.slice(AGENT_POST.length);
+  }
+  return undefined;
+}
 
 /** A fresh UUID whose first group is the marker (and, for an agent's post, the second too). */
 export function newClientMsgId(poster: Poster = "hermes"): string {

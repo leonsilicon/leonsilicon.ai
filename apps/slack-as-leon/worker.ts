@@ -1,7 +1,9 @@
 import {
   botClient,
   createHandler,
+  createPrivateSlackReads,
   loadConfig,
+  privateSessionClient,
   sessionClient,
   SlackAsLeon,
 } from "@-/ai.leonsilicon.services.slack-as-leon";
@@ -33,6 +35,12 @@ interface Env {
   SLACK22GROK_BOT_TOKEN?: string;
   SLACK22CODEX_BOT_TOKEN?: string;
   SLACK_HERMES_USER_ID?: string;
+  SLACK_PUPPET_RELAY_TEAM?: string;
+  SLACK_PUPPET_CODEX_READ_TOKEN?: string;
+  SLACK_PUPPET_CODEX_APP_USERS?: string;
+  SLACK_PUPPET_MARKER_READ_TOKEN?: string;
+  SLACK_PUPPET_MARKER_CHANNELS?: string;
+  SLACK_PUPPET_MARKER_WRITERS?: string;
 }
 
 function kvRateStore(kv: KVNamespace, prefix = "post"): RateStore {
@@ -66,6 +74,25 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const page = await serveSite(request, env.ASSETS);
     if (page) return page;
+    if (env.SLACK_PUPPET_CODEX_READ_TOKEN || env.SLACK_PUPPET_MARKER_READ_TOKEN) {
+      const reads = createPrivateSlackReads(
+        {
+          team: env.SLACK_PUPPET_RELAY_TEAM,
+          codexToken: env.SLACK_PUPPET_CODEX_READ_TOKEN,
+          codexAppUsers: env.SLACK_PUPPET_CODEX_APP_USERS,
+          markerToken: env.SLACK_PUPPET_MARKER_READ_TOKEN,
+          markerChannels: env.SLACK_PUPPET_MARKER_CHANNELS,
+          markerWriters: env.SLACK_PUPPET_MARKER_WRITERS,
+        },
+        () =>
+          privateSessionClient({
+            token: env.SLACK_SESSION_TOKEN,
+            cookie: env.SLACK_SESSION_COOKIE,
+          }),
+      );
+      const read = await reads(request);
+      if (read) return read;
+    }
     handler ??= build(env);
     return handler(request);
   },

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { Directory, linkBotMentions, type SlackUser } from "#directory";
 import {
   agentOf,
+  AGENT_POST,
   CLIENT_MSG_ID_PREFIX,
   GROK_BOT_GROUP,
   GROK_BRIDGE_GROUP,
@@ -133,8 +134,6 @@ interface RawMessage {
   files?: { name?: string; title?: string; permalink?: string }[];
 }
 
-const AGENT_POST = "leonsilicon_agent_post/";
-
 function messageMarker(message: RawMessage): string | undefined {
   if (isMarked(message.client_msg_id)) return message.client_msg_id;
   return (
@@ -174,13 +173,13 @@ const GATEWAY_NOTICE =
   /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:Interrupting current task|Queued for the next turn|Steered into current run|Redirected current run|Subagent working|Compressing context|Gateway (?:restarting|shutting down|is )|Working —|Agent is running|Another turn is still running|Turn setup stalled|Still starting this turn|This agent is draining)/u;
 
 /** A bot's post that is one of Hermes's gateway notices, never an answer. */
-const isGatewayNotice = (raw: RawMessage): boolean =>
+export const isGatewayNotice = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
   !raw.files?.length &&
   GATEWAY_NOTICE.test(raw.text ?? "");
 
 /** Hermes leaves these replies in Slack for Leon. They do not ask a delegated agent to act. */
-const isTaskProgressNote = (raw: RawMessage): boolean =>
+export const isTaskProgressNote = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
   (raw.blocks?.some((block) => block.block_id?.startsWith("hermes-task-progress-note/")) ?? false);
 

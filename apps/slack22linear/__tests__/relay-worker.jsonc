@@ -1,0 +1,16 @@
+{
+  "name": "beeper-slack-ingress-test",
+  "main": "relay-worker.ts",
+  "compatibility_date": "2026-11-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "dev": { "inspector_port": 0 },
+  "durable_objects": { "bindings": [{ "name": "SYNC", "class_name": "TestSync" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestSync"] }],
+  "vars": {
+    "SLACK_RELAY_TEAM_ID": "TLOCAL",
+    "SLACK_LEON_USER_ID": "UOWNER",
+    "SLACK_HERMES_USER_ID": "UHERMES",
+    "LINEAR_SYNC_SLACK_SIGNING_SECRET": "signed-slack-fixture",
+    "LINEAR_SYNC_ADMIN_TOKEN": "admin-fixture",
+  },
+}
