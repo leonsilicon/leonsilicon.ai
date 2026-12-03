@@ -2,7 +2,9 @@
   "name": "@-/ai.leonsilicon.services.whatsapp2slack",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#config": "./config.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },

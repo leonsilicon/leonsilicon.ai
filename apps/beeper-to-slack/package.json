@@ -2,7 +2,12 @@
   "name": "@-apps/beeper-to-slack",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#worker": "./worker.ts",
+    "#runtime": "./runtime.ts",
+    "#networks": "./networks.ts",
+    "#test-feed-harness": "./__tests__/feed-harness.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
@@ -18,6 +23,11 @@
     "@-/ai.leonsilicon.services.x2slack": "workspace:*"
   },
   "devDependencies": {
+    "@-/ai.leonsilicon.services.waker": "workspace:*",
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#beeper-to-slack"
   }
 }
