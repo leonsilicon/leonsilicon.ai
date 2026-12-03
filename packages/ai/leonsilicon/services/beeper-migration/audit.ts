@@ -22,12 +22,18 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   const counts: Record<string, number> = {};
   let foreignSends = 0;
   let holds = 0;
+  const metadataHolds: string[] = [];
   let head = 0;
   let coveredSince = 0;
   for (const manifest of manifests) {
     for await (const { records } of readChunks(directory, manifest)) {
       for (const record of records) {
         if (record.type === "writer-fence") continue;
+        if (record.type === "metadata-hold") {
+          metadataHolds.push(record.path);
+          holds++;
+          continue;
+        }
         if (record.type === "journal-eviction") {
           requireMigration(!evictions.has(record.eventId), "Duplicate journal eviction.");
           evictions.set(record.eventId, { seq: record.seq, rev: record.rev });
@@ -192,6 +198,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
       statusCounts,
       foreignSends,
       holds,
+      ...(metadataHolds.length ? { metadataHolds } : {}),
     },
   };
 }

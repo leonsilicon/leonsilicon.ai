@@ -42,6 +42,7 @@ export function writerFence(value: unknown): WriterFence {
 export type StateRecord =
   | { type: "row"; table: RowTable; row: JsonObject }
   | { type: "writer-fence"; fence: WriterFence }
+  | { type: "metadata-hold"; path: string; digest: string }
   | { type: "journal-eviction"; eventId: string; seq: number; rev: number }
   | { type: "hold"; reason: "ambiguous-effect" | "legacy-provisioning"; id: string }
   | { type: "file"; name: string; path: (string | number)[]; value: JsonValue };
@@ -160,6 +161,18 @@ export function decodeRecords(bytes: Uint8Array, kind: ExportKind): StateRecord[
       requireMigration(
         typeof value.table === "string" && tables.includes(value.table) && isRecord(value.row),
         "Unexpected migration table.",
+      );
+    } else if (value.type === "metadata-hold") {
+      requireMigration(
+        kind === "sends" &&
+          typeof value.path === "string" &&
+          value.path.length <= 4096 &&
+          /^\/_matrix\/client\/v3\/user\/[^/]+(?:\/rooms\/[^/]+)?\/account_data\/ai\.leonsilicon\.linear\.(issue|project|project_visibility)$/.test(
+            value.path,
+          ) &&
+          typeof value.digest === "string" &&
+          /^[a-f0-9]{64}$/.test(value.digest),
+        "Invalid Matrix metadata hold.",
       );
     } else if (value.type === "writer-fence") {
       requireMigration(kind === "sends", "Unexpected writer fence.");

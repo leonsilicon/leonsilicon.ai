@@ -1107,7 +1107,7 @@ void test(
         headers: {
           authorization: "Bearer " + currentToken,
           "content-type": "text/plain",
-          "x-beeper-filename": "old-token.txt",
+          "x-beeper-filename": "previous.txt",
           "content-length": "8",
         },
         body: "old token".slice(0, 8),

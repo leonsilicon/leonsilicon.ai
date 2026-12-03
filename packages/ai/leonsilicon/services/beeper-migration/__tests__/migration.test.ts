@@ -257,7 +257,13 @@ test("rollback accepts exact aged-out cutover evidence and refuses a missing row
     [
       "parked",
       [...baseline.slice(1), floor, eviction],
-      [{ type: "hold", reason: "ambiguous-effect", id: "matrix-account-data:project" }],
+      [
+        {
+          type: "metadata-hold",
+          path: "/_matrix/client/v3/user/%40a%3Atest/rooms/%21r%3Atest/account_data/ai.leonsilicon.linear.project",
+          digest: "a".repeat(64),
+        },
+      ],
       false,
     ],
   ] as [string, StateRecord[], StateRecord[], boolean][]) {

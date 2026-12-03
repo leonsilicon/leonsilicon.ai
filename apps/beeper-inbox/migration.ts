@@ -188,15 +188,13 @@ export class StateMigration {
           idx,
           bytes.byteLength,
         );
-        for (const [ordinal, record] of records.entries()) {
-          this.storage.sql.exec(
-            "INSERT INTO migration_record VALUES (?,?,?,?)",
-            id,
-            idx,
-            ordinal,
-            JSON.stringify(record),
-          );
-        }
+        this.storage.sql.exec(
+          `INSERT INTO migration_record
+           SELECT ?,?,key,value FROM json_each(?)`,
+          id,
+          idx,
+          JSON.stringify(records),
+        );
       });
     return this.receipt(id, manifest.chunks.length, promoted);
   }
@@ -376,7 +374,17 @@ export class StateMigration {
     sql.exec(
       "CREATE TABLE IF NOT EXISTS migration_seen (key TEXT PRIMARY KEY); DELETE FROM migration_seen",
     );
-    for (const kind of ["journal", "directory", "sends"] as const) {
+    for (const table of ["journal", "journal_meta"] as const) {
+      const fields = columns[table].map(([name]) => name);
+      sql.exec(
+        `INSERT INTO ${table} (${fields.join(",")})
+         SELECT ${fields.map((name) => `json_extract(record,'$.row.${name}')`).join(",")}
+         FROM migration_record WHERE id=? AND json_extract(record,'$.table')=?`,
+        dataset + ".journal",
+        table,
+      );
+    }
+    for (const kind of ["directory", "sends"] as const) {
       for (const record of this.records(dataset + "." + kind)) {
         if (record.type !== "row") continue;
         const key = record.table + ":" + rowKey(record.table, record.row);
@@ -430,6 +438,7 @@ export class StateMigration {
     );
     let fence: WriterFence | undefined;
     for (const record of this.records(dataset + ".sends")) {
+      requireState(record.type !== "metadata-hold");
       if (record.type !== "writer-fence") continue;
       requireState(!fence);
       fence = record.fence;
@@ -585,8 +594,7 @@ export class StateMigration {
       this.freezeTable("directory", "directory_meta", sourceDeviceId);
       this.freezeTable("sends", "sends", sourceDeviceId);
       this.storage.sql.exec(
-        `INSERT INTO migration_frozen SELECT 'sends',json_object('type','hold',
-          'reason','ambiguous-effect','id','matrix-account-data:' || digest)
+        `INSERT INTO migration_frozen SELECT 'sends',json_object('type','metadata-hold','path',path,'digest',digest)
           FROM inbox_metadata_attempt ORDER BY path`,
       );
 
