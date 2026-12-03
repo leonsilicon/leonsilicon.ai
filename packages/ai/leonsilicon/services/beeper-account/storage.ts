@@ -1,0 +1,146 @@
+import type { Alarm } from "@-/ai.leonsilicon.services.beeper-contracts";
+
+export type SqlValue = string | number | null | ArrayBuffer;
+export interface AccountStorage extends Alarm {
+  sql: {
+    exec<T extends Record<string, SqlValue>>(query: string, ...values: SqlValue[]): Iterable<T>;
+  };
+  transactionSync<T>(run: () => T): T;
+}
+
+export const schema = `
+  CREATE TABLE IF NOT EXISTS account (
+    id INTEGER PRIMARY KEY CHECK(id = 1), device_id TEXT, user_id TEXT,
+    wrapped_session BLOB, verified_at INTEGER, mode TEXT NOT NULL DEFAULT 'off',
+    generation INTEGER NOT NULL DEFAULT 0, pusher_enabled INTEGER NOT NULL DEFAULT 0,
+    next_batch TEXT, filter_version INTEGER, active_until INTEGER NOT NULL DEFAULT 0,
+    send_until INTEGER NOT NULL DEFAULT 0, sent_room TEXT, sent_event TEXT, sent_bridge TEXT,
+    last_sync_ok INTEGER, coverage_anchor INTEGER, cutoff INTEGER, last_error TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0, signed_out INTEGER NOT NULL DEFAULT 0,
+    wake INTEGER NOT NULL DEFAULT 0, muted_at INTEGER, recovery INTEGER NOT NULL DEFAULT 0, refresh_requested_at INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT OR IGNORE INTO account(id) VALUES (1);
+  CREATE TABLE IF NOT EXISTS jobs (
+    kind TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
+    due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER, payload TEXT, PRIMARY KEY (kind, scope)
+  );
+  CREATE INDEX IF NOT EXISTS jobs_due ON jobs (due_at);
+  CREATE TABLE IF NOT EXISTS sync_round (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL UNIQUE,
+    from_token TEXT, next_token TEXT, phase TEXT NOT NULL, captured_at INTEGER NOT NULL,
+    base_revision INTEGER NOT NULL, recovering INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS sync_stage (
+    round_id INTEGER NOT NULL, section INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+    room_id TEXT, payload TEXT NOT NULL, bytes INTEGER NOT NULL,
+    PRIMARY KEY(round_id, section, ordinal)
+  );
+  CREATE TABLE IF NOT EXISTS round_room (
+    round_id INTEGER NOT NULL, room_id TEXT NOT NULL, membership TEXT NOT NULL,
+    limited INTEGER NOT NULL DEFAULT 0, prev_batch TEXT,
+    PRIMARY KEY (round_id, room_id)
+  );
+  CREATE TABLE IF NOT EXISTS room_gap (
+    room_id TEXT NOT NULL, from_token TEXT NOT NULL, to_token TEXT, page_token TEXT,
+    state TEXT NOT NULL, reason TEXT, round_id INTEGER NOT NULL, opened_at INTEGER NOT NULL,
+    pages INTEGER NOT NULL DEFAULT 0, event_id TEXT, PRIMARY KEY(room_id, from_token)
+  );
+  CREATE INDEX IF NOT EXISTS room_gap_round ON room_gap (round_id, state, room_id);
+  CREATE TABLE IF NOT EXISTS gap_cursor (
+    round_id INTEGER NOT NULL, room_id TEXT NOT NULL, token TEXT NOT NULL,
+    PRIMARY KEY(round_id, room_id, token)
+  );
+  CREATE TABLE IF NOT EXISTS gap_event (
+    round_id INTEGER NOT NULL, room_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY(round_id, room_id, ordinal)
+  );
+  CREATE TABLE IF NOT EXISTS event_seen (
+    room_id TEXT NOT NULL, event_id TEXT NOT NULL, ts INTEGER NOT NULL,
+    disposition TEXT NOT NULL, PRIMARY KEY(room_id, event_id)
+  );
+  CREATE INDEX IF NOT EXISTS event_seen_ts ON event_seen (ts);
+  CREATE TABLE IF NOT EXISTS room_anchor (
+    room_id TEXT PRIMARY KEY, event_id TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS journal (
+    seq INTEGER PRIMARY KEY, rev INTEGER NOT NULL UNIQUE, room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, is_me INTEGER NOT NULL,
+    type TEXT NOT NULL, text TEXT NOT NULL, html TEXT, ts INTEGER NOT NULL,
+    received_at INTEGER NOT NULL, edited INTEGER NOT NULL DEFAULT 0,
+    redacted INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0, reply_to TEXT, attachments INTEGER NOT NULL DEFAULT 0,
+    edit_ts INTEGER, edit_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS journal_room_rev ON journal(room_id, rev);
+  CREATE INDEX IF NOT EXISTS journal_room_ts ON journal(room_id, ts);
+  CREATE INDEX IF NOT EXISTS journal_received ON journal(received_at);
+  CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS pending_key (
+    event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    wire_event TEXT, sender TEXT NOT NULL, ts INTEGER NOT NULL, key_wake INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS pending_due ON pending_key(due_at);
+  CREATE INDEX IF NOT EXISTS pending_room ON pending_key(room_id, session_id);
+  CREATE TABLE IF NOT EXISTS redaction_target (
+    room_id TEXT NOT NULL, event_id TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY(room_id, event_id)
+  );
+  CREATE TABLE IF NOT EXISTS rooms (
+    room_id TEXT PRIMARY KEY, name TEXT, network TEXT NOT NULL, bridge TEXT,
+    is_direct INTEGER NOT NULL, member_count INTEGER, encrypted INTEGER NOT NULL,
+    canonical_alias TEXT, last_event_ts INTEGER, last_sender TEXT, tags TEXT NOT NULL,
+    heroes TEXT NOT NULL, updated_at INTEGER NOT NULL, source_revision INTEGER NOT NULL DEFAULT 0,
+    summary TEXT, explicit_name TEXT, search_key TEXT NOT NULL DEFAULT '', has_name INTEGER NOT NULL DEFAULT 0, bridge_type TEXT
+  );
+  CREATE TABLE IF NOT EXISTS room_snapshot AS SELECT * FROM rooms WHERE 0;
+  CREATE UNIQUE INDEX IF NOT EXISTS room_snapshot_id ON room_snapshot(room_id);
+  CREATE TABLE IF NOT EXISTS directory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS room_departure (room_id TEXT PRIMARY KEY, source_revision INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS room_profile (
+    room_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT,
+    PRIMARY KEY(room_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_profile AS SELECT * FROM room_profile WHERE 0;
+  CREATE UNIQUE INDEX IF NOT EXISTS snapshot_profile_id ON snapshot_profile(room_id,user_id);
+  CREATE TABLE IF NOT EXISTS sender_profile (user_id TEXT PRIMARY KEY, name TEXT, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS direct_chat (room_id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS snapshot_direct_chat (room_id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS muted_room (room_id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS bridge_receipt (
+    event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, status TEXT NOT NULL,
+    reason TEXT, message TEXT, at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sent_watch (
+    event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, bridge_sender TEXT NOT NULL,
+    until_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS journal_wake (
+    id INTEGER PRIMARY KEY CHECK(id = 1), head INTEGER NOT NULL DEFAULT 0,
+    directory_revision INTEGER NOT NULL DEFAULT 0, sent_head INTEGER NOT NULL DEFAULT -1,
+    sent_directory_revision INTEGER NOT NULL DEFAULT -1, sent_generation INTEGER NOT NULL DEFAULT -1
+  );
+  INSERT OR IGNORE INTO journal_wake(id) VALUES (1);
+`;
+
+export function selectOne<T>(rows: Iterable<T>): T | undefined {
+  for (const row of rows) return row;
+  return undefined;
+}
+export function migrate(storage: AccountStorage): void {
+  storage.sql.exec("CREATE TABLE IF NOT EXISTS beeper_account_schema (version INTEGER NOT NULL)");
+  const version = selectOne(
+    storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
+  )?.version;
+  if (version === 1) return;
+  if (version !== undefined) throw new Error("Unsupported Beeper account schema");
+  storage.transactionSync(() => {
+    storage.sql.exec(schema);
+    storage.sql.exec("INSERT INTO beeper_account_schema VALUES (1)");
+  });
+}
+
+export function decodeStored<T>(value: string): T {
+  return JSON.parse(value) as T;
+}
