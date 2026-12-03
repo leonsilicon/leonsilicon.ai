@@ -14,6 +14,7 @@
     "#constants": "./constants.ts",
     "#dropbox-task-memory": "./dropbox-task-memory.ts",
     "#grok-box-browser": "./grok-box-browser.ts",
+    "#grok-box-cdp": "./grok-box-cdp.ts",
     "#manifest": "./manifest.ts",
     "#muse": "./muse.ts",
     "#orca-tools": "./orca-tools.ts",

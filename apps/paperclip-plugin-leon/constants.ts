@@ -31,6 +31,17 @@ export const DEFAULT_MUSE_MCP_URL = "http://127.0.0.1:7899/mcp";
 export const DEFAULT_AUTOLINEAR_URL = "https://autolinear.leonsilicon.ai/intake";
 export const DEFAULT_GROK_BOX_WAKE_URL = "https://grokbot-admin.leonsilicon.ai/sandbox/ensure";
 
+export const GROK_BOX_ACTIONS = [
+  "tabs",
+  "navigate",
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "new_tab",
+  "close_tab",
+] as const;
+
 export const TOOL_NAMES = {
   // dropbox_task_memory
   dropboxList: "dropbox_task_memory_list",
@@ -57,6 +68,7 @@ export const TOOL_NAMES = {
   slack22orcaDelegate: "slack22orca_delegate",
 
   // grok_box_browser
+  grokBoxAction: "grok_box_browser_action",
   grokBoxSession: "grok_box_browser_session",
   grokBoxStatus: "grok_box_browser_status",
   grokBoxRetire: "grok_box_browser_retire",

@@ -215,6 +215,8 @@ export async function loadConfig(
     process.env.LEON_SLACK_SOCKET_MODE;
 
   const beeperHome = pick("beeperHome", "BEEPERD_HOME") || "/paperclip/beeperd";
+  const orcaDeviceDir = pick("orcaDeviceDir", "ORCA_DEVICE_HOME") || DEFAULT_ORCA_DEVICE_DIR;
+  const tailscaleDir = path.join(orcaDeviceDir, "tailscale");
   const remote = asBool(
     rawCfg.beeperRemoteMcp ?? envFile.BEEPER_REMOTE_MCP ?? process.env.BEEPER_REMOTE_MCP,
     false,
@@ -282,8 +284,12 @@ export async function loadConfig(
     grokBoxHost: pick("grokBoxHost", "GROK_BOX_BROWSER_HOST") || "grok-box",
     grokBoxPort: asNumber(pick("grokBoxPort", "GROK_BOX_BROWSER_PORT"), 9400),
     grokBoxLocalPort: asNumber(pick("grokBoxLocalPort", "GROK_BOX_BROWSER_LOCAL_PORT"), 19400),
-    grokBoxTailscaleBin: pick("grokBoxTailscaleBin", "GROK_BOX_TAILSCALE") || "tailscale",
-    grokBoxTailscaleSocket: pick("grokBoxTailscaleSocket", "GROK_BOX_TAILSCALE_SOCKET"),
+    grokBoxTailscaleBin:
+      pick("grokBoxTailscaleBin", "GROK_BOX_TAILSCALE") ||
+      path.join(tailscaleDir, "bin", "tailscale"),
+    grokBoxTailscaleSocket:
+      pick("grokBoxTailscaleSocket", "GROK_BOX_TAILSCALE_SOCKET") ||
+      path.join(tailscaleDir, "tailscaled.sock"),
     grokBoxWakeToken,
     grokBoxWakeUrl: pick("grokBoxWakeUrl", "GROK_BOX_WAKE_URL") || DEFAULT_GROK_BOX_WAKE_URL,
     linearApiKey: await secret("linearApiKey", "LINEAR_API_KEY"),
@@ -300,7 +306,7 @@ export async function loadConfig(
           repairToken: await secret("grokRepairToken", "SLACK22GROKBOT_REPAIR_TOKEN"),
         }
       : undefined,
-    orcaDeviceDir: pick("orcaDeviceDir", "ORCA_DEVICE_HOME") || DEFAULT_ORCA_DEVICE_DIR,
+    orcaDeviceDir,
     autodeployToken: await secret("autodeployToken", "AUTODEPLOY_TOKEN"),
     autodeploySlackChannel: pick("autodeploySlackChannel", "AUTODEPLOY_SLACK_CHANNEL"),
     paperclipApiUrl: pick("paperclipApiUrl", "PAPERCLIP_API_URL") || "http://127.0.0.1:3100",

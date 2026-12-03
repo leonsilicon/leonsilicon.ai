@@ -14,6 +14,7 @@ import { loadConfig, type LeonPluginConfig } from "#config";
 import { API_ROUTE_KEYS, PLUGIN_ID, PLUGIN_VERSION, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
 import { GrokBoxBrowserService } from "#grok-box-browser";
+import manifest from "#manifest";
 import { MuseService } from "#muse";
 import { OrcaToolsService } from "#orca-tools";
 import { SlackGateway } from "#slack-gateway";
@@ -166,23 +167,24 @@ function stopRuntime(rt: Runtime | null): void {
 function registerTools(ctx: PluginContext): void {
   const reg = (
     name: string,
-    description: string,
+    description: string | null,
     handler: (params: Record<string, unknown>, runCtx: ToolRunContext) => Promise<unknown>,
   ) => {
-    ctx.tools.register(
-      name,
-      { displayName: name, description, parametersSchema: { type: "object" } },
-      async (params, runCtx) => {
-        if (!runtime) return asToolResult({ error: "leon plugin runtime not initialized" });
-        try {
-          return asToolResult(await handler(asObj(params), runCtx));
-        } catch (err) {
-          return asToolResult({
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      },
-    );
+    const definition =
+      description === null
+        ? manifest.tools?.find((tool) => tool.name === name)
+        : { displayName: name, description, parametersSchema: { type: "object" } };
+    if (!definition) throw new Error(`No declaration for plugin tool ${name}`);
+    ctx.tools.register(name, definition, async (params, runCtx) => {
+      if (!runtime) return asToolResult({ error: "leon plugin runtime not initialized" });
+      try {
+        return asToolResult(await handler(asObj(params), runCtx));
+      } catch (err) {
+        return asToolResult({
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
   };
 
   // Dropbox Task Memory (4)
@@ -312,17 +314,34 @@ function registerTools(ctx: PluginContext): void {
     ),
   );
 
-  // Grok Box Browser (3)
-  reg(TOOL_NAMES.grokBoxSession, "Ensure Grok box Chrome session", (p) =>
-    runtime!.grokBox.ensureSession({
-      task: typeof p.task === "string" ? p.task : undefined,
-      channel_id: typeof p.channel_id === "string" ? p.channel_id : undefined,
-    }),
+  // Grok Box Browser (4)
+  const browserScope = (p: Record<string, unknown>, runId: string) => {
+    const task = typeof p.task === "string" ? p.task.trim() : "";
+    const channelId = typeof p.channel_id === "string" ? p.channel_id.trim() : "";
+    if (task || channelId) return { task, channel_id: channelId, run_id: runId };
+    const turn = runtime!.gateway.getActiveSlackTurn(runId, false);
+    return { task: turn?.channel_name, channel_id: turn?.chat_id, run_id: runId };
+  };
+  reg(TOOL_NAMES.grokBoxAction, null, (p, run) =>
+    runtime!.grokBox.act(
+      {
+        action: typeof p.action === "string" ? p.action : "",
+        tab_id: typeof p.tab_id === "string" ? p.tab_id : undefined,
+        url: typeof p.url === "string" ? p.url : undefined,
+        ref: typeof p.ref === "number" ? p.ref : undefined,
+        selector: typeof p.selector === "string" ? p.selector : undefined,
+        text: typeof p.text === "string" ? p.text : undefined,
+        key: typeof p.key === "string" ? p.key : undefined,
+        offset: typeof p.offset === "number" ? p.offset : undefined,
+      },
+      browserScope(p, run.runId),
+    ),
   );
-  reg(TOOL_NAMES.grokBoxStatus, "Check Grok box status", () => runtime!.grokBox.status());
-  reg(TOOL_NAMES.grokBoxRetire, "Retire Grok box profile", (p) =>
-    runtime!.grokBox.retire(String(p.task ?? "")),
+  reg(TOOL_NAMES.grokBoxSession, null, (p, run) =>
+    runtime!.grokBox.ensureSession(browserScope(p, run.runId)),
   );
+  reg(TOOL_NAMES.grokBoxStatus, null, () => runtime!.grokBox.status());
+  reg(TOOL_NAMES.grokBoxRetire, null, (p) => runtime!.grokBox.retire(String(p.task ?? "")));
 
   // Beeper Inbox (9)
   const beeperTools: [string, string][] = [

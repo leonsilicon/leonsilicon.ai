@@ -126,6 +126,130 @@ test("config parses env files and hyphenated/underscored disabled features", () 
   }
 });
 
+test("Paperclip opens a Grok broker profile and drives its Chrome through the plugin", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const opens: { task: string; reconnect: boolean }[] = [];
+  const broker = await listenLocal(async (request) => {
+    assert.equal(new URL(request.url).pathname, "/v1/sessions");
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("authorization"), "Bearer broker-token");
+    const params = (await request.json()) as (typeof opens)[number];
+    opens.push(params);
+    return Response.json({
+      ws: "/s/session-secret/devtools/browser/browser-id",
+      reconnect_ws: "/r/reconnect-secret/devtools/browser/current",
+      seeded: 3,
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  const scope = { task: "leon-495-send-a-follow-up", channel_id: "C123", run_id: "first-run" };
+  const session = await box.ensureSession(scope);
+  assert.ok(session.ok);
+  assert.equal(session.bb_session_id, "leon-495");
+  assert.equal(session.features.seeded_cookies, 3);
+  assert.equal(new URL(session.cdp_url).pathname, "/r/reconnect-secret/devtools/browser/current");
+
+  const commands: { method: string; sessionId?: string; params?: Record<string, unknown> }[] = [];
+  let closed = 0;
+  const responses: Record<string, unknown> = {
+    "Target.getTargets": {
+      targetInfos: [
+        { targetId: "tab-id", type: "page", title: "Help", url: "https://example.com" },
+      ],
+    },
+    "Target.attachToTarget": { sessionId: "page-session" },
+    "Page.navigate": {},
+    "Accessibility.getFullAXTree": {
+      nodes: [{ role: { value: "textbox" }, name: { value: "Subject" }, backendDOMNodeId: 42 }],
+    },
+    "DOM.focus": {},
+    "Input.insertText": {},
+    "DOM.scrollIntoViewIfNeeded": {},
+    "DOM.resolveNode": { object: { objectId: "subject" } },
+    "Runtime.callFunctionOn": { result: { value: { x: 10, y: 20 } } },
+    "Input.dispatchMouseEvent": {},
+  };
+  class FakeChromeSocket extends EventTarget {
+    constructor(url: string) {
+      super();
+      assert.equal(
+        url,
+        `ws://127.0.0.1:${cfg.grokBoxLocalPort}/s/session-secret/devtools/browser/browser-id`,
+      );
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send(data: string) {
+      const command = JSON.parse(data);
+      commands.push(command);
+      assert.ok(Object.hasOwn(responses, command.method), command.method);
+      const response = JSON.stringify({ id: command.id, result: responses[command.method] });
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: response })));
+    }
+    close() {
+      closed++;
+      this.dispatchEvent(new Event("close"));
+    }
+  }
+  const webSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: FakeChromeSocket });
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
+
+  assert.deepEqual(await box.act({ action: "navigate", url: "https://example.com" }, scope), {
+    ok: true,
+    task: "leon-495",
+    tab_id: "tab-id",
+    requested_url: "https://example.com",
+  });
+  assert.deepEqual(await box.act({ action: "snapshot" }, scope), {
+    ok: true,
+    task: "leon-495",
+    tab_id: "tab-id",
+    url: "https://example.com",
+    title: "Help",
+    snapshot: [{ role: "textbox", name: "Subject", ref: 42 }],
+    next_offset: null,
+  });
+  const [clicked, typed] = await Promise.all([
+    box.act({ action: "click", tab_id: "tab-id", ref: 42 }, scope),
+    box.act(
+      { action: "type", tab_id: "tab-id", ref: 42, text: "Correction" },
+      { ...scope, run_id: "later-run" },
+    ),
+  ]);
+  assert.equal(clicked.ok, true);
+  assert.equal(typed.ok, true);
+  assert.equal("cdp_url" in typed, false);
+  assert.equal(closed, 4);
+  assert.deepEqual(opens, [
+    { task: "leon-495", reconnect: true },
+    { task: "leon-495", reconnect: false },
+    { task: "leon-495", reconnect: false },
+    { task: "leon-495", reconnect: false },
+    { task: "leon-495", reconnect: false },
+  ]);
+  assert.deepEqual(
+    commands.filter(({ method }) => method.startsWith("Input.")).map(({ method }) => method),
+    ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.insertText"],
+  );
+  assert.deepEqual(
+    commands.slice(-2).map(({ method, params, sessionId }) => ({ method, params, sessionId })),
+    [
+      { method: "DOM.focus", params: { backendNodeId: 42 }, sessionId: "page-session" },
+      { method: "Input.insertText", params: { text: "Correction" }, sessionId: "page-session" },
+    ],
+  );
+  await assert.rejects(
+    box.act({ action: "navigate", url: "file:///etc/hosts" }, scope),
+    /HTTPS URL/,
+  );
+  assert.equal(opens.length, 5);
+});
+
 test("agent-threads CodexRelay persists routes, pins room, and queues ordered replies", () => {
   const dir = makeTempDir();
   try {

@@ -14,12 +14,12 @@ Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes
   - `slack_auto_join` (instant join on `channel_created`/`channel_unarchive` + periodic sweep + optional private-channel inviter)
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
-- **Tools registered in Paperclip Tool Gateway (35 tools):**
+- **Tools registered in Paperclip Tool Gateway (36 tools):**
   - `dropbox_task_memory_{list,read,write,move}`
   - `slack_reply_own_thread`
   - `muse_{handoff,schedule,reply,wait,approvals,approve,app_methods,app,file}`, `slack_task_progress`
   - `slack22orca_delegate` (plus `!orca` Slack command)
-  - `grok_box_browser_{session,status,retire}` (plus local Tailscale forwarder, keepalive & Linear retirement)
+  - `grok_box_browser_{action,session,status,retire}` (plus local Tailscale forwarder, keepalive & Linear retirement)
   - `beeper_{list_conversations,get_conversation,list_messages,get_message,download_attachment,send_message,send_file,send_reaction,inbox_status}`
   - `grok_{bots,bot_send,grok_bot_read,grok_task_complete}`
   - `orca_{cli,guide,projects}`
@@ -35,6 +35,14 @@ node --test apps/paperclip-plugin-leon/__tests__/*.test.ts
 ## Configuration
 
 Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.
+
+## Grok Bot browser
+
+Paperclip agents use `grok_box_browser_action` to navigate, inspect, and interact with Chrome on Grok Bot's cloud computer. Start with `navigate` or `tabs`, take a `snapshot`, and pass its `tab_id` and a fresh `ref` to `click` or `type`. When a page opens a new tab, use `tabs` for its ID. Slack runs use the current Linear issue or Slack conversation profile by default. Other runs can pass a stable `task` to keep using the same profile across runs.
+
+Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Once Grok Bot saves the login, pass a fresh task name such as `paperclip-leon-532-after-sign-in` on subsequent browser calls so the new profile can pick up the saved cookies. `grok_box_browser_session` supplies a loopback CDP URL for clients on the Paperclip host.
+
+Set `GROK_BOX_BROWSER_TOKEN` to the broker bearer token. The plugin uses the Orca device's userspace Tailscale at `/paperclip/orca-device/tailscale` by default. Set `GROK_BOX_TAILSCALE` and `GROK_BOX_TAILSCALE_SOCKET` for a different binary or socket. Use `grok_box_browser_status` to check broker connectivity and repair status.
 
 ## Remote Beeper and Grok
 

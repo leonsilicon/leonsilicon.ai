@@ -12,7 +12,7 @@ import {
 } from "@-/ai.leonsilicon.configs.leon-policies";
 import { attributedReply, CodexRelay, extractThreadReply, isCodexPost } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
-import { PLUGIN_ID } from "#constants";
+import { PLUGIN_ID, TOOL_NAMES } from "#constants";
 import {
   markdownToSlack,
   SlackSocketModeClient,
@@ -198,11 +198,11 @@ export class SlackGateway {
     };
   }
 
-  getActiveSlackTurn(runId?: string): SlackTurnContext | undefined {
-    if (runId && this.activeTurnsByRun.has(runId)) {
-      return this.activeTurnsByRun.get(runId);
-    }
-    return this.mostRecentTurn;
+  getActiveSlackTurn(runId?: string, useMostRecent = true): SlackTurnContext | undefined {
+    return (
+      (runId ? this.activeTurnsByRun.get(runId) : undefined) ??
+      (useMostRecent ? this.mostRecentTurn : undefined)
+    );
   }
 
   start(): void {
@@ -887,6 +887,12 @@ export class SlackGateway {
 
       if (reportRoute !== "existing" && threadTs) {
         contextBlocks.push(slackAsLeonGuard.reportPrompt(reportRoute, threadTs));
+      }
+
+      if (!this.isDisabled("grok_box_browser")) {
+        contextBlocks.push(
+          `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. Use ${TOOL_NAMES.grokBotSend} for a dedicated Grok task bot when sign-in assistance is needed. After Grok Bot saves the login, use a fresh task name such as paperclip-leon-532-after-sign-in on each browser call to use the new profile.`,
+        );
       }
 
       if (!this.isDisabled("hermes22muse") && this.config.slackOwnerUserId) {

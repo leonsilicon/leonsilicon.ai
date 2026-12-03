@@ -5,7 +5,30 @@ import net from "node:net";
 import path from "node:path";
 import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
 import { GrokRepair, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
+import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
+import { runBrowserAction, validateBrowserAction, type BrowserAction } from "#grok-box-cdp";
+
+interface BrowserScope {
+  task?: string;
+  channel_id?: string;
+  run_id?: string;
+}
+
+type SessionResult =
+  | ({ ok: true } & ReturnType<typeof grokBoxBrowser.sessionInfo>)
+  | { ok: false; task?: string; error: string };
+
+const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
+
+function browserTaskKey(scope: BrowserScope): string {
+  return grokBoxBrowser.taskKey(
+    "slack",
+    scope.task ?? "",
+    scope.channel_id ?? "",
+    scope.task || scope.run_id || "paperclip",
+  );
+}
 
 export class GrokBoxBrowserService {
   private readonly config: LeonPluginConfig;
@@ -17,6 +40,7 @@ export class GrokBoxBrowserService {
   private lastTrafficMs = 0;
   private lastWakeMs = 0;
   private activeTasks = new Set<string>();
+  private actionsByTask = new Map<string, Promise<Record<string, unknown>>>();
 
   constructor(opts: {
     config: LeonPluginConfig;
@@ -63,6 +87,7 @@ export class GrokBoxBrowserService {
         String(this.config.grokBoxPort),
       ];
       const child = spawn(this.config.grokBoxTailscaleBin, args, {
+        env: childEnv(),
         stdio: ["pipe", "pipe", "ignore"],
       });
       clientSocket.pipe(child.stdin);
@@ -73,8 +98,15 @@ export class GrokBoxBrowserService {
       };
       clientSocket.on("close", cleanup);
       clientSocket.on("error", cleanup);
-      child.on("exit", cleanup);
-      child.on("error", cleanup);
+      clientSocket.on("data", () => {
+        this.lastTrafficMs = Date.now();
+      });
+      child.stdin.on("error", cleanup);
+      child.stdout.on("error", cleanup);
+      child.on("error", (error) => {
+        this.log("warn", `grok-box-browser: could not start tailscale nc (${error.message})`);
+        cleanup();
+      });
     });
     server.on("error", (err) => {
       this.log("warn", `grok-box-browser: forwarder error (${err.message})`);
@@ -163,10 +195,34 @@ export class GrokBoxBrowserService {
     }
   }
 
-  async ensureSession(params: {
-    task?: string;
-    channel_id?: string;
-  }): Promise<Record<string, unknown>> {
+  async ensureSession(params: BrowserScope): Promise<SessionResult> {
+    return this.openSession(browserTaskKey(params), true);
+  }
+
+  async act(input: BrowserAction, scope: BrowserScope): Promise<Record<string, unknown>> {
+    validateBrowserAction(input);
+    const task = browserTaskKey(scope);
+    // A click or type spans several CDP commands. Keep concurrent calls from changing focus mid-action.
+    const action = Promise.resolve(this.actionsByTask.get(task)).then(async () => {
+      const session = await this.openSession(task, false);
+      if (!session.ok) return session;
+      try {
+        return { ok: true, task, ...(await runBrowserAction(session.cdp_url, input)) };
+      } catch (error) {
+        return { ok: false, task, error: error instanceof Error ? error.message : String(error) };
+      }
+    });
+    this.actionsByTask.set(task, action);
+    try {
+      return await action;
+    } finally {
+      if (this.actionsByTask.get(task) === action) this.actionsByTask.delete(task);
+    }
+  }
+
+  private async openSession(task: string, reconnect: boolean): Promise<SessionResult> {
+    if (this.config.disabledFeatures.has("grok_box_browser"))
+      return { ok: false, error: "The Grok box browser feature is disabled." };
     if (!this.config.grokBoxToken) {
       return {
         ok: false,
@@ -174,27 +230,24 @@ export class GrokBoxBrowserService {
       };
     }
     this.lastTrafficMs = Date.now();
-    const task = grokBoxBrowser.taskKey(
-      "slack",
-      params.task ?? "",
-      params.channel_id ?? "",
-      params.task ?? "paperclip",
-    );
     await this.ensureBoxAwake();
     try {
-      const res = await fetch(
-        `http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions/${encodeURIComponent(task)}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.config.grokBoxToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ task }),
-          signal: AbortSignal.timeout(25_000),
+      const res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.config.grokBoxToken}`,
+          "Content-Type": "application/json",
         },
-      );
+        body: JSON.stringify({ task, reconnect }),
+        redirect: "error",
+        signal: AbortSignal.timeout(90_000),
+      });
       if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        if (res.status === 503 && /^all \d+ browsers are busy$/.test(body?.error ?? ""))
+          return { ok: false, task, error: "All Grok box browsers are busy. Try again shortly." };
+        if (res.status === 401)
+          return { ok: false, task, error: "The Grok box broker rejected its configured token." };
         const detail = `HTTP ${res.status}`;
         return {
           ok: false,
@@ -202,16 +255,17 @@ export class GrokBoxBrowserService {
           error: await this.repairMessage(detail),
         };
       }
-      const data = (await res.json()) as { ws?: string; seeded_cookies?: number };
+      const data = (await res.json()) as {
+        ws?: string;
+        reconnect_ws?: string;
+        seeded?: number;
+      };
+      const ws = (reconnect && data.reconnect_ws) || data.ws;
+      if (!ws || !CDP_PATH.test(ws)) throw new Error("Broker returned an invalid CDP endpoint.");
       this.activeTasks.add(task);
       return {
         ok: true,
-        ...grokBoxBrowser.sessionInfo(
-          task,
-          this.config.grokBoxLocalPort,
-          data.ws ?? "",
-          data.seeded_cookies ?? 0,
-        ),
+        ...grokBoxBrowser.sessionInfo(task, this.config.grokBoxLocalPort, ws, data.seeded ?? 0),
       };
     } catch (err) {
       const detail = this.config.beeperRemote
