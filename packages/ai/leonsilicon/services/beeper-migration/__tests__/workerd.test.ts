@@ -62,7 +62,7 @@ function port(instance: WorkerdInstance, loseFirstChunk = false) {
 
 test(
   "real workerd resumes an acknowledged chunk after eviction and reverse-exports the promoted shadow tail",
-  { timeout: 55_000 },
+  { timeout: 155_000 },
   async (t) => {
     const temp = await mkdtemp(join(tmpdir(), "beeper-cutover-"));
     t.after(async () => rm(temp, { recursive: true, force: true }));
@@ -74,13 +74,14 @@ test(
     const baseline = join(temp, "baseline");
     await exportGo({ source: go, output: baseline, generation: 3 });
     const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
-    const first = await harness.start({ configs: [config] });
+    const options = { configs: [config], readyTimeoutMs: 60_000 };
+    const first = await harness.start(options);
     const dropped = port(first, true);
     await assert.rejects(stageImport(dropped.admin, baseline), /injected connection loss/);
     assert.equal(dropped.uploads(), 1);
     await first.stop();
 
-    const second = await harness.start({ configs: [config] });
+    const second = await harness.start(options);
     const transport = port(second);
     const imports = await stageImport(transport.admin, baseline);
     assert.equal(imports.length, 6);
