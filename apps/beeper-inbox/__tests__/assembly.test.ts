@@ -1274,9 +1274,18 @@ void test(
       return id;
     });
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = {
+        configs: await configs(local.origin, dir),
+        vars: { BEEPER_SWEEP_MS: "8000" },
+        readyTimeoutMs: 50_000,
+      };
       let runtime = await harness.start(options);
-      const status = () => json<InboxAdminStatus>(runtime, "/admin/status");
+      const status = () =>
+        json<
+          InboxAdminStatus & {
+            coverage?: { state: string };
+          }
+        >(runtime, "/admin/status");
       assert.equal((await status()).device.state, "empty");
       assert.equal(
         (await http(runtime, "/admin/status", "GET", undefined, agentToken)).status,
@@ -1291,7 +1300,10 @@ void test(
         expectedGeneration: 0,
       });
       await json(runtime, "/admin/pusher", "PUT", { enabled: true });
-      await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      await waitFor(
+        status,
+        ({ lastSyncOk, coverage }) => Boolean(lastSyncOk) && coverage?.state === "covered",
+      );
       assert.equal(fakes.slack.messages.length, 0);
       state = await json(runtime, "/admin/mode", "PUT", {
         mode: "off",
