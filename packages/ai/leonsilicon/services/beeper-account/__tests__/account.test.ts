@@ -1,0 +1,545 @@
+import { timingSafeEqual } from "node:crypto";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import type {
+  JsonObject,
+  JournalWake,
+  MatrixCryptoDevice,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import {
+  createMatrixClient,
+  createPushKeyCheck,
+  matrixNotify,
+} from "@-/ai.leonsilicon.services.beeper-matrix";
+import { ManualAlarm, ManualClock } from "@-/ai.leonsilicon.testing.beeper-integrations";
+import { createFakeHomeserver } from "@-/ai.leonsilicon.testing.matrix-homeserver";
+import {
+  BeeperAccount,
+  normalizeNetwork,
+  type AccountStorage,
+} from "@-/ai.leonsilicon.services.beeper-account";
+
+const room = "!a:test";
+const other = "!b:test";
+const sender = "@bot:test";
+const nudge = { roomId: "!ignored:test", eventId: "$hint" };
+
+function setup() {
+  const database = new DatabaseSync(":memory:");
+  const clock = new ManualClock();
+  const alarm = new ManualAlarm(clock);
+  const storage: AccountStorage = {
+    sql: {
+      exec<T>(query: string, ...params: (number | string | null | ArrayBuffer)[]): Iterable<T> {
+        if (query.includes("CREATE TABLE IF NOT EXISTS account (")) {
+          database.exec(query);
+          return [];
+        }
+        return database
+          .prepare(query)
+          .all(
+            ...params.map((value) =>
+              value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+            ),
+          ) as T[];
+      },
+    },
+    transactionSync(run) {
+      database.exec("BEGIN");
+      try {
+        const value = run();
+        database.exec("COMMIT");
+        return value;
+      } catch (err) {
+        database.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    setAlarm: (at) => alarm.setAlarm(at),
+    deleteAlarm: () => alarm.deleteAlarm(),
+  };
+  const server = createFakeHomeserver({ syncWire: { roomsFirst: true } });
+  const trace: (string | null)[] = [];
+  const history = { requests: 0 };
+  const client = createMatrixClient(server.session, {
+    fetch: async (request, init) => {
+      const url = new URL(request instanceof Request ? request.url : request.toString());
+      if (url.pathname.endsWith("/sync")) trace.push(url.searchParams.get("since"));
+      if (url.pathname.endsWith("/messages")) history.requests++;
+      return server.fetch(request, init);
+    },
+  });
+  const keys = new Set<string>();
+  const crypto: MatrixCryptoDevice = {
+    identity: () => ({ ed25519: "", curve25519: "" }),
+    async receive(slice) {
+      for (const event of slice.toDevice) {
+        const c = event.content as JsonObject;
+        if (typeof c.session_id === "string") keys.add(c.session_id);
+      }
+    },
+    async flush() {},
+    async decrypt(envelope) {
+      const sessionId = envelope.content.session_id;
+      if (typeof sessionId !== "string") return { kind: "invalid", reason: "invalid_content" };
+      if (!keys.has(sessionId)) return { kind: "missing_key", sessionId };
+      return {
+        kind: "message",
+        message: {
+          envelope,
+          messageType: "m.room.message",
+          body: { msgtype: "m.text", body: "decrypted" },
+        },
+      };
+    },
+    async restoreFromBackup() {
+      return false;
+    },
+    async encryptMessage() {
+      throw new Error("Unexpected send");
+    },
+  };
+  const wakes: JournalWake[] = [];
+  let dropWake = false;
+  const reopen = () =>
+    new BeeperAccount(storage, {
+      clock,
+      loadDevice: async () => ({ ...server.session, client, crypto }),
+      async enqueue(wake) {
+        wakes.push(wake);
+        if (dropWake) {
+          dropWake = false;
+          throw new Error("accepted but response lost");
+        }
+      },
+    });
+  let account = reopen();
+  const run = () => alarm.fireDue(() => account.alarm());
+  const cursor = () =>
+    (database.prepare("SELECT next_batch AS token FROM account").get() as { token: string }).token;
+  const say = (id: string, body: string, chat = room, user = sender, extra: JsonObject = {}) =>
+    server.injectTimelineEvent(chat, {
+      event_id: id,
+      type: "m.room.message",
+      sender: user,
+      content: { msgtype: "m.text", body, ...extra },
+      origin_server_ts: clock.now(),
+    });
+  const open = async (mode: "live" | "shadow" = "live") => {
+    await account.recordDevice(server.session, clock.now());
+    await account.setMode(mode, 0);
+    assert.equal(await run(), true);
+  };
+  return {
+    server,
+    database,
+    alarm,
+    clock,
+    keys,
+    trace,
+    history,
+    wakes,
+    run,
+    cursor,
+    say,
+    open,
+    get account() {
+      return account;
+    },
+    restart() {
+      account = reopen();
+    },
+    dropNextWake() {
+      dropWake = true;
+    },
+  };
+}
+
+void test("Go journal positions, edit-first, confirmed redaction, replay and sparse cursors", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.server.addRoom(other);
+    f.say("$bootstrap", "old");
+    f.clock.advance(1);
+    await f.open();
+    assert.deepEqual((await f.account.changes({ after: 0 })).entries, []);
+    f.say("$1", "one");
+    f.clock.advance(5);
+    f.say("$2", "two");
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    const first = await f.account.changes({ after: 0, limit: 1 });
+    assert.equal(first.more, true);
+    assert.deepEqual(
+      first.entries.map(({ seq, rev }) => [seq, rev]),
+      [[1, 1]],
+    );
+    const edit = {
+      "m.relates_to": { rel_type: "m.replace", event_id: "$1" },
+      "m.new_content": { msgtype: "m.text", body: "* uno" },
+    };
+    f.clock.advance(5);
+    f.say("$e", "* uno", room, sender, edit);
+    f.dropNextWake();
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    const edited = await f.account.changes({ after: 2, roomId: room });
+    assert.deepEqual(
+      edited.entries.map(({ eventId, text, seq, rev, edited, ts }) => [
+        eventId,
+        text,
+        seq,
+        rev,
+        edited,
+        ts,
+      ]),
+      [["$1", "* uno", 1, 3, true, f.clock.now() - 10]],
+    );
+    assert.deepEqual((await f.account.changes({ after: 2, roomId: other })).cursor, 2);
+    f.restart();
+    f.clock.advance(2_000);
+    await f.run();
+    assert.deepEqual(
+      f.wakes.slice(-2).map((wake) => wake.head),
+      [3, 3],
+    );
+    let feed = 2;
+    let grok = 2;
+    for (const wake of f.wakes.slice(-2)) {
+      assert.deepEqual(Object.keys(wake).sort(), [
+        "directoryRevision",
+        "generation",
+        "head",
+        "version",
+      ]);
+      const all = await f.account.changes({ after: feed });
+      const one = await f.account.changes({ after: grok, roomId: room });
+      assert.equal(all.entries.length, feed < 3 ? 1 : 0);
+      assert.equal(one.entries.length, grok < 3 ? 1 : 0);
+      feed = all.cursor;
+      grok = one.cursor;
+    }
+    // The bootstrap-only original is readable by ID, allowing an edit to create its canonical row.
+    f.say("$edit-first", "* rewritten", room, sender, {
+      ...edit,
+      "m.relates_to": { rel_type: "m.replace", event_id: "$bootstrap" },
+    });
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.redaction",
+      event_id: "$forged",
+      sender,
+      content: { redacts: "$1" },
+      origin_server_ts: f.clock.now(),
+    });
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    assert.equal((await f.account.changes({ after: 3 })).entries[0]?.eventId, "$bootstrap");
+    const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    await client.redact(room, "$1", "redact-once");
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    const gone = (await f.account.changes({ after: 4, roomId: room })).entries[0];
+    assert.deepEqual([gone?.eventId, gone?.seq, gone?.text, gone?.redacted], ["$1", 1, "", true]);
+    const head = (await f.account.journalHead()).head;
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    assert.equal((await f.account.journalHead()).head, head);
+    const coveredSince = f.account.coverage().coveredSince;
+    f.clock.advance(31 * 60_000);
+    assert.equal(f.account.coverage().state, "stale");
+    await f.run();
+    assert.equal(f.account.coverage().coveredSince, coveredSince);
+    f.clock.advance(8 * 86_400_000);
+    await f.run();
+    assert.equal((await f.account.changes({ after: 0 })).floor, head);
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("authenticated push coalesces with 30/3/1-second alarms and recovers muted and own messages", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.server.muteRoom(room);
+    await f.open();
+    assert.equal(f.account.roomRecord(room)?.isMuted, true);
+    assert.equal(f.alarm.at, f.clock.now() + 30_000);
+    f.say("$own", "mine", room, f.server.session.userId);
+    f.clock.advance(30_000);
+    await f.run();
+    assert.equal((await f.account.changes({ after: 0 })).entries[0]?.isMe, true);
+    await f.account.requestSync({ reason: "grok", activeUntil: f.clock.now() + 20_000 });
+    assert.equal(f.alarm.at, f.clock.now() + 3_000);
+    f.say("$muted", "other");
+    f.clock.advance(3_000);
+    await f.run();
+    assert.equal((await f.account.changes({ after: 1 })).entries[0]?.eventId, "$muted");
+    await f.account.afterSend({ ...nudge, bridgeSender: sender, generation: 1 });
+    await f.run();
+    assert.equal(f.alarm.at, f.clock.now() + 1_000);
+    const check = await createPushKeyCheck("fixture.app", ["fixture-key"], timingSafeEqual);
+    const notify = (device: { app_id: string; pushkey: string }, countOnly = false) =>
+      matrixNotify(
+        new Request("https://test.invalid/_matrix/push/v1/notify", {
+          method: "POST",
+          body: JSON.stringify({
+            notification: {
+              ...(countOnly ? {} : { event_id: "$wake", room_id: room }),
+              devices: [device],
+            },
+          }),
+        }),
+        check,
+        (hint) => f.account.wakeForPush(hint),
+      );
+    const device = { app_id: "fixture.app", pushkey: "fixture-key" };
+    const before = f.alarm.at;
+    await notify(device, true);
+    await notify({ ...device, app_id: "wrong" });
+    assert.equal(f.alarm.at, before);
+    assert.deepEqual(await (await notify({ ...device, pushkey: "foreign" })).json(), {
+      rejected: ["foreign"],
+    });
+    f.say("$pushed", "fast");
+    f.alarm.failNextSet();
+    assert.equal((await notify(device)).status, 503);
+    const rounds = f.trace.length;
+    await Promise.all([notify(device), notify(device)]);
+    assert.equal(f.alarm.at, f.clock.now());
+    await f.run();
+    assert.equal(f.trace.length, rounds + 1);
+    assert.equal((await f.account.changes({ after: 2 })).entries[0]?.eventId, "$pushed");
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("limited gap continues across wakes and capture replay preserves cursor and positions", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    await f.open("shadow");
+    const before = f.cursor();
+    for (let i = 0; i < 610; i++) {
+      f.clock.advance(1);
+      f.say("$gap" + i, "gap " + i);
+    }
+    f.server.injectFault(
+      "/_matrix/client/v3/sync",
+      { kind: "truncate", afterBytes: 2_200 },
+      1,
+      "after",
+    );
+    await f.account.wakeForPush(nudge);
+    await f.run();
+    assert.equal(f.cursor(), before);
+    assert.equal((await f.account.journalHead()).head, 0);
+    f.clock.advance(2_000);
+    await f.run();
+    assert.equal(f.cursor(), before);
+    assert.equal(f.account.coverage().state, "gap");
+    assert.ok(f.history.requests > 0);
+    f.restart();
+    for (let i = 0; i < 12 && f.cursor() === before; i++) {
+      f.clock.advance(1_000);
+      await f.run();
+    }
+    assert.notEqual(f.cursor(), before);
+    assert.deepEqual(f.trace.slice(0, 3), [null, before, before]);
+    const entries = (await f.account.changes({ after: 0, limit: 1000 })).entries;
+    assert.equal(entries.length, 610);
+    assert.deepEqual(
+      entries.map(({ eventId }) => eventId),
+      Array.from({ length: 610 }, (_, n) => "$gap" + n),
+    );
+    assert.deepEqual(
+      entries.map(({ seq, rev }) => [seq, rev]),
+      Array.from({ length: 610 }, (_, n) => [n + 1, n + 1]),
+    );
+    assert.equal(f.account.coverage().state, "covered");
+    assert.deepEqual(f.wakes, []);
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("late keys, backup outage, retries, rate limit and persisted sign-out", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room, { encrypted: true });
+    await f.open();
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.encrypted",
+      event_id: "$late",
+      sender,
+      content: { session_id: "late" },
+      origin_server_ts: f.clock.now(),
+    });
+    f.clock.advance(30_000);
+    await f.run();
+    assert.equal(f.account.coverage().waitingForKeys, 1);
+    assert.equal((await f.account.changes({ after: 0 })).entries.length, 0);
+    const pendingHead = (await f.account.journalHead()).head;
+    f.server.queueToDevice({ type: "m.room_key", sender, content: { session_id: "late" } });
+    f.clock.advance(30_000);
+    await f.run();
+    const row = (await f.account.changes({ after: pendingHead })).entries[0];
+    assert.deepEqual([row?.seq, row?.rev, row?.text], [pendingHead, pendingHead + 1, "decrypted"]);
+    f.server.injectFault("/_matrix/client/v3/sync", { kind: "rate_limit", retryAfterMs: 10_000 });
+    const cursor = f.cursor();
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(f.cursor(), cursor);
+    assert.equal(f.alarm.at, f.clock.now() + 10_000);
+    await f.account.wakeForPush(nudge);
+    assert.equal(f.alarm.at, f.clock.now() + 10_000);
+    f.server.signOut();
+    f.clock.advance(10_000);
+    await f.run();
+    f.restart();
+    await f.account.rearm();
+    assert.equal(f.account.coverage().state, "signed_out");
+    assert.equal(f.alarm.at, null);
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("directory matches Go bridge aliases, tags, mutes and snapshot freshness", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room, {
+      name: "  Work  ",
+      encrypted: true,
+      bridge: {
+        protocol: { id: "local-slackgo", displayname: "Slack" },
+        network: { id: "T-fixture" },
+        channel: { id: "C-fixture" },
+        bridgebot: sender,
+      },
+    });
+    f.server.addRoom(other, { name: "Group" });
+    f.server.setRoomAccountData(room, "m.tag", { tags: { z: {}, a: {} } });
+    f.server.setAccountData("m.direct", { [sender]: [room] });
+    await f.open();
+    const found = f.account.roomRecord(room);
+    assert.ok(found);
+    assert.deepEqual(
+      [
+        found.name,
+        found.network,
+        found.networkId,
+        found.channelId,
+        found.isDirect,
+        found.encrypted,
+        found.tags,
+      ],
+      ["Work", "slack", "T-fixture", "C-fixture", true, true, ["a", "z"]],
+    );
+    assert.equal(f.account.searchRooms({ query: "wOrK", network: "LOCAL-SLACKGO" }).total, 1);
+    assert.equal(f.account.searchRooms({ query: "%" }).total, 0);
+    const page = await f.account.directoryPage({ limit: 1 });
+    assert.equal(page.next, room);
+    assert.equal(
+      (await f.account.directoryPage({ after: room, limit: 1 })).rooms[0]?.roomId,
+      other,
+    );
+    await f.account.requestDirectoryRefresh(86_400_000);
+    assert.equal(f.alarm.at, f.clock.now() + 30_000);
+    await f.account.requestDirectoryRefresh();
+    await f.run();
+    assert.equal(f.account.directoryStatus().rebuilding, false);
+    assert.ok(f.account.directoryStatus().revision > page.revision);
+    assert.equal(f.account.roomRecord(room)?.isDirect, true);
+    assert.deepEqual(
+      [
+        "matrix",
+        "discordgo",
+        "twitter",
+        "LOCAL-Signal",
+        "go",
+        "gogo",
+        "abgo",
+        "abcgo",
+        "gmessages",
+        "gvoice",
+        "googlechat",
+        "chatgpt-dots",
+        "grokbot",
+        "Slack Go!",
+        "---",
+        "facebookgo",
+        "a.b_c",
+      ].map(normalizeNetwork),
+      [
+        "beeper",
+        "discord",
+        "x",
+        "signal",
+        "go",
+        "gogo",
+        "abgo",
+        "abc",
+        "sms",
+        "google-voice",
+        "google-chat",
+        "chatgpt",
+        "grok",
+        "slack-go",
+        "other",
+        "messenger",
+        "a-b-c",
+      ],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("stale cursor recovers against an established room anchor and repeated pages stay fenced", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    await f.open();
+    f.say("$anchor", "already covered");
+    await f.account.requestSync({ reason: "tool" });
+    const stale = f.cursor();
+    const covered = f.account.coverage().coveredSince;
+    f.server.expireSyncCursor(stale);
+    for (let n = 0; n < 3; n++) {
+      f.clock.advance(1);
+      f.say("$stale" + n, "recovered");
+    }
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(f.account.coverage().lastError, "stale_sync_cursor");
+    assert.equal(f.cursor(), stale);
+    await assert.rejects(f.account.changes({ after: 0 }), /coverage_gap/);
+    f.clock.advance(2_000);
+    await f.run();
+    assert.notEqual(f.cursor(), stale);
+    assert.equal(f.account.coverage().coveredSince, covered);
+    const entries = (await f.account.changes({ after: 1 })).entries;
+    assert.deepEqual(
+      entries.map((row) => row.eventId),
+      ["$stale0", "$stale1", "$stale2"],
+    );
+    const before = f.cursor();
+    for (let n = 0; n < 60; n++) f.say("$blocked" + n, "needs gap recovery");
+    f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+      kind: "reply",
+      response: () => Response.json({ chunk: [] }),
+    });
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(f.account.coverage().oldestGap?.reason, "missing_boundary");
+    assert.equal(f.cursor(), before);
+    await assert.rejects(f.account.changes({ after: 4 }), /coverage_gap/);
+    assert.equal(await f.account.retryBlockedCoverage(), true);
+    await f.run();
+    assert.notEqual(f.cursor(), before);
+    assert.equal((await f.account.changes({ after: 4 })).entries.length, 60);
+  } finally {
+    f.database.close();
+  }
+});
