@@ -1342,6 +1342,41 @@ void test("an edit of a previously unseen old plaintext event verifies ownership
   );
 });
 
+void test(
+  "a fresh edit stays readable when its expired original is waiting for pruning",
+  { todo: "Review 6" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    await f.open("shadow");
+    const original = "$expired-unpruned";
+    f.say(original, "original placeholder");
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(
+      (await f.account.changes({ after: 0, roomId: room })).entries[0]?.text,
+      "original placeholder",
+    );
+
+    const day = 86_400_000;
+    f.clock.advance(7 * day + 1);
+    f.database
+      .prepare("UPDATE jobs SET due_at=? WHERE kind='maintenance'")
+      .run(f.clock.now() + 60_000);
+    assert.deepEqual((await f.account.changes({ after: 0, roomId: room })).entries, []);
+    f.say("$fresh-on-expiry", "edit placeholder", room, sender, {
+      "m.relates_to": { rel_type: "m.replace", event_id: original },
+      "m.new_content": { msgtype: "m.text", body: "edit placeholder" },
+    });
+    await f.account.requestSync({ reason: "tool" });
+    f.account.pruneLocalRetention(f.clock.now());
+    assert.equal(
+      (await f.account.changes({ after: 0, roomId: room })).entries[0]?.text,
+      "edit placeholder",
+    );
+  },
+);
+
 for (const detached of [false, true]) {
   void test(`${detached ? "detached" : "in-round"} gap replay preserves receipt time and expires lost coverage`, async (t) => {
     const f = setup();

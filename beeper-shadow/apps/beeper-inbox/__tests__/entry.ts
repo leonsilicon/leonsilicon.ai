@@ -14,9 +14,11 @@ export class BeeperAccount extends Account {
     };
   }
 
-  async retentionFixture(age: boolean) {
+  async retentionFixture(age: boolean, receivedAt?: number) {
     const { sql } = this.ctx.storage;
-    if (age) {
+    if (receivedAt !== undefined) {
+      sql.exec("UPDATE journal SET received_at=? WHERE event_id='$shadow-member'", receivedAt);
+    } else if (age) {
       const at = Date.now() - 8 * 86_400_000;
       sql.exec("UPDATE journal SET received_at=? WHERE event_id='$shadow-member'", at);
       sql.exec("UPDATE room_key_age SET first_seen_at=?,last_used_at=?", at, at);
@@ -43,10 +45,15 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/fixture/shadow-storage")
       return Response.json(await env.ACCOUNT.getByName("account").storageFixture());
-    if (path === "/fixture/shadow-retention")
+    if (path === "/fixture/shadow-retention") {
+      const receivedAt = new URL(request.url).searchParams.get("receivedAt");
       return Response.json(
-        await env.ACCOUNT.getByName("account").retentionFixture(request.method === "POST"),
+        await env.ACCOUNT.getByName("account").retentionFixture(
+          request.method === "POST",
+          receivedAt === null ? undefined : Number(receivedAt),
+        ),
       );
+    }
     if (path === "/fixture/crypto" && request.method === "POST")
       return Response.json(
         await env.FIXTURE_PEERS.control(await readBoundedJson(request, 64 * 1024)),
