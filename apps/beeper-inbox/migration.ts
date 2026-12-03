@@ -32,6 +32,8 @@ import { codexObject, type Settings } from "#config";
 const localTables = ["journal", "journal_meta", "rooms", "directory_meta", "sends"] as const;
 type LocalTable = (typeof localTables)[number];
 const streamBatch = 128;
+const exportLifetimeMs = 60 * 60_000;
+const importLifetimeMs = 24 * exportLifetimeMs;
 const manifestId = (record: ImportManifest) => record.datasetId + "." + record.kind;
 const noStore = { "cache-control": "no-store", "content-type": "application/x-ndjson" };
 const journalFields = columns.journal.map(([name]) => name);
@@ -72,6 +74,10 @@ export class StateMigration {
     this.env = env;
     this.status = status;
     storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS migration_deadline (
+        direction TEXT NOT NULL, dataset TEXT NOT NULL, expires_at INTEGER NOT NULL,
+        complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(direction, dataset)
+      );
       CREATE TABLE IF NOT EXISTS migration_manifest (
         id TEXT PRIMARY KEY, dataset TEXT NOT NULL, kind TEXT NOT NULL, manifest TEXT NOT NULL, promoted INTEGER NOT NULL DEFAULT 0,
         UNIQUE(dataset, kind)
@@ -101,6 +107,83 @@ export class StateMigration {
     `);
   }
 
+  private deadline(direction: "import" | "export", dataset: string) {
+    return this.storage.sql
+      .exec<{ expires_at: number; complete: number }>(
+        "SELECT expires_at,complete FROM migration_deadline WHERE direction=? AND dataset=?",
+        direction,
+        dataset,
+      )
+      .toArray()[0];
+  }
+
+  pruneRetention(now: number) {
+    const { sql } = this.storage;
+    this.storage.transactionSync(() => {
+      // A pre-deadline snapshot has unknown age. Treat it as expired.
+      sql.exec(
+        `DELETE FROM migration_snapshot WHERE rowid IN (
+        SELECT s.rowid FROM migration_snapshot s WHERE NOT EXISTS (
+          SELECT 1 FROM migration_deadline d WHERE d.direction='export' AND d.dataset=s.dataset
+          AND d.expires_at>?
+        ) LIMIT 500
+      )`,
+        now,
+      );
+      sql.exec(
+        `DELETE FROM migration_export WHERE rowid IN (
+        SELECT e.rowid FROM migration_export e WHERE NOT EXISTS (
+          SELECT 1 FROM migration_deadline d WHERE d.direction='export' AND d.dataset=e.dataset
+          AND d.expires_at>?
+        ) LIMIT 50
+      )`,
+        now,
+      );
+      sql.exec(
+        `DELETE FROM migration_frozen WHERE rowid IN (
+        SELECT rowid FROM migration_frozen WHERE NOT EXISTS (
+          SELECT 1 FROM migration_deadline WHERE direction='export' AND complete=0 AND expires_at>?
+        ) LIMIT 500
+      )`,
+        now,
+      );
+      sql.exec(
+        `DELETE FROM migration_record WHERE rowid IN (
+        SELECT r.rowid FROM migration_record r WHERE NOT EXISTS (
+          SELECT 1 FROM migration_manifest m JOIN migration_deadline d ON d.dataset=m.dataset
+          WHERE m.id=r.id AND d.direction='import' AND d.expires_at>? AND
+          (m.promoted=0 OR (m.kind='grok' AND m.dataset=?))
+        ) LIMIT 500
+      )`,
+        now,
+        this.holdsGrok() ? (this.storage.kv.get<string>("migration-imported") ?? "") : "",
+      );
+      sql.exec(
+        `DELETE FROM migration_chunk WHERE rowid IN (
+        SELECT c.rowid FROM migration_chunk c WHERE NOT EXISTS (
+          SELECT 1 FROM migration_manifest m WHERE m.id=c.id AND (m.promoted=1 OR EXISTS (
+            SELECT 1 FROM migration_deadline d WHERE d.direction='import' AND d.dataset=m.dataset
+            AND d.expires_at>?
+          ))
+        ) LIMIT 500
+      )`,
+        now,
+      );
+      sql.exec(
+        `DELETE FROM migration_manifest WHERE rowid IN (
+        SELECT m.rowid FROM migration_manifest m WHERE m.promoted=0 AND NOT EXISTS (
+          SELECT 1 FROM migration_deadline d WHERE d.direction='import' AND d.dataset=m.dataset
+          AND d.expires_at>?
+        ) AND NOT EXISTS (SELECT 1 FROM migration_record r WHERE r.id=m.id)
+          AND NOT EXISTS (SELECT 1 FROM migration_chunk c WHERE c.id=m.id)
+        LIMIT 50
+      )`,
+        now,
+      );
+      sql.exec("DELETE FROM migration_deadline WHERE expires_at<=?", now);
+    });
+  }
+
   private load(id: string) {
     const saved = this.storage.sql
       .exec<{ manifest: string; promoted: number }>(
@@ -109,8 +192,12 @@ export class StateMigration {
       )
       .toArray()[0];
     requireState(saved);
+    const manifest = JSON.parse(saved.manifest) as ImportManifest;
+    requireState(
+      saved.promoted || (this.deadline("import", manifest.datasetId)?.expires_at ?? 0) > Date.now(),
+    );
     return {
-      manifest: JSON.parse(saved.manifest) as ImportManifest,
+      manifest,
       promoted: Boolean(saved.promoted),
     };
   }
@@ -140,6 +227,7 @@ export class StateMigration {
       .toArray()[0];
     if (saved) {
       requireState(saved.manifest === JSON.stringify(manifest));
+      this.load(id);
       return this.receipt(id, manifest.chunks.length, Boolean(saved.promoted));
     }
     const status = await this.status();
@@ -148,13 +236,21 @@ export class StateMigration {
         status.device.state !== "empty" &&
         status.generation === manifest.generation,
     );
-    this.storage.sql.exec(
-      "INSERT OR IGNORE INTO migration_manifest(id,dataset,kind,manifest) VALUES (?,?,?,?)",
-      id,
-      manifest.datasetId,
-      manifest.kind,
-      JSON.stringify(manifest),
-    );
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO migration_deadline(direction,dataset,expires_at) VALUES ('import',?,?)",
+        manifest.datasetId,
+        Date.now() + importLifetimeMs,
+      );
+      requireState((this.deadline("import", manifest.datasetId)?.expires_at ?? 0) > Date.now());
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO migration_manifest(id,dataset,kind,manifest) VALUES (?,?,?,?)",
+        id,
+        manifest.datasetId,
+        manifest.kind,
+        JSON.stringify(manifest),
+      );
+    });
     requireState(JSON.stringify(this.load(id).manifest) === JSON.stringify(manifest));
     return this.receipt(id, manifest.chunks.length);
   }
@@ -177,6 +273,7 @@ export class StateMigration {
     requireState(promoted || (status.mode !== "live" && manifest.generation === status.generation));
     if (!promoted)
       this.storage.transactionSync(() => {
+        if (this.load(id).promoted) return;
         const existing = this.storage.sql
           .exec("SELECT 1 FROM migration_chunk WHERE id=? AND idx=?", id, idx)
           .toArray()[0];
@@ -197,7 +294,7 @@ export class StateMigration {
           );
         }
       });
-    return this.receipt(id, manifest.chunks.length, promoted);
+    return this.receipt(id, manifest.chunks.length, this.load(id).promoted);
   }
 
   private *records(id: string): IterableIterator<StateRecord> {
@@ -423,16 +520,6 @@ export class StateMigration {
     requireState(
       this.env.FEED_CONTROLS || !feedNames.some((name) => files.has(name + "/state.json")),
     );
-    if (!active)
-      this.storage.transactionSync(() => {
-        if (kv.get<string>("migration-active") === dataset) return;
-        this.applyLocal(dataset, manifest.journalHead, shadowFenceAt);
-        kv.put("migration-active", dataset);
-      });
-    for (const name of feedNames) {
-      const value = files.get(name + "/state.json");
-      if (value !== undefined) await this.env.FEED_CONTROLS!.importLegacy(name, value);
-    }
     const routes: LegacyCodexRoute[] = [];
     const replies: LegacyCodexReply[] = [];
     let codexBytes = 0;
@@ -443,21 +530,31 @@ export class StateMigration {
       if (record.table === "routes") routes.push(record.row as unknown as LegacyCodexRoute);
       if (record.table === "replies") replies.push(record.row as unknown as LegacyCodexReply);
     }
-    if (routes.length || replies.length)
-      await codexObject(this.env).importLegacy(dataset, routes, replies);
     let grokHeld = false;
     const legacyGrok = new Map<string, JsonValue>();
     for (const record of this.records(dataset + ".grok")) {
       if (record.type === "hold") grokHeld = true;
       if (record.type === "file") applyFileRecord(legacyGrok, record);
     }
-    if (legacyGrok.size && !grokHeld) {
-      const files = Object.fromEntries(legacyGrok);
-      requireState(encodeLine(files).length <= 4 * 1024 * 1024);
-      grokHeld =
-        (await this.env.GROK_CONTROLS?.importLegacy(dataset, files, manifest.journalHead)) !==
-        "imported";
+    const grokFiles = legacyGrok.size && !grokHeld ? Object.fromEntries(legacyGrok) : undefined;
+    if (grokFiles) requireState(encodeLine(grokFiles).length <= 4 * 1024 * 1024);
+
+    if (!active)
+      this.storage.transactionSync(() => {
+        if (kv.get<string>("migration-active") === dataset) return;
+        this.applyLocal(dataset, manifest.journalHead, shadowFenceAt);
+        kv.put("migration-active", dataset);
+      });
+    for (const name of feedNames) {
+      const value = files.get(name + "/state.json");
+      if (value !== undefined) await this.env.FEED_CONTROLS!.importLegacy(name, value);
     }
+    if (routes.length || replies.length)
+      await codexObject(this.env).importLegacy(dataset, routes, replies);
+    if (grokFiles)
+      grokHeld =
+        (await this.env.GROK_CONTROLS?.importLegacy(dataset, grokFiles, manifest.journalHead)) !==
+        "imported";
     return this.storage.transactionSync(() => {
       if (this.load(id).promoted) return this.receipt(id, manifest.chunks.length, true);
       requireState(kv.get<string>("migration-active") === dataset);
@@ -467,6 +564,11 @@ export class StateMigration {
         expectedGeneration,
       );
       kv.put("migration-imported", dataset);
+      this.storage.sql.exec(
+        "DELETE FROM migration_record WHERE id IN (SELECT id FROM migration_manifest WHERE dataset=? AND (kind<>'grok' OR ?=0))",
+        dataset,
+        Number(grokHeld),
+      );
       if (grokHeld) kv.put("migration-grok-held", true);
       else if (legacyGrok.size) kv.put("grok-native-state", true);
       kv.delete("migration-active");
@@ -524,14 +626,20 @@ export class StateMigration {
       }
     const current = await this.status();
     requireState(current.mode !== "live" && generation === current.generation);
+    const expiresAt = Date.now() + exportLifetimeMs;
     this.storage.transactionSync(() => {
+      this.storage.sql.exec(
+        "INSERT INTO migration_deadline(direction,dataset,expires_at) VALUES ('export',?,?)",
+        dataset,
+        expiresAt,
+      );
       this.storage.sql.exec("DELETE FROM migration_frozen");
       this.freezeTable("journal", "journal", sourceDeviceId);
       this.freezeTable("journal", "journal_meta", sourceDeviceId);
       this.freezeTable("directory", "rooms", sourceDeviceId);
       this.freezeTable("directory", "directory_meta", sourceDeviceId);
       this.freezeTable("sends", "sends", sourceDeviceId);
-      if (imported)
+      if (imported && (this.deadline("import", imported)?.expires_at ?? 0) > Date.now())
         for (const kind of ["grok", "feed"] as const) {
           for (const record of this.records(imported + "." + kind)) {
             if (kind === "feed" && record.type === "file" && feeds.has(record.name)) continue;
@@ -585,6 +693,7 @@ export class StateMigration {
         const index = chunks.length;
         requireState(index < maxChunks);
         chunks.push({ index, bytes: size, sha256: await sha256(bytes) });
+        requireState(Date.now() < expiresAt);
         this.storage.sql.exec(
           "INSERT INTO migration_snapshot VALUES (?,?,?,?)",
           dataset,
@@ -610,6 +719,10 @@ export class StateMigration {
       );
     }
     this.storage.transactionSync(() => {
+      this.storage.sql.exec(
+        "UPDATE migration_deadline SET complete=1 WHERE direction='export' AND dataset=?",
+        dataset,
+      );
       this.storage.sql.exec("DELETE FROM migration_export WHERE dataset<>?", dataset);
       this.storage.sql.exec("DELETE FROM migration_snapshot WHERE dataset<>?", dataset);
       this.storage.sql.exec("DELETE FROM migration_frozen");
@@ -622,6 +735,9 @@ export class StateMigration {
       requireState(kind === "journal");
       dataset = await this.freeze();
     }
+    const deadline = this.deadline("export", dataset);
+    requireState(deadline?.complete && deadline.expires_at > Date.now());
+    const expiresAt = deadline.expires_at;
     const saved = this.storage.sql
       .exec<{ manifest: string }>(
         "SELECT manifest FROM migration_export WHERE dataset=? AND kind=?",
@@ -636,6 +752,7 @@ export class StateMigration {
     return new Response(
       new ReadableStream<Uint8Array>({
         pull(controller) {
+          requireState(Date.now() < expiresAt);
           if (index === -1) controller.enqueue(encodeLine(manifest));
           else {
             const row = sql

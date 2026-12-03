@@ -26,6 +26,10 @@ async function wrapKey(value?: string) {
   return crypto.subtle.importKey("raw", bytes(value, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
+export async function checkSessionWrapKey(value: string | undefined) {
+  await wrapKey(value);
+}
+
 export async function sealSession(
   session: MatrixSession,
   key: string | undefined,

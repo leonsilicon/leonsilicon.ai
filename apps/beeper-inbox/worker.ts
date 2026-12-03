@@ -41,7 +41,7 @@ import {
   type Settings,
 } from "#config";
 import { consumerNames } from "#account";
-import { verificationDataType } from "#device";
+import { checkSessionWrapKey, verificationDataType } from "#device";
 
 export { BeeperAccount, CodexRelay, LinearMetadata } from "#objects";
 
@@ -95,8 +95,35 @@ function modeInput(value: Record<string, unknown>): ModeChange | undefined {
 async function admin(request: Request, url: URL, env: Settings): Promise<Response> {
   if (!bearer(request, env.BEEPER_INBOX_ADMIN_TOKEN)) return needAuth();
   if (request.headers.has("origin")) return new Response(null, { status: 403 });
-  const account = accountObject(env);
   const key = request.method + " " + url.pathname;
+  if (key === "GET /admin/setup/preflight") {
+    await checkSessionWrapKey(env.BEEPER_INBOX_SESSION_WRAP_KEY);
+    const origin = new URL(env.BEEPER_INBOX_PUBLIC_ORIGIN ?? "");
+    const matrix = new URL(env.BEEPER_MATRIX_ORIGIN ?? "");
+    const credentials = [
+      env.BEEPER_INBOX_ADMIN_TOKEN,
+      env.BEEPER_INBOX_MCP_TOKEN,
+      env.BEEPER_CODEX_ROUTE_TOKEN,
+      env.BEEPER_INBOX_PUSH_KEY,
+      env.BEEPER_INBOX_PUSH_KEY_PREVIOUS,
+      env.BEEPER_INBOX_SESSION_WRAP_KEY,
+    ].filter(Boolean);
+    if (
+      origin.protocol !== "https:" ||
+      origin.href !== origin.origin + "/" ||
+      origin.origin !== url.origin ||
+      matrix.origin !== "https://matrix.beeper.com" ||
+      matrix.href !== matrix.origin + "/" ||
+      !env.BEEPER_ATTACHMENTS ||
+      !env.BEEPER_JOURNAL_WAKE ||
+      !env.BEEPER_INBOX_MCP_TOKEN ||
+      !env.BEEPER_INBOX_PUSH_KEY ||
+      new Set(credentials).size !== credentials.length
+    )
+      return unavailable();
+    return reply({ ready: true });
+  }
+  const account = accountObject(env);
   const kind = migrationKinds.find((candidate) => url.pathname === "/admin/export/" + candidate);
   if (request.method === "GET" && kind) {
     const dataset = url.searchParams.get("datasetId") ?? undefined;
@@ -242,32 +269,32 @@ async function routes(request: Request, env: Settings) {
 }
 
 export class InboxService extends WorkerEntrypoint<Settings> {
-  private get account() {
+  get #account() {
     return accountObject(this.env);
   }
   mode() {
-    return this.account.mode();
+    return this.#account.mode();
   }
   consumerMode(name: ConsumerName) {
-    return this.account.consumerMode(name);
+    return this.#account.consumerMode(name);
   }
   journalHead() {
-    return this.account.journalHead();
+    return this.#account.journalHead();
   }
   changes(input: Parameters<InboxJournal["changes"]>[0]) {
-    return this.account.changes(input);
+    return this.#account.changes(input);
   }
   latest(input: Parameters<InboxJournal["latest"]>[0]) {
-    return this.account.latest(input);
+    return this.#account.latest(input);
   }
   rooms(ids: string[]) {
-    return this.account.rooms(ids);
+    return this.#account.rooms(ids);
   }
   connections() {
-    return this.account.connections();
+    return this.#account.connections();
   }
   senderNames(ids: string[]) {
-    return this.account.senderNames(ids);
+    return this.#account.senderNames(ids);
   }
   callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
     if (
@@ -281,10 +308,10 @@ export class InboxService extends WorkerEntrypoint<Settings> {
         ok: false as const,
         error: { code: "refused", message: "Tool is outside this capability" },
       });
-    return this.account.callInbox(name, input, undefined, true);
+    return this.#account.callInbox(name, input, undefined, true);
   }
   requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
-    return this.account.requestSync(input);
+    return this.#account.requestSync(input);
   }
 }
 
@@ -400,6 +427,7 @@ export default {
 
   async scheduled(_event: unknown, env: Settings) {
     const account = accountObject(env);
+    await account.maintainMigrationRetention();
     const { mode } = await account.mode();
     if (mode === "off") return;
     await Promise.all([account.rearm(), codexObject(env).rearm(), linearObject(env).rearm()]);

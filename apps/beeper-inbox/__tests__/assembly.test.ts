@@ -730,7 +730,7 @@ async function configs(origin: string, dir: string) {
       BEEPER_INBOX_ADMIN_TOKEN: adminToken,
       BEEPER_INBOX_MCP_TOKEN: agentToken,
       BEEPER_CODEX_ROUTE_TOKEN: routeToken,
-      SLACK_RELAY_TEAM_ID: ws,
+      BEEPER_SLACK_TEAM_ID: ws,
       SLACK_PUPPET_CODEX_READ_TOKEN: "offline-codex",
       BEEPER_INBOX_PUSH_KEY: "offline-pusher",
       BEEPER_INBOX_SESSION_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
@@ -746,7 +746,7 @@ async function configs(origin: string, dir: string) {
     services: [
       service("BEEPER_TO_SLACK", "beeper-to-slack", "FeedWakes"),
       service("FEED_CONTROLS", "beeper-to-slack", "FeedControls"),
-      service("SLACK22GROKBOT", "slack22grokbot", "GrokService"),
+      service("SLACK22GROKBOT", "slack22grokbot", "GrokJournalWakes"),
       service("GROK_CONTROLS", "slack22grokbot", "GrokControls"),
       service("LINEAR_SNAPSHOT", "assembly-fakes"),
       service("SLACK_PUPPET", "assembly-fakes"),
@@ -773,8 +773,8 @@ async function configs(origin: string, dir: string) {
     }),
     vars: {
       SLACK22GROKBOT_TEAM_ID: ws,
-      SLACK_AS_LEON_MCP_TOKEN: "offline-slack",
-      GROK_BOT_ROSTER_MCP_TOKEN: "offline-grok",
+      SLACK_PUPPET_GROK_RELAY_TOKEN: "offline-slack",
+      GROK_ROSTER_RELAY_TOKEN: "offline-grok",
       SLACK_AS_LEON_PUBLIC_ORIGIN: "https://slack.invalid",
       GROK_BOT_ROSTER_PUBLIC_ORIGIN: "https://grok.invalid",
       SLACK22GROKBOT_MCP_TOKEN: agentToken,
@@ -1288,6 +1288,17 @@ void test(
         mode: "off",
         expectedGeneration: state.generation,
       });
+      assert.deepEqual(await json(runtime, "/admin/pusher", "PUT", { enabled: false }), {
+        enabled: false,
+      });
+      assert.deepEqual(await json(runtime, "/admin/pusher", "PUT", { enabled: false }), {
+        enabled: false,
+      });
+      assert.equal(
+        (await createMatrixClient(matrix.session, { fetch: matrix.fetch }).listPushers()).length,
+        0,
+      );
+      assert.equal((await status()).pusherEnabled, false);
       const offHead = (await status()).journalHead;
       inject(0, "$off", "No new output", sourceSender);
       await setTimeout(1800);

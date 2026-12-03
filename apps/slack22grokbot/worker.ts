@@ -9,16 +9,17 @@ import {
   type BoxRepairRequest,
   type BrokerHeartbeat,
   type GrokSender,
-  type GrokService as GrokServiceContract,
   type GrokTool,
   type GrokToolInput,
   type InboxService,
   type JournalWake,
+  type JournalWakeSink,
   type JsonObject,
   type JsonValue,
   type LegacyImportResult,
   type SlackMarker,
   type SlackThreadWake,
+  type SlackThreadWakeSink,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   authorized,
@@ -62,6 +63,8 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   APPROVAL_STATE?: { getByName(name: string): ApprovalAdmin };
   APPROVAL_SLACK?: ServiceFetcher;
   GROK_REPAIR_GATE?: { canWrite(): Promise<boolean> };
+  GROK_BOX_ENROLLMENT_KEY?: string;
+  GROK_ENROLL_LIMIT?: { limit(input: { key: string }): Promise<{ success: boolean }> };
   SLACK22GROKBOT_TEAM_ID?: string;
   SLACK22GROKBOT_APP_ID?: string;
   SLACK22GROKBOT_SLACK_SIGNING_SECRET?: string;
@@ -74,15 +77,26 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   SLACK22GROKBOT_HEARTBEAT_TOKEN?: string;
   SLACK_HERMES_USER_ID?: string;
   SLACK_AS_LEON_PUBLIC_ORIGIN?: string;
-  SLACK_AS_LEON_MCP_TOKEN?: string;
+  SLACK_PUPPET_GROK_RELAY_TOKEN?: string;
   GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
-  GROK_BOT_ROSTER_MCP_TOKEN?: string;
+  GROK_ROSTER_RELAY_TOKEN?: string;
   LINEAR_ISSUE_METADATA_TOKEN?: string;
   SLACK22LINEAR_PUBLIC_ORIGIN?: string;
 }
 
-const off = () => Response.json({ error: "unavailable" }, { status: 503 });
-const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 401 });
+const json = (value: unknown, status = 200) =>
+  Response.json(value, { status, headers: { "cache-control": "no-store" } });
+const off = () => json({ error: "unavailable" }, 503);
+const unauthorized = () => json({ error: "unauthorized" }, 401);
+const enrollmentBearer =
+  /^Bearer gbb-enroll-v1\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.[a-f0-9]{64}$/;
+
+async function preventCaching(result: Response | Promise<Response>) {
+  const response = await result;
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-store");
+  return new Response(response.body, { status: response.status, headers });
+}
 
 function relay(env: RelayEnv) {
   return env.GROK_RELAY.getByName("relay");
@@ -105,7 +119,7 @@ function upstream(
 }
 
 export class GrokRelay extends DurableObject<RelayEnv> {
-  private readonly core: GrokRelayCore | undefined;
+  readonly #core: GrokRelayCore | undefined;
 
   constructor(ctx: DurableObjectState, env: RelayEnv) {
     super(ctx, env);
@@ -114,19 +128,19 @@ export class GrokRelay extends DurableObject<RelayEnv> {
     const slack = upstream(
       env.SLACK_PUPPET,
       env.SLACK_AS_LEON_PUBLIC_ORIGIN,
-      env.SLACK_AS_LEON_MCP_TOKEN,
+      env.SLACK_PUPPET_GROK_RELAY_TOKEN,
     );
     const roster = upstream(
       env.GROK_ROSTER,
       env.GROK_BOT_ROSTER_PUBLIC_ORIGIN,
-      env.GROK_BOT_ROSTER_MCP_TOKEN,
+      env.GROK_ROSTER_RELAY_TOKEN,
     );
     const linear = upstream(
       env.LINEAR_METADATA,
       env.SLACK22LINEAR_PUBLIC_ORIGIN ?? "https://linear-slack.leonsilicon.ai",
       env.LINEAR_ISSUE_METADATA_TOKEN,
     );
-    this.core = new GrokRelayCore(
+    this.#core = new GrokRelayCore(
       {
         exec: (sql, ...values) => storage.sql.exec(sql, ...values),
         transaction: (callback) => storage.transactionSync(callback),
@@ -158,14 +172,14 @@ export class GrokRelay extends DurableObject<RelayEnv> {
   }
 
   async journalChanged(wake: JournalWake) {
-    return (await this.core?.journalChanged(wake)) ?? "disabled";
+    return (await this.#core?.journalChanged(wake)) ?? "disabled";
   }
   async slackThreadChanged(wake: SlackThreadWake) {
-    return (await this.core?.slackThreadChanged(wake)) ?? "disabled";
+    return (await this.#core?.slackThreadChanged(wake)) ?? "disabled";
   }
   async status() {
     return (
-      this.core?.status() ?? {
+      this.#core?.status() ?? {
         running: false,
         generation: -1,
         active: 0,
@@ -178,17 +192,17 @@ export class GrokRelay extends DurableObject<RelayEnv> {
     );
   }
   async enable(enabled: boolean, generation: number) {
-    if (!this.core) throw new Error("Grok relay is unavailable");
-    return this.core.enable(enabled, generation);
+    if (!this.#core) throw new Error("Grok relay is unavailable");
+    return this.#core.enable(enabled, generation);
   }
   async importLegacy(dataset: string, files: JsonObject, head: number) {
-    return this.core?.importLegacy(dataset, files, head) ?? "held";
+    return this.#core?.importLegacy(dataset, files, head) ?? "held";
   }
   async exportLegacy() {
-    return this.core?.exportLegacy() ?? {};
+    return this.#core?.exportLegacy() ?? {};
   }
   async start<N extends GrokTool>(name: N, args: GrokToolInput[N], key?: string) {
-    if (!this.core)
+    if (!this.#core)
       return {
         ok: false as const,
         error: {
@@ -196,50 +210,59 @@ export class GrokRelay extends DurableObject<RelayEnv> {
           message: "slack22grokbot is unavailable on this Beeper inbox",
         },
       };
-    return this.core.start(name, args, key);
+    return this.#core.start(name, args, key);
   }
   async snapshot(key: string) {
-    if (!this.core) throw new Error("Grok relay is unavailable");
-    return this.core.snapshot(key);
+    if (!this.#core) throw new Error("Grok relay is unavailable");
+    return this.#core.snapshot(key);
   }
   async canWrite() {
-    return (await this.core?.runtime.live()) ?? false;
+    return (await this.#core?.runtime.live()) ?? false;
   }
   async repairRequest(input: BoxRepairRequest) {
-    if (!this.core) throw new Error("Grok relay is unavailable");
-    return this.core.repairRequest(input);
+    if (!this.#core) throw new Error("Grok relay is unavailable");
+    return this.#core.repairRequest(input);
   }
   async repairStatus() {
-    return (await this.core?.repairStatus()) ?? null;
+    return (await this.#core?.repairStatus()) ?? null;
   }
   async heartbeat(input: BrokerHeartbeat) {
-    if (!this.core) throw new Error("Grok relay is unavailable");
-    return this.core.heartbeat(input);
+    if (!this.#core) throw new Error("Grok relay is unavailable");
+    return this.#core.heartbeat(input);
   }
   async sendRepair(input: { idempotencyKey: string; text: string }) {
-    if (!this.core) throw new Error("Grok relay is unavailable");
-    return this.core.sendRepair(input);
+    if (!this.#core) throw new Error("Grok relay is unavailable");
+    return this.#core.sendRepair(input);
   }
   async alarm() {
-    await this.core?.alarm();
+    await this.#core?.alarm();
   }
   async watchdog() {
-    await this.core?.watchdog();
+    await this.#core?.watchdog();
   }
 }
 
-export class GrokService extends WorkerEntrypoint<RelayEnv> implements GrokServiceContract {
-  journalChanged(wake: JournalWake) {
+async function accountLive(env: RelayEnv) {
+  return (await env.BEEPER_INBOX?.mode())?.mode === "live";
+}
+
+export class GrokJournalWakes extends WorkerEntrypoint<RelayEnv> implements JournalWakeSink {
+  async journalChanged(wake: JournalWake) {
+    if (!(await accountLive(this.env))) return "disabled" as const;
     return relay(this.env).journalChanged(wake);
   }
-  slackThreadChanged(wake: SlackThreadWake) {
+}
+
+export class GrokService extends WorkerEntrypoint<RelayEnv> implements SlackThreadWakeSink {
+  async slackThreadChanged(wake: SlackThreadWake) {
+    if (!(await accountLive(this.env))) return "disabled" as const;
     return relay(this.env).slackThreadChanged(wake);
   }
-  async status(): Promise<JsonObject> {
-    return { ...(await relay(this.env).status()) };
-  }
-  canWrite() {
-    return relay(this.env).canWrite();
+}
+
+export class GrokRepairGate extends WorkerEntrypoint<RelayEnv> {
+  async canWrite() {
+    return (await accountLive(this.env)) && (await relay(this.env).canWrite());
   }
 }
 
@@ -282,16 +305,16 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
     return files;
   }
   async status() {
-    return { ...(await relay(this.env).status()), approvals: await this.approvals() };
+    return { ...(await relay(this.env).status()), approvals: await this.#approvals() };
   }
-  private approvals() {
+  #approvals() {
     return this.env.SLACK22GROKBOT_SLACK_BOT_TOKEN
       ? this.env.APPROVAL_STATE?.getByName("approvals").status()
       : null;
   }
   async setEnabled(enabled: boolean, generation: number) {
     const status = await relay(this.env).enable(enabled, generation);
-    const cards = await this.approvals();
+    const cards = await this.#approvals();
     return {
       ...status,
       approvals: cards,
@@ -324,7 +347,7 @@ async function readMarker(env: RelayEnv, marker: SlackMarker) {
 }
 
 export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements ApprovalRelay {
-  private controller() {
+  #controller() {
     const env = this.env;
     const {
       APPROVAL_STATE,
@@ -333,7 +356,7 @@ export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements Approva
       SLACK_LEON_USER_ID: owner,
       SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
       SLACK22GROKBOT_SLACK_BOT_TOKEN: slackToken,
-      GROK_BOT_ROSTER_MCP_TOKEN: rosterToken,
+      GROK_ROSTER_RELAY_TOKEN: rosterToken,
     } = env;
     if (
       !APPROVAL_STATE ||
@@ -360,10 +383,10 @@ export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements Approva
     });
   }
   async tick(input: { activeUntil: number }) {
-    return (await this.controller()?.tick(input)) ?? { hot: false };
+    return (await this.#controller()?.tick(input)) ?? { hot: false };
   }
   async interactivity(request: Request) {
-    return this.controller()?.interactivity(request) ?? off();
+    return this.#controller()?.interactivity(request) ?? off();
   }
 }
 
@@ -417,27 +440,37 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/healthz" && request.method === "GET")
-      return Response.json({ service: "slack22grokbot", up: true });
+      return json({ service: "slack22grokbot", up: true });
     if (path === "/mcp")
-      return serveMcp(request, {
-        origin: url.origin,
-        token: env.SLACK22GROKBOT_MCP_TOKEN,
-        tools: {
-          start: (name, args, key) => relay(env).start(name, args, key),
-          snapshot: (key) => relay(env).snapshot(key),
-        },
-        pause: async (ms, signal) => {
-          await setTimeout(ms, undefined, { signal });
-        },
-      });
+      return preventCaching(
+        serveMcp(request, {
+          origin: url.origin,
+          token: env.SLACK22GROKBOT_MCP_TOKEN,
+          tools: {
+            start: (name, args, key) => relay(env).start(name, args, key),
+            snapshot: (key) => relay(env).snapshot(key),
+          },
+          pause: async (ms, signal) => {
+            await setTimeout(ms, undefined, { signal });
+          },
+        }),
+      );
     try {
       if (path === "/slack/interactivity" && request.method === "POST") {
         if (!env.GROK_APPROVALS) return off();
-        return env.GROK_APPROVALS.interactivity(request);
+        return preventCaching(env.GROK_APPROVALS.interactivity(request));
       }
       if (path === "/box/enroll" && request.method === "POST") {
-        const box = env.GROK_BOX_STATE?.getByName("repair");
-        return box ? boxEnrollmentHttp(request, box) : off();
+        if (!env.GROK_BOX_ENROLLMENT_KEY || !env.GROK_BOX_STATE) return off();
+        if (!enrollmentBearer.test(request.headers.get("authorization") ?? ""))
+          return json({ error: "invalid_enrollment" }, 403);
+        const limit = await env.GROK_ENROLL_LIMIT?.limit({
+          key: request.headers.get("cf-connecting-ip") ?? "unknown",
+        });
+        if (limit && !limit.success) return json({ error: "rate_limited" }, 429);
+        if (!(await accountLive(env))) return off();
+        const box = env.GROK_BOX_STATE.getByName("repair");
+        return boxEnrollmentHttp(request, box);
       }
       if (path === "/admin/mode" && request.method === "PUT") {
         if (!(await authorized(request, env.SLACK22GROKBOT_ADMIN_TOKEN))) return unauthorized();
@@ -448,28 +481,28 @@ export default {
           typeof body.expectedGeneration !== "number" ||
           !Number.isSafeInteger(body.expectedGeneration)
         ) {
-          return Response.json({ error: "invalid_mode" }, { status: 400 });
+          return json({ error: "invalid_mode" }, 400);
         }
-        return Response.json(await relay(env).enable(body.enabled, body.expectedGeneration));
+        return json(await relay(env).enable(body.enabled, body.expectedGeneration));
       }
       if (path === "/repair/status" && request.method === "GET") {
         if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();
         const status = await relay(env).repairStatus();
-        return status ? Response.json(status) : off();
+        return status ? json(status) : off();
       }
       if (path === "/repair/request" && request.method === "POST") {
         if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();
         if (!(await relay(env).canWrite())) return off();
         const input = repairRequest(await readBoundedJson(request, 4096));
         return input
-          ? Response.json(await relay(env).repairRequest(input))
-          : Response.json({ error: "invalid_repair_request" }, { status: 400 });
+          ? json(await relay(env).repairRequest(input))
+          : json({ error: "invalid_repair_request" }, 400);
       }
       if (path === "/box/health" && request.method === "POST") {
         if (!(await authorized(request, env.SLACK22GROKBOT_HEARTBEAT_TOKEN))) return unauthorized();
         if (!(await relay(env).canWrite())) return off();
         const input = heartbeat(await readBoundedJson(request, 4096));
-        if (!input) return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
+        if (!input) return json({ error: "invalid_heartbeat" }, 400);
         await relay(env).heartbeat(input);
         return new Response(null, { status: 204 });
       }
@@ -477,8 +510,7 @@ export default {
       return off();
     }
     return (
-      (env.ASSETS && (await serveSite(request, env.ASSETS))) ??
-      Response.json({ error: "not_found" }, { status: 404 })
+      (env.ASSETS && (await serveSite(request, env.ASSETS))) ?? json({ error: "not_found" }, 404)
     );
   },
   async scheduled(_controller: ScheduledController, env: RelayEnv) {

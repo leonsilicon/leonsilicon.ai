@@ -178,6 +178,20 @@ test(
       readyTimeoutMs: 40_000,
     };
     const first = await harness.start(options);
+    const enroll = (authorization: string) =>
+      first.fetch(first.origin + "/box/enroll", {
+        method: "POST",
+        headers: { authorization },
+      });
+    const malformed = await enroll("Bearer invalid");
+    assert.equal(malformed.status, 403);
+    assert.equal(malformed.headers.get("cache-control"), "no-store");
+    const limited = await enroll(
+      "Bearer gbb-enroll-v1.00000000-0000-0000-0000-000000000000." + "0".repeat(64),
+    );
+    assert.equal(limited.status, 429);
+    await malformed.body?.cancel();
+    await limited.body?.cancel();
     const activate = await first.fetch(first.origin + "/admin/mode", {
       method: "PUT",
       headers: { Authorization: "Bearer offline-admin" },

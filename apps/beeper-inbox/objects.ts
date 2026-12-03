@@ -22,15 +22,15 @@ export { BeeperAccount } from "#account";
 export class CodexRelay extends DurableObject<Settings> {
   #relay?: Relay;
 
-  private controller() {
-    const { SLACK_PUPPET, SLACK_PUPPET_CODEX_READ_TOKEN, SLACK_RELAY_TEAM_ID } = this.env;
-    if (!SLACK_PUPPET || !SLACK_PUPPET_CODEX_READ_TOKEN || !SLACK_RELAY_TEAM_ID)
+  #controller() {
+    const { SLACK_PUPPET, SLACK_PUPPET_CODEX_READ_TOKEN, BEEPER_SLACK_TEAM_ID } = this.env;
+    if (!SLACK_PUPPET || !SLACK_PUPPET_CODEX_READ_TOKEN || !BEEPER_SLACK_TEAM_ID)
       throw new Error("Codex relay is unconfigured");
     const storage = this.ctx.storage;
     const slack = createCodexSlackReader(SLACK_PUPPET, SLACK_PUPPET_CODEX_READ_TOKEN);
     const account = accountObject(this.env);
     return (this.#relay ??= new Relay({
-      team: SLACK_RELAY_TEAM_ID,
+      team: BEEPER_SLACK_TEAM_ID,
       enabled: () => storage.kv.get<boolean>("codex-enabled") === true,
       sql: {
         exec: (query, ...values) =>
@@ -53,58 +53,58 @@ export class CodexRelay extends DurableObject<Settings> {
     }));
   }
 
-  private enabled() {
+  #enabled() {
     return this.ctx.storage.kv.get<boolean>("codex-enabled") === true;
   }
   async setEnabled(enabled: boolean) {
-    if (!enabled && !this.enabled()) return this.#relay?.status();
+    if (!enabled && !this.#enabled()) return this.#relay?.status();
     this.ctx.storage.kv.put("codex-enabled", enabled);
-    const relay = this.controller();
+    const relay = this.#controller();
     await relay.rearm();
     return relay.status();
   }
 
   async importLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
-    this.controller().importLegacy(dataset, routes, replies);
+    this.#controller().importLegacy(dataset, routes, replies);
     this.ctx.storage.kv.put("codex-history", true);
   }
 
   async exportLegacy() {
     if (!this.ctx.storage.kv.get("codex-history")) return { routes: [], replies: [] };
-    return this.controller().exportLegacy();
+    return this.#controller().exportLegacy();
   }
 
   async reserveRoute(input: CodexRouteRequest) {
-    const result = await this.controller().reserveRoute(input);
+    const result = await this.#controller().reserveRoute(input);
     if (result.ok) this.ctx.storage.kv.put("codex-history", true);
     return result;
   }
   async recordInitialReceipt(input: CodexRouteRequest, receipt: SendReceipt) {
-    return this.controller().recordInitialReceipt(input, receipt);
+    return this.#controller().recordInitialReceipt(input, receipt);
   }
   async authorize(input: Parameters<Relay["authorize"]>[0]) {
-    return this.enabled() ? this.controller().authorize(input) : null;
+    return this.#enabled() ? this.#controller().authorize(input) : null;
   }
   async slackThreadChanged(wake: SlackThreadWake) {
-    return this.enabled() ? this.controller().slackThreadChanged(wake) : ("disabled" as const);
+    return this.#enabled() ? this.#controller().slackThreadChanged(wake) : ("disabled" as const);
   }
   async status() {
-    return this.enabled() || this.ctx.storage.kv.get("codex-history")
-      ? this.controller().status()
+    return this.#enabled() || this.ctx.storage.kv.get("codex-history")
+      ? this.#controller().status()
       : null;
   }
   async rearm() {
-    if (this.enabled()) await this.controller().rearm();
+    if (this.#enabled()) await this.#controller().rearm();
   }
   async alarm() {
-    if (this.enabled()) await this.controller().alarm();
+    if (this.#enabled()) await this.#controller().alarm();
   }
 }
 
 export class LinearMetadata extends DurableObject<Settings> {
   #publisher?: Publisher;
 
-  private controller() {
+  #controller() {
     const account = accountObject(this.env);
     const binding = this.env.LINEAR_SNAPSHOT;
     const source = binding
@@ -128,24 +128,24 @@ export class LinearMetadata extends DurableObject<Settings> {
     }));
   }
 
-  private enabled() {
+  #enabled() {
     return this.ctx.storage.kv.get<boolean>("publisher-enabled") === true;
   }
   async setEnabled(enabled: boolean) {
-    if (!enabled && !this.enabled()) return this.#publisher?.status();
+    if (!enabled && !this.#enabled()) return this.#publisher?.status();
     this.ctx.storage.kv.put("publisher-enabled", enabled);
-    return this.controller().setEnabled(enabled);
+    return this.#controller().setEnabled(enabled);
   }
   async journalChanged(wake: JournalWake) {
-    return this.enabled() ? this.controller().journalChanged(wake) : ("disabled" as const);
+    return this.#enabled() ? this.#controller().journalChanged(wake) : ("disabled" as const);
   }
   async status() {
-    return this.enabled() ? this.controller().status() : (this.#publisher?.status() ?? null);
+    return this.#enabled() ? this.#controller().status() : (this.#publisher?.status() ?? null);
   }
   async rearm() {
-    if (this.enabled()) await this.controller().ensureAlarm();
+    if (this.#enabled()) await this.#controller().ensureAlarm();
   }
   async alarm() {
-    if (this.enabled()) await this.controller().alarm();
+    if (this.#enabled()) await this.#controller().alarm();
   }
 }

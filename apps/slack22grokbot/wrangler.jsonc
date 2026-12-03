@@ -49,6 +49,13 @@
       "custom_domain": true,
     },
   ],
+  "ratelimits": [
+    {
+      "name": "GROK_ENROLL_LIMIT",
+      "namespace_id": "22022026",
+      "simple": { "limit": 12, "period": 60 },
+    },
+  ],
   "services": [
     {
       "binding": "BEEPER_INBOX",
@@ -85,7 +92,7 @@
     {
       "binding": "GROK_REPAIR_GATE",
       "service": "slack22grokbot",
-      "entrypoint": "GrokService",
+      "entrypoint": "GrokRepairGate",
     },
   ],
 }

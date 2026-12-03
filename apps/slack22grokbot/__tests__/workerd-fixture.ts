@@ -106,6 +106,18 @@ export class Upstreams extends WorkerEntrypoint<FakeEnv> {
 }
 export default {
   fetch(request: Request, env: Parameters<typeof worker.fetch>[1]) {
+    if (new URL(request.url).pathname === "/box/enroll") {
+      return worker.fetch(request, {
+        ...env,
+        GROK_BOX_ENROLLMENT_KEY: "offline-enrollment-key",
+        GROK_ENROLL_LIMIT: { limit: () => Promise.resolve({ success: false }) },
+        GROK_BOX_STATE: new Proxy({} as NonNullable<typeof env.GROK_BOX_STATE>, {
+          get() {
+            throw new Error("Enrollment must not resolve the repair stub");
+          },
+        }),
+      });
+    }
     if (new URL(request.url).pathname === "/fixture-status") {
       return env.GROK_RELAY.getByName("relay")
         .status()
