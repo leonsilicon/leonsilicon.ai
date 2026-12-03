@@ -85,6 +85,30 @@ func (p Paths) SetWriterFence(engaged bool) (*WriterFence, error) {
 	return fence, p.syncWriterFenceDirectory()
 }
 
+// StoppedWriterFence checks the exact home before taking a final rollback snapshot.
+func (p Paths) StoppedWriterFence() (*WriterFence, error) {
+	lock, err := lockfile.TryAcquire(p.Lock)
+	if err != nil {
+		return nil, err
+	}
+	if lock == nil {
+		return nil, errors.New("stop the daemon and quiesce its relaunchers before taking the rollback baseline")
+	}
+	defer lock.Release()
+	fence, err := p.ReadWriterFence()
+	if err != nil {
+		return nil, err
+	}
+	session, err := LoadSession(p.Session)
+	if err != nil {
+		return nil, err
+	}
+	if fence == nil || fence.UserID != session.UserID || fence.DeviceID != session.DeviceID {
+		return nil, errors.New("the stopped home does not have a fence for its current Matrix device")
+	}
+	return fence, nil
+}
+
 func (p Paths) syncWriterFenceDirectory() error {
 	directory, err := os.Open(filepath.Dir(p.writerFencePath()))
 	if err != nil {

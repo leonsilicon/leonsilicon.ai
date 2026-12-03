@@ -1,5 +1,6 @@
 import {
   beeperDataRetention,
+  boundedRetryAt,
   bridgeReceipt,
   hasConfirmedRedaction,
   isEncryptedEnvelope,
@@ -58,14 +59,36 @@ export class RetryReceive extends Error {
 }
 
 class VerificationUnavailable extends RetryReceive {
-  constructor() {
+  readonly upstream: unknown;
+
+  constructor(upstream?: unknown) {
     super("unresolved_event_verification");
+    this.upstream = upstream;
   }
 }
 
 const bridgeWakeMigration = "bridge_pending_rechecked";
 const bridgeReplayAt = "bridge_replay_at";
+const mismatchReplayCutoff = "bridge_mismatch_replay_cutoff";
 type Replay = { kind: "pending" } | { kind: "legacy_bridge"; receivedAt: number };
+
+function retryAt(now: number, error: unknown, fallbackMs = pendingCadence): number {
+  const cause = error instanceof VerificationUnavailable ? error.upstream : error;
+  const matrix = cause instanceof MatrixError ? cause : undefined;
+  return boundedRetryAt({
+    now,
+    fallbackMs,
+    minMs: 1_000,
+    maxMs: 300_000,
+    retryAfter: matrix?.retryAfter,
+    matrixRetryAfterMs: matrix?.retryAfterMs,
+  });
+}
+
+function replacementLocator(event: MatrixEnvelope) {
+  const bundled = object(event.unsigned?.["m.relations"])["m.replace"];
+  return bundled === undefined ? undefined : matrixEventId(object(bundled).event_id);
+}
 
 export class Events {
   private readonly storage: AccountStorage;
@@ -79,33 +102,48 @@ export class Events {
     // Rows previously exhausted may already have a directly delivered key in the SDK store.
     storage.transactionSync(() => {
       if (!this.journal.position(bridgeWakeMigration)) {
-        storage.sql.exec("UPDATE pending_key SET key_wake=1 WHERE attempts>=?", pendingAttempts);
+        storage.sql.exec(
+          "UPDATE pending_key SET key_wake=1,due_at=0 WHERE attempts>=?",
+          pendingAttempts,
+        );
         storage.sql.exec("INSERT INTO journal_meta VALUES (?,1)", bridgeWakeMigration);
       }
+      // Snapshot the old journal dispositions once. Fresh, proven mismatches do not enter this migration.
+      storage.sql.exec(
+        `INSERT OR IGNORE INTO journal_meta
+        SELECT ?,COALESCE(MAX(ts),0) FROM event_seen`,
+        mismatchReplayCutoff,
+      );
     });
   }
 
   async #decrypt(
     event: MatrixEnvelope<"m.room.encrypted">,
     ctx: RunContext,
+    requireComplete = false,
   ): Promise<DecryptionResult> {
     const result = await this.#decryptBound(event, ctx);
     if (result.kind !== "missing_key") return result;
     const { sessionId } = result;
     const sid = JSON.stringify([event.roomId, sessionId]);
-    if (ctx.backups.has(sid) || ctx.requests >= 16 || ctx.signal.aborted) return result;
-    ctx.backups.add(sid);
+    if (ctx.backups.has(sid)) return result;
+    if (ctx.requests >= 16 || ctx.signal.aborted) {
+      if (requireComplete) throw new VerificationUnavailable();
+      return result;
+    }
     try {
       const restored = await ctx.crypto.restoreFromBackup(event.roomId, sessionId, (version) => {
         ctx.requests++;
         return ctx.client.backupSession(event.roomId, sessionId, version, ctx.signal);
       });
+      ctx.backups.add(sid);
       if (restored) return await this.#decryptBound(event, ctx);
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError || error instanceof VerificationUnavailable)
         throw error;
       this.storage.sql.exec("UPDATE journal_meta SET value=value+1 WHERE key='backup_error'");
       this.storage.sql.exec("INSERT OR IGNORE INTO journal_meta VALUES ('backup_error',1)");
+      if (requireComplete) throw new VerificationUnavailable(error);
       return result;
     }
     this.storage.sql.exec("UPDATE journal_meta SET value=value+1 WHERE key='backup_miss'");
@@ -116,23 +154,27 @@ export class Events {
   async #decryptBound(event: MatrixEnvelope<"m.room.encrypted">, ctx: RunContext) {
     const { roomId } = event;
     const result = await ctx.crypto.decrypt(event, ctx.bridgeSenders.get(roomId));
-    if (
-      result.kind !== "invalid" ||
-      result.reason !== "sender_mismatch" ||
-      ctx.bridgeSenders.has(roomId)
-    )
-      return result;
-    if (ctx.signal.aborted || ctx.requests >= 16) throw new VerificationUnavailable();
-    ctx.requests++;
-    let bridge;
+    if (result.kind !== "invalid" || result.reason !== "sender_mismatch") return result;
     try {
-      bridge = await verifiedBridgeSender(ctx.client, roomId, ctx.signal);
-      ctx.bridgeSenders.set(roomId, bridge);
+      if (!ctx.bridgeSenders.has(roomId)) {
+        if (ctx.signal.aborted || ctx.requests >= 16) throw new VerificationUnavailable();
+        ctx.requests++;
+        const bridge = await verifiedBridgeSender(ctx.client, roomId, ctx.signal);
+        ctx.bridgeSenders.set(roomId, bridge);
+      }
+      return await ctx.crypto.decrypt(
+        event,
+        ctx.bridgeSenders.get(roomId),
+        (method, path, body) => {
+          if (ctx.signal.aborted || ctx.requests >= 16) throw new VerificationUnavailable();
+          ctx.requests++;
+          return ctx.client.request(method, path, body, ctx.signal);
+        },
+      );
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError) throw error;
-      throw new VerificationUnavailable();
+      throw new VerificationUnavailable(error);
     }
-    return bridge ? ctx.crypto.decrypt(event, bridge) : result;
   }
 
   async apply(
@@ -141,20 +183,27 @@ export class Events {
     finish: () => void,
     replay?: Replay,
     verifying = false,
+    savedReplacement?: string | null,
   ): Promise<void> {
     try {
-      await this.#apply(event, ctx, finish, replay);
+      await this.#apply(event, ctx, finish, replay, savedReplacement);
     } catch (error) {
-      if (!(error instanceof VerificationUnavailable) || replay || verifying) throw error;
+      if (!(error instanceof RetryReceive) || replay || verifying) throw error;
       this.storage.transactionSync(() => {
         const now = ctx.now();
         this.storage.sql.exec(
           "INSERT OR IGNORE INTO coverage_verification(room_id,event_id,payload,opened_at,due_at) VALUES (?,?,?,?,?)",
           event.roomId,
           event.eventId,
-          JSON.stringify([event.roomId, event.eventId, event.sender, event.outerType]),
+          JSON.stringify([
+            event.roomId,
+            event.eventId,
+            event.sender,
+            event.outerType,
+            ...[replacementLocator(event)].filter((id) => id !== undefined),
+          ]),
           now,
-          now + pendingCadence,
+          retryAt(now, error),
         );
         finish();
       });
@@ -168,11 +217,17 @@ export class Events {
       return await ctx.client.event(roomId, eventId, ctx.signal);
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError) throw error;
-      throw new VerificationUnavailable();
+      throw new VerificationUnavailable(error);
     }
   }
 
-  async #apply(event: MatrixEnvelope, ctx: RunContext, finish: () => void, replay?: Replay) {
+  async #apply(
+    event: MatrixEnvelope,
+    ctx: RunContext,
+    finish: () => void,
+    replay?: Replay,
+    savedReplacement?: string | null,
+  ) {
     if (!replay && this.journal.seen(event.roomId, event.eventId)) {
       this.storage.transactionSync(finish);
       return;
@@ -180,10 +235,15 @@ export class Events {
     let result: DecryptionResult | null = null;
     let payload: JsonObject | null = null;
     let redaction: string | null = null;
+    let redactionBase: ReturnType<typeof readMessage> = null;
     let candidate: string | null = null;
     if (isEncryptedEnvelope(event) && event.unsigned?.redacted_because === undefined) {
-      result = await ctx.cryptoWork(() => this.#decrypt(event, ctx));
+      result = await ctx.cryptoWork(() =>
+        this.#decrypt(event, ctx, Boolean(replay) || savedReplacement !== undefined),
+      );
       if (result.kind === "retryable") throw new RetryReceive(result.reason);
+      if (result.kind === "missing_key" && savedReplacement !== undefined)
+        throw new VerificationUnavailable();
       if (result.kind === "message") payload = result.message.body;
     } else if (event.outerType === "m.room.message" && event.stateKey === undefined) {
       payload = event.content;
@@ -191,20 +251,56 @@ export class Events {
       const targetId = matrixEventId(event.content.redacts ?? event.redacts);
       if (targetId) {
         const target = await this.#target(event.roomId, targetId, ctx);
-        if (target && hasConfirmedRedaction(event, target)) redaction = targetId;
+        if (target && hasConfirmedRedaction(event, target)) {
+          redaction = targetId;
+          const base = this.journal.missingRedactionBase(event.roomId, targetId);
+          if (base) {
+            const source = await this.#target(event.roomId, base.event_id, ctx);
+            if (source.sender !== base.sender || source.stateKey !== undefined)
+              throw new VerificationUnavailable();
+            if (!source.unsigned?.redacted_because) {
+              if (isEncryptedEnvelope(source)) {
+                const decoded = await ctx.cryptoWork(() => this.#decrypt(source, ctx, true));
+                if (decoded.kind !== "message") throw new VerificationUnavailable();
+                redactionBase = readMessage(source, decoded.message.body, ctx.userId);
+              } else if (source.outerType === "m.room.message") {
+                redactionBase = readMessage(source, source.content, ctx.userId);
+              }
+              if (!redactionBase || redactionBase.replaces) throw new VerificationUnavailable();
+            }
+          }
+        }
       }
     } else if (event.outerType === "com.beeper.message_send_status") {
       candidate = matrixEventId(object(event.content["m.relates_to"]).event_id);
     }
     if (event.unsigned?.redacted_because && payload) payload = null;
+    const pendingSession =
+      result?.kind === "missing_key"
+        ? result.sessionId
+        : result?.kind === "invalid" &&
+            result.retrySenderProof &&
+            typeof event.content.session_id === "string"
+          ? event.content.session_id
+          : undefined;
     let message = payload ? readMessage(event, payload, ctx.userId) : null;
     const original = message;
     let editBase: ReturnType<typeof readMessage> = null;
     let replacement: MatrixEnvelope | null = null;
     let replacementMissing: string | null = null;
-    const bundled = object(event.unsigned?.["m.relations"])["m.replace"];
-    if (message && !message.replaces && bundled !== undefined) {
-      const id = matrixEventId(object(bundled).event_id);
+    const currentReplacement = replacementLocator(event);
+    if (
+      message &&
+      !message.replaces &&
+      (savedReplacement !== undefined || currentReplacement !== undefined)
+    ) {
+      if (
+        savedReplacement &&
+        currentReplacement !== undefined &&
+        currentReplacement !== savedReplacement
+      )
+        throw new VerificationUnavailable();
+      const id = savedReplacement ?? currentReplacement;
       if (!id || id === event.eventId) throw new VerificationUnavailable();
       replacement = await this.#target(event.roomId, id, ctx);
       if (
@@ -215,7 +311,7 @@ export class Events {
         throw new VerificationUnavailable();
       if (isEncryptedEnvelope(replacement)) {
         const encrypted = replacement;
-        const decoded = await ctx.cryptoWork(() => this.#decrypt(encrypted, ctx));
+        const decoded = await ctx.cryptoWork(() => this.#decrypt(encrypted, ctx, true));
         if (decoded.kind === "missing_key") replacementMissing = decoded.sessionId;
         message =
           decoded.kind === "message"
@@ -264,6 +360,7 @@ export class Events {
           event.roomId,
           event.eventId,
         );
+      if (redactionBase) this.journal.rememberSource(redactionBase);
       if (redaction) this.journal.redact(event, redaction, now);
 
       if (message) {
@@ -275,11 +372,10 @@ export class Events {
         this.directory.touch(event);
         this.journal.record({ ...message, ts: message.ts || now }, receivedAt);
       }
-      if (result?.kind === "missing_key" && replay?.kind !== "pending")
-        this.journal.pending(event, result.sessionId, now, receivedAt);
+      if (pendingSession && replay?.kind !== "pending")
+        this.journal.pending(event, pendingSession, now, receivedAt);
       if (candidate) this.#acceptCandidate(event, candidate, now);
-      if (replay?.kind === "pending" && result?.kind !== "missing_key")
-        this.journal.discardPending(event.eventId);
+      if (replay?.kind === "pending" && !pendingSession) this.journal.discardPending(event.eventId);
       finish();
     });
   }
@@ -303,9 +399,9 @@ export class Events {
     );
     if (!row) return;
     try {
-      const [roomId, eventId, sender, type] = decodeStored<[string, string, string, string]>(
-        row.payload,
-      );
+      const [roomId, eventId, sender, type, replacement] = decodeStored<
+        [string, string, string, string, (string | null)?]
+      >(row.payload);
       const source = await this.#target(roomId, eventId, ctx);
       if (source.sender !== sender || source.outerType !== type)
         throw new VerificationUnavailable();
@@ -317,12 +413,13 @@ export class Events {
         },
         undefined,
         true,
+        replacement,
       );
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError) throw error;
       this.storage.sql.exec(
         "UPDATE coverage_verification SET due_at=? WHERE id=?",
-        ctx.now() + pendingCadence,
+        retryAt(ctx.now(), error),
         row.id,
       );
     }
@@ -425,16 +522,19 @@ export class Events {
       : null;
   }
 
-  keyArrived(): void {
+  keyArrived(now: number): void {
     // Olm envelopes leave the affected Megolm session private. Use a bounded durable scan.
-    this.storage.sql.exec(`UPDATE pending_key SET key_wake=1 WHERE key_wake=0`);
+    this.storage.sql.exec(
+      `UPDATE pending_key SET key_wake=1,due_at=MIN(due_at,?) WHERE key_wake=0`,
+      now,
+    );
   }
 
   pendingDueAt(now: number): number | null {
     const pending =
       selectOne(
         this.storage.sql.exec<{ at: number | null }>(
-          "SELECT MIN(CASE WHEN key_wake=1 THEN 0 ELSE due_at END) AS at FROM pending_key WHERE key_wake=1 OR attempts<?",
+          "SELECT MIN(due_at) AS at FROM pending_key WHERE key_wake=1 OR attempts<?",
           pendingAttempts,
         ),
       )?.at ?? null;
@@ -451,11 +551,12 @@ export class Events {
       ...this.storage.sql.exec<{ room_id: string; event_id: string; ts: number }>(
         `
       SELECT room_id,event_id,ts FROM event_seen AS seen
-      WHERE disposition IN ('invalid','missing_key') AND ts>=?
+      WHERE (disposition IN ('invalid','missing_key') OR (disposition='invalid:sender_mismatch' AND bridge_replayed=0 AND ts<=?)) AND ts>=?
         AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.event_id=seen.event_id)
         AND NOT EXISTS (SELECT 1 FROM pending_key p WHERE p.event_id=seen.event_id)
         AND NOT EXISTS (SELECT 1 FROM journal_message_source src WHERE src.room_id=seen.room_id AND src.source_id=seen.event_id)
       ORDER BY ts, room_id, event_id LIMIT ?`,
+        this.journal.position(mismatchReplayCutoff),
         now - beeperDataRetention.journalMs,
         limit,
       ),
@@ -471,7 +572,7 @@ export class Events {
       const reviewed = () =>
         this.storage.sql.exec(
           `UPDATE event_seen SET disposition='legacy_crypto_reviewed'
-         WHERE room_id=? AND event_id=? AND disposition IN ('invalid','missing_key')`,
+         WHERE room_id=? AND event_id=? AND disposition IN ('invalid','missing_key','invalid:sender_mismatch')`,
           row.room_id,
           row.event_id,
         );
@@ -487,7 +588,17 @@ export class Events {
           reviewed();
           continue;
         }
-        await this.apply(event, ctx, () => {}, { kind: "legacy_bridge", receivedAt: row.ts });
+        await this.apply(
+          event,
+          ctx,
+          () =>
+            this.storage.sql.exec(
+              "UPDATE event_seen SET bridge_replayed=1 WHERE room_id=? AND event_id=?",
+              row.room_id,
+              row.event_id,
+            ),
+          { kind: "legacy_bridge", receivedAt: row.ts },
+        );
       } catch (error) {
         if (error instanceof MatrixUnknownTokenError) throw error;
         if (error instanceof MatrixError && (error.status === 403 || error.status === 404)) {
@@ -509,7 +620,7 @@ export class Events {
     const items = [
       ...this.storage.sql.exec<PendingRow>(
         `SELECT * FROM pending_key
-      WHERE key_wake=1 OR (attempts<? AND due_at<=?) ORDER BY key_wake DESC,due_at,event_id LIMIT 5`,
+      WHERE (key_wake=1 OR attempts<?) AND due_at<=? ORDER BY key_wake DESC,due_at,event_id LIMIT 5`,
         pendingAttempts,
         now,
       ),
@@ -557,22 +668,11 @@ export class Events {
         );
       } catch (error) {
         if (error instanceof MatrixUnknownTokenError) throw error;
-        // Keep a wake for an exhausted row until the bridge check completes. The job backs off.
-        if (row.key_wake && error instanceof VerificationUnavailable) throw error;
-        const missing = error instanceof MatrixError && error.status === 404;
-        this.storage.transactionSync(() => {
-          this.storage.sql.exec(
-            `UPDATE pending_key SET attempts=attempts+?,due_at=?,key_wake=0 WHERE event_id=?`,
-            missing ? countAttempt : 0,
-            now + pendingCadence,
-            row.event_id,
-          );
-          if (missing && countAttempt)
-            this.storage.sql.exec(
-              "UPDATE journal SET attempts=attempts+1 WHERE event_id=? AND pending=1",
-              row.event_id,
-            );
-        });
+        this.storage.sql.exec(
+          "UPDATE pending_key SET due_at=? WHERE event_id=?",
+          retryAt(ctx.now(), error, row.key_wake ? 5_000 : pendingCadence),
+          row.event_id,
+        );
       }
     }
     await this.#recoverLegacyBridge(ctx);

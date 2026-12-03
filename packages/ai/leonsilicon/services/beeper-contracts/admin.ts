@@ -30,6 +30,7 @@ export interface BackupKeyInstall {
 export interface ModeChange extends Pick<AccountMode, "mode"> {
   expectedGeneration: number;
   consumers?: Partial<Record<ConsumerName, boolean>>;
+  rollbackFence?: true;
 }
 
 export interface ModeChangeResult extends AccountMode {

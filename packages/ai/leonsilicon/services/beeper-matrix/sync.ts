@@ -73,7 +73,12 @@ export type SyncRecord =
   | { kind: "timeline_prev_batch"; roomId: string; prevBatch: string }
   | { kind: "state"; roomId: string; event: MatrixEnvelope }
   | { kind: "timeline"; roomId: string; event: MatrixEnvelope }
-  | { kind: "oversized"; roomId: string; section: SyncRoomSection; eventId?: string };
+  | {
+      kind: "oversized" | "invalid_room_event";
+      roomId: string;
+      section: SyncRoomSection;
+      eventId?: string;
+    };
 
 export type StageSyncRecord = (record: SyncRecord) => void | Promise<void>;
 
@@ -239,11 +244,29 @@ export async function captureMatrixSync(
       expect: "{" as const,
       read(value: unknown, tooLarge: boolean, eventId?: string) {
         if (tooLarge) return emit({ kind: "oversized", roomId, section, eventId });
-        if (section === "account_data")
-          return emit({ kind: section, roomId, event: accountEvent(value) });
-        const event = scopeEvent(value, roomId);
-        if (section === "state" && event.stateKey === undefined) throw new MatrixJsonError("shape");
-        return emit({ kind: section, event, roomId });
+        if (isRecord(value) && value.room_id !== undefined && value.room_id !== roomId)
+          throw new MatrixJsonError("shape");
+        let record: SyncRecord;
+        try {
+          if (section === "account_data")
+            record = { kind: section, roomId, event: accountEvent(value) };
+          else {
+            const event = scopeEvent(value, roomId);
+            if (section === "state" && event.stateKey === undefined)
+              throw new MatrixJsonError("shape");
+            record = { kind: section, event, roomId };
+          }
+        } catch (error) {
+          if (!(error instanceof MatrixJsonError)) throw error;
+          const id = isRecord(value) ? value.event_id : undefined;
+          record = {
+            kind: "invalid_room_event",
+            roomId,
+            section,
+            eventId: typeof id === "string" && /^\$[^\s]{1,511}$/.test(id) ? id : undefined,
+          };
+        }
+        return emit(record);
       },
     };
   };

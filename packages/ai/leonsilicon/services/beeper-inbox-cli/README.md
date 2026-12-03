@@ -17,6 +17,8 @@ beeper-inbox mode off --generation 1
 
 Use the current generation from `status`. After cutover authorization, a live change takes `mode live --generation <n> --enable <feed-or-relay> --yes`. The mode result reports whether the fence finished and the IDs of any ambiguous operations. Schedule reservations return job IDs and due times.
 
+Use `mode off --rollback-fence --generation <n>` to revoke a writer transfer before restoring Go, including a transfer promoted before its first live change. While off and idle, `drain-account` retires attempts with no first event PUT and reconciles pending account-data. Use `drain-account --txn <id> --event <event-id>` for authenticated exact-wire readback of a dispatched send on the originating device. Omitting the event ID searches the latest room page.
+
 Enter the Beeper email code and recovery key at their respective prompts. Terminal input is hidden and both commands can read one line from piped stdin. Recovery-key checks, secret-storage decryption and device signing run locally. The Worker receives only the new Matrix session, the signature for its exact device and the matching versioned backup key.
 
 The local config directory is mode 0700. An interrupted handover keeps the new device and setup ID in a mode 0600 checkpoint. Repeat `login finish` to submit the same session. A checkpoint in the `creating` phase means the Matrix login may already have created a device. Resolve that device in Beeper before removing the checkpoint and starting again. After successful handover the CLI deletes the checkpoint. An interrupted process can leave a `login.lock` directory. Remove it after confirming no command is using it.

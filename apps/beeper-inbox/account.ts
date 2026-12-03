@@ -467,11 +467,16 @@ export class BeeperAccount extends DurableObject<Settings> {
     };
   }
 
-  async drainAccount() {
+  async drainAccount(send?: { txnId: string; eventId?: string }) {
     if (this.#changing || this.#exporting || this.#mutations || this.#modeState().mode !== "off")
       throw new Error("Account must be off and idle to drain writes");
     this.#changing = true;
     try {
+      const device = this.#setup()?.identity.deviceId;
+      if (device)
+        (this.#ledger ??= new SendLedger(this.ctx.storage)).retireUnstarted(device, Date.now());
+      if (send)
+        await (await this.#components()).inbox.reconcileFencedSend(send.txnId, send.eventId);
       if ([...metadataAttempts(this.ctx.storage)].length)
         await (await this.#components()).metadata.reconcilePending();
       return this.#effectStatus();
@@ -831,9 +836,18 @@ export class BeeperAccount extends DurableObject<Settings> {
       kv.put("consumer-fence", [...awaiting]);
       // Close local effects before doing RPC. The downstream gate reads this durable state.
       this.ctx.storage.kv.put("consumer-gates", input.mode === "live" ? gates : {});
-      const actual = await controller.setMode(input.mode, previous.generation);
-      if (previous.mode === "live" && actual.mode !== "live")
-        this.ctx.storage.kv.delete("writer-transfer");
+      const revoke = Boolean(
+        transfer && (input.rollbackFence || (previous.mode === "live" && input.mode !== "live")),
+      );
+      const actual = await controller.setMode(
+        input.mode,
+        previous.generation,
+        revoke
+          ? () => {
+              kv.delete("writer-transfer");
+            }
+          : undefined,
+      );
       const effects = this.#effectStatus();
       const ambiguous = effects.sends;
       if (effects.inFlight) ambiguous.push("account-in-flight");

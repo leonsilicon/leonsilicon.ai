@@ -43,6 +43,20 @@ export async function digest(value: string): Promise<string> {
   ).toHex();
 }
 
+function uploadIdentity(machine: OlmMachine): string {
+  using user = machine.userId;
+  using device = machine.deviceId;
+  using keys = machine.identityKeys;
+  using ed25519 = keys.ed25519;
+  using curve25519 = keys.curve25519;
+  return JSON.stringify([
+    user.toString(),
+    device.toString(),
+    ed25519.toBase64(),
+    curve25519.toBase64(),
+  ]);
+}
+
 export async function flushOutgoing(
   machine: OlmMachine,
   send: Send,
@@ -53,6 +67,27 @@ export async function flushOutgoing(
   const requests = await machine.outgoingRequests();
   let sawUpload = false;
   try {
+    sql?.exec(`DELETE FROM beeper_crypto_upload_intent WHERE effect_key NOT IN
+      (SELECT effect_key FROM beeper_crypto_effect WHERE kind='upload')`);
+    const recorded = sql
+      ?.exec<{ effect_key: string; device: string; body: string; response: string }>(
+        "SELECT * FROM beeper_crypto_upload_intent WHERE response IS NOT NULL LIMIT 1",
+      )
+      .toArray()[0];
+    if (recorded) {
+      if (
+        recorded.device !== uploadIdentity(machine) ||
+        recorded.effect_key !== "this-device:" + (await digest(recorded.body))
+      )
+        throw new CryptoRequestParked("upload");
+      const pending = requests.find(
+        (request) => request instanceof c.KeysUploadRequest && request.body === recorded.body,
+      );
+      // An exact outstanding SDK request still needs its recorded reply. A missing or different
+      // request no longer represents this upload, whose provider acknowledgement is durable.
+      if (pending) await acknowledge(machine, pending, JSON.parse(recorded.response));
+      settled(sql, "upload", recorded.effect_key);
+    }
     for (const request of requests) {
       if (request instanceof c.KeysQueryRequest) {
         await acknowledge(
@@ -61,6 +96,7 @@ export async function flushOutgoing(
           await send("POST", matrixClient + "/keys/query", requestBody(request)),
         );
       } else if (request instanceof c.KeysUploadRequest) {
+        if (recorded?.body === request.body) continue;
         sawUpload = true;
         const body = requestBody(request);
         const key = "this-device:" + (await digest(request.body));
@@ -96,6 +132,13 @@ export async function flushOutgoing(
             throw new CryptoRequestParked("upload");
         }
         reserve(sql, "upload", key);
+        if (sql)
+          sql.exec(
+            "INSERT OR IGNORE INTO beeper_crypto_upload_intent VALUES (?,?,?,NULL)",
+            key,
+            uploadIdentity(machine),
+            request.body,
+          );
         let response: unknown;
         try {
           response = await send("POST", matrixClient + "/keys/upload", body);
@@ -117,6 +160,11 @@ export async function flushOutgoing(
           )
         )
           throw new CryptoRequestParked("upload");
+        sql?.exec(
+          "UPDATE beeper_crypto_upload_intent SET response=? WHERE effect_key=?",
+          JSON.stringify(response),
+          key,
+        );
         await acknowledge(machine, request, response);
         settled(sql, "upload", key);
       }
@@ -143,10 +191,15 @@ export function reserve(sql: SqlStorage | undefined, kind: string, key: string) 
 
 export function settled(sql: SqlStorage | undefined, kind: string, key: string) {
   sql?.exec("DELETE FROM beeper_crypto_effect WHERE kind = ? AND effect_key = ?", kind, key);
+  if (kind === "upload")
+    sql?.exec("DELETE FROM beeper_crypto_upload_intent WHERE effect_key=?", key);
 }
 
 export function initializeEffects(sql: SqlStorage) {
   sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_effect (
     kind TEXT NOT NULL, effect_key TEXT NOT NULL, PRIMARY KEY (kind, effect_key)
+  ) WITHOUT ROWID`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_upload_intent (
+    effect_key TEXT PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL, response TEXT
   ) WITHOUT ROWID`);
 }

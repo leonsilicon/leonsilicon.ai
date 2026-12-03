@@ -3,7 +3,7 @@ export { InboxToolError } from "#args";
 export { BeeperInbox, type InboxOptions } from "#tools";
 export { createInboxMcp } from "#mcp";
 export { decodeMessage, formatMessage, type Message } from "#message";
-export { SendLedger, payloadHash, txnIdFor, type SendRecord } from "#ledger";
+export { SendLedger, derivedWindowMs, payloadHash, txnIdFor, type SendRecord } from "#ledger";
 export { CheckedMetadataWriter, metadataAttempts } from "#metadata";
 export type { MetadataFence, MetadataRead, MetadataTarget, MetadataWriteOutcome } from "#metadata";
 export type {

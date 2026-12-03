@@ -1,7 +1,9 @@
-import type {
-  JsonObject,
-  MatrixEnvelope,
-  SyncCryptoInput,
+import {
+  beeperDataRetention,
+  boundedRetryAt,
+  type JsonObject,
+  type MatrixEnvelope,
+  type SyncCryptoInput,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   appendSyncCrypto,
@@ -50,6 +52,8 @@ type SyncAccount = {
 // Section order is independent of JSON field order. Timeline state follows the state section.
 const sections = { global: 0, summary: 1, device: 2, metadata: 3, stateChanges: 4, timeline: 5 };
 const stageByteLimit = 4 * 1024 * 1024;
+const roomGapByteLimit = 8 * 1024 * 1024;
+const accountGapByteLimit = 32 * 1024 * 1024;
 const maxStageItems = 3400;
 const recordEncoder = new TextEncoder();
 
@@ -104,6 +108,73 @@ export class Receive {
     this.storage = storage;
     this.directory = directory;
     this.events = events;
+  }
+
+  #loseGap(roundId: number, roomId: string, reason: string) {
+    this.storage.sql.exec("DELETE FROM gap_event WHERE round_id=? AND room_id=?", roundId, roomId);
+    this.storage.sql.exec("DELETE FROM gap_cursor WHERE round_id=? AND room_id=?", roundId, roomId);
+    this.storage.sql.exec(
+      "UPDATE room_gap SET state='blocked',reason=?,page_token=NULL,to_token=NULL WHERE round_id=? AND room_id=?",
+      reason,
+      roundId,
+      roomId,
+    );
+    this.storage.sql.exec(
+      "UPDATE coverage_gap_job SET initial_token=NULL,anchor_id=NULL,detached=1 WHERE round_id=? AND room_id=?",
+      roundId,
+      roomId,
+    );
+  }
+
+  pruneGaps(now: number): boolean {
+    const expired = [
+      ...this.storage.sql.exec<{ round_id: number; room_id: string }>(
+        `SELECT DISTINCT round_id,room_id FROM gap_event WHERE received_at<=?
+        ORDER BY round_id,room_id LIMIT 21`,
+        now - beeperDataRetention.journalMs,
+      ),
+    ];
+    for (const row of expired.slice(0, 20))
+      this.#loseGap(row.round_id, row.room_id, "gap_payload_expired");
+    return expired.length > 20;
+  }
+
+  #stageGap(
+    roundId: number,
+    roomId: string,
+    events: readonly [number, MatrixEnvelope][],
+    now: number,
+  ) {
+    const rows = events.map(([ordinal, event]) => {
+      const payload = JSON.stringify(event);
+      return { ordinal, payload, bytes: recordEncoder.encode(payload).length };
+    });
+    const added = rows.reduce((sum, row) => sum + row.bytes, 0);
+    const size = selectOne(
+      this.storage.sql.exec<{ room: number; account: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN room_id=? THEN staged_bytes END),0) AS room,
+        COALESCE(SUM(staged_bytes),0) AS account FROM coverage_gap_job`,
+        roomId,
+      ),
+    );
+    if (
+      (size?.room ?? 0) + added > roomGapByteLimit ||
+      (size?.account ?? 0) + added > accountGapByteLimit
+    ) {
+      this.#loseGap(roundId, roomId, "gap_payload_limit");
+      return false;
+    }
+    for (const row of rows)
+      this.storage.sql.exec(
+        "INSERT INTO gap_event VALUES (?,?,?,?,?,?)",
+        roundId,
+        roomId,
+        row.ordinal,
+        row.payload,
+        now,
+        row.bytes,
+      );
+    return true;
   }
 
   round(kind: RoundKind): Round | undefined {
@@ -228,14 +299,16 @@ export class Receive {
         );
         break;
       }
+      case "invalid_room_event":
       case "oversized":
-        if (snapshot) throw new RetryReceive("oversized_directory_record");
+        if (snapshot) throw new RetryReceive("invalid_directory_record");
         this.storage.sql.exec(
           `INSERT OR IGNORE INTO room_gap
-          (room_id,from_token,round_id,state,reason,opened_at,event_id) VALUES (?,?,?,'blocked','oversized',?,?)`,
+          (room_id,from_token,round_id,state,reason,opened_at,event_id) VALUES (?,?,?,'blocked',?,?,?)`,
           roomId,
           "oversized:" + round.id,
           round.id,
+          record.kind === "oversized" ? "oversized" : "malformed_event",
           round.captured_at,
           record.eventId ?? null,
         );
@@ -413,7 +486,7 @@ export class Receive {
           sections.summary,
         );
       if (input.toDevice.length) {
-        this.events.keyArrived();
+        this.events.keyArrived(ctx.now());
         if (messages.length === 20) this.storage.sql.exec("UPDATE account SET wake=1 WHERE id=1");
       }
       this.#phase(round, "device");
@@ -428,7 +501,8 @@ export class Receive {
         (room_id,from_token,to_token,page_token,state,reason,round_id,opened_at)
         SELECT room_id,?, ?, prev_batch, CASE WHEN prev_batch IS NULL THEN 'blocked' ELSE 'open' END,
           CASE WHEN prev_batch IS NULL THEN 'missing_boundary' END, round_id, ?
-        FROM round_room WHERE round_id=? AND membership IN ('join','leave') AND limited=1`,
+        FROM round_room WHERE round_id=? AND membership IN ('join','leave') AND limited=1
+          AND NOT EXISTS(SELECT 1 FROM room_gap g WHERE g.room_id=round_room.room_id AND g.reason IN ('gap_payload_expired','gap_payload_limit'))`,
         round.from_token,
         round.from_token,
         this.#account().last_sync_ok ?? round.captured_at,
@@ -441,7 +515,9 @@ export class Receive {
           (room_id,from_token,to_token,page_token,state,reason,round_id,opened_at)
           SELECT room_id,?,?,prev_batch,CASE WHEN prev_batch IS NULL THEN 'blocked' ELSE 'open' END,
             CASE WHEN prev_batch IS NULL THEN 'missing_boundary' END,round_id,?
-          FROM round_room WHERE round_id=? AND membership='join' AND (prev_batch IS NOT NULL OR
+          FROM round_room WHERE round_id=? AND membership='join'
+            AND NOT EXISTS(SELECT 1 FROM room_gap g WHERE g.room_id=round_room.room_id AND g.reason IN ('gap_payload_expired','gap_payload_limit'))
+            AND (prev_batch IS NOT NULL OR
             EXISTS(SELECT 1 FROM room_anchor WHERE room_anchor.room_id=round_room.room_id))`,
           round.from_token,
           round.from_token,
@@ -523,11 +599,10 @@ export class Receive {
         // after a recent one. The page start must still bind to this request.
         if (assessed.kind === "blocked" && assessed.reason !== "missing_boundary") return assessed;
         if (
-          (result.end === undefined &&
-            result.start === request.from &&
-            result.events.length < request.limit) ||
-          (result.events.length > 0 &&
-            result.events.every((event) => event.originServerTs < cutoff))
+          assessed.kind === "blocked" &&
+          result.end === undefined &&
+          result.start === request.from &&
+          result.events.length < request.limit
         )
           return {
             kind: "complete",
@@ -553,9 +628,27 @@ export class Receive {
         return assessGapPage(await history(), request);
       }
     })().catch((error: unknown) => {
-      if (error instanceof MatrixUnknownTokenError || ctx.signal.aborted) throw error;
-      return { kind: "blocked", reason: "history_unavailable", events: [] } as const;
+      if (error instanceof MatrixUnknownTokenError) throw error;
+      const matrix = error instanceof MatrixError ? error : undefined;
+      if (matrix?.status !== undefined && [400, 403, 404].includes(matrix.status))
+        return { kind: "blocked", reason: "history_unavailable", events: [] } as const;
+      const due = boundedRetryAt({
+        now: ctx.now(),
+        fallbackMs: 2_000,
+        minMs: 1_000,
+        maxMs: 300_000,
+        retryAfter: matrix?.retryAfter,
+        matrixRetryAfterMs: matrix?.retryAfterMs,
+      });
+      this.storage.sql.exec(
+        "UPDATE coverage_gap_job SET detached=1,due_at=? WHERE round_id=? AND room_id=?",
+        due,
+        gap.round_id,
+        gap.room_id,
+      );
+      return null;
     });
+    if (!page) return false;
     let blocked = false;
     this.storage.transactionSync(() => {
       const state =
@@ -580,14 +673,15 @@ export class Receive {
           gap.round_id,
           gap.room_id,
         );
-      for (const [index, event] of page.events.entries())
-        this.storage.sql.exec(
-          "INSERT INTO gap_event VALUES (?,?,?,?)",
+      if (
+        !this.#stageGap(
           gap.round_id,
           gap.room_id,
-          (gap.pages * 100 + index) * -1,
-          JSON.stringify(event),
-        );
+          page.events.map((event, index) => [-(gap.pages * 100 + index), event]),
+          ctx.now(),
+        )
+      )
+        return;
       this.storage.sql.exec(
         `UPDATE room_gap SET state=?,reason=?,page_token=?,pages=pages+1
         WHERE room_id=? AND from_token=?`,
@@ -673,22 +767,22 @@ export class Receive {
       };
       if ((round.from_token && !round.recovering) || event.originServerTs >= cutoff) {
         const blocked = selectOne(
-          this.storage.sql.exec<{ round_id: number }>(
-            `SELECT g.round_id FROM room_gap g LEFT JOIN coverage_gap_job j USING(round_id,room_id)
+          this.storage.sql.exec<{ round_id: number; reason: string | null }>(
+            `SELECT g.round_id,g.reason FROM room_gap g LEFT JOIN coverage_gap_job j USING(round_id,room_id)
            WHERE g.room_id=? AND (g.state<>'closed' OR j.detached=1)
-           ORDER BY g.round_id DESC LIMIT 1`,
+           ORDER BY (g.reason IN ('gap_payload_expired','gap_payload_limit')) DESC,g.round_id DESC LIMIT 1`,
             event.roomId,
           ),
         );
         if (blocked) {
           this.storage.transactionSync(() => {
-            this.storage.sql.exec(
-              "INSERT INTO gap_event VALUES (?,?,?,?)",
-              blocked.round_id,
-              event.roomId,
-              round.id * 250_001 + row.ordinal,
-              JSON.stringify(event),
-            );
+            if (blocked.reason !== "gap_payload_expired" && blocked.reason !== "gap_payload_limit")
+              this.#stageGap(
+                blocked.round_id,
+                event.roomId,
+                [[round.id * 250_001 + row.ordinal, event]],
+                ctx.now(),
+              );
             this.#removeRow(round, sections.timeline, row.ordinal);
           });
         } else await this.events.apply(event, ctx, finish);
@@ -772,17 +866,25 @@ export class Receive {
         job.round_id,
         job.room_id,
       );
+      this.storage.sql.exec(
+        "UPDATE coverage_gap_job SET due_at=0 WHERE round_id=? AND room_id=?",
+        job.round_id,
+        job.room_id,
+      );
     }
     return jobs.length > 0;
   }
 
-  get hasGapWork(): boolean {
-    return Boolean(
+  get gapDueAt(): number | null {
+    return (
       selectOne(
-        this.storage.sql.exec(
-          "SELECT 1 FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id) WHERE j.detached=1 AND g.state IN ('open','closed') AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id) AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id) LIMIT 1",
+        this.storage.sql.exec<{ due: number | null }>(
+          `SELECT MIN(j.due_at) AS due FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
+         WHERE j.detached=1 AND g.state IN ('open','closed')
+         AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id)
+         AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id)`,
         ),
-      ),
+      )?.due ?? null
     );
   }
 
@@ -790,9 +892,10 @@ export class Receive {
     const gap = selectOne(
       this.storage.sql.exec<Gap>(
         `SELECT g.*,j.anchor_id,j.cutoff FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
-      WHERE j.detached=1 AND g.state IN ('open','closed') AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id)
+      WHERE j.detached=1 AND j.due_at<=? AND g.state IN ('open','closed') AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id)
       AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id)
       ORDER BY g.pages,g.round_id,g.room_id LIMIT 1`,
+        ctx.now(),
       ),
     );
     if (!gap) return;

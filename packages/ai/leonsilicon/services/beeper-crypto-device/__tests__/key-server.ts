@@ -18,6 +18,7 @@ export class KeyServer {
   readonly shareAttempts: string[] = [];
   readonly claims: string[] = [];
   readonly queries: string[][] = [];
+  readonly uploads: string[] = [];
   readonly backups = new Map<string, Map<string, JsonObject>>();
   readonly claimUnavailable = new Set<string>();
   publicKey = "";
@@ -79,6 +80,7 @@ export class KeyServer {
 
     const body = await readFakeObject(request);
     if (path === "keys/upload") {
+      this.uploads.push(identity);
       if (isRecord(body.device_keys)) {
         assert.equal(body.device_keys.user_id, user);
         assert.equal(body.device_keys.device_id, device);

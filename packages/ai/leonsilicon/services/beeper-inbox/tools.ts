@@ -176,6 +176,25 @@ export class BeeperInbox implements GrokSender {
     );
   }
 
+  async reconcileFencedSend(txnId: string, eventId?: string) {
+    const writer = this.options.account.writer("inbox");
+    if (writer.mode !== "off" || !writer.deviceId)
+      throw new Error("The account must be off to reconcile a Matrix send");
+    const choice = this.ledger.unsettled(txnId, writer.deviceId);
+    if (choice?.attempt?.first_put_at == null) return;
+    const wire = this.ledger.frozen(choice);
+    if (!wire) return;
+    const receipt = await this.history.findSent(choice.row.room_id, txnId, wire, eventId);
+    if (receipt)
+      this.ledger.finish(
+        choice.row.key,
+        "sent",
+        (this.options.clock ?? systemClock).now(),
+        receipt,
+        null,
+      );
+  }
+
   /** Task 11 has already formatted the reply and the Go follow-up block. */
   async sendCodexFollowUp(
     input: CodexFollowUp,

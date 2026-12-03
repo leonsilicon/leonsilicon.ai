@@ -193,12 +193,12 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 ## Roll back and retire
 
 1. **Leon in person** authorizes rollback and any Slack app or credential change. Ahead of device handover, reconcile the login checkpoint and device inventory. During shadow, use the fence below and remove the Worker pusher. Verify its exact device and pusher absence before revoking only the new device. The legacy writer can continue if its output approvals and app are unchanged. After the old fence, follow the full writer rollback before restarting any old process.
-2. Disable Slack relay ingress and clear `SLACK_RELAY_TEAM_ID` on its deploy. Stop the Grok box heartbeat and revoke the separate broker, enrollment and heartbeat credentials when closing that path. Fence the Worker using an explicit consumer disable list. Repeat the same checked off transition with a fresh generation after a lost response, and include every previously enabled consumer again. If the command reports an ambiguous account-data write, leave the Worker off, use `inbox drain-account` and check exact readback before retrying the fence.
+2. Disable Slack relay ingress and clear `SLACK_RELAY_TEAM_ID` on its deploy. Stop the Grok box heartbeat and revoke the separate broker, enrollment and heartbeat credentials when closing that path. Revoke the Worker transfer using the explicit rollback fence, including when promotion finished but live mode never started. Repeat the checked off transition with a fresh generation after a lost response. If an effect remains ambiguous, keep the Worker off, drain it and repeat the checked transition after exact readback.
 
    ```bash
    # Checked rollback fence
    ALL_CONSUMERS=discord2slack,instagram2slack,linkedin2slack,reddit2slack,wechat2slack,whatsapp2slack,x2slack,slack22chatgpt,slack22grokbot,linear-issue-metadata
-   OFF_GEN=$(change_mode off --disable "$ALL_CONSUMERS") || exit 1
+   OFF_GEN=$(change_mode off --rollback-fence --disable "$ALL_CONSUMERS") || exit 1
    inbox drain-account
    inbox pusher off | node -e '
      const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
@@ -209,26 +209,42 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
    Require `fenced: true`, an empty ambiguity list, positive downstream drain/receipt checks and no Worker pusher on the intended Matrix device. Check pending Matrix sends, Linear account-data writes, feed marker receipts, Codex replies, Grok route effects, approvals, and repair actions. An already dispatched request may settle after changing mode. Keep any unresolved consumer paused. If the Matrix token was revoked and pusher removal cannot authenticate, use Leon's verified-device inventory and authorized provider-side removal, and confirm it before restarting the old writer.
 
-3. If promotion has begun, compare the last completed per-consumer receipts and the fenced pre-promotion state. If the Worker went live, export both sides while the old outputs remain fenced. Pass the same explicit Codex and repair paths as for `final-go`. Run rollback preview before materializing a fresh private Go-compatible directory.
+   While off and idle, `inbox drain-account` retires local send attempts with no first event PUT and reconciles account-data. For a dispatched send, use `inbox drain-account --txn "$TXN" --event "$MATRIX_EVENT_ID"` to verify the exact event. Omit `--event` to search the latest room page. Check that the transaction disappears from `effects.sends`. Unmatched or inaccessible receipts stay parked.
+
+3. If promotion has begun, compare the last completed per-consumer receipts and the fenced pre-promotion state. Quiesce every daemon relauncher and stop the receive-only Go daemon **before** exporting the final reverse baseline or releasing its fence. Set `GO_FENCE_ID` to the exact fence recorded during engagement. Preserve the stopped home's matching inbox and crypto cursor checkpoint, and keep its daemon and relaunchers stopped until the reconciled restore is installed. If the Worker never went live, run only the stop and fence checks below. For a reverse export, pass the same Codex and repair paths as for `final-go`.
+
+   ```bash
+   # Stopped Go rollback checkpoint
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop | node -e '
+     const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+     if (result.stopped !== true) process.exit(1);
+   ' || exit 1
+   test ! -S "$OLD_SOCKET" || exit 1
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence checkpoint | node -e '
+     const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+     if (!process.argv[1] || result.writer_fence?.id !== process.argv[1]) process.exit(1);
+   ' "${GO_FENCE_ID:?}" || exit 1
+   export_go reverse-baseline "$OFF_GEN"
+   ```
+
+   Export the Worker snapshot, preview rollback and materialize a fresh private Go-compatible directory.
 
    ```sh
    inbox migration export-worker --output "$PRIVATE_RUN/reverse"
-   export_go reverse-baseline "$OFF_GEN"
    inbox migration prepare-rollback --source "$PRIVATE_RUN/reverse" --baseline "$PRIVATE_RUN/reverse-baseline" --cutover "$PRIVATE_RUN/final-go" --device "$OLD_DEVICE" --output "$PRIVATE_RUN/restore" --dry-run
    inbox migration prepare-rollback --source "$PRIVATE_RUN/reverse" --baseline "$PRIVATE_RUN/reverse-baseline" --cutover "$PRIVATE_RUN/final-go" --device "$OLD_DEVICE" --output "$PRIVATE_RUN/restore"
    ```
 
-4. Installing the reconciled databases replaces live state. With the old daemon and both clients quiesced, take a coherent private backup, compare exact paths and install the reconciled inbox and consumer files, preserving the old session, crypto and key files. Restore the original Slack manifest and Socket Mode as authorized. If the old Grok environment needs regeneration, run the command below on the approved setup host and securely install the resulting owner-only file in the old Grok state directory.
+4. With the old daemon and both clients still quiesced, take a coherent private backup, compare exact paths and install the reconciled inbox and consumer files. Preserve the old session, crypto and key files from the same stopped checkpoint as the reverse baseline. Restore the original Slack manifest and Socket Mode as authorized. If the old Grok environment needs regeneration, run the command below on the approved setup host and securely install the resulting owner-only file in the old Grok state directory.
 
    ```sh
    umask 077
    vpx _env-file slack22grokbot-legacy > "$PRIVATE_RUN/slack22grokbot.env"
    ```
 
-5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in both agent gateways and verify Hermes's two subprocesses inherit it. Require the Worker off, empty `effects.downstream`, and resolved receipts before releasing the old fence. With old clients still quiesced, stop the receive-only daemon and release its fence using the same installed binary and home.
+5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in both agent gateways and verify Hermes's two subprocesses inherit it. Require the Worker off with its transfer revoked, empty `effects.downstream`, and resolved receipts before releasing the old fence. With the old daemon and clients still quiesced, release its fence using the same installed binary and home.
 
    ```sh
-   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop
    test ! -S "$OLD_SOCKET" || exit 1
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence release
    test ! -e "$GO_HOME/state/writer-fence.json" || exit 1

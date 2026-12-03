@@ -153,7 +153,7 @@ export class Journal {
 
   markSeen(event: MatrixEnvelope, now: number, disposition: string): void {
     this.storage.sql.exec(
-      "INSERT OR IGNORE INTO event_seen VALUES(?,?,?,?)",
+      "INSERT OR IGNORE INTO event_seen(room_id,event_id,ts,disposition) VALUES(?,?,?,?)",
       event.roomId,
       event.eventId,
       now,
@@ -229,15 +229,9 @@ export class Journal {
     const text = this.redactText(originalText);
     const html = originalHtml === null ? null : this.redactText(originalHtml);
     const old = this.#find(eventId);
-    if (
-      old &&
-      (old.roomId !== roomId ||
-        old.sender !== sender ||
-        old.redacted ||
-        (!old.pending && !replaces))
-    )
-      return;
+    if (old && (old.roomId !== roomId || old.sender !== sender || old.redacted)) return;
     if (!this.rememberSource(message)) return;
+    if (old && !old.pending && !replaces) return;
     if (
       replaces &&
       old?.editTs != null &&
@@ -291,7 +285,7 @@ export class Journal {
         replaces ? sourceId : null,
         eventId,
       );
-      this.storage.sql.exec("DELETE FROM pending_key WHERE event_id = ?", eventId);
+      if (!replaces) this.storage.sql.exec("DELETE FROM pending_key WHERE event_id = ?", eventId);
     } else {
       this.storage.sql.exec(
         `INSERT INTO journal (seq,rev,room_id,event_id,sender,is_me,type,text,html,
@@ -314,6 +308,22 @@ export class Journal {
         replaces ? sourceId : null,
       );
     }
+  }
+
+  missingRedactionBase(roomId: string, replacementId: string) {
+    return selectOne(
+      this.storage.sql.exec<{ event_id: string; sender: string }>(
+        `SELECT j.event_id,j.sender FROM journal j
+       WHERE j.room_id=? AND j.edit_id=? AND j.redacted=0
+       AND NOT EXISTS (SELECT 1 FROM journal_message_source s WHERE s.room_id=j.room_id
+         AND s.original_id=j.event_id AND s.source_id<>?)
+       AND NOT EXISTS (SELECT 1 FROM journal_source_truncated t WHERE t.room_id=j.room_id
+         AND t.original_id=j.event_id)`,
+        roomId,
+        replacementId,
+        replacementId,
+      ),
+    );
   }
 
   redact(event: MatrixEnvelope, eventId: string, now: number): void {

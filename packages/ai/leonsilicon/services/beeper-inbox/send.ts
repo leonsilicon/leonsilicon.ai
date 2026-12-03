@@ -104,7 +104,10 @@ export class InboxSend {
     }
     const encryption =
       intent.kind === "reaction" ? null : await this.matrix.encryption(intent.roomId);
-    if (intent.requireEncryption && !encryption)
+    if (
+      (intent.requireEncryption || (route.bridgeSender && intent.kind !== "reaction")) &&
+      !encryption
+    )
       throw new InboxToolError("refused", "this operation requires verified room encryption");
     if (
       intent.kind !== "reaction" &&

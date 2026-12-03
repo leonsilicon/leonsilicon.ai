@@ -45,7 +45,7 @@ export type SignedDeviceKeys = MatrixDeviceKeys & {
 export type AdminClient = InboxAdmin & {
   abortImport(dataset: string, generation: number): Promise<JsonObject>;
   retryCoverage(kind: "sync" | "directory"): Promise<JsonObject>;
-  drainAccount(): Promise<JsonObject>;
+  drainAccount(send?: { txnId: string; eventId?: string }): Promise<JsonObject>;
   reconcileCrypto(
     deviceId: string,
     claim?: { userId: string; deviceId: string },
@@ -215,7 +215,7 @@ export function createAdminClient(options: {
     retryCoverage: (kind: "sync" | "directory") => json("POST", "/admin/coverage/retry", { kind }),
     reconcileCrypto: (deviceId, claim) =>
       json("POST", "/admin/crypto/reconcile", { deviceId, ...(claim ? { claim } : {}) }),
-    drainAccount: () => json("POST", "/admin/effects/drain", {}),
+    drainAccount: (send) => json("POST", "/admin/effects/drain", send ?? {}),
     handover: async (input) =>
       deviceStatus(
         await json("PUT", "/admin/session", { ...input, session: { ...input.session } }),

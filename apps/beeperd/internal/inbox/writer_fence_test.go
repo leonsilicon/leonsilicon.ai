@@ -42,6 +42,18 @@ func TestWriterFenceSurvivesRestartAndRefusesEveryWrite(t *testing.T) {
 	if err != nil || second == nil || *first != *second {
 		t.Fatalf("repeated engagement changed the transfer record: %#v %v", second, err)
 	}
+	lock, err = lockfile.TryAcquire(paths.Lock)
+	if err != nil || lock == nil {
+		t.Fatalf("receive-only daemon lock: %v", err)
+	}
+	if _, err := paths.StoppedWriterFence(); err == nil {
+		t.Fatal("accepted a final rollback checkpoint while the receiver could advance its cursor")
+	}
+	lock.Release()
+	checkpoint, err := paths.StoppedWriterFence()
+	if err != nil || checkpoint == nil || *checkpoint != *first {
+		t.Fatalf("stopped rollback checkpoint: %#v %v", checkpoint, err)
+	}
 	ib := New(Options{Paths: paths})
 	ctx := context.Background()
 	assertFenced := func(err error) {

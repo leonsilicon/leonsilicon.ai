@@ -1,4 +1,5 @@
 import {
+  isJsonObject,
   isRecord,
   type JsonObject,
   type MatrixTransport,
@@ -10,10 +11,53 @@ import {
   type BackupDecryptionKey,
 } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 import { acknowledge, digest, matrixClient, requestBody, reserve, settled } from "#outgoing";
+import { verifyMatrixSignature } from "#signature";
 
 export const backupAlgorithm = "m.megolm_backup.v1.curve25519-aes-sha2";
 type Send = MatrixTransport["request"];
 const unpad = (value: string) => value.replace(/=+$/, "");
+
+export async function backupSenderMatches(
+  query: Send,
+  users: string[],
+  curve: string,
+  ed: string | undefined,
+): Promise<boolean> {
+  if (!ed) return false;
+  const expected = Object.fromEntries(users.map((id) => [id, []]));
+  const response = await query("POST", matrixClient + "/keys/query", { device_keys: expected });
+  if (
+    !isRecord(response) ||
+    !isRecord(response.device_keys) ||
+    (response.failures !== undefined &&
+      (!isRecord(response.failures) || Object.keys(response.failures).length > 0))
+  )
+    throw new Error("Incomplete sender key query");
+  const devices = response.device_keys;
+  return users.some((user) => {
+    const keys = devices[user];
+    if (!isRecord(keys)) return false;
+    return Object.entries(keys).some(([id, device]) => {
+      if (
+        !isJsonObject(device) ||
+        device.user_id !== user ||
+        device.device_id !== id ||
+        !isRecord(device.keys) ||
+        !isRecord(device.signatures)
+      )
+        return false;
+      const edId = "ed25519:" + id;
+      const signatures = device.signatures[user];
+      const signature = isRecord(signatures) ? signatures[edId] : undefined;
+      return (
+        device.keys[edId] === ed &&
+        device.keys["curve25519:" + id] === curve &&
+        typeof signature === "string" &&
+        verifyMatrixSignature(ed, signature, device)
+      );
+    });
+  });
+}
 
 export async function saveBackupKey(
   machine: OlmMachine,

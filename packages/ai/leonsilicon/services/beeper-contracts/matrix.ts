@@ -52,6 +52,8 @@ export interface MatrixCryptoDevice {
   decrypt(
     envelope: MatrixEnvelope<"m.room.encrypted">,
     verifiedBridgeSender?: string,
+    /** Scoped key lookup to prove ownership when a backup lacks the original Olm provenance. */
+    queryDeviceKeys?: MatrixTransport["request"],
   ): Promise<DecryptionResult>;
   restoreFromBackup(
     roomId: string,
@@ -150,7 +152,11 @@ export type DecryptionResult =
   | { kind: "ignored"; reason: "unsupported_inner_type" }
   | { kind: "missing_key"; sessionId: string }
   | { kind: "retryable"; reason: "storage" | "transport" }
-  | { kind: "invalid"; reason: "room_mismatch" | "sender_mismatch" | "invalid_content" };
+  | {
+      kind: "invalid";
+      reason: "room_mismatch" | "sender_mismatch" | "invalid_content";
+      retrySenderProof?: true;
+    };
 
 /** Reject any sender mismatch left unresolved after the caller's cryptographic ownership checks. */
 export function checkDecryptedMessage(

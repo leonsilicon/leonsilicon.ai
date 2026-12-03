@@ -75,6 +75,35 @@ async function encryptedBridgeBatch(
   return events;
 }
 
+async function decryptFixtureSend(
+  runtime: WorkerdInstance,
+  who: MatrixSession,
+  send: FakeHomeserver["sends"][number],
+) {
+  const { type, roomId, eventId, sender, content } = send;
+  const result = await json<{ kind: string; message?: { body: JsonObject } }>(
+    runtime,
+    "/fixture/crypto",
+    "POST",
+    {
+      action: "decrypt",
+      who,
+      event: {
+        type,
+        room_id: roomId,
+        event_id: eventId,
+        sender,
+        content,
+        origin_server_ts: Date.now(),
+      },
+    },
+  );
+  assert.equal(result.kind, "message");
+  const text = result.message?.body.body;
+  assert.ok(typeof text === "string");
+  return text;
+}
+
 void test(
   "assembled Grok handoff, signed card and retirement plus Codex wake recover across workerd restart",
   { timeout: 140_000 },
@@ -161,7 +190,7 @@ void test(
         name,
         creator: id === task ? bridge : matrix.session.userId,
         members: id === task ? [bridge, grokSender] : [bridge],
-        encrypted: id === task,
+        encrypted: true,
         bridgeBot: bridge,
         bridge: { protocol: { id: "grok" }, bridgebot: bridge, "com.beeper.room_type": "dm" },
         sendStatus: "SUCCESS",
@@ -169,12 +198,15 @@ void test(
     addGrok(parent, "Grok Bot");
     matrix.addRoom(dot, {
       name: "Silicon Dot",
+      encrypted: true,
       members: [dotBridge],
       bridgeBot: dotBridge,
       bridge: { protocol: { id: "chatgpt" }, bridgebot: dotBridge, "com.beeper.room_type": "dm" },
       sendStatus: "SUCCESS",
     });
     fakes.grok.bots.set("parent-id", { id: "parent-id", name: "Grok Bot", created_at: null });
+    const grokDevice = matrix.addDevice({ userId: bridge, deviceId: "GROK-FIXTURE" });
+    const dotDevice = matrix.addDevice({ userId: dotBridge, deviceId: "DOT-FIXTURE" });
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-grok-codex-"));
     try {
@@ -224,6 +256,8 @@ void test(
             );
           });
       await verify(runtime, matrix);
+      for (const who of [grokDevice, dotDevice])
+        await json(runtime, "/fixture/crypto", "POST", { action: "flush", who });
       const generation = await completeTransfer(runtime, dir, matrix, 0);
       await json(runtime, "/admin/mode", "PUT", {
         mode: "live",
@@ -240,7 +274,11 @@ void test(
       };
       await call("/fixture/grok/mcp", "grok_bot_send", args, "grok-initial");
       assert.equal(matrix.sends.length, 1);
-      assert.match(String(matrix.sends[0].content.body), /named exactly "Task slack:/);
+      assert.equal(matrix.sends[0].type, "m.room.encrypted");
+      assert.match(
+        await decryptFixtureSend(runtime, grokDevice, matrix.sends[0]),
+        /named exactly "Task slack:/,
+      );
       addGrok(task, taskName);
       fakes.grok.bots.set("task-id", {
         id: "task-id",
@@ -277,22 +315,20 @@ void test(
         routeToken,
       );
       assert.equal(confirmed.value.state, "ready");
+      const initialDot = matrix.sends.find((send) => send.roomId === dot);
+      assert.ok(initialDot);
+      assert.equal(initialDot.type, "m.room.encrypted");
+      assert.match(await decryptFixtureSend(runtime, dotDevice, initialDot), /Review the fixture/);
 
       await waitFor(status, (snapshot) => Boolean(snapshot.consumers?.slack22grokbot.active));
       const testReply = "The browser check is ready.";
-      const [reply] = await encryptedBridgeBatch(
-        runtime,
-        matrix,
-        matrix.addDevice({ userId: bridge, deviceId: "GROK-FIXTURE" }),
-        task,
-        [
-          {
-            id: "$grok-result",
-            sender: grokSender,
-            content: { msgtype: "m.text", body: testReply },
-          },
-        ],
-      );
+      const [reply] = await encryptedBridgeBatch(runtime, matrix, grokDevice, task, [
+        {
+          id: "$grok-result",
+          sender: grokSender,
+          content: { msgtype: "m.text", body: testReply },
+        },
+      ]);
       matrix.injectTimelineEvent(task, reply);
       await waitFor(
         async () =>
@@ -380,6 +416,8 @@ void test(
       );
       assert.deepEqual(fakes.grok.answered, [cardKey]);
 
+      const restartedDotDevice = matrix.addDevice({ userId: dotBridge, deviceId: "DOT-RESTARTED" });
+      await json(runtime, "/fixture/crypto", "POST", { action: "flush", who: restartedDotDevice });
       const replyTs = "1800000001.000001";
       codexReplies.push({
         ts: replyTs,
@@ -392,16 +430,15 @@ void test(
       await json(runtime, "/fixture/codex-wake", "POST", wake);
       await json(runtime, "/fixture/codex-wake", "POST", wake);
       await waitFor(
-        async () =>
-          matrix.sends.filter(
-            (send) =>
-              send.roomId === dot &&
-              typeof send.content.body === "string" &&
-              send.content.body.includes("The owner's Slack reply."),
-          ).length,
-        (n) => n === 1,
+        async () => matrix.sends.filter((send) => send.roomId === dot).length,
+        (n) => n === 2,
       );
-      assert.equal(matrix.sends.filter((send) => send.roomId === dot).length, 2);
+      const followUp = matrix.sends.filter((send) => send.roomId === dot)[1];
+      assert.equal(followUp.type, "m.room.encrypted");
+      assert.match(
+        await decryptFixtureSend(runtime, restartedDotDevice, followUp),
+        /The owner's Slack reply\./,
+      );
 
       fakes.linear.snapshot.records.push({
         channelId: grokChannel.id,
@@ -492,6 +529,7 @@ void test(
     const dir = await mkdtemp(join(tmpdir(), "beeper-cutover-"));
     const go = join(dir, "go");
     const old = join(dir, "baseline");
+    const stoppedBaseline = join(dir, "stopped-baseline");
     const shadow = join(dir, "shadow");
     const reverse = join(dir, "reverse");
     const rollback = join(dir, "rollback");
@@ -700,7 +738,7 @@ void test(
       assert.equal(afterPromote.mode, "off");
       assert.equal(afterPromote.journalHead, 5);
       generation = (await mode("live", afterPromote.generation)).generation;
-      const send = (key: string) =>
+      const send = (key?: string, text = "New owner sends once") =>
         json<{ result: { structuredContent?: { event_id: string } } }>(
           runtime,
           "/mcp",
@@ -713,8 +751,8 @@ void test(
               name: "send_message",
               arguments: {
                 room_id: room,
-                text: "New owner sends once",
-                idempotency_key: key,
+                text,
+                ...(key ? { idempotency_key: key } : {}),
               },
             },
           },
@@ -722,24 +760,84 @@ void test(
         );
       const sent = await send("migration-rehearsal");
       const alias = await send("migration-alias");
+      const derived = await send();
       assert.equal(
         alias.result.structuredContent?.event_id,
         sent.result.structuredContent?.event_id,
       );
       assert.ok(sent.result.structuredContent?.event_id);
+      assert.equal(
+        derived.result.structuredContent?.event_id,
+        sent.result.structuredContent.event_id,
+      );
       assert.equal(matrix.sends.length, 1);
       await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 5);
-      assert.equal((await mode("off", generation)).fenced, true);
+      matrix.injectFault(
+        (request) => new URL(request.url).pathname.includes("/send/m.room.message/"),
+        {
+          kind: "drop",
+        },
+        1,
+        "after",
+      );
+      assert.equal(
+        (await send("lost-rollback", "A send with a lost reply")).result.structuredContent
+          ?.event_id,
+        undefined,
+      );
+      const unknown = matrix.sends[1];
+      assert.ok(unknown);
+      const off = await mode("off", generation);
+      assert.equal(off.fenced, false);
+      await runtime.stop();
+      runtime = await harness.start(options);
+      const drain = (eventId: string) =>
+        json<{ sends: string[] }>(runtime, "/admin/effects/drain", "POST", {
+          txnId: unknown.transactionId,
+          eventId,
+        });
+      assert.deepEqual((await drain(matrix.sends[0].eventId)).sends, [unknown.transactionId]);
+      assert.deepEqual((await drain(unknown.eventId)).sends, []);
+      assert.equal((await mode("off", off.generation)).fenced, true);
       const exported = await exportWorker(control, reverse);
       assert.ok(exported.journalHead > before.journalHead);
+      // The old receiver caught one more event after its early snapshot, before it stopped.
+      insert.run(
+        3,
+        3,
+        room,
+        "$last-go",
+        peer,
+        0,
+        "m.text",
+        "Received before Go stopped",
+        null,
+        timestamp,
+        timestamp,
+        0,
+        0,
+        0,
+        0,
+        null,
+        0,
+      );
+      fixture.prepare("UPDATE journal_meta SET value=3 WHERE key='head'").run();
+      await exportGo({
+        source: go,
+        output: stoppedBaseline,
+        generation: off.generation,
+        codex: [codex],
+      });
       const plan = {
         candidate: reverse,
-        baseline: old,
+        baseline: stoppedBaseline,
+        cutover: old,
         output: rollback,
         targetDeviceId: oldDevice,
       };
       const dry = await prepareRollback({ ...plan, dryRun: true });
       assert.deepEqual(await prepareRollback(plan), dry);
+      assert.equal(dry.appended, 1);
       using restored = new DatabaseSync(join(rollback, "state", "inbox.db"), { readOnly: true });
       const journalRows = restored
         .prepare("SELECT event_id,seq,rev,text,redacted FROM journal WHERE rev<=5 ORDER BY rev")
@@ -755,8 +853,25 @@ void test(
         "Migration fixture",
       );
       assert.equal(
-        restored.prepare("SELECT event_id FROM sends WHERE status='sent'").get()?.event_id,
+        restored
+          .prepare("SELECT event_id FROM sends WHERE status='sent' AND key=?")
+          .get("k:" + room + ":migration-rehearsal")?.event_id,
         sent.result.structuredContent?.event_id,
+      );
+      assert.equal(
+        restored.prepare("SELECT text FROM journal WHERE event_id='$last-go'").get()?.text,
+        "Received before Go stopped",
+      );
+      assert.equal(
+        restored.prepare("SELECT event_id FROM sends WHERE derived=1 AND key LIKE 'h:%'").get()
+          ?.event_id,
+        sent.result.structuredContent.event_id,
+      );
+      assert.equal(
+        restored
+          .prepare("SELECT event_id FROM sends WHERE key=?")
+          .get("k:" + room + ":lost-rollback")?.event_id,
+        unknown.eventId,
       );
       for (const key of ["migration-rehearsal", "migration-alias"])
         assert.equal(
@@ -764,7 +879,7 @@ void test(
             ?.event_id,
           sent.result.structuredContent?.event_id,
         );
-      assert.equal(matrix.sends.length, 1);
+      assert.equal(matrix.sends.length, 2);
       assert.equal((await state()).mode, "off");
       using restoredCodex = new DatabaseSync(join(rollback, "agent-threads", "codex.db"), {
         readOnly: true,
@@ -1053,13 +1168,33 @@ async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver, recoverU
   const encoded = sign(null, Buffer.from(canonical(device)), signing.privateKey)
     .toString("base64")
     .replace(/=+$/, "");
-  await json(runtime, "/admin/signatures", "POST", {
+  const signatureRequest = Promise.withResolvers<JsonObject>();
+  matrix.injectFault(
+    (request) => {
+      if (new URL(request.url).pathname.endsWith("/keys/signatures/upload"))
+        void request.clone().json().then(signatureRequest.resolve, signatureRequest.reject);
+      return false;
+    },
+    { kind: "drop" },
+  );
+  const scopedSignature = {
     [userId]: {
       [deviceId]: {
         ...device,
         signatures: { [userId]: { [keyId]: encoded } },
       },
     },
+  };
+  await json(runtime, "/admin/signatures", "POST", {
+    ...scopedSignature,
+    [userId]: { ...scopedSignature[userId], "UNRELATED-DEVICE": { signatures: {} } },
+    "@another:example.test": { "ANOTHER-DEVICE": { signatures: {} } },
+  });
+  const sentSignature = await signatureRequest.promise;
+  assert.deepEqual(Object.keys(sentSignature), [userId]);
+  assert.deepEqual(Object.keys(sentSignature[userId] as JsonObject), [deviceId]);
+  assert.deepEqual(((sentSignature[userId] as JsonObject)[deviceId] as JsonObject).signatures, {
+    [userId]: { [keyId]: encoded },
   });
   const installed = await json<{ state: string }>(runtime, "/admin/backup-key", "PUT", {
     version: "1",
@@ -1619,10 +1754,11 @@ void test(
         now,
       );
       db.prepare("INSERT INTO journal_meta VALUES ('head',?)").run(retained);
-      const runtime = await harness.start({
+      const options = {
         configs: await configs(local.origin, dir),
         readyTimeoutMs: 50_000,
-      });
+      };
+      let runtime = await harness.start(options);
       await verify(runtime, matrix);
       await exportGo({ source: go, output: bundle, generation: 0 });
       const admin = migrationAdmin(() => runtime);
@@ -1635,6 +1771,31 @@ void test(
       const status = await json<InboxAdminStatus>(runtime, "/admin/status");
       assert.equal(status.journalHead, retained);
       assert.equal(status.generation, 1);
+      const revoke = await json<{ fenced: boolean; generation: number }>(
+        runtime,
+        "/admin/mode",
+        "PUT",
+        {
+          mode: "off",
+          expectedGeneration: 1,
+          rollbackFence: true,
+        },
+      );
+      assert.deepEqual([revoke.fenced, revoke.generation], [true, 2]);
+      await runtime.stop();
+      runtime = await harness.start(options);
+      await assert.rejects(
+        json(runtime, "/admin/mode", "PUT", {
+          mode: "live",
+          expectedGeneration: 1,
+        }),
+      );
+      await assert.rejects(
+        json(runtime, "/admin/mode", "PUT", {
+          mode: "live",
+          expectedGeneration: 2,
+        }),
+      );
       t.diagnostic(
         "Promoted " +
           retained.toLocaleString("en") +

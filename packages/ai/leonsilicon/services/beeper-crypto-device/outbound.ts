@@ -308,6 +308,10 @@ interface RoomRecord extends Record<string, SqlStorageValue> {
 }
 
 export function initializeOutbound(sql: SqlStorage) {
+  sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_temporary_trust (
+    user_id TEXT NOT NULL, device_id TEXT NOT NULL, trust INTEGER NOT NULL,
+    PRIMARY KEY(user_id,device_id)
+  ) WITHOUT ROWID`);
   sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_room (
     room_id TEXT PRIMARY KEY, digest TEXT NOT NULL, session_id TEXT
   ) WITHOUT ROWID`);
@@ -323,6 +327,61 @@ export function initializeOutbound(sql: SqlStorage) {
   sql.exec(
     "CREATE INDEX IF NOT EXISTS beeper_outbound_snapshot_seen ON beeper_outbound_snapshot(seen_at)",
   );
+}
+
+export async function restoreRecipientTrust(machine: OlmMachine, sql: SqlStorage) {
+  const c = loadMatrixCrypto();
+  for (const row of sql
+    .exec<{ user_id: string; device_id: string; trust: number }>(
+      "SELECT * FROM beeper_crypto_temporary_trust",
+    )
+    .toArray()) {
+    using userId = new c.UserId(row.user_id);
+    using deviceId = new c.DeviceId(row.device_id);
+    using device = await machine.getDevice(userId, deviceId);
+    if (device?.isBlacklisted()) await device.setLocalTrust(row.trust);
+    sql.exec(
+      "DELETE FROM beeper_crypto_temporary_trust WHERE user_id=? AND device_id=?",
+      row.user_id,
+      row.device_id,
+    );
+  }
+}
+
+async function restrictShareRecipients(
+  machine: OlmMachine,
+  sql: SqlStorage,
+  recipients: Recipients,
+  who: MatrixIdentity,
+) {
+  const c = loadMatrixCrypto();
+  for (const [user, allowed] of recipients) {
+    using userId = new c.UserId(user);
+    using known = await machine.getUserDevices(userId);
+    const devices = known.devices();
+    try {
+      for (const device of devices) {
+        using id = device.deviceId;
+        const deviceId = id.toString();
+        if (
+          allowed.has(deviceId) ||
+          device.isBlacklisted() ||
+          device.isDeleted() ||
+          (user === who.userId && deviceId === who.deviceId)
+        )
+          continue;
+        sql.exec(
+          "INSERT INTO beeper_crypto_temporary_trust VALUES (?,?,?)",
+          user,
+          deviceId,
+          device.localTrustState,
+        );
+        await device.setLocalTrust(c.LocalTrust.BlackListed);
+      }
+    } finally {
+      for (const device of devices) device.free();
+    }
+  }
 }
 
 async function readSnapshot(
@@ -354,6 +413,7 @@ export async function assertOutboundCurrent(
   refreshRoom = () => refreshFromMatrix(room, send),
 ) {
   const fresh = await refreshRoom();
+  await restoreRecipientTrust(machine, storage.sql);
   const snapshot = await readSnapshot(machine, who, fresh, send);
   const previous = storage.sql
     .exec<{ digest: string }>(
@@ -382,6 +442,7 @@ export async function encryptOutbound(
 ): Promise<JsonObject> {
   const c = loadMatrixCrypto();
   const sql = storage.sql;
+  await restoreRecipientTrust(machine, sql);
   const { users, policy } = scope(room, who.userId);
   using roomId = new c.RoomId(room.roomId);
   async function freshSnapshot() {
@@ -430,11 +491,18 @@ export async function encryptOutbound(
     settings.rotationPeriod = BigInt(room.rotationPeriodMs) * 1000n;
   if (room.rotationPeriodMessages !== undefined)
     settings.rotationPeriodMessages = BigInt(room.rotationPeriodMessages);
-  const shares = await machine.shareRoomKey(
-    roomId,
-    users.map((id) => new c.UserId(id)),
-    settings,
-  );
+  const shares = await (async () => {
+    try {
+      await restrictShareRecipients(machine, sql, snapshot.recipients, who);
+      return await machine.shareRoomKey(
+        roomId,
+        users.map((id) => new c.UserId(id)),
+        settings,
+      );
+    } finally {
+      await restoreRecipientTrust(machine, sql);
+    }
+  })();
   try {
     const current = new Set(shares.map((share) => share.id));
     const pending = sql

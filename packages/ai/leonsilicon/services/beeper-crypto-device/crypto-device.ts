@@ -18,12 +18,19 @@ import {
   type PersistenceStats,
   type PersistentIndexedDB,
 } from "@-/com.npmjs.react-native-indexeddb-sqlite";
-import { enableStoredBackup, flushBackup, restoreSession, saveBackupKey } from "#backup";
+import {
+  backupSenderMatches,
+  enableStoredBackup,
+  flushBackup,
+  restoreSession,
+  saveBackupKey,
+} from "#backup";
 import { durableObjectSqlite } from "#durable-object-sqlite";
 import {
   assertOutboundCurrent,
   encryptOutbound,
   initializeOutbound,
+  restoreRecipientTrust,
   type OutboundMessage,
   type OutboundRoom,
 } from "#outbound";
@@ -135,9 +142,11 @@ class PersistentCryptoDevice implements CryptoDevice {
   async decrypt(
     envelope: MatrixEnvelope<"m.room.encrypted">,
     verifiedBridgeSender?: string,
+    queryDeviceKeys?: Send,
   ): Promise<DecryptionResult> {
     const { roomId, sender, eventId, content, originServerTs } = envelope;
     const c = loadMatrixCrypto();
+    let checkingBackupSender = false;
     try {
       if (
         envelope.outerType !== "m.room.encrypted" ||
@@ -158,10 +167,26 @@ class PersistentCryptoDevice implements CryptoDevice {
       };
       using decrypted = await this.#machine.decryptRoomEvent(JSON.stringify(wire), room, settings);
       using shield = decrypted.shieldState(false);
+      using strictShield = decrypted.shieldState(true);
       const raw: unknown = JSON.parse(decrypted.event);
       if (!isJsonObject(raw)) return { kind: "invalid", reason: "invalid_content" };
       let mismatch = shield.code === c.ShieldStateCode.MismatchedSender;
-      if (mismatch && verifiedBridgeSender && verifiedBridgeSender !== sender) {
+      if (strictShield.code === c.ShieldStateCode.AuthenticityNotGuaranteed) {
+        checkingBackupSender = true;
+        mismatch =
+          !queryDeviceKeys ||
+          !(await backupSenderMatches(
+            queryDeviceKeys,
+            verifiedBridgeSender && verifiedBridgeSender !== sender
+              ? [sender, verifiedBridgeSender]
+              : [sender],
+            decrypted.senderCurve25519Key,
+            decrypted.senderClaimedEd25519Key,
+          ));
+        checkingBackupSender = false;
+        if (mismatch && queryDeviceKeys)
+          return { kind: "invalid", reason: "sender_mismatch", retrySenderProof: true };
+      } else if (mismatch && verifiedBridgeSender && verifiedBridgeSender !== sender) {
         // This lookup checks the stored Megolm session owner. The substituted sender never leaves the SDK proof.
         using proof = await this.#machine.getRoomEventEncryptionInfo(
           JSON.stringify({ ...wire, sender: verifiedBridgeSender }),
@@ -176,6 +201,7 @@ class PersistentCryptoDevice implements CryptoDevice {
         markRoomKeyUsed(this.#storage.sql, this.#store, roomId, content.session_id);
       return result;
     } catch (error) {
+      if (checkingBackupSender) throw error;
       if (error instanceof c.MegolmDecryptionError) {
         using decryptionError = error;
         const sessionId = content.session_id;
@@ -340,6 +366,7 @@ async function initialize(
     sqlite.trackRecords(store);
     initializeEffects(sql);
     initializeOutbound(sql);
+    await restoreRecipientTrust(machine, sql);
     await enableStoredBackup(machine);
     return new PersistentCryptoDevice(machine, idb, ctx.storage, store, who);
   } catch (error) {

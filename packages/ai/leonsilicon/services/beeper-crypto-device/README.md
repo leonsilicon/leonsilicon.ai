@@ -23,13 +23,15 @@ that Jaws commit byte for byte.
   disabled.
 - `decrypt(envelope)` accepts the shared checked Matrix envelope. The decrypted body and outer
   identity stay separate. It rejects explicit SDK sender mismatches and only returns a message for
-  `m.room.message`. The caller owns validation of raw control events.
+  `m.room.message`. Restored sessions whose original sender is unproven require the caller's scoped
+  device-key query and an exact signed match to the outer sender or the corroborated room bridge.
+  The caller owns validation of raw control events.
 - Install a backup with `setBackupKey(base64, version, expectedPublicKey)` after the admin route has
   authenticated the descriptor for the supported backup algorithm. A key mismatch returns false.
   For `missing_key`, use `restoreFromBackup(roomId, sessionId, fetchSession)`, then retry decryption
   if the import succeeds. The callback gets the stored version and fetches the exact room and
   session. Absent or invalid backups return false. Transport and SDK storage failures propagate.
-- Run `flushBackup(request)` in the account's bounded maintenance job. It checks that the installed
+- Run `flushBackup(request)` in live mode through the account's bounded maintenance job. It checks that the installed
   key still matches the current server backup, then sends one SDK batch and acknowledges it. A true
   result allows another batch. Keep the job and its alarm durable if the attempt fails.
 - Call `prune(request, { protectedSession, deadlineAt })` under the same executor. Supply the
@@ -59,7 +61,8 @@ Room-key shares reserve their fixed Matrix transaction IDs before the PUT. An am
 replay with the same ciphertext inside a 30-minute window and only while the roster digest is
 current. A roster or policy change invalidates the group session and supersedes the old key shares.
 The device parks an ambiguous key upload or one-time-key claim, which lack transaction IDs, and
-surfaces `CryptoRequestParked` for operator reconciliation. An ambiguous share that outlives its
+surfaces `CryptoRequestParked` for operator reconciliation. A validated provider upload reply is
+saved before SDK acknowledgement so a restart can complete the existing intent. An ambiguous share that outlives its
 retry window needs reconciliation before reusing that room's pending key. The SDK persistently adds
 tracked users from outbound rooms. Expect Olm and device records to accumulate across those rooms.
 

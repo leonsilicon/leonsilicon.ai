@@ -177,7 +177,7 @@ export class AccountFixture {
             id: string;
             sender: string;
             sessionId: string;
-            disposition: "invalid" | "missing_key";
+            disposition: "invalid" | "invalid:sender_mismatch" | "missing_key";
             pending?: boolean;
           }[];
         }>(request);
@@ -193,7 +193,7 @@ export class AccountFixture {
         const at = Date.now() - 2_000;
         for (const row of rows) {
           sql.exec(
-            "INSERT INTO event_seen VALUES (?,?,?,?)",
+            "INSERT INTO event_seen(room_id,event_id,ts,disposition) VALUES (?,?,?,?)",
             row.roomId,
             row.id,
             at,
@@ -222,7 +222,8 @@ export class AccountFixture {
           sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('head',1)");
           sql.exec("UPDATE journal_wake SET head=1 WHERE id=1");
         }
-        sql.exec("DELETE FROM journal_meta WHERE key='bridge_pending_rechecked'");
+        sql.exec(`DELETE FROM journal_meta
+          WHERE key IN ('bridge_pending_rechecked','bridge_mismatch_replay_cutoff')`);
         return true;
       }
       case "/resume-shadow":

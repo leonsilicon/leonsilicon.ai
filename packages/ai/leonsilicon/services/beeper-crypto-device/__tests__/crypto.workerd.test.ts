@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type {
@@ -87,7 +88,14 @@ void test(
         () => Response.json({ errcode: "M_LIMIT_EXCEEDED" }, { status: 429 }),
       );
       await assert.rejects(call(account, "/flush"));
+      await call(account, "/interrupt-upload-settlement");
+      await assert.rejects(call(account, "/flush"), /interruption after SDK acknowledgement/);
+      assert.equal(server.uploads.length, 1);
+      await account.stop();
+      account = await accounts.start(options);
+      await call(account, "/resume-upload-settlement");
       await call(account, "/flush");
+      assert.equal(server.uploads.length, 1);
       for (const recipient of [bridge, second, departed, unrelated])
         await run(fixture(recipient, "flush"));
 
@@ -179,6 +187,49 @@ void test(
       assert.ok(server.queries.every((users) => !users.includes(departed.userId)));
       assert.deepEqual(server.drain(unrelated), []);
       assert.ok(server.queries.every((users) => !users.includes(unrelated.userId)));
+
+      // The second device already has an Olm session. Pin the owner signature of
+      // a different device, which leaves the old session ineligible for this room.
+      const eligible = { ...owner, deviceId: "SIGNED_OWNER" };
+      await run(fixture(eligible, "flush"));
+      const signer = generateKeyPairSync("ed25519");
+      const publicKey = Buffer.from(signer.publicKey.export({ format: "jwk" }).x!, "base64url")
+        .toString("base64")
+        .replace(/=+$/, "");
+      const keys = server.devices.get(owner.userId)![eligible.deviceId];
+      const { signatures, unsigned: _unsigned, ...signed } = keys;
+      const encoded = sign(
+        null,
+        Buffer.from(
+          JSON.stringify(signed, (_key, value: unknown) =>
+            value && typeof value === "object" && !Array.isArray(value)
+              ? Object.fromEntries(
+                  Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a === b ? 0 : 1)),
+                )
+              : value,
+          ),
+        ),
+        signer.privateKey,
+      )
+        .toString("base64")
+        .replace(/=+$/, "");
+      server.devices.get(owner.userId)![eligible.deviceId] = {
+        ...keys,
+        signatures: {
+          [owner.userId]: {
+            ...(signatures as Record<string, JsonObject>)[owner.userId],
+            ["ed25519:" + publicKey]: encoded,
+          },
+        },
+      };
+      const pinned = { ...room, roomId: "!pinned:test", ownerSelfSigningKey: publicKey };
+      server.rooms.set(pinned.roomId, pinned);
+      const scoped = await outbound(pinned, text("signed recipients only"));
+      const scopedEvent = wire(pinned.roomId, owner.userId, scoped);
+      await receives([bridge, eligible], scopedEvent, text("signed recipients only"), true);
+      assert.deepEqual(server.drain(second), []);
+      await assert.rejects(run(fixture(second, "decrypt", { event: scopedEvent })));
+      delete server.devices.get(owner.userId)![eligible.deviceId];
 
       const retryRoom = {
         ...room,

@@ -215,7 +215,11 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return { mode, generation };
   }
 
-  async setMode(mode: AccountMode["mode"], expectedGeneration: number): Promise<AccountMode> {
+  async setMode(
+    mode: AccountMode["mode"],
+    expectedGeneration: number,
+    revokeTransfer?: () => void,
+  ): Promise<AccountMode> {
     const current = this.#state();
     if (!["off", "shadow", "live"].includes(mode) || current.generation !== expectedGeneration)
       throw new Error("Account mode conflict");
@@ -223,11 +227,12 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       throw new Error("Account device unavailable");
     if (mode === "live" && current.verified_at === null)
       throw new Error("Account verification required");
-    if (mode !== current.mode) {
+    if (mode !== current.mode || revokeTransfer) {
       this.#activation?.abort();
       const generation = current.generation + 1;
       if (!Number.isSafeInteger(generation)) throw new RangeError("Account generation limit");
       this.storage.transactionSync(() => {
+        revokeTransfer?.();
         this.storage.sql.exec(
           `UPDATE account SET mode=?,generation=?,active_until=0,send_until=0,wake=0 WHERE id=1`,
           mode,
@@ -509,10 +514,11 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
   pruneLocalRetention(now: number): boolean {
     return this.storage.transactionSync(() => {
       const more = this.#journal.prune(now);
+      const moreGaps = this.#receive.pruneGaps(now);
       this.storage.sql.exec("DELETE FROM sent_watch WHERE until_at<?", now - 7 * 86_400_000);
       this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
       this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
-      return more;
+      return more || moreGaps;
     });
   }
 
@@ -674,7 +680,10 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     const verification = this.#events.verificationDueAt;
     if (verification !== null && !this.#job("verification"))
       this.#setJob("verification", Math.max(now, verification), 0);
-    if (this.#receive.hasGapWork && !this.#job("gap")) this.#setJob("gap", now, 0);
+    const gap = this.#receive.gapDueAt;
+    const gapJob = this.#job("gap");
+    if (gap !== null && !gapJob?.lease_until && (!gapJob || gap < gapJob.due_at))
+      this.#setJob("gap", Math.max(now, gap), 0);
     const mint = this.#watermark();
     const state = this.#state();
     const wake = this.#job("wake");
@@ -778,7 +787,8 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       }
       case "gap":
         await this.#receive.repairGap(ctx);
-        if (this.#receive.hasGapWork) this.#setJob("gap", ctx.now() + continuation, 0);
+        if (this.#receive.gapDueAt !== null)
+          this.#setJob("gap", Math.max(ctx.now() + continuation, this.#receive.gapDueAt), 0);
         else this.#deleteJob("gap");
         break;
       case "verification":
@@ -818,8 +828,13 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       }
       case "keys": {
         const crypto = (await this.#loadDevice(state)).crypto;
+        const canUpload = () => {
+          const current = this.#state();
+          return current.mode === "live" && current.generation === state.generation;
+        };
         const send: MatrixClient["request"] = (method, path, body) => {
-          if (ctx.signal.aborted || ctx.requests >= 16) throw new CryptoRequestDeferred();
+          if (ctx.signal.aborted || ctx.requests >= 16 || (method === "PUT" && !canUpload()))
+            throw new CryptoRequestDeferred();
           ctx.requests++;
           return ctx.client.request(method, path, body, ctx.signal);
         };
@@ -840,6 +855,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
               ),
           });
           if (ctx.requests >= 16) return true;
+          if (!canUpload()) return retention?.more;
           try {
             const backup = await crypto.flushBackup?.(send);
             return backup || retention?.more;

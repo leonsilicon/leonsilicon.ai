@@ -30,7 +30,7 @@ const usage = `beeperd: Hermes's Beeper inbox.
   beeperd mcp [service]               stdio MCP server for Hermes: the inbox's tools, or a service's
   beeperd status                      JSON health: device, encryption, sync, directory, services
   beeperd start | stop | restart      same device and stores
-  beeperd writer-fence engage | release    change the durable fence while stopped
+  beeperd writer-fence engage | release | checkpoint    check or change the durable fence while stopped
   beeperd tool <name> [json]          run an inbox tool as Hermes would
   beeperd extension <service> <tool> [json]
   beeperd journal [json]              what sync delivered lately, without text
@@ -114,10 +114,19 @@ func run(args []string) int {
 	case "status":
 		return call("status", nil, 120*time.Second)
 	case "writer-fence":
-		if len(args) != 2 || (args[1] != "engage" && args[1] != "release") {
-			return fail(errors.New("usage: beeperd writer-fence engage | release"))
+		if len(args) != 2 {
+			return fail(errors.New("usage: beeperd writer-fence engage | release | checkpoint"))
 		}
-		fence, err := paths.SetWriterFence(args[1] == "engage")
+		var fence *inbox.WriterFence
+		var err error
+		switch args[1] {
+		case "checkpoint":
+			fence, err = paths.StoppedWriterFence()
+		case "engage", "release":
+			fence, err = paths.SetWriterFence(args[1] == "engage")
+		default:
+			return fail(errors.New("usage: beeperd writer-fence engage | release | checkpoint"))
+		}
 		if err != nil {
 			return fail(err)
 		}

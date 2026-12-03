@@ -613,6 +613,89 @@ test("disagreeing Matrix encryption views refuse the file before its upload", as
   assert.equal(prepared, false);
 });
 
+test("a known plain bridge refuses text and media preparation but allows Go-compatible reactions", async (t) => {
+  const { sql, database, options, account, matrix, clock } = setup();
+  t.after(() => sql.close());
+  matrix.members.set(plainRoom, [userId, bridgeUser]);
+  account.sendRoom = async () => ({
+    network: "whatsapp",
+    bridgeSender: bridgeUser,
+    isDirect: true,
+    encrypted: false,
+  });
+  const history = new InboxHistory(
+    options.matrix,
+    options.crypto,
+    account,
+    userId,
+    options.withCrypto,
+  );
+  const sender = new InboxSend(
+    options.matrix,
+    options.crypto,
+    account,
+    new SendLedger(database),
+    history,
+    clock,
+    options.withCrypto,
+  );
+  let prepared = 0;
+  for (const kind of ["text", "file", "reaction"] as const) {
+    const send = sender.run({
+      roomId: plainRoom,
+      kind,
+      purpose: "inbox",
+      expectedNetwork: "whatsapp",
+      hash: payloadHash(kind),
+      async content() {
+        prepared++;
+        return { "m.relates_to": { rel_type: "m.annotation", event_id: "$react-to", key: "👍" } };
+      },
+    });
+    if (kind === "reaction") await send;
+    else await assert.rejects(send);
+  }
+  assert.equal(prepared, 1);
+  assert.deepEqual(
+    [...matrix.sends.values()].map(({ type }) => type),
+    ["m.reaction"],
+  );
+});
+
+test("off-mode retirement settles only local attempts with no first PUT across ledger reopen", (t) => {
+  const { sql, database, clock } = setup();
+  t.after(() => sql.close());
+  let ledger = new SendLedger(database);
+  const reserve = (explicit: string, deviceId: string) =>
+    ledger.reserve({
+      room: plainRoom,
+      kind: "text",
+      hash: payloadHash(explicit),
+      explicit,
+      deviceId,
+      now: clock.now(),
+    });
+  const reserved = reserve("reserved", "worker");
+  const prepared = reserve("prepared", "worker");
+  ledger.prepare(prepared.row.key, {
+    eventType: "m.room.message",
+    content: {},
+    policy: "fixture",
+    mediaRef: null,
+  });
+  const sent = reserve("unconfirmed", "worker");
+  ledger.dispatched(sent.row.key, clock.now());
+  const foreign = reserve("foreign", "old");
+  ledger = new SendLedger(database);
+  ledger.retireUnstarted("worker", clock.now());
+  assert.deepEqual(
+    ledger.ambiguousOperations().sort(),
+    [foreign.row.txn_id, sent.row.txn_id].sort(),
+  );
+  assert.equal(ledger.get(reserved.row.key)?.error, "fenced_before_put");
+  assert.equal(ledger.get(prepared.row.key)?.error, "fenced_before_put");
+});
+
 test("an ambiguous encrypted retry checks the device snapshot again before a repeat PUT", async (t) => {
   const { sql, options, matrix } = setup();
   t.after(() => sql.close());

@@ -10,6 +10,7 @@ import {
   type InboxAdminStatus,
   type LegacyImportResult,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { derivedWindowMs } from "@-/ai.leonsilicon.services.beeper-inbox";
 import {
   applyFileRecord,
   checkRow,
@@ -784,17 +785,30 @@ export class StateMigration {
       ELSE ${key} END`;
     const sendRows =
       table === "sends"
-        ? `WITH send_rows AS (
-        SELECT s.key AS wire_key,s.*,a.device_id FROM sends s LEFT JOIN send_attempt a ON a.key=s.key
+        ? `WITH active_derived AS (
+        SELECT x.key,x.send_key FROM inbox_send_derived_alias x JOIN sends s ON s.key=x.send_key
+        LEFT JOIN sends own ON own.key=x.key
+        WHERE s.created_at>=? AND (own.key IS NULL OR (
+          own.created_at<s.created_at AND own.status IN ('sent','failed')
+        ))
+      ), send_rows AS (
+        SELECT CASE WHEN d.key IS NULL THEN s.key ELSE s.key || '#retired@' || s.created_at END AS wire_key,
+          s.derived AS wire_derived,s.*,a.device_id
+        FROM sends s LEFT JOIN send_attempt a ON a.key=s.key LEFT JOIN active_derived d ON d.key=s.key
         UNION ALL
-        SELECT x.key AS wire_key, s.*,a.device_id FROM inbox_send_alias x
+        SELECT x.key,0,s.*,a.device_id FROM inbox_send_alias x
         JOIN sends s ON s.key=x.send_key LEFT JOIN send_attempt a ON a.key=s.key
         WHERE NOT EXISTS (SELECT 1 FROM sends own WHERE own.key=x.key)
+        UNION ALL
+        SELECT d.key,1,s.*,a.device_id FROM active_derived d
+        JOIN sends s ON s.key=d.send_key LEFT JOIN send_attempt a ON a.key=s.key
       ) `
         : "";
     const relation = table === "sends" ? "send_rows AS sends" : table;
     if (table === "sends") {
       fields[0] = ["key", goKey("sends.wire_key")];
+      const derived = fields.find((field) => field[0] === "derived");
+      if (derived) derived[1] = "sends.wire_derived";
       fields.push(["origin_device_id", "COALESCE(sends.device_id,?)"]);
     }
     const json = fields.map(([name, value]) => `'${name}',${value}`).join(",");
@@ -805,6 +819,7 @@ export class StateMigration {
          .split(", ")
          .map((field) => table + "." + field)
          .join(",")}`,
+      ...(table === "sends" ? [Date.now() - derivedWindowMs] : []),
       kind,
       ...params,
     );

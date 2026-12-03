@@ -75,9 +75,10 @@ function wakeInput(input: unknown): input is JournalWake {
 }
 
 function modeInput(value: Record<string, unknown>): ModeChange | undefined {
-  const { mode, expectedGeneration, consumers } = value;
+  const { mode, expectedGeneration, consumers, rollbackFence } = value;
   if ((mode !== "off" && mode !== "shadow" && mode !== "live") || !integer(expectedGeneration))
     return;
+  if (rollbackFence !== undefined && (rollbackFence !== true || mode !== "off")) return;
   if (
     consumers !== undefined &&
     (!isRecord(consumers) ||
@@ -87,7 +88,12 @@ function modeInput(value: Record<string, unknown>): ModeChange | undefined {
       ))
   )
     return;
-  return { mode, expectedGeneration, consumers: consumers as ModeChange["consumers"] };
+  return {
+    mode,
+    expectedGeneration,
+    consumers: consumers as ModeChange["consumers"],
+    rollbackFence,
+  };
 }
 
 async function admin(request: Request, url: URL, env: Settings): Promise<Response> {
@@ -274,8 +280,18 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
         }),
       );
     }
-    case "POST /admin/effects/drain":
-      return reply(await account.drainAccount());
+    case "POST /admin/effects/drain": {
+      const { txnId, eventId } = value;
+      if (txnId === undefined && eventId === undefined) return reply(await account.drainAccount());
+      if (
+        typeof txnId !== "string" ||
+        !/^[A-Za-z0-9._-]{1,128}$/.test(txnId) ||
+        (eventId !== undefined &&
+          (typeof eventId !== "string" || !/^\$[^\s]{1,511}$/.test(eventId)))
+      )
+        return refused();
+      return reply(await account.drainAccount({ txnId, eventId }));
+    }
     case "POST /admin/directory/refresh":
       return reply(await account.refreshDirectory());
     case "POST /admin/journal/redrive":

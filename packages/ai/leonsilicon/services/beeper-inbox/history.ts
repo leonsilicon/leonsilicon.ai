@@ -135,7 +135,9 @@ export class InboxHistory {
       }
       if (result.kind === "invalid" && result.reason === "sender_mismatch") {
         const sender = await bridge();
-        if (sender) result = await this.crypto.decrypt(raw, sender);
+        result = await this.crypto.decrypt(raw, sender, (method, path, body) =>
+          this.matrix.request(method, path, body),
+        );
       }
       if (result.kind === "ignored") return { raw, message: null };
       if (result.kind !== "message")
@@ -159,7 +161,22 @@ export class InboxHistory {
     }).catch(() => ({ raw, message: null, error: "crypto unavailable" }));
   }
 
-  async findSent(roomId: string, txn: string, wire: { eventType: string; content: JsonObject }) {
+  async findSent(
+    roomId: string,
+    txn: string,
+    wire: { eventType: string; content: JsonObject },
+    eventId?: string,
+  ) {
+    const matchesReceipt = (raw: MatrixEnvelope) =>
+      raw.sender === this.userId &&
+      raw.stateKey === undefined &&
+      raw.outerType === wire.eventType &&
+      raw.unsigned?.transaction_id === txn &&
+      sameJson(raw.content, wire.content);
+    if (eventId) {
+      const raw = await this.envelope(roomId, eventId);
+      return matchesReceipt(raw) ? raw.eventId : null;
+    }
     const page = await this.matrix.messages({
       roomId,
       cursor: "",
@@ -169,14 +186,7 @@ export class InboxHistory {
     const matches = page.events.flatMap((event) => {
       if (!isJsonObject(event)) return [];
       const raw = checkMatrixEnvelope(event, { source: "room_bucket", roomId });
-      return raw &&
-        raw.sender === this.userId &&
-        raw.stateKey === undefined &&
-        raw.outerType === wire.eventType &&
-        raw.unsigned?.transaction_id === txn &&
-        sameJson(raw.content, wire.content)
-        ? [raw.eventId]
-        : [];
+      return raw && matchesReceipt(raw) ? [raw.eventId] : [];
     });
     return matches.length === 1 ? matches[0] : null;
   }

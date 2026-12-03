@@ -9,7 +9,7 @@ import { InboxToolError } from "#args";
 import type { InboxDatabase } from "#ports";
 
 export const retryWindowMs = 30 * 60_000;
-const derivedWindowMs = 15 * 60_000;
+export const derivedWindowMs = 15 * 60_000;
 export type SendKind = "text" | "file" | "reaction";
 export type SendStatus = "pending" | "sent" | "failed" | "unknown";
 export type SendRecord = {
@@ -113,6 +113,9 @@ export class SendLedger {
       );
       db.sql.exec(
         "CREATE INDEX IF NOT EXISTS inbox_send_alias_source ON inbox_send_alias (send_key)",
+      );
+      db.sql.exec(
+        "CREATE TABLE IF NOT EXISTS inbox_send_derived_alias (key TEXT PRIMARY KEY, send_key TEXT NOT NULL)",
       );
       db.sql.exec(
         "CREATE TABLE IF NOT EXISTS inbox_send_media (id TEXT, principal_hash TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (id, principal_hash))",
@@ -250,6 +253,16 @@ export class SendLedger {
             existing.key,
           );
         }
+        if (
+          existing.key !== key &&
+          explicit === undefined &&
+          existing.created_at >= now - derivedWindowMs
+        )
+          this.db.sql.exec(
+            "INSERT OR REPLACE INTO inbox_send_derived_alias VALUES (?,?)",
+            key,
+            existing.key,
+          );
         if (existing.status === "sent" && existing.event_id) {
           return { row: existing, attempt, deduplicated: true };
         }
@@ -306,6 +319,11 @@ export class SendLedger {
         this.db.sql.exec("UPDATE send_attempt SET key = ? WHERE key = ?", retiredKey, key);
         this.db.sql.exec(
           "UPDATE inbox_send_alias SET send_key = ? WHERE send_key = ?",
+          retiredKey,
+          key,
+        );
+        this.db.sql.exec(
+          "UPDATE inbox_send_derived_alias SET send_key=? WHERE send_key=?",
           retiredKey,
           key,
         );
@@ -429,9 +447,38 @@ export class SendLedger {
     );
   }
 
+  unsettled(txnId: string, deviceId: string): Reservation | null {
+    const rows = [
+      ...this.db.sql.exec<SendRecord>(
+        "SELECT * FROM sends WHERE txn_id=? AND status IN ('pending','unknown') LIMIT 2",
+        txnId,
+      ),
+    ];
+    if (rows.length !== 1) return null;
+    const row = rows[0];
+    const attempt = this.attempt(row.key);
+    return attempt?.device_id === deviceId ? { row, attempt, deduplicated: false } : null;
+  }
+
+  retireUnstarted(deviceId: string, now: number) {
+    const rows = [
+      ...this.db.sql.exec<{ key: string }>(
+        `SELECT s.key FROM sends s JOIN send_attempt a USING(key) WHERE s.status='pending'
+       AND a.device_id=? AND a.phase IN ('reserved','prepared') AND a.first_put_at IS NULL
+       ORDER BY s.created_at LIMIT 100`,
+        deviceId,
+      ),
+    ];
+    for (const { key } of rows) this.finish(key, "failed", now, null, "fenced_before_put");
+  }
+
   prune(now: number) {
     const cutoff = now - beeperDataRetention.sendLedgerMs;
     this.db.transactionSync(() => {
+      this.db.sql.exec(
+        "DELETE FROM inbox_send_derived_alias WHERE send_key NOT IN (SELECT key FROM sends WHERE created_at >= ?)",
+        now - derivedWindowMs,
+      );
       this.db.sql.exec(
         "DELETE FROM inbox_send_alias WHERE send_key IN (SELECT key FROM sends WHERE updated_at < ? AND status IN ('sent','failed'))",
         cutoff,

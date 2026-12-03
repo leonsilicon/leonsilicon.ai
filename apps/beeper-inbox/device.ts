@@ -131,7 +131,7 @@ export async function verifyDeviceSignature(
     !verifyMatrixSignature(publicKey, encoded, device)
   )
     throw new Error("Invalid device cross-signature");
-  return { keyId, encoded, publicKey };
+  return { keyId, encoded, publicKey, device };
 }
 
 export async function uploadDeviceSignature(
@@ -140,13 +140,21 @@ export async function uploadDeviceSignature(
   signed: JsonObject,
   expected: { ed25519: string; curve25519: string },
 ) {
-  const { keyId, encoded, publicKey } = await verifyDeviceSignature(
+  const { keyId, encoded, publicKey, device } = await verifyDeviceSignature(
     matrix,
     session,
     signed,
     expected,
   );
-  const response = map(await matrix.request("POST", prefix + "/keys/signatures/upload", signed));
+  const { userId, deviceId } = session;
+  const { signatures: _signatures, unsigned: _unsigned, ...verified } = device;
+  const response = map(
+    await matrix.request("POST", prefix + "/keys/signatures/upload", {
+      [userId]: {
+        [deviceId]: { ...verified, signatures: { [userId]: { [keyId]: encoded } } },
+      },
+    }),
+  );
   if (Object.keys(map(response.failures)).length) throw new Error("Matrix declined the signature");
   const uploaded = await deviceKeys(matrix, session);
   if (map(map(uploaded.signatures)[session.userId])[keyId] !== encoded)

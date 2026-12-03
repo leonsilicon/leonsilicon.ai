@@ -123,6 +123,10 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
         enable: optional("Comma-separated consumers to enable"),
         disable: optional("Comma-separated consumers to disable"),
         yes: { type: "boolean", description: "Confirm live writes" } as const,
+        "rollback-fence": {
+          type: "boolean",
+          description: "Revoke the transfer before restoring the old writer",
+        } as const,
       },
       run: ({ args, rawArgs }) =>
         invoke(args, async () => {
@@ -133,10 +137,13 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
           ) {
             throw new CliError("Add --yes to confirm live writes.");
           }
+          if (args["rollback-fence"] && target !== "off")
+            throw new CliError("The rollback fence requires off mode.");
           return (await admin()).mode({
             mode: target,
             expectedGeneration: readGeneration(args.generation),
             consumers: consumers(args.enable, args.disable),
+            rollbackFence: args["rollback-fence"] ? true : undefined,
           });
         }),
     });
@@ -252,7 +259,18 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
           name: "drain-account",
           description: "Reconcile old Worker write receipts while off",
         },
-        run: ({ args }) => invoke(args, async () => (await admin()).drainAccount()),
+        args: {
+          txn: optional("Worker Matrix transaction ID"),
+          event: optional("Exact Matrix event ID"),
+        },
+        run: ({ args }) =>
+          invoke(args, async () => {
+            if (args.event && !args.txn)
+              throw new CliError("Provide the transaction for that event.");
+            return (await admin()).drainAccount(
+              args.txn ? { txnId: args.txn, eventId: args.event } : undefined,
+            );
+          }),
       }),
       "refresh-directory": defineCommand({
         meta: { name: "refresh-directory", description: "Reserve a room directory refresh" },

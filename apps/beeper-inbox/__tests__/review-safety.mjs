@@ -163,7 +163,7 @@ test("runbook transition script checks the fresh generation and stops an ambiguo
     inbox() {
       case "$*" in
         status) printf '%s\\n' '{"mode":"live","generation":18}' ;;
-        "mode off --generation 18 --disable "*) printf '%s\\n' '{"mode":"off","generation":19,"fenced":${!ambiguous},"ambiguousOperations":${ambiguous ? '["grok"]' : "[]"}}' ;;
+        "mode off --generation 18 --rollback-fence --disable "*) printf '%s\\n' '{"mode":"off","generation":19,"fenced":${!ambiguous},"ambiguousOperations":${ambiguous ? '["grok"]' : "[]"}}' ;;
         "pusher off") printf '{"enabled":false}\\n' ;;
         "drain-account") return 0 ;;
         "migration export-go "*) node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" ;;
@@ -198,4 +198,50 @@ test("runbook transition script checks the fresh generation and stops an ambiguo
   const blocked = run(true);
   assert.equal(blocked.status, 1, blocked.stderr);
   assert.equal(blocked.stdout, "");
+});
+
+test("the final Go rollback snapshot requires a stopped receiver and the same fence", () => {
+  const runbook = readFileSync(
+    new URL("../../beeperd/SERVERLESS-RUNBOOK.md", import.meta.url),
+    "utf8",
+  );
+  const script = [...runbook.matchAll(/\x60\x60\x60bash\n([\s\S]+?)\n\s*\x60\x60\x60/g)]
+    .map(([, content]) => content.trimStart())
+    .find((content) => content.startsWith("# Stopped Go rollback checkpoint"));
+  assert.ok(script);
+  const run = (stopped, id) =>
+    spawnSync(
+      "bash",
+      [
+        "-c",
+        `
+    set -euo pipefail
+    GO_HOME="fixture home"
+    BEEPERD_BIN=daemon
+    OLD_SOCKET=/dev/null
+    GO_FENCE_ID=fixture-fence
+    OFF_GEN=2
+    daemon() {
+      test "$BEEPERD_HOME" = "fixture home" || return 1
+      case "$*" in
+        stop) printf '%s\\n' '{"stopped":${stopped}}'; touch "$1-marker" ;;
+        "writer-fence checkpoint") test -f stop-marker
+          printf '%s\\n' '{"writer_fence":{"id":"${id}"}}' ;;
+        *) return 1 ;;
+      esac
+    }
+    checkpointdir=$(mktemp -d)
+    trap 'rm -rf "$checkpointdir"' EXIT
+    cd "$checkpointdir"
+    export_go() { test -f stop-marker && printf '%s\\n' "$*"; }
+    ${script}
+  `,
+      ],
+      { encoding: "utf8" },
+    );
+  assert.equal(run(false, "fixture-fence").status, 1);
+  assert.equal(run(true, "another-home").status, 1);
+  const success = run(true, "fixture-fence");
+  assert.equal(success.status, 0, success.stderr);
+  assert.equal(success.stdout.trim(), "reverse-baseline 2");
 });

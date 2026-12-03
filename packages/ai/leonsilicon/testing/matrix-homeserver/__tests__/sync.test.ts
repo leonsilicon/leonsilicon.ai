@@ -393,3 +393,43 @@ test("malformed JSON, ambiguous routing, missing cursor and invalid room identit
   });
   await assert.rejects(client.sync({}, unused), MatrixJsonError);
 });
+
+test("a malformed event in a known room produces a scoped gap and preserves other timelines", async () => {
+  const server = createFakeHomeserver();
+  const client = createMatrixClient(server.session, { fetch: server.fetch });
+  const bad = "!malformed:x";
+  const good = "!healthy:x";
+  server.injectFault(api + "/sync", {
+    kind: "reply",
+    response: () =>
+      Response.json({
+        next_batch: "checked-cursor",
+        rooms: {
+          join: {
+            [bad]: { timeline: { events: [{ room_id: bad, event_id: "$bad", sender: null }] } },
+            [good]: {
+              timeline: {
+                events: [
+                  {
+                    room_id: good,
+                    event_id: "$ok",
+                    sender: "@member:x",
+                    type: "m.room.message",
+                    origin_server_ts: 1,
+                    content: { msgtype: "m.text", body: "healthy" },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+  });
+  const captured = await sync(client);
+  assert.equal(captured.nextBatch, "checked-cursor");
+  assert.deepEqual(
+    captured.rows.find((row) => row.kind === "invalid_room_event"),
+    { kind: "invalid_room_event", roomId: bad, section: "timeline", eventId: "$bad" },
+  );
+  assert.equal(captured.rows.find((row) => row.kind === "timeline")?.event.eventId, "$ok");
+});

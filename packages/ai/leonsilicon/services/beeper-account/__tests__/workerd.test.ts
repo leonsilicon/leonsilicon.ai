@@ -225,40 +225,36 @@ void test(
           "head",
           "version",
         ]);
-      await t.test(
-        "backup does not make an unrelated Megolm owner acceptable",
-        { todo: "backup restores currently bypass sender ownership" },
-        async () => {
-          const [thirdParty] = await call<Share[]>(peer, "/bridge/share", {
-            rooms: [unrelated],
-            message: "placeholder",
-            makeBackup: true,
-            backupPublicKey: backup.publicKey,
-            sender: member,
-          });
-          const thirdPartyBackup = thirdParty.backup;
-          assert.ok(thirdPartyBackup);
-          assert.equal(thirdPartyBackup.publicKey, backup.publicKey);
-          const thirdPartySession = thirdParty.wire.content.session_id;
-          assert.equal(typeof thirdPartySession, "string");
-          server.putBackupSession(
-            unrelated,
-            thirdPartySession as string,
-            thirdPartyBackup.session,
-            version,
-          );
-          server.injectTimelineEvent(unrelated, thirdParty.wire);
-          await call(account, "/tick");
-          const disposition = await waitFor(
-            async () =>
-              (
-                await call<{ event_id: string; disposition: string }[]>(account, "/dispositions")
-              ).find(({ event_id }) => event_id === thirdParty.wire.event_id),
-            (value) => value !== undefined,
-          );
-          assert.equal(disposition?.disposition, "invalid:sender_mismatch");
-        },
-      );
+      await t.test("backup does not make an unrelated Megolm owner acceptable", async () => {
+        const [thirdParty] = await call<Share[]>(peer, "/bridge/share", {
+          rooms: [unrelated],
+          message: "placeholder",
+          makeBackup: true,
+          backupPublicKey: backup.publicKey,
+          sender: member,
+        });
+        const thirdPartyBackup = thirdParty.backup;
+        assert.ok(thirdPartyBackup);
+        assert.equal(thirdPartyBackup.publicKey, backup.publicKey);
+        const thirdPartySession = thirdParty.wire.content.session_id;
+        assert.equal(typeof thirdPartySession, "string");
+        server.putBackupSession(
+          unrelated,
+          thirdPartySession as string,
+          thirdPartyBackup.session,
+          version,
+        );
+        server.injectTimelineEvent(unrelated, thirdParty.wire);
+        await call(account, "/tick");
+        const disposition = await waitFor(
+          async () =>
+            (
+              await call<{ event_id: string; disposition: string }[]>(account, "/dispositions")
+            ).find(({ event_id }) => event_id === thirdParty.wire.event_id),
+          (value) => value !== undefined,
+        );
+        assert.equal(disposition?.disposition, "invalid:sender_mismatch");
+      });
     } finally {
       await Promise.all([accounts.close(), peers.close(), http.close()]);
     }
@@ -321,6 +317,7 @@ void test(
       let account = await accounts.start(options);
       const peer = await peers.start(options);
       await call(account, "/start");
+      await call(account, "/tick");
       await waitFor(
         () => call<State>(account, "/status"),
         ({ coverage }) => coverage.state === "covered",
@@ -341,7 +338,12 @@ void test(
           id: wire.event_id,
           sender: wire.sender,
           sessionId: wire.content.session_id,
-          disposition: index === 1 || index === 2 ? "missing_key" : "invalid",
+          disposition:
+            index === 0
+              ? "invalid:sender_mismatch"
+              : index === 1 || index === 2
+                ? "missing_key"
+                : "invalid",
           pending: index === 1,
         };
       });

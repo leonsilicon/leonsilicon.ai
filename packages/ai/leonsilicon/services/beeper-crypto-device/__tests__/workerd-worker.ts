@@ -157,6 +157,15 @@ export class TestDevice {
       case "/flush":
         await device.flush(send);
         return true;
+      case "/interrupt-upload-settlement":
+        this.#ctx.storage.sql
+          .exec(`CREATE TRIGGER stop_upload_settlement BEFORE DELETE ON beeper_crypto_effect
+          WHEN OLD.kind='upload' BEGIN SELECT RAISE(ABORT, 'fixture interruption after SDK acknowledgement'); END`);
+        return true;
+      case "/resume-upload-settlement":
+        this.#ctx.storage.sql.exec("DROP TRIGGER stop_upload_settlement");
+        await device.reconcileUpload(send);
+        return true;
       case "/receive":
         await device.receive(await json<SyncCryptoInput>(request));
         return true;
@@ -168,7 +177,7 @@ export class TestDevice {
           roomId: event.room_id,
         });
         assert.ok(envelope && isEncryptedEnvelope(envelope));
-        return device.decrypt(envelope);
+        return device.decrypt(envelope, undefined, send);
       }
       case "/encrypt": {
         const { room, content } = await json<{ room: OutboundRoom; content: JsonObject }>(request);
