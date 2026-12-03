@@ -2,7 +2,19 @@
   "name": "@-/ai.leonsilicon.services.slack22grokbot",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#backend": "./backend.ts",
+    "#mcp": "./mcp.ts",
+    "#policy": "./policy.ts",
+    "#ports": "./ports.ts",
+    "#relay": "./relay.ts",
+    "#routes": "./routes.ts",
+    "#runtime": "./runtime.ts",
+    "#store": "./store.ts",
+    "#tools": "./tools.ts",
+    "#upstreams": "./upstreams.ts",
+    "#catalog": "./@assets/tools.json"
+  },
   "exports": {
     ".": "./+.ts"
   },

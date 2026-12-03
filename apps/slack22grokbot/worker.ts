@@ -1,0 +1,326 @@
+import { setTimeout } from "node:timers/promises";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import type { DurableObjectState, ScheduledController } from "@cloudflare/workers-types/index.ts";
+import type { Slack22GrokbotBindings } from "#bindings";
+import {
+  isRecord,
+  readBoundedJson,
+  systemClock,
+  type BoxRepairRequest,
+  type BrokerHeartbeat,
+  type GrokSender,
+  type GrokService as GrokServiceContract,
+  type GrokTool,
+  type GrokToolInput,
+  type InboxService,
+  type JournalWake,
+  type JsonObject,
+  type SlackThreadWake,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import {
+  authorized,
+  GrokRelayCore,
+  grokAdmin,
+  linearIssues,
+  serveMcp,
+  slackPuppet,
+  type ApprovalRelay,
+  type RelayBox,
+} from "@-/ai.leonsilicon.services.slack22grokbot";
+
+interface ServiceFetcher {
+  fetch(request: Request): Promise<Response>;
+}
+interface RelayEnv extends Slack22GrokbotBindings {
+  BEEPER_INBOX?: InboxService;
+  BEEPER_GROK_SENDER?: GrokSender;
+  SLACK_PUPPET?: ServiceFetcher;
+  GROK_ROSTER?: ServiceFetcher;
+  LINEAR_METADATA?: ServiceFetcher;
+  GROK_APPROVALS?: ApprovalRelay;
+  GROK_BOX?: RelayBox;
+  SLACK22GROKBOT_TEAM_ID?: string;
+  SLACK22GROKBOT_MCP_TOKEN?: string;
+  SLACK22GROKBOT_ADMIN_TOKEN?: string;
+  SLACK22GROKBOT_REPAIR_TOKEN?: string;
+  SLACK22GROKBOT_HEARTBEAT_TOKEN?: string;
+  SLACK_HERMES_USER_ID?: string;
+  SLACK_AS_LEON_PUBLIC_ORIGIN?: string;
+  SLACK_AS_LEON_MCP_TOKEN?: string;
+  GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
+  GROK_BOT_ROSTER_MCP_TOKEN?: string;
+  LINEAR_ISSUE_METADATA_TOKEN?: string;
+  SLACK22LINEAR_PUBLIC_ORIGIN?: string;
+}
+
+const off = () => Response.json({ error: "unavailable" }, { status: 503 });
+const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 401 });
+
+function relay(env: RelayEnv) {
+  return env.GROK_RELAY.getByName("relay");
+}
+
+function upstream(
+  binding: ServiceFetcher | undefined,
+  origin: string | undefined,
+  token: string | undefined,
+) {
+  return {
+    origin: origin ?? "https://relay.internal",
+    token: token ?? "",
+    fetch: (request: Request) => {
+      if (binding) return binding.fetch(request);
+      if (origin && new URL(origin).protocol === "https:") return fetch(request);
+      throw new Error("Grok relay upstream is not configured");
+    },
+  };
+}
+
+export class GrokRelay extends DurableObject<RelayEnv> {
+  private readonly core: GrokRelayCore | undefined;
+
+  constructor(ctx: DurableObjectState, env: RelayEnv) {
+    super(ctx, env);
+    if (!env.BEEPER_INBOX || !env.BEEPER_GROK_SENDER) return;
+    const storage = ctx.storage;
+    const slack = upstream(
+      env.SLACK_PUPPET,
+      env.SLACK_AS_LEON_PUBLIC_ORIGIN,
+      env.SLACK_AS_LEON_MCP_TOKEN,
+    );
+    const roster = upstream(
+      env.GROK_ROSTER,
+      env.GROK_BOT_ROSTER_PUBLIC_ORIGIN,
+      env.GROK_BOT_ROSTER_MCP_TOKEN,
+    );
+    const linear = upstream(
+      env.LINEAR_METADATA,
+      env.SLACK22LINEAR_PUBLIC_ORIGIN ?? "https://linear-slack.leonsilicon.ai",
+      env.LINEAR_ISSUE_METADATA_TOKEN,
+    );
+    this.core = new GrokRelayCore(
+      {
+        exec: (sql, ...values) => storage.sql.exec(sql, ...values),
+        transaction: (callback) => storage.transactionSync(callback),
+        deleteAlarm: () => storage.deleteAlarm(),
+        setAlarm: (at) => storage.setAlarm(at),
+      },
+      {
+        clock: systemClock,
+        inbox: env.BEEPER_INBOX,
+        sender: env.BEEPER_GROK_SENDER,
+        slack: slackPuppet(slack),
+        roster: grokAdmin(roster),
+        issues: env.LINEAR_ISSUE_METADATA_TOKEN ? () => linearIssues(linear) : undefined,
+        approvals: env.GROK_APPROVALS,
+        box: env.GROK_BOX,
+        hermesUserId: env.SLACK_HERMES_USER_ID,
+        team: env.SLACK22GROKBOT_TEAM_ID ?? "",
+        enabled: Boolean(
+          env.SLACK22GROKBOT_TEAM_ID &&
+          slack.token &&
+          roster.token &&
+          (env.SLACK_PUPPET || env.SLACK_AS_LEON_PUBLIC_ORIGIN) &&
+          (env.GROK_ROSTER || env.GROK_BOT_ROSTER_PUBLIC_ORIGIN),
+        ),
+        report: (reason, context) =>
+          console.warn({ service: "slack22grokbot", reason, ...context }),
+      },
+    );
+  }
+
+  async journalChanged(wake: JournalWake) {
+    return (await this.core?.journalChanged(wake)) ?? "disabled";
+  }
+  async slackThreadChanged(wake: SlackThreadWake) {
+    return (await this.core?.slackThreadChanged(wake)) ?? "disabled";
+  }
+  async status() {
+    return (
+      this.core?.status() ?? {
+        running: false,
+        generation: -1,
+        active: 0,
+        activeUntil: null,
+        inFlight: 0,
+        processing: false,
+        unresolved: 0,
+        routes: [],
+      }
+    );
+  }
+  async enable(enabled: boolean, generation: number) {
+    if (!this.core) throw new Error("Grok relay is unavailable");
+    return this.core.enable(enabled, generation);
+  }
+  async start<N extends GrokTool>(name: N, args: GrokToolInput[N], key?: string) {
+    if (!this.core)
+      return {
+        ok: false as const,
+        error: {
+          code: "slack22grokbot_error",
+          message: "slack22grokbot is unavailable on this Beeper inbox",
+        },
+      };
+    return this.core.start(name, args, key);
+  }
+  async snapshot(key: string) {
+    if (!this.core) throw new Error("Grok relay is unavailable");
+    return this.core.snapshot(key);
+  }
+  async canWrite() {
+    return (await this.core?.runtime.live()) ?? false;
+  }
+  async repairRequest(input: BoxRepairRequest) {
+    if (!this.core) throw new Error("Grok relay is unavailable");
+    return this.core.repairRequest(input);
+  }
+  async repairStatus() {
+    return (await this.core?.repairStatus()) ?? null;
+  }
+  async heartbeat(input: BrokerHeartbeat) {
+    if (!this.core) throw new Error("Grok relay is unavailable");
+    return this.core.heartbeat(input);
+  }
+  async sendRepair(input: { idempotencyKey: string; text: string }) {
+    if (!this.core) throw new Error("Grok relay is unavailable");
+    return this.core.sendRepair(input);
+  }
+  async alarm() {
+    await this.core?.alarm();
+  }
+  async watchdog() {
+    await this.core?.watchdog();
+  }
+}
+
+export class GrokService extends WorkerEntrypoint<RelayEnv> implements GrokServiceContract {
+  journalChanged(wake: JournalWake) {
+    return relay(this.env).journalChanged(wake);
+  }
+  slackThreadChanged(wake: SlackThreadWake) {
+    return relay(this.env).slackThreadChanged(wake);
+  }
+  async status(): Promise<JsonObject> {
+    return { ...(await relay(this.env).status()) };
+  }
+  canWrite() {
+    return relay(this.env).canWrite();
+  }
+}
+
+export class GrokRepairHost extends WorkerEntrypoint<RelayEnv> {
+  sendRepair(input: { idempotencyKey: string; text: string }) {
+    return relay(this.env).sendRepair(input);
+  }
+}
+
+function repairRequest(body: unknown): BoxRepairRequest | undefined {
+  if (
+    !isRecord(body) ||
+    typeof body.id !== "string" ||
+    !/^[\w.:-]{1,128}$/.test(body.id) ||
+    typeof body.requestedAt !== "number" ||
+    !Number.isSafeInteger(body.requestedAt) ||
+    (body.callerProbe !== "healthy" && body.callerProbe !== "unreachable")
+  )
+    return undefined;
+  if (body.detail !== undefined && (typeof body.detail !== "string" || body.detail.length > 500))
+    return undefined;
+  return {
+    id: body.id,
+    requestedAt: body.requestedAt,
+    callerProbe: body.callerProbe,
+    detail: body.detail,
+  };
+}
+
+function heartbeat(body: unknown): BrokerHeartbeat | undefined {
+  if (
+    !isRecord(body) ||
+    typeof body.brokerHealthy !== "boolean" ||
+    (body.tailnet !== "online" && body.tailnet !== "offline" && body.tailnet !== "unknown") ||
+    !isRecord(body.release)
+  )
+    return undefined;
+  const { commit, upSha256, brokerSha256 } = body.release;
+  if (
+    typeof commit !== "string" ||
+    typeof upSha256 !== "string" ||
+    typeof brokerSha256 !== "string" ||
+    !/^[a-f0-9]{40}$/.test(commit) ||
+    !/^[a-f0-9]{64}$/.test(upSha256) ||
+    !/^[a-f0-9]{64}$/.test(brokerSha256)
+  )
+    return undefined;
+  return {
+    brokerHealthy: body.brokerHealthy,
+    tailnet: body.tailnet,
+    release: { commit, upSha256, brokerSha256 },
+  };
+}
+
+export default {
+  async fetch(request: Request, env: RelayEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/healthz" && request.method === "GET")
+      return Response.json({ service: "slack22grokbot", up: true });
+    if (path === "/mcp")
+      return serveMcp(request, {
+        origin: url.origin,
+        token: env.SLACK22GROKBOT_MCP_TOKEN,
+        tools: {
+          start: (name, args, key) => relay(env).start(name, args, key),
+          snapshot: (key) => relay(env).snapshot(key),
+        },
+        pause: async (ms, signal) => {
+          await setTimeout(ms, undefined, { signal });
+        },
+      });
+    try {
+      if (path === "/slack/interactivity" && request.method === "POST") {
+        if (!env.GROK_APPROVALS || !(await relay(env).canWrite())) return off();
+        return env.GROK_APPROVALS.interactivity(request);
+      }
+      if (path === "/admin/mode" && request.method === "PUT") {
+        if (!(await authorized(request, env.SLACK22GROKBOT_ADMIN_TOKEN))) return unauthorized();
+        const body = await readBoundedJson(request, 1024);
+        if (
+          !isRecord(body) ||
+          typeof body.enabled !== "boolean" ||
+          typeof body.expectedGeneration !== "number" ||
+          !Number.isSafeInteger(body.expectedGeneration)
+        ) {
+          return Response.json({ error: "invalid_mode" }, { status: 400 });
+        }
+        return Response.json(await relay(env).enable(body.enabled, body.expectedGeneration));
+      }
+      if (path === "/repair/status" && request.method === "GET") {
+        if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();
+        const status = await relay(env).repairStatus();
+        return status ? Response.json(status) : off();
+      }
+      if (path === "/repair/request" && request.method === "POST") {
+        if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();
+        const input = repairRequest(await readBoundedJson(request, 4096));
+        return input
+          ? Response.json(await relay(env).repairRequest(input))
+          : Response.json({ error: "invalid_repair_request" }, { status: 400 });
+      }
+      if (path === "/box/health" && request.method === "POST") {
+        if (!(await authorized(request, env.SLACK22GROKBOT_HEARTBEAT_TOKEN))) return unauthorized();
+        const input = heartbeat(await readBoundedJson(request, 4096));
+        if (!input) return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
+        await relay(env).heartbeat(input);
+        return new Response(null, { status: 204 });
+      }
+    } catch {
+      return off();
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  },
+  async scheduled(_controller: ScheduledController, env: RelayEnv) {
+    await relay(env).watchdog();
+  },
+};
