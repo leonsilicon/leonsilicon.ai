@@ -67,10 +67,11 @@ export async function sampleHeap<T>(inspector: URL, run: () => Promise<T>) {
           if (report.result?.usedSize) resolve(report.result.usedSize);
           else reject(new Error("Workerd inspector returned no heap size"));
         }
-        const timer = globalThis.setTimeout(
-          () => reject(new Error("Workerd heap sample timed out")),
-          4_000,
-        );
+        // Inspector replies wait for SQLite work to yield on a busy local test runner.
+        const timer = globalThis.setTimeout(() => {
+          socket.removeEventListener("message", handle);
+          reject(new Error("Workerd heap sample timed out"));
+        }, 15_000);
         socket.addEventListener("message", handle);
         socket.send(JSON.stringify({ id: sample, method: "Runtime.getHeapUsage" }));
       });
