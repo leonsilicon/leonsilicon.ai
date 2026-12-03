@@ -6,7 +6,8 @@
     "#names": "./names.ts",
     "#media": "./media.ts",
     "#streams": "./streams.ts",
-    "#http": "./http.ts"
+    "#http": "./http.ts",
+    "#matrix": "./matrix.ts"
   },
   "exports": {
     ".": "./+.ts"

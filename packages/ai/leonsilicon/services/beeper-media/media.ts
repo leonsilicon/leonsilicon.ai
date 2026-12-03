@@ -17,7 +17,13 @@ import {
   type UploadReceipt,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { contentTypeFor, refusedUploadReason, safeFilename } from "#names";
-import { digestStream, maxDownloadBytes, maxUploadBytes, MediaError } from "#streams";
+import {
+  digestStream,
+  maxDownloadBytes,
+  maxUploadBytes,
+  MediaError,
+  type StreamDigest,
+} from "#streams";
 
 export { MediaError } from "#streams";
 
@@ -50,7 +56,7 @@ export interface MediaTransport {
     bytes: number;
     body: ReadableStream<Uint8Array>;
   }): Promise<string>;
-  download(mxc: string): Promise<ReadableStream<Uint8Array>>;
+  download<T>(mxc: string, consume: (body: ReadableStream<Uint8Array>) => Promise<T>): Promise<T>;
 }
 
 export interface MediaSource {
@@ -123,7 +129,12 @@ function downloadCipher(file: JsonObject) {
 }
 
 /** R2 never receives an unbounded in-memory payload or a stream of unknown length. */
-async function writeStream(bucket: MediaBucket, key: string, stream: ReadableStream<Uint8Array>) {
+async function writeStream<T>(
+  bucket: MediaBucket,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  verify: () => T,
+): Promise<T> {
   const reader = stream.getReader();
   try {
     const upload = await bucket.createMultipartUpload(key);
@@ -147,11 +158,13 @@ async function writeStream(bucket: MediaBucket, key: string, stream: ReadableStr
         }
       }
       if (used) parts.push(await upload.uploadPart(parts.length + 1, part.subarray(0, used)));
+      const verified = verify();
       if (parts.length) await upload.complete(parts);
       else {
         await upload.abort();
         await bucket.put(key, new Uint8Array());
       }
+      return verified;
     } catch (error) {
       await upload.abort().catch(() => undefined);
       throw error;
@@ -238,10 +251,12 @@ export class BeeperMedia {
     const key = prefixes.uploads + upload_id;
     const digested = digestStream(input.body, input.bytes);
     try {
-      await writeStream(this.bucket, key, digested.stream);
-      const { bytes, sha256 } = digested.result();
-      if (bytes !== input.bytes)
-        throw new MediaError("bad_argument", "declared upload size does not match");
+      const { bytes, sha256 } = await writeStream(this.bucket, key, digested.stream, () => {
+        const result = digested.result();
+        if (result.bytes !== input.bytes)
+          throw new MediaError("bad_argument", "declared upload size does not match");
+        return result;
+      });
       const result = {
         upload_id,
         filename,
@@ -301,11 +316,17 @@ export class BeeperMedia {
     );
     const temporary = prefixes.temporary + crypto.randomUUID();
     try {
-      await writeStream(this.bucket, temporary, encryptedStream.stream);
-      const { bytes, sha256, inputSha256 } = encryptedStream.result();
-      if (bytes !== info.bytes || info.sha256 !== inputSha256) {
-        throw new MediaError("unavailable", "staged upload failed verification");
-      }
+      const { bytes, sha256 } = await writeStream(
+        this.bucket,
+        temporary,
+        encryptedStream.stream,
+        () => {
+          const result = encryptedStream.result();
+          if (result.bytes !== info.bytes || info.sha256 !== result.inputSha256)
+            throw new MediaError("unavailable", "staged upload failed verification");
+          return result;
+        },
+      );
       const ciphertext = await this.bucket.get(temporary);
       if (!ciphertext) throw new MediaError("unavailable", "staged ciphertext unavailable");
       const url = validMxc(
@@ -336,26 +357,30 @@ export class BeeperMedia {
     }
   }
 
-  private async readMatrix(source: MediaSource, limit: number) {
+  private async readMatrix(
+    source: MediaSource,
+    consume: (
+      stream: ReadableStream<Uint8Array>,
+      verify: () => StreamDigest,
+    ) => Promise<StreamDigest>,
+  ) {
     const parsed = source.encryptedFile ? downloadCipher(source.encryptedFile) : undefined;
-    const body = await this.transport.download(validMxc(source.mxc));
-    const { stream, result } = digestStream(body, limit, parsed?.cipher);
-    return {
-      stream,
-      verify: () => {
+    return this.transport.download(validMxc(source.mxc), async (body) => {
+      const { stream, result } = digestStream(body, maxDownloadBytes, parsed?.cipher);
+      return consume(stream, () => {
         const { bytes, sha256, inputSha256 } = result();
-        if (parsed && inputSha256 !== parsed.expected) {
+        if (parsed && inputSha256 !== parsed.expected)
           throw new MediaError("unavailable", "Matrix attachment digest did not match");
-        }
         return { bytes, sha256 };
-      },
-    };
+      });
+    });
   }
 
-  async verifyRoundTrip(source: MediaSource) {
-    const { stream, verify } = await this.readMatrix(source, maxDownloadBytes);
-    await stream.pipeTo(new WritableStream());
-    return verify();
+  verifyRoundTrip(source: MediaSource) {
+    return this.readMatrix(source, async (stream, verify) => {
+      await stream.pipeTo(new WritableStream());
+      return verify();
+    });
   }
 
   async stageDownload(
@@ -370,10 +395,14 @@ export class BeeperMedia {
     const content_type = validatedType(input.contentType, filename);
     const download_id = crypto.randomUUID();
     const key = prefixes.downloads + download_id;
-    const { stream, verify } = await this.readMatrix(input, maxDownloadBytes);
     try {
-      await writeStream(this.bucket, key, stream);
-      const info = { filename, content_type, ...verify() };
+      const info = {
+        filename,
+        content_type,
+        ...(await this.readMatrix(input, (stream, verify) =>
+          writeStream(this.bucket, key, stream, verify),
+        )),
+      };
       const download_grant = randomBytes(32).toString("base64url");
       const now = this.clock.now();
       const row: StoredMedia = {

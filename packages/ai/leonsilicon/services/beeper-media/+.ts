@@ -9,3 +9,4 @@ export {
 } from "#media";
 export { maxDownloadBytes, maxUploadBytes, roundTripBytes } from "#streams";
 export { createMediaHandler } from "#http";
+export { createMatrixMediaTransport } from "#matrix";
