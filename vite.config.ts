@@ -87,7 +87,8 @@ export default defineConfig({
       test: {
         cache: false,
         command: [
-          "node --test --test-concurrency=4",
+          // The largest workerd fixtures each open real WASM, SQLite and R2 state.
+          "node --test --test-concurrency=2",
           `${ai}/configs/cloudflare/__tests__/*.test.ts`,
           `${ai}/configs/deploy-targets/__tests__/*.test.ts`,
           `${ai}/configs/env-file/__tests__/*.test.ts`,
