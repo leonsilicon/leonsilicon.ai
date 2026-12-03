@@ -394,7 +394,7 @@ export class Journal {
     );
   }
 
-  pending(event: MatrixEnvelope, sessionId: string, now: number): void {
+  pending(event: MatrixEnvelope, sessionId: string, now: number, receivedAt = now): void {
     if (
       this.#find(event.eventId) ||
       selectOne(
@@ -417,7 +417,7 @@ export class Journal {
       event.eventId,
       event.sender,
       now,
-      now,
+      receivedAt,
     );
     this.storage.sql.exec(
       `INSERT INTO pending_key(event_id,room_id,session_id,due_at,sender,ts)

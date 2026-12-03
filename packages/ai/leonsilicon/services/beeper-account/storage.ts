@@ -80,6 +80,8 @@ export const schema = `
     disposition TEXT NOT NULL, PRIMARY KEY(room_id, event_id)
   );
   CREATE INDEX IF NOT EXISTS event_seen_ts ON event_seen (ts);
+  CREATE INDEX IF NOT EXISTS event_seen_old_crypto ON event_seen(ts,room_id,event_id)
+    WHERE disposition IN ('invalid','missing_key');
   CREATE TABLE IF NOT EXISTS room_anchor (
     room_id TEXT PRIMARY KEY, event_id TEXT NOT NULL
   );

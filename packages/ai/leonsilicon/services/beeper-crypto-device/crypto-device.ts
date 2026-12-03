@@ -132,7 +132,10 @@ class PersistentCryptoDevice implements CryptoDevice {
     for (const event of processed) event.free();
   }
 
-  async decrypt(envelope: MatrixEnvelope<"m.room.encrypted">): Promise<DecryptionResult> {
+  async decrypt(
+    envelope: MatrixEnvelope<"m.room.encrypted">,
+    verifiedBridgeSender?: string,
+  ): Promise<DecryptionResult> {
     const { roomId, sender, eventId, content, originServerTs } = envelope;
     const c = loadMatrixCrypto();
     try {
@@ -145,26 +148,30 @@ class PersistentCryptoDevice implements CryptoDevice {
         return { kind: "invalid", reason: "invalid_content" };
       using room = new c.RoomId(roomId);
       using settings = new c.DecryptionSettings(c.TrustRequirement.Untrusted);
-      using decrypted = await this.#machine.decryptRoomEvent(
-        JSON.stringify({
-          type: envelope.outerType,
-          room_id: roomId,
-          sender,
-          event_id: eventId,
-          origin_server_ts: originServerTs,
-          content,
-        }),
-        room,
-        settings,
-      );
+      const wire = {
+        type: envelope.outerType,
+        room_id: roomId,
+        sender,
+        event_id: eventId,
+        origin_server_ts: originServerTs,
+        content,
+      };
+      using decrypted = await this.#machine.decryptRoomEvent(JSON.stringify(wire), room, settings);
       using shield = decrypted.shieldState(false);
       const raw: unknown = JSON.parse(decrypted.event);
       if (!isJsonObject(raw)) return { kind: "invalid", reason: "invalid_content" };
-      const result = checkDecryptedMessage(
-        envelope,
-        raw,
-        shield.code === c.ShieldStateCode.MismatchedSender,
-      );
+      let mismatch = shield.code === c.ShieldStateCode.MismatchedSender;
+      if (mismatch && verifiedBridgeSender && verifiedBridgeSender !== sender) {
+        // This lookup checks the stored Megolm session owner. The substituted sender never leaves the SDK proof.
+        using proof = await this.#machine.getRoomEventEncryptionInfo(
+          JSON.stringify({ ...wire, sender: verifiedBridgeSender }),
+          room,
+        );
+        using device = proof.senderDevice;
+        using bridgeShield = proof.shieldState(false);
+        mismatch = !device || bridgeShield.code === c.ShieldStateCode.MismatchedSender;
+      }
+      const result = checkDecryptedMessage(envelope, raw, mismatch);
       if (result.kind === "message" || result.kind === "ignored")
         markRoomKeyUsed(this.#storage.sql, this.#store, roomId, content.session_id);
       return result;

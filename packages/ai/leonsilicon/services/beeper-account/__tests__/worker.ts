@@ -166,6 +166,64 @@ export class AccountFixture {
             "SELECT event_id,disposition FROM event_seen ORDER BY event_id",
           ),
         ];
+      case "/seed-legacy-crypto": {
+        const { keys, rows } = await json<{
+          keys: JsonObject[];
+          rows: {
+            roomId: string;
+            id: string;
+            sender: string;
+            sessionId: string;
+            disposition: "invalid" | "missing_key";
+            pending?: boolean;
+          }[];
+        }>(request);
+        await account.setMode("off", (await account.mode()).generation);
+        await account.withCrypto(({ crypto }) =>
+          crypto.receive({
+            toDevice: keys,
+            deviceLists: { changed: [], left: [] },
+            oneTimeKeyCounts: {},
+          }),
+        );
+        const sql = this.#ctx.storage.sql;
+        const at = Date.now() - 2_000;
+        for (const row of rows) {
+          sql.exec(
+            "INSERT INTO event_seen VALUES (?,?,?,?)",
+            row.roomId,
+            row.id,
+            at,
+            row.disposition,
+          );
+          if (!row.pending) continue;
+          sql.exec(
+            `INSERT INTO journal(seq,rev,room_id,event_id,sender,is_me,type,text,ts,received_at,pending,attempts)
+            VALUES (1,1,?,?,?,0,'','',?,?,1,5)`,
+            row.roomId,
+            row.id,
+            row.sender,
+            at,
+            at,
+          );
+          sql.exec(
+            `INSERT INTO pending_key(event_id,room_id,session_id,due_at,sender,ts,attempts)
+            VALUES (?,?,?,?,?,?,5)`,
+            row.id,
+            row.roomId,
+            row.sessionId,
+            at + 60_000,
+            row.sender,
+            at,
+          );
+          sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('head',1)");
+          sql.exec("UPDATE journal_wake SET head=1 WHERE id=1");
+        }
+        sql.exec("DELETE FROM journal_meta WHERE key='bridge_pending_rechecked'");
+        return true;
+      }
+      case "/resume-shadow":
+        return account.setMode("shadow", (await account.mode()).generation);
       default:
         throw new Error("Unexpected account fixture path");
     }

@@ -121,7 +121,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    inbox status
    ```
 
-4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Compare stable event IDs, streamed edits/redactions, delayed keys, nearest known gap and p50/p95/p99 latency. In shadow all output consumers stay off. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. Do not accept an unexplained gap ahead of the fence. Make an old-side snapshot during shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
+4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. Resolve unexplained gaps ahead of the fence. Make an old-side snapshot in shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
 
    ```sh
    export_go old-shadow "$SHADOW_GEN"

@@ -26,6 +26,8 @@ import {
 import {
   createFakeHomeserver,
   type FakeHomeserver,
+  type FakeTimelineInput,
+  type ToDeviceEvent,
 } from "@-/ai.leonsilicon.testing.matrix-homeserver";
 import {
   auditBundle,
@@ -48,6 +50,30 @@ const routeToken = "offline-route-token";
 const accountOrigin = "https://beeper-inbox.invalid";
 const networks = ["discord", "instagram", "linkedin", "reddit", "wechat", "whatsapp", "x"];
 const app = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+
+async function encryptedBridgeBatch(
+  runtime: WorkerdInstance,
+  matrix: FakeHomeserver,
+  who: MatrixSession,
+  roomId: string,
+  messages: { id: string; sender: string; content: JsonObject }[],
+) {
+  const { keys, events } = await json<{ keys: ToDeviceEvent[]; events: FakeTimelineInput[] }>(
+    runtime,
+    "/fixture/crypto",
+    "POST",
+    {
+      action: "bridge-encrypt",
+      who,
+      roomId,
+      recipient: { userId: matrix.session.userId, deviceId: matrix.session.deviceId },
+      messages,
+    },
+  );
+  assert.ok(keys.length);
+  for (const key of keys) matrix.queueToDevice(key);
+  return events;
+}
 
 void test(
   "assembled Grok handoff, signed card and retirement plus Codex wake recover across workerd restart",
@@ -127,12 +153,15 @@ void test(
     const task = "!grok-task:example.test";
     const dot = "!dot:example.test";
     const bridge = "@grok-bridge:example.test";
+    const grokSender = "@grok-task-member:example.test";
     const dotBridge = "@dot-bridge:example.test";
     const taskName = "Task slack:" + grokChannel.id + "/" + grokRoot.ts;
     const addGrok = (id: string, name: string) =>
       matrix.addRoom(id, {
         name,
-        members: [bridge],
+        creator: id === task ? bridge : matrix.session.userId,
+        members: id === task ? [bridge, grokSender] : [bridge],
+        encrypted: id === task,
         bridgeBot: bridge,
         bridge: { protocol: { id: "grok" }, bridgebot: bridge, "com.beeper.room_type": "dm" },
         sendStatus: "SUCCESS",
@@ -152,7 +181,7 @@ void test(
       const options = {
         configs: await configs(local.origin, dir, {
           [parent]: fakeBridgePin(matrix.session.userId, bridge, "grok"),
-          [task]: fakeBridgePin(matrix.session.userId, bridge, "grok"),
+          [task]: fakeBridgePin(bridge, bridge, "grok"),
           [dot]: fakeBridgePin(matrix.session.userId, dotBridge, "chatgpt"),
         }),
         readyTimeoutMs: 50_000,
@@ -251,13 +280,20 @@ void test(
 
       await waitFor(status, (snapshot) => Boolean(snapshot.consumers?.slack22grokbot.active));
       const testReply = "The browser check is ready.";
-      matrix.injectTimelineEvent(task, {
-        type: "m.room.message",
-        sender: bridge,
-        event_id: "$grok-result",
-        origin_server_ts: Date.now(),
-        content: { msgtype: "m.text", body: testReply },
-      });
+      const [reply] = await encryptedBridgeBatch(
+        runtime,
+        matrix,
+        matrix.addDevice({ userId: bridge, deviceId: "GROK-FIXTURE" }),
+        task,
+        [
+          {
+            id: "$grok-result",
+            sender: grokSender,
+            content: { msgtype: "m.text", body: testReply },
+          },
+        ],
+      );
+      matrix.injectTimelineEvent(task, reply);
       await waitFor(
         async () =>
           fakes.slack.messages.find(
@@ -1285,7 +1321,13 @@ void test(
     matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-assembly-"));
-    const sourceSender = "@bridge:example.test";
+    const sourceSender = "@bridged-member:example.test";
+    const bridges = networks.map((network) =>
+      matrix.addDevice({
+        userId: `@${network}-bridge:example.test`,
+        deviceId: "DEVICE-" + network,
+      }),
+    );
     const metadataRoom = "!linear:example.test";
     const metadataChannel = "C00000999";
     fakes.linear.snapshot.records.push({
@@ -1310,12 +1352,14 @@ void test(
     const rooms = networks.map((network, i) => {
       const id = "!feed" + i + ":example.test";
       fakes.slack.addChannel("feed-" + network);
+      const bot = bridges[i].userId;
       matrix.addRoom(id, {
         name: "Fixture " + network,
         members: [sourceSender],
-        bridge: {
-          protocol: { id: network },
-        },
+        encrypted: true,
+        creator: bot,
+        bridgeBot: bot,
+        bridge: { protocol: { id: network }, bridgebot: bot },
       });
       return id;
     });
@@ -1369,17 +1413,41 @@ void test(
           json<{ consumers: Record<string, { startAt: number | null }> }>(runtime, "/admin/status"),
         (snapshot) => feedNames.every((name) => snapshot.consumers[name]?.startAt),
       );
-      const inject = (index: number, id: string, text: string, sender: string) =>
-        matrix.injectTimelineEvent(rooms[index], {
-          type: "m.room.message",
-          event_id: id,
-          sender,
-          origin_server_ts: Date.now(),
-          content: { msgtype: "m.text", body: text },
-        });
+      const bridged: FakeTimelineInput[][] = [];
+      for (const [index, network] of networks.entries()) {
+        bridged.push(
+          await encryptedBridgeBatch(runtime, matrix, bridges[index], rooms[index], [
+            {
+              id: "$pushed-" + network,
+              sender: sourceSender,
+              content: { msgtype: "m.text", body: "Pushed " + network },
+            },
+            {
+              id: "$sweep-" + network,
+              sender: matrix.session.userId,
+              content: { msgtype: "m.text", body: "Unannounced " + network },
+            },
+            {
+              id: "$edit-" + network,
+              sender: sourceSender,
+              content: {
+                msgtype: "m.text",
+                body: "* Updated",
+                "m.new_content": { msgtype: "m.text", body: "Updated" },
+                "m.relates_to": { rel_type: "m.replace", event_id: "$pushed-" + network },
+              },
+            },
+            {
+              id: "$off-" + network,
+              sender: sourceSender,
+              content: { msgtype: "m.text", body: "No new output" },
+            },
+          ]),
+        );
+      }
       for (const [index, network] of networks.entries()) {
         const id = "$pushed-" + network;
-        inject(index, id, "Pushed " + network, sourceSender);
+        matrix.injectTimelineEvent(rooms[index], bridged[index][0]);
         const result = await json<{ rejected: string[] }>(
           runtime,
           "/_matrix/push/v1/notify",
@@ -1410,9 +1478,9 @@ void test(
       });
       const first = (await status()).journalHead;
       await runtime.stop();
-      for (const [index, network] of networks.entries()) {
-        matrix.muteRoom(rooms[index]);
-        inject(index, "$sweep-" + network, "Unannounced " + network, matrix.session.userId);
+      for (const [index, room] of rooms.entries()) {
+        matrix.muteRoom(room);
+        matrix.injectTimelineEvent(room, bridged[index][1]);
       }
       runtime = await harness.start(options);
       await json(runtime, "/fixture/watchdog", "POST", {});
@@ -1452,7 +1520,11 @@ void test(
         assert.equal(child.thread_ts, parent.ts);
         assert.equal(child.channel, parent.channel);
       }
-      const mcp = await json<{ result: { structuredContent?: { messages?: unknown[] } } }>(
+      const mcp = await json<{
+        result: {
+          structuredContent?: { messages?: { event_id: string; sender: string; is_me: boolean }[] };
+        };
+      }>(
         runtime,
         "/mcp",
         "POST",
@@ -1464,19 +1536,16 @@ void test(
         },
         agentToken,
       );
-      assert.equal(mcp.result.structuredContent?.messages?.length, 2);
-      matrix.injectTimelineEvent(rooms[0], {
-        type: "m.room.message",
-        event_id: "$edit-discord",
-        sender: sourceSender,
-        origin_server_ts: Date.now(),
-        content: {
-          msgtype: "m.text",
-          body: "* Updated",
-          "m.new_content": { msgtype: "m.text", body: "Updated" },
-          "m.relates_to": { rel_type: "m.replace", event_id: "$pushed-discord" },
-        },
-      });
+      const messages = mcp.result.structuredContent?.messages;
+      assert.equal(messages?.length, 2);
+      assert.deepEqual(
+        new Map(messages?.map(({ event_id, sender, is_me }) => [event_id, { sender, is_me }])),
+        new Map([
+          ["$pushed-discord", { sender: sourceSender, is_me: false }],
+          ["$sweep-discord", { sender: matrix.session.userId, is_me: true }],
+        ]),
+      );
+      matrix.injectTimelineEvent(rooms[0], bridged[0][2]);
       const edited = await json<{ result: { structuredContent?: { text?: string } } }>(
         runtime,
         "/mcp",
@@ -1513,7 +1582,7 @@ void test(
       );
       assert.equal((await status()).pusherEnabled, false);
       const offHead = (await status()).journalHead;
-      inject(0, "$off", "No new output", sourceSender);
+      matrix.injectTimelineEvent(rooms[0], bridged[0][3]);
       await setTimeout(1800);
       assert.equal(fakes.slack.messages.length, 14);
       assert.equal((await status()).journalHead, offHead);

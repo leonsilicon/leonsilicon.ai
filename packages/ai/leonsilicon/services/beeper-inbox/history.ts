@@ -30,6 +30,7 @@ function sameJson(left: unknown, right: unknown): boolean {
 }
 
 type Converted = { raw: MatrixEnvelope; message: Message | null; error?: string };
+type BridgeLookup = () => Promise<string | undefined>;
 
 export class InboxHistory {
   private readonly matrix: InboxMatrix;
@@ -96,7 +97,17 @@ export class InboxHistory {
     return raw;
   }
 
-  async convert(raw: MatrixEnvelope, takeBackup: () => boolean = () => true): Promise<Converted> {
+  private bridgeLookup(roomId: string): BridgeLookup {
+    let bridge: Promise<string | undefined> | undefined;
+    return () =>
+      (bridge ??= this.account.verifiedBridgeSender?.(roomId) ?? Promise.resolve(undefined));
+  }
+
+  async convert(
+    raw: MatrixEnvelope,
+    takeBackup: () => boolean = () => true,
+    bridge = this.bridgeLookup(raw.roomId),
+  ): Promise<Converted> {
     if (isRedacted(raw)) return { raw, message: null };
     if (!isEncryptedEnvelope(raw))
       return { raw, message: decodeMessage(raw, raw.content, this.userId) };
@@ -121,6 +132,10 @@ export class InboxHistory {
         } catch {
           return { raw, message: null, error: "key backup unavailable" };
         }
+      }
+      if (result.kind === "invalid" && result.reason === "sender_mismatch") {
+        const sender = await bridge();
+        if (sender) result = await this.crypto.decrypt(raw, sender);
       }
       if (result.kind === "ignored") return { raw, message: null };
       if (result.kind !== "message")
@@ -167,16 +182,21 @@ export class InboxHistory {
   }
 
   async read(roomId: string, eventId: string, rawReadback = false): Promise<Converted> {
-    const item = await this.convert(await this.envelope(roomId, eventId));
+    const bridge = this.bridgeLookup(roomId);
+    const item = await this.convert(await this.envelope(roomId, eventId), undefined, bridge);
     if (rawReadback) return item;
     const selected =
       this.matrix.eventsAfter && item.message && !item.message.replacement
-        ? await this.applyStream(item, await this.matrix.eventsAfter(roomId, eventId))
-        : await this.applyBundle(item);
+        ? await this.applyStream(item, await this.matrix.eventsAfter(roomId, eventId), bridge)
+        : await this.applyBundle(item, bridge);
     return { ...selected, message: this.preview(selected.message) };
   }
 
-  private async applyStream(base: Converted, stream: unknown[]): Promise<Converted> {
+  private async applyStream(
+    base: Converted,
+    stream: unknown[],
+    bridge: BridgeLookup,
+  ): Promise<Converted> {
     let current = base;
     let backupReads = 0;
     for (const wire of stream) {
@@ -194,7 +214,7 @@ export class InboxHistory {
         raw.originServerTs < base.raw.originServerTs
       )
         continue;
-      const edit = await this.convert(raw, () => backupReads++ < 8);
+      const edit = await this.convert(raw, () => backupReads++ < 8, bridge);
       if (edit.error) return { raw: base.raw, message: null, error: "latest edit is unavailable" };
       if (edit.message?.replacement === base.raw.eventId) current = edit;
     }
@@ -206,6 +226,7 @@ export class InboxHistory {
 
   private async applyBundle(
     item: Converted,
+    bridge: BridgeLookup,
     takeLookup: () => boolean = () => true,
   ): Promise<Converted> {
     const bundle = item.raw.unsigned?.["m.relations"];
@@ -217,9 +238,11 @@ export class InboxHistory {
       roomId: item.raw.roomId,
     });
     const edit = embedded
-      ? await this.convert(embedded)
+      ? await this.convert(embedded, undefined, bridge)
       : id.startsWith("$") && takeLookup()
-        ? await this.convert(await this.envelope(item.raw.roomId, id)).catch(() => null)
+        ? await this.convert(await this.envelope(item.raw.roomId, id), undefined, bridge).catch(
+            () => null,
+          )
         : null;
     if (
       edit?.message &&
@@ -243,6 +266,7 @@ export class InboxHistory {
       throw new InboxToolError("unavailable", "couldn't read " + input.roomId + "'s history");
     });
     const converted: Converted[] = [];
+    const bridge = this.bridgeLookup(input.roomId);
     let backupReads = 0;
     let extraReads = 0;
     const lookupStart = performance.now();
@@ -278,7 +302,7 @@ export class InboxHistory {
           });
         continue;
       }
-      const item = await this.convert(raw, takeBackup);
+      const item = await this.convert(raw, takeBackup, bridge);
       converted.push(item);
       if (!item.message || item.message.threadRoot) continue;
       if (item.message.replacement) {
@@ -301,7 +325,7 @@ export class InboxHistory {
         )
         .sort((a, b) => b.raw.originServerTs - a.raw.originServerTs);
       const latest = candidates[0];
-      const selected = await this.applyBundle(base, takeLookup);
+      const selected = await this.applyBundle(base, bridge, takeLookup);
       if (selected.error) {
         base.error = selected.error;
         continue;

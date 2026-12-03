@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "imports": {
+    "#bridge": "./bridge.ts",
     "#client": "./client.ts",
     "#gap": "./gap.ts",
     "#http": "./http.ts",

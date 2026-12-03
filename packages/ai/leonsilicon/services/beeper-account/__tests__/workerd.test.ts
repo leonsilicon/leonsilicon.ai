@@ -73,6 +73,8 @@ async function fixture() {
   let handle: (request: Request) => Promise<Response>;
   const wakes: JournalWake[] = [];
   const cursors: (string | null)[] = [];
+  const eventReads: string[] = [];
+  const failNextState = new Set<string>();
   const http = await listenLocal(async (req) => {
     const url = new URL(req.url);
     if (url.pathname === "/wakes") {
@@ -80,6 +82,11 @@ async function fixture() {
       return new Response(null, { status: 204 });
     }
     if (url.pathname.endsWith("/sync")) cursors.push(url.searchParams.get("since"));
+    if (url.pathname.includes("/event/"))
+      eventReads.push(decodeURIComponent(url.pathname.split("/").at(-1)!));
+    const roomState = url.pathname.match(/\/rooms\/([^/]+)\/state$/);
+    if (roomState && failNextState.delete(decodeURIComponent(roomState[1])))
+      return Response.json({ errcode: "M_UNKNOWN" }, { status: 503 });
     return handle(req);
   });
   const server = createFakeHomeserver({
@@ -88,7 +95,7 @@ async function fixture() {
   });
   handle = server.handle;
   server.addDevice(bridge);
-  return { server, wakes, cursors, http };
+  return { server, wakes, cursors, eventReads, failNextState, http };
 }
 
 void test(
@@ -210,6 +217,151 @@ void test(
           "head",
           "version",
         ]);
+    } finally {
+      await Promise.all([accounts.close(), peers.close(), http.close()]);
+    }
+  },
+);
+
+void test(
+  "workerd replays pre-upgrade bridge failures and refuses unrelated Olm owners",
+  { timeout: 130_000 },
+  async () => {
+    const { server, http, eventReads, failNextState } = await fixture();
+    const member = "@remote-member:test";
+    const alternate = "@second-bridge:test";
+    const genuine = ["!legacy:test", "!pending:test", "!orphan:test", "!expired:test"];
+    const plain = "!unbridged:test";
+    const forged = "!wrong-bridge:test";
+    const claim = "!uncorroborated:test";
+    const dispute = "!disputed:test";
+    const bridgeState = { bridgebot: bridge.userId, protocol: { id: "whatsapp" } };
+    for (const room of genuine)
+      server.addRoom(room, {
+        encrypted: true,
+        creator: bridge.userId,
+        members: [member],
+        bridge: bridgeState,
+      });
+    server.addRoom(plain, { encrypted: true, members: [bridge.userId, member] });
+    server.addRoom(forged, {
+      encrypted: true,
+      creator: alternate,
+      members: [bridge.userId, member],
+      bridge: { bridgebot: alternate, protocol: { id: "signal" } },
+    });
+    server.addRoom(claim, {
+      encrypted: true,
+      creator: owner.userId,
+      members: [bridge.userId, member],
+      bridge: bridgeState,
+    });
+    server.addRoom(dispute, {
+      encrypted: true,
+      creator: bridge.userId,
+      members: [alternate, member],
+      bridge: bridgeState,
+    });
+    server.injectTimelineEvent(dispute, {
+      type: "uk.half-shot.bridge",
+      sender: bridge.userId,
+      state_key: "other",
+      content: { bridgebot: alternate, protocol: { id: "signal" } },
+    });
+    const accounts = await createWorkerdHarness();
+    const peers = await createWorkerdHarness();
+    const options = {
+      configs: [config],
+      vars: { MATRIX_ORIGIN: http.origin },
+      readyTimeoutMs: 55_000,
+    };
+    try {
+      let account = await accounts.start(options);
+      const peer = await peers.start(options);
+      await call(account, "/start");
+      await waitFor(
+        () => call<State>(account, "/status"),
+        ({ coverage }) => coverage.state === "covered",
+      );
+      const rooms = [...genuine, plain, forged, claim, dispute];
+      const shared = await call<Share[]>(peer, "/bridge/share", {
+        rooms,
+        message: "Bridge proof",
+        sender: member,
+      });
+      const [legacy, pending, orphan, expired, unbridged, wrong, unconfirmed, disputed] = shared;
+      pending.wire.sender = owner.userId;
+      expired.wire.origin_server_ts = Date.now() - 8 * 86_400_000;
+      const recoveryRows = [legacy, pending, orphan, expired, wrong].map(({ wire }) => {
+        const index = shared.findIndex((item) => item.wire === wire);
+        return {
+          roomId: rooms[index],
+          id: wire.event_id,
+          sender: wire.sender,
+          sessionId: wire.content.session_id,
+          disposition: index === 1 || index === 2 ? "missing_key" : "invalid",
+          pending: index === 1,
+        };
+      });
+      await call(account, "/seed-legacy-crypto", {
+        keys: shared.flatMap(({ keys }) => keys),
+        rows: recoveryRows,
+      });
+      for (const [index, { wire }] of shared.entries())
+        server.injectTimelineEvent(rooms[index], wire);
+      // A correctly matched ordinary-room sender still works without any bridge state.
+      const [ordinary] = await call<Share[]>(peer, "/bridge/share", {
+        rooms: [plain],
+        message: "Ordinary direct key",
+      });
+      server.injectTimelineEvent(plain, ordinary.wire);
+      await account.stop();
+      account = await accounts.start(options);
+      failNextState.add(genuine[1]);
+      await call(account, "/resume-shadow");
+      const dispositions = () =>
+        call<{ event_id: string; disposition: string }[]>(account, "/dispositions");
+      await waitFor(
+        dispositions,
+        (rows) =>
+          [legacy, pending, orphan, ordinary].every(({ wire }) =>
+            rows.some((row) => row.event_id === wire.event_id && row.disposition === "message"),
+          ) &&
+          [unbridged, wrong, unconfirmed, disputed].every(({ wire }) =>
+            rows.some(
+              (row) =>
+                row.event_id === wire.event_id && row.disposition === "invalid:sender_mismatch",
+            ),
+          ),
+      );
+      assert.equal(failNextState.size, 0);
+      assert.ok(eventReads.filter((id) => id === pending.wire.event_id).length >= 2);
+      const journal = (await call<JournalPage>(account, "/changes", { after: 0 })).entries;
+      assert.equal(journal.length, 4);
+      assert.deepEqual(
+        new Map(journal.map(({ eventId, sender, isMe }) => [eventId, { sender, isMe }])),
+        new Map([
+          [legacy.wire.event_id, { sender: member, isMe: false }],
+          [pending.wire.event_id, { sender: owner.userId, isMe: true }],
+          [orphan.wire.event_id, { sender: member, isMe: false }],
+          [ordinary.wire.event_id, { sender: bridge.userId, isMe: false }],
+        ]),
+      );
+      assert.equal(journal.find(({ eventId }) => eventId === pending.wire.event_id)?.seq, 1);
+      const reads = () => eventReads.filter((id) => id === wrong.wire.event_id).length;
+      assert.equal(reads(), 1);
+      await account.stop();
+      account = await accounts.start(options);
+      await call(account, "/tick");
+      await waitFor(
+        () => call<State>(account, "/status"),
+        ({ coverage }) => coverage.state === "covered",
+      );
+      assert.equal(reads(), 1);
+      assert.deepEqual(
+        (await call<JournalPage>(account, "/changes", { after: 0 })).entries,
+        journal,
+      );
     } finally {
       await Promise.all([accounts.close(), peers.close(), http.close()]);
     }

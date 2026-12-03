@@ -43,6 +43,8 @@ export interface InboxAccount {
   /** Reads may use a known room row or learn a missing one directly, without awaiting a sweep. */
   conversation(roomId: string): Promise<Conversation | null>;
   senderNames(userIds: string[]): Promise<Record<string, string>>;
+  /** Authenticated room-creator and bridge-state proof for reads only. */
+  verifiedBridgeSender?(roomId: string): Promise<string | undefined>;
   /** A fresh authenticated bridge/route lookup immediately before a send. Unknown rooms return null. */
   sendRoom(roomId: string): Promise<{
     network: string;

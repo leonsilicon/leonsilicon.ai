@@ -662,7 +662,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
   }
 
   #logicallyDue(now: number): void {
-    const pending = this.#events.pendingDueAt;
+    const pending = this.#events.pendingDueAt(now);
     const retry = this.#job("pending");
     if (
       pending !== null &&
@@ -894,6 +894,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
               signal,
               requests: 0,
               backups: new Set(),
+              bridgeSenders: new Map(),
               cryptoWork: (work) => this.#exclusiveCrypto(work),
             };
           }

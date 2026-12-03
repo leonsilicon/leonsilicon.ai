@@ -48,7 +48,11 @@ import {
   type InboxAccount,
   type InboxWriter,
 } from "@-/ai.leonsilicon.services.beeper-inbox";
-import { createMatrixClient, type MatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
+import {
+  createMatrixClient,
+  verifiedBridgeSender,
+  type MatrixClient,
+} from "@-/ai.leonsilicon.services.beeper-matrix";
 import {
   BeeperMedia,
   createMediaHandler,
@@ -391,6 +395,8 @@ export class BeeperAccount extends DurableObject<Settings> {
           : null;
       },
       senderNames: (ids) => controller.senderNames(ids),
+      verifiedBridgeSender: (roomId) =>
+        verifiedBridgeSender(client, roomId, AbortSignal.timeout(5_000)),
       sendRoom: (roomId) => this.#freshRoom(client, userId, roomId, true),
       writer: (purpose) => this.#writer(purpose),
       deviceRevision: (_roomId, joined) => controller.deviceRevision(joined),

@@ -43,6 +43,40 @@ export class FixturePeers extends WorkerEntrypoint<{ FIXTURE_ORIGIN: string }> {
       await device.flush(matrix.request);
       return true;
     }
+    if (input.action === "bridge-encrypt") {
+      const { roomId, recipient, messages } = input;
+      if (
+        typeof roomId !== "string" ||
+        !isRecord(recipient) ||
+        typeof recipient.userId !== "string" ||
+        typeof recipient.deviceId !== "string" ||
+        !Array.isArray(messages)
+      )
+        throw new Error("Invalid bridge fixture");
+      await device.flush(matrix.request);
+      const { toDevice: keys } = await device.shareRoomKey(
+        roomId,
+        { userId: recipient.userId, deviceId: recipient.deviceId },
+        matrix.request,
+      );
+      const events = [];
+      for (const message of messages) {
+        if (
+          !isRecord(message) ||
+          typeof message.id !== "string" ||
+          typeof message.sender !== "string" ||
+          !isJsonObject(message.content)
+        )
+          throw new Error("Invalid bridge message");
+        events.push(
+          await device.encryptRoomEvent(roomId, message.content, {
+            event_id: message.id,
+            sender: message.sender,
+          }),
+        );
+      }
+      return { keys, events };
+    }
     if (input.action !== "decrypt" || !isJsonObject(input.event))
       throw new Error("Unexpected fixture request");
     const slice: SyncCryptoInput = {

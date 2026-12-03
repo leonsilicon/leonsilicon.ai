@@ -48,7 +48,11 @@ export interface MatrixCryptoDevice {
   identity(): { ed25519: string; curve25519: string };
   receive(input: SyncCryptoInput): Promise<void>;
   flush(transport: MatrixTransport["request"]): Promise<void>;
-  decrypt(envelope: MatrixEnvelope<"m.room.encrypted">): Promise<DecryptionResult>;
+  /** A bridge hint must be verified against authenticated state for this exact room. */
+  decrypt(
+    envelope: MatrixEnvelope<"m.room.encrypted">,
+    verifiedBridgeSender?: string,
+  ): Promise<DecryptionResult>;
   restoreFromBackup(
     roomId: string,
     sessionId: string,
@@ -148,7 +152,7 @@ export type DecryptionResult =
   | { kind: "retryable"; reason: "storage" | "transport" }
   | { kind: "invalid"; reason: "room_mismatch" | "sender_mismatch" | "invalid_content" };
 
-/** Map the SDK's MismatchedSender shield to senderMismatch even with permissive bridge trust. */
+/** Reject any sender mismatch left unresolved after the caller's cryptographic ownership checks. */
 export function checkDecryptedMessage(
   envelope: MatrixEnvelope<"m.room.encrypted">,
   decoded: JsonObject,
