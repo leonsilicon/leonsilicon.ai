@@ -519,8 +519,8 @@ void test("directory matches Go bridge aliases, tags, mutes and snapshot freshne
     f.server.addRoom(other, { name: "Group" });
     f.server.setRoomAccountData(room, "m.tag", { tags: { z: {}, a: {} } });
     f.server.setAccountData("m.direct", { [sender]: [room] });
-    const scanned = f.history.requests;
     await f.open();
+    const scanned = f.history.requests;
     const found = f.account.roomRecord(room);
     assert.ok(found);
     assert.deepEqual(
