@@ -33,6 +33,14 @@ export const ROOT_INPUTS = [
   ".github/workflows/deploy.yml",
 ];
 
+/** Connected configs are held until all three new service-binding targets exist. */
+export const connectedBeeperApps = new Set([
+  "beeper-inbox",
+  "beeper-to-slack",
+  "slack22grokbot",
+  "slack22linear",
+]);
+
 /** Files in a package that never reach a build: docs and tests. */
 const NOT_BUILT = /(\.md$|\/__tests__\/)/;
 

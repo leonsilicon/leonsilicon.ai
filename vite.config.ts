@@ -100,6 +100,7 @@ export default defineConfig({
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
+          "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
         ].join(" "),
       },
