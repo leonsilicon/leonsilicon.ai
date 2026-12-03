@@ -2,7 +2,13 @@
   "name": "@-/ai.leonsilicon.services.beeper-media",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#names": "./names.ts",
+    "#media": "./media.ts",
+    "#streams": "./streams.ts",
+    "#http": "./http.ts",
+    "#matrix": "./matrix.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },

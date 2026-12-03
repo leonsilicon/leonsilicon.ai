@@ -2,7 +2,20 @@
   "name": "@-/ai.leonsilicon.services.beeper-inbox",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#args": "./args.ts",
+    "#catalog": "./catalog.ts",
+    "#ports": "./ports.ts",
+    "#matrix": "./matrix.ts",
+    "#message": "./message.ts",
+    "#history": "./history.ts",
+    "#ledger": "./ledger.ts",
+    "#send": "./send.ts",
+    "#tools": "./tools.ts",
+    "#metadata": "./metadata.ts",
+    "#mcp": "./mcp.ts",
+    "#handoff": "./handoff.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
@@ -14,6 +27,8 @@
     "@-/ai.leonsilicon.services.beeper-media": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
   }
 }
