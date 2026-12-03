@@ -289,6 +289,8 @@ export interface GrokToolOutput {
       | { queued: true; position: number; reason: string }
       | {
           sent: { messageID: string; sentAs: "Leon"; label: string | null };
+          launch_accepted?: true;
+          task_bot_verified?: boolean;
           replies: GrokMessage[];
           budget: { used: number; limit: number };
         }

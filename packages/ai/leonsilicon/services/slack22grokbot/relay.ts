@@ -181,6 +181,7 @@ export class GrokRelayCore {
         this.store.count("operation", "matrix-pending") +
         this.store.count("operation", "matrix-parked") +
         this.store.count("operation", "roster-pending") +
+        this.store.count("operation", "queue-quarantine") +
         Number(
           this.store.storage
             .exec("SELECT count(*) AS n FROM mirror WHERE json_extract(value, '$.slackTs') IS NULL")
@@ -232,18 +233,18 @@ export class GrokRelayCore {
     return this.tools.repair(input);
   }
 
-  async run(job: Job) {
+  async run(job: Job, deadline: number) {
     switch (job.kind) {
       case "roster":
         return this.routes.reconcile(job.generation);
       case "mirror":
-        return this.routes.mirror(job.scope, job.generation);
+        return this.routes.mirror(job.scope, job.generation, false, deadline);
       case "forward":
-        return this.routes.forward(job.scope, job.generation);
+        return this.routes.forward(job.scope, job.generation, deadline);
       case "closing":
         return this.routes.closing(job.scope, job.generation);
       case "flush":
-        return this.tools.flush(job.scope, job.generation);
+        return this.tools.flush(job.scope, job.generation, deadline);
       case "tool":
         return this.tools.run(job.scope, job.generation);
       case "wait":
@@ -321,7 +322,7 @@ export class GrokRelayCore {
         await this.runtime.arm();
         try {
           if (!(await this.runtime.live(job.generation))) continue;
-          await this.run(job);
+          await this.run(job, deadline);
           this.store.delete("jobs", recoveryId);
         } catch {
           this.runtime.report("grok-job-retry", { kind: job.kind });

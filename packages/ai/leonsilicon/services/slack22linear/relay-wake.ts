@@ -1,6 +1,8 @@
-import type {
-  SlackThreadWake,
-  SlackThreadWakeSink,
+import {
+  isRecord,
+  readBoundedJson,
+  type SlackThreadWake,
+  type SlackThreadWakeSink,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { slackAgentMarker, agentOf } from "@-/ai.leonsilicon.services.slack-as-leon";
 
@@ -89,5 +91,22 @@ export async function readRelayEventBody(request: Request): Promise<string | nul
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+}
+
+export async function readRetirementInput(request: Request) {
+  try {
+    const value = await readBoundedJson(request, 1024);
+    if (
+      !isRecord(value) ||
+      typeof value.channel !== "string" ||
+      !/^[CG][A-Z0-9]{6,}$/.test(value.channel) ||
+      typeof value.team !== "string" ||
+      !/^T[A-Z0-9]+$/.test(value.team)
+    )
+      return;
+    return { channel: value.channel, team: value.team };
+  } catch {
+    return;
   }
 }

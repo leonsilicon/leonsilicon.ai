@@ -8,6 +8,7 @@ import {
   type SlackThread,
   type SlackThreadPage,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { Refusal } from "#backend";
 import { validSlackTs } from "#policy";
 
 type Transport = (request: Request) => Promise<Response>;
@@ -15,6 +16,15 @@ export interface Upstream {
   origin: string;
   token: string;
   fetch: Transport;
+  markerToken?: string;
+}
+
+class UpstreamStatus extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super("Grok relay upstream HTTP " + status);
+    this.status = status;
+  }
 }
 
 async function request<T>(upstream: Upstream, path: string, body?: object): Promise<T> {
@@ -37,7 +47,7 @@ async function request<T>(upstream: Upstream, path: string, body?: object): Prom
   );
   if (!upstreamResponse.ok) {
     await upstreamResponse.body?.cancel();
-    throw new Error("Grok relay upstream HTTP " + upstreamResponse.status);
+    throw new UpstreamStatus(upstreamResponse.status);
   }
   if (!upstreamResponse.body) throw new Error("Missing Grok relay upstream response");
   const init = {
@@ -52,7 +62,11 @@ async function request<T>(upstream: Upstream, path: string, body?: object): Prom
   return decoded as T;
 }
 
-const threadWire = (thread: SlackThread) => ({ channel: thread.channel, threadTs: thread.root });
+const threadWire = (thread: SlackThread) => ({
+  channel: thread.channel,
+  threadTs: thread.root,
+  team: thread.team,
+});
 
 export function slackPuppet(upstream: Upstream): SlackPuppet {
   return {
@@ -60,16 +74,24 @@ export function slackPuppet(upstream: Upstream): SlackPuppet {
       request<SlackThreadPage>(upstream, "/slack22grokbot/thread", {
         ...threadWire(thread),
         ...(after ? { after } : {}),
+      }).catch((error: unknown) => {
+        if (error instanceof UpstreamStatus && (error.status === 400 || error.status === 403))
+          throw new Refusal("Slack no longer authorizes the task thread");
+        throw error;
       }),
     mirror: (thread, post) =>
       request(upstream, "/slack22grokbot/message", { ...threadWire(thread), ...post }),
     async findMarker(marker) {
-      const response = await request<Record<string, unknown>>(upstream, "/slack22grokbot/marker", {
-        channel: marker.channel,
-        threadTs: marker.threadTs,
-        eventId: marker.key,
-        since: marker.since,
-      });
+      const response = await request<Record<string, unknown>>(
+        { ...upstream, token: upstream.markerToken ?? upstream.token },
+        "/slack22grokbot/marker",
+        {
+          channel: marker.channel,
+          threadTs: marker.threadTs,
+          eventId: marker.key,
+          since: marker.since,
+        },
+      );
       if (typeof response.ts === "string" && validSlackTs(response.ts)) return { ts: response.ts };
       return response.missing === true ? { missing: true } : { uncertain: true };
     },
@@ -132,4 +154,13 @@ export function grokAdmin(upstream: Upstream): GrokAdmin {
 
 export function linearIssues(upstream: Upstream): Promise<LinearMetadataSnapshot> {
   return request(upstream, "/matrix/issue-metadata");
+}
+
+export async function retirementIssue(upstream: Upstream, thread: SlackThread) {
+  const result = await request<Record<string, unknown>>(
+    upstream,
+    "/matrix/issue-metadata/retirement",
+    { team: thread.team, channel: thread.channel },
+  );
+  return typeof result.statusType === "string" ? { statusType: result.statusType } : null;
 }

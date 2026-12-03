@@ -21,13 +21,13 @@ export function createCodexSlackReader(
   token: string,
 ): CodexSlackReader {
   return {
-    async thread({ team, channel, root }, after) {
+    async thread({ team, channel, root }, after, exactTs) {
       if (!token) throw new Error("Codex Slack read is disabled");
       const response = await binding.fetch(
         new Request("https://slack-puppet.internal/internal/beeper/codex-thread", {
           method: "POST",
           headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-          body: JSON.stringify({ thread: { team, channel, root }, after }),
+          body: JSON.stringify({ thread: { team, channel, root }, after, exactTs }),
           signal: AbortSignal.timeout(12_000),
         }),
       );

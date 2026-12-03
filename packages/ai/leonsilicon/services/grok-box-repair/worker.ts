@@ -63,6 +63,7 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
       origin: env.SLACK22GROKBOT_PUBLIC_ORIGIN,
       brokerToken: env.GROK_BOX_BROWSER_TOKEN,
       heartbeatToken: env.SLACK22GROKBOT_HEARTBEAT_TOKEN,
+      scopedHeartbeat: true,
       enrollmentKey: env.GROK_BOX_ENROLLMENT_KEY,
       roster: {
         async wakeSandbox() {
@@ -130,6 +131,13 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
   heartbeat(input: BrokerHeartbeat) {
     if (!this.#core) throw new Error("Grok box repair unavailable");
     return this.#core.heartbeat(input);
+  }
+
+  installationHeartbeat(
+    token: string,
+    input: BrokerHeartbeat & { installation: string; sampledAt: number },
+  ) {
+    return this.#core?.installationHeartbeat(token, input) ?? Promise.resolve(false);
   }
 
   beforeSend(operationId: string) {

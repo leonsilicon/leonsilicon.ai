@@ -50,7 +50,7 @@ export const freshWrite = async (deps: ApprovalDependencies) => {
   }
 };
 
-function shownAfterTyping(current: GrokCard, latest: GrokCard): GrokCard {
+export function shownAfterTyping(current: GrokCard, latest: GrokCard): GrokCard {
   // The transcript can echo form data. Keep the pre-submit presentation and only remove
   // choices/fields that the roster no longer offers (partial steps can leave a form open).
   return {
@@ -62,7 +62,7 @@ function shownAfterTyping(current: GrokCard, latest: GrokCard): GrokCard {
   };
 }
 
-async function shownDigest(card: GrokCard): Promise<string> {
+export async function shownDigest(card: GrokCard): Promise<string> {
   const { state: _state, outcome: _outcome, asked_at: _askedAt, ...shown } = card;
   return digest(shown);
 }
@@ -212,16 +212,17 @@ export class CardSweep {
     const next = row.typed ? shownAfterTyping(row.card, latest) : latest;
     const nextDigest = await shownDigest(next);
     const changed = row.digest !== nextDigest;
-    const unlocked = row.lock && row.lock.until <= requestedAt;
-    if (!changed && !unlocked) return row;
+    const unlocked = row.lock?.refresh && row.lock.until <= requestedAt;
+    const rerender = row.phase === "posted" && (changed || row.renderedDigest !== nextDigest);
+    if (!changed && !unlocked && (!rerender || row.dirty)) return row;
     return this.deps.state.replace({
       ...row,
       card: next,
       digest: nextDigest,
       expiresAt: next.expires_at ?? row.expiresAt,
       lock: unlocked ? undefined : row.lock,
-      dirty: row.dirty || (changed && row.phase === "posted"),
-      dueAt: changed && row.phase === "posted" && !row.dirty ? now : row.dueAt,
+      dirty: row.dirty || rerender,
+      dueAt: rerender && !row.dirty ? now : row.dueAt,
     });
   }
 
@@ -285,7 +286,7 @@ export class CardSweep {
       return;
     }
     const key = await approvalMarker(row.key);
-    const message = cardMessage(row.card, this.owner);
+    const message = cardMessage(row.card, this.owner, undefined, row.digest);
     const now = clock.now();
     if (this.remaining(until) <= 0) return;
     const attempt = await state.replace({
@@ -316,7 +317,12 @@ export class CardSweep {
         ),
       );
       if (posted?.ok === true && posted.channel === channel && slackTs(posted.ts)) {
-        await state.replace({ ...attempt, ts: posted.ts, phase: "posted" });
+        await state.replace({
+          ...attempt,
+          ts: posted.ts,
+          phase: "posted",
+          renderedDigest: row.digest,
+        });
         return;
       }
       if (
@@ -379,7 +385,7 @@ export class CardSweep {
   private async update(row: CardRecord, until: number): Promise<void> {
     const { clock, state, slack, report } = this.deps;
     if (!row.card || !row.ts || !row.dirty) return;
-    const message = cardMessage(row.card, "", row.outcome);
+    const message = cardMessage(row.card, "", row.outcome, row.digest);
     const attempt = await state.replace({ ...row, dueAt: retryAt(clock.now()) });
     if (!attempt || !(await freshWrite(this.deps))) return;
     try {
@@ -400,6 +406,7 @@ export class CardSweep {
         await state.replace({
           ...attempt,
           dirty: false,
+          renderedDigest: result.ok === true ? row.digest : undefined,
           card: row.phase === "closed" ? null : row.card,
         });
       }

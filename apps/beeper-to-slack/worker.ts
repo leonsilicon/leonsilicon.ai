@@ -2,6 +2,8 @@ import type { DurableObjectState, DurableObjectStub } from "@cloudflare/workers-
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   feedNames,
+  isRecord,
+  readBoundedJson,
   type FeedName,
   type JournalWake,
   type JournalWakeSink,
@@ -64,8 +66,8 @@ export class SlackFeed extends DurableObject<Env> {
     return this.#feed.exportLegacy();
   }
 
-  resolve(eventId: string, ts: string): void {
-    this.#feed.resolve(eventId, ts);
+  resolve(eventId: string, ts: string | null): Promise<void> {
+    return this.#feed.resolve(eventId, ts);
   }
 }
 
@@ -119,14 +121,44 @@ export class FeedControls extends WorkerEntrypoint<Env> {
     return this.#feed(name).exportLegacy();
   }
 
-  resolve(name: FeedName, eventId: string, ts: string) {
+  resolve(name: FeedName, eventId: string, ts: string | null) {
     return this.#feed(name).resolve(eventId, ts);
   }
 }
 
 export default {
-  fetch(): Response {
-    return new Response(null, { status: 404 });
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (new URL(request.url).pathname !== "/admin/deliveries" || !env.BEEPER_FEED_ADMIN_TOKEN)
+      return new Response(null, { status: 404 });
+    const auth = request.headers.get("authorization") ?? "";
+    const expected = "Bearer " + env.BEEPER_FEED_ADMIN_TOKEN;
+    if (auth.length > 512) return new Response(null, { status: 401 });
+    const encode = new TextEncoder();
+    const [actualHash, expectedHash] = await Promise.all(
+      [auth, expected].map((value) => crypto.subtle.digest("SHA-256", encode.encode(value))),
+    );
+    const bytes = new Uint8Array(actualHash);
+    const check = new Uint8Array(expectedHash);
+    let difference = 0;
+    for (const [index, byte] of bytes.entries()) difference |= byte ^ check[index];
+    if (difference || request.headers.has("origin")) return new Response(null, { status: 401 });
+    if (request.method !== "POST") return new Response(null, { status: 405 });
+    try {
+      const body = await readBoundedJson(request, 4096);
+      if (!isRecord(body)) return Response.json({ error: "invalid_request" }, { status: 400 });
+      const feed = env.SLACK_FEEDS.getByName(feedName(body.feed));
+      if (body.action === "inspect") return Response.json(await feed.status());
+      if (
+        body.action !== "resolve" ||
+        typeof body.eventId !== "string" ||
+        (body.ts !== null && typeof body.ts !== "string")
+      )
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      await feed.resolve(body.eventId, body.ts);
+      return Response.json(await feed.status());
+    } catch {
+      return Response.json({ error: "feed_conflict" }, { status: 409 });
+    }
   },
   async scheduled(_event: unknown, env: Env): Promise<void> {
     if (!env.BEEPER_INBOX || (await env.BEEPER_INBOX.mode()).mode !== "live") return;

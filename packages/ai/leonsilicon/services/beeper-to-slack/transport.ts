@@ -41,7 +41,14 @@ export class DecisionFailure extends Error {
 
 export async function decide(
   input: ScreenInput,
-  options: { fetch: Transport; baseURL: string; key: string; now: () => number; attempt: number },
+  options: {
+    fetch: Transport;
+    baseURL: string;
+    key: string;
+    now: () => number;
+    attempt: number;
+    timeoutMs?: number;
+  },
 ): Promise<unknown> {
   const { fetch: fetcher, baseURL, key, now, attempt } = options;
   const failure = (retryable: boolean, headers?: Headers) => {
@@ -67,7 +74,7 @@ export async function decide(
       }),
     );
   };
-  const signal = AbortSignal.timeout(10_000);
+  const signal = AbortSignal.timeout(Math.max(1, options.timeoutMs ?? 10_000));
   let response: Response;
   try {
     response = await fetcher(baseURL + "/decisions", {
@@ -211,15 +218,41 @@ export class FeedSlack {
     return data.ts;
   }
 
-  async findMarker(marker: SlackMarker): Promise<string | null> {
+  async verifyRoot(channel: string, ts: string, writer: string): Promise<boolean> {
+    const page = await this.call("conversations.history", {
+      channel,
+      oldest: ts,
+      latest: ts,
+      inclusive: "true",
+      limit: "2",
+    });
+    return (
+      Array.isArray(page.messages) &&
+      page.messages.filter(
+        (message) =>
+          isRecord(message) &&
+          message.ts === ts &&
+          message.bot_id === writer &&
+          (message.channel === undefined || message.channel === channel) &&
+          (message.thread_ts == null || message.thread_ts === ts),
+      ).length === 1
+    );
+  }
+
+  async findMarker(marker: SlackMarker, writer?: string): Promise<string | null> {
     const reader = this.#options.markerReader;
     if (reader) {
-      const result = await reader.findMarker({ ...marker, eventType: feedMarkerType });
+      const result = await reader.findMarker({
+        ...marker,
+        eventType: feedMarkerType,
+        writerId: writer,
+      });
       return "ts" in result && slackTimestamp.test(result.ts) ? result.ts : null;
     }
     const method = marker.threadTs ? "conversations.replies" : "conversations.history";
     let cursor = "";
     const seen = new Set<string>();
+    let found: string | null = null;
     for (let page = 0; page < 3; page++) {
       const data = await this.call(method, {
         channel: marker.channel,
@@ -237,6 +270,7 @@ export class FeedSlack {
           typeof message.ts !== "string" ||
           !slackTimestamp.test(message.ts) ||
           message.ts === marker.threadTs ||
+          (writer !== undefined && (message.bot_id !== writer || message.ts < marker.since)) ||
           (message.channel !== undefined && message.channel !== marker.channel) ||
           (marker.threadTs
             ? message.thread_ts !== marker.threadTs
@@ -249,12 +283,16 @@ export class FeedSlack {
           metadata.event_type === feedMarkerType &&
           isRecord(metadata.event_payload) &&
           metadata.event_payload.key === marker.key
-        )
-          return message.ts;
+        ) {
+          if (found) return null;
+          found = message.ts;
+          if (!writer) return found;
+        }
       }
       const next = isRecord(data.response_metadata)
         ? data.response_metadata.next_cursor
         : undefined;
+      if ((next === "" || next === undefined) && data.has_more !== true) return found;
       if (typeof next !== "string" || !next || seen.has(next)) break;
       seen.add(next);
       cursor = next;

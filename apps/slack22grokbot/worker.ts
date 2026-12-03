@@ -25,6 +25,7 @@ import {
   GrokRelayCore,
   grokAdmin,
   linearIssues,
+  retirementIssue,
   serveMcp,
   slackPuppet,
   type ApprovalRelay,
@@ -68,8 +69,10 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   SLACK22GROKBOT_SLACK_BOT_TOKEN?: string;
   SLACK_LEON_USER_ID?: string;
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
+  SLACK_PUPPET_GROK_MARKER_TOKEN?: string;
   SLACK22GROKBOT_MCP_TOKEN?: string;
   SLACK22GROKBOT_ADMIN_TOKEN?: string;
+  SLACK22GROKBOT_BROWSER_APPROVALS?: string;
   SLACK22GROKBOT_REPAIR_TOKEN?: string;
   SLACK22GROKBOT_HEARTBEAT_TOKEN?: string;
   SLACK_HERMES_USER_ID?: string;
@@ -137,10 +140,21 @@ export class GrokRelay extends DurableObject<RelayEnv> {
         clock: systemClock,
         inbox: env.BEEPER_INBOX,
         sender: env.BEEPER_GROK_SENDER,
-        slack: slackPuppet(slack),
+        slack: slackPuppet({ ...slack, markerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN }),
         roster: grokAdmin(roster),
         issues: env.LINEAR_ISSUE_METADATA_TOKEN ? () => linearIssues(linear) : undefined,
+        retirementIssue: env.LINEAR_ISSUE_METADATA_TOKEN
+          ? (thread) => retirementIssue(linear, thread)
+          : undefined,
         approvals: env.GROK_APPROVALS,
+        browserApprovals:
+          env.SLACK22GROKBOT_BROWSER_APPROVALS === undefined
+            ? undefined
+            : new Set(
+                env.SLACK22GROKBOT_BROWSER_APPROVALS.split(/[\s,]+/).filter((id) =>
+                  /^[0-9a-f]{64}$/.test(id),
+                ),
+              ),
         box: env.GROK_BOX ?? env.GROK_BOX_STATE?.getByName("repair"),
         hermesUserId: env.SLACK_HERMES_USER_ID,
         team: env.SLACK22GROKBOT_TEAM_ID ?? "",
@@ -466,12 +480,35 @@ export default {
           : Response.json({ error: "invalid_repair_request" }, { status: 400 });
       }
       if (path === "/box/health" && request.method === "POST") {
-        if (!(await authorized(request, env.SLACK22GROKBOT_HEARTBEAT_TOKEN))) return unauthorized();
-        if (!(await relay(env).canWrite())) return off();
-        const input = heartbeat(await readBoundedJson(request, 4096));
-        if (!input) return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
-        await relay(env).heartbeat(input);
-        return new Response(null, { status: 204 });
+        const box = env.GROK_BOX_STATE?.getByName("repair");
+        if (
+          !box ||
+          !env.SLACK22GROKBOT_REPAIR_TOKEN ||
+          !env.SLACK22GROKBOT_HEARTBEAT_TOKEN ||
+          env.SLACK22GROKBOT_REPAIR_TOKEN === env.SLACK22GROKBOT_HEARTBEAT_TOKEN
+        )
+          return off();
+        const token = /^Bearer (gbb-heartbeat-v1\.[a-f0-9-]{36}\.[a-f0-9]{64})$/.exec(
+          request.headers.get("authorization") ?? "",
+        )?.[1];
+        if (!token) return unauthorized();
+        const body = await readBoundedJson(request, 4096);
+        const input = heartbeat(body);
+        if (
+          !input ||
+          !isRecord(body) ||
+          typeof body.installation !== "string" ||
+          !/^[a-f0-9-]{36}$/.test(body.installation) ||
+          typeof body.sampledAt !== "number"
+        )
+          return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
+        return (await box.installationHeartbeat(token, {
+          ...input,
+          installation: body.installation,
+          sampledAt: body.sampledAt,
+        }))
+          ? new Response(null, { status: 204 })
+          : unauthorized();
       }
     } catch {
       return off();

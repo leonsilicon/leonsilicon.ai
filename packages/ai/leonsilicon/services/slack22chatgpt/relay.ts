@@ -386,7 +386,21 @@ export class CodexRelay implements CodexRouter {
         return;
       }
       if (this.#settings.enabled() && policy.allowed) {
-        this.#store.start(route, reply, now, policy.generation);
+        if (reply.started === null) {
+          const current = await this.#settings.slack.thread(route, route.root, reply.ts);
+          if (current.channel !== route.channel || !current.dedicated || current.archived)
+            throw new Error("Slack route authorization changed");
+          const verified = replyRows({ ...route, cursor: route.root }, current).find(
+            (candidate) => candidate.ts === reply.ts,
+          );
+          if (verified?.text !== reply.text) {
+            this.#store.finish(route, reply);
+            this.#settings.log?.("codex_reply_changed", { routeId: route.routeId, ts: reply.ts });
+            return;
+          }
+        }
+        if (!this.#settings.enabled()) return;
+        this.#store.start(route, reply, this.#clock.now(), policy.generation);
         const result = await this.#settings.inbox.sendFollowUp({
           team: route.team,
           channel: route.channel,

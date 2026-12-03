@@ -1,3 +1,4 @@
+import { isRecord, readBoundedJson } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { SlackAsLeonConfig } from "#config";
 import type { Agent, Poster } from "#marker";
 import { Refused, type SlackAsLeon } from "#service";
@@ -302,7 +303,9 @@ function streamed(id: RpcRequest["id"], work: Promise<ToolResult>): Response {
  * the MCP endpoint and needs the bearer token; `GET <base>/healthz` is open.
  */
 export function createHandler(
-  config: Pick<SlackAsLeonConfig, "token" | "publicOrigin" | "grokToken" | "codexToken">,
+  config: Pick<SlackAsLeonConfig, "token" | "publicOrigin" | "grokToken" | "codexToken"> & {
+    grokMarkerToken?: string;
+  },
   service: SlackAsLeon,
   base = "",
 ): (request: Request) => Promise<Response> {
@@ -325,7 +328,8 @@ export function createHandler(
     }
     const bridgeRead = path === "/slack22grokbot/thread";
     const bridgeWrite = path === "/slack22grokbot/message";
-    if (!bridgeRead && !bridgeWrite && path !== "/" && path !== "/mcp")
+    const bridgeMarker = path === "/slack22grokbot/marker";
+    if (!bridgeRead && !bridgeWrite && !bridgeMarker && path !== "/" && path !== "/mcp")
       return reply(404, { error: "not_found" });
     const authorization = request.headers.get("authorization") ?? "";
     const bearer = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
@@ -337,13 +341,36 @@ export function createHandler(
         : config.codexToken && sameToken(bearer, config.codexToken)
           ? "codex"
           : null;
-    if (!poster) return reply(401, { error: "unauthorized" });
+    const markerOnly =
+      bridgeMarker && config.grokMarkerToken && sameToken(bearer, config.grokMarkerToken);
+    if (!poster && !markerOnly) return reply(401, { error: "unauthorized" });
     const origin = request.headers.get("origin");
     if (origin && origin !== config.publicOrigin) return reply(403, { error: "origin_denied" });
     if (request.method !== "POST") return reply(405, { error: "Use stateless MCP POST requests" });
 
+    if (bridgeMarker) {
+      if (config.grokMarkerToken ? !markerOnly : poster !== "hermes")
+        return reply(403, { error: "forbidden" });
+      try {
+        const args = await readBoundedJson(request, 4096);
+        if (!isRecord(args)) return reply(400, { error: "invalid_json" });
+        return reply(
+          200,
+          await service.grokMarker({
+            channel: text(args.channel),
+            threadTs: text(args.threadTs),
+            eventId: text(args.eventId),
+            since: text(args.since),
+            team: optionalText(args.team),
+          }),
+        );
+      } catch (error) {
+        return reply(error instanceof Refused ? 403 : 502, { error: "receipt_unavailable" });
+      }
+    }
     const raw = await request.text();
     if (raw.length > 256 * 1024) return reply(413, { error: "request_too_large" });
+    if (!poster) return reply(403, { error: "forbidden" });
     if (bridgeRead || bridgeWrite) {
       if (poster !== "hermes") return reply(403, { error: "forbidden" });
       let args: Args;
@@ -355,7 +382,11 @@ export function createHandler(
       } catch {
         return reply(400, { error: "invalid_json" });
       }
-      const target = { channel: text(args.channel), threadTs: text(args.threadTs) };
+      const target = {
+        channel: text(args.channel),
+        threadTs: text(args.threadTs),
+        team: optionalText(args.team),
+      };
       try {
         const value = bridgeRead
           ? await service.grokThread({ ...target, after: optionalText(args.after) })

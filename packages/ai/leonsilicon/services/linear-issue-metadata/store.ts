@@ -211,6 +211,15 @@ export class Store {
     );
   }
 
+  desiredAttempt(record: Omit<Pending, "payload">): Pending | undefined {
+    return this.#exec<Pending>(
+      `SELECT * FROM desired WHERE ${key} AND signature = ?`,
+      record.type,
+      record.room_id,
+      record.signature,
+    )[0];
+  }
+
   removeAttempt(record: Pick<Pending, "type" | "room_id">): void {
     this.#exec(`DELETE FROM write_attempt WHERE ${key}`, record.type, record.room_id);
   }

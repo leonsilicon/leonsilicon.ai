@@ -10,6 +10,7 @@ import {
   compare,
   hash,
   hotLease,
+  identifier,
   parseTaskName,
   prefix,
   slackChunks,
@@ -139,6 +140,7 @@ export class RelayRoutes {
     };
     this.store.atomic(() => {
       this.runtime.saveRoute(route);
+      this.store.delete("relay_meta", "launch:" + identifier(thread));
       this.runtime.schedule("mirror", bot.id, this.runtime.now());
       this.runtime.schedule("forward", bot.id, this.runtime.now());
     });
@@ -277,7 +279,7 @@ export class RelayRoutes {
       limit: 1,
     });
     if (
-      current.floor > route.beeperCursor + 1 ||
+      (current.roomFloor ?? Math.max(0, current.floor - 1)) > route.beeperCursor ||
       current.entries[0]?.eventId !== event.eventId ||
       current.entries[0]?.rev !== event.rev
     ) {
@@ -330,7 +332,12 @@ export class RelayRoutes {
     });
   }
 
-  async mirror(id: string, generation: number, gone = false): Promise<boolean> {
+  async mirror(
+    id: string,
+    generation: number,
+    gone = false,
+    deadline = Infinity,
+  ): Promise<boolean> {
     let route = this.runtime.route(id);
     if (!route) return false;
     const after = route.beeperCursor;
@@ -339,7 +346,8 @@ export class RelayRoutes {
       after: route.beeperCursor,
       limit: 4,
     });
-    if (page.floor > route.beeperCursor + 1) {
+    const loss = page.roomFloor ?? Math.max(0, page.floor - 1);
+    if (loss > route.beeperCursor) {
       this.runtime.updateRoute(id, { problem: "journal-gap" });
       throw new Refusal("Grok journal cursor is below retained coverage");
     }
@@ -358,6 +366,10 @@ export class RelayRoutes {
       await this.fresh(route, generation);
     }
     for (const event of page.entries) {
+      if (this.runtime.now() >= deadline) {
+        this.runtime.schedule("mirror", id, this.runtime.defer(100));
+        return true;
+      }
       if (event.roomId !== route.roomId || event.rev <= route.beeperCursor)
         throw new Error("Mismatched Grok journal revision");
       if (!event.isMe && !event.redacted && event.ts >= route.fromMs) {
@@ -368,8 +380,12 @@ export class RelayRoutes {
       route = this.runtime.route(id);
       if (!route) return false;
     }
-    if (page.cursor > route.beeperCursor)
-      this.runtime.updateRoute(id, { beeperCursor: page.cursor });
+    const scanned =
+      page.scannedThrough ?? (page.more ? page.cursor : Math.max(page.cursor, page.head));
+    if (!Number.isSafeInteger(scanned) || scanned < page.cursor || scanned > page.head)
+      throw new Error("Invalid Grok journal watermark");
+    if (scanned > route.beeperCursor)
+      this.runtime.updateRoute(id, { beeperCursor: scanned, problem: undefined });
     if (page.more && page.cursor <= after && !page.entries.length)
       throw new Error("Grok journal cursor made no progress");
     if (!gone)
@@ -381,7 +397,7 @@ export class RelayRoutes {
     return page.more;
   }
 
-  async forward(id: string, generation: number) {
+  async forward(id: string, generation: number, deadline = Infinity) {
     const route = this.runtime.route(id);
     if (!route) return;
     const page = await this.ports.slack.thread(route.thread, route.slackCursor);
@@ -417,7 +433,7 @@ export class RelayRoutes {
         const sendKey = `slack22grokbot-${key}-${offset}`;
         if (this.store.get<{ state: string }>("operation", "matrix:" + sendKey)?.state === "sent")
           continue;
-        if (count >= 4) {
+        if (count >= 4 || this.runtime.now() >= deadline) {
           more = true;
           break;
         }
@@ -507,13 +523,21 @@ export class RelayRoutes {
     const kept = await this.keepReason(route.thread, page, true);
     if (kept) return kept;
     if (this.store.get("operation", id)) return "its deletion receipt is unresolved";
-    const current = await this.root(route.thread);
-    const fresh = await this.keepReason(route.thread, current.page, false);
-    if (fresh) return fresh;
     const matching = (await this.ports.roster.list()).filter((item) => item.name === route.name);
     if (matching.length !== 1 || matching[0].id !== route.rosterId)
       throw new Refusal("The Grok task bot changed before cleanup");
     await this.runtime.checkLive(generation);
+    if (this.ports.retirementIssue) {
+      const issue = await this.ports.retirementIssue(route.thread);
+      if (issue?.statusType !== "completed") return "Linear hasn't confirmed the issue is Done";
+    } else {
+      const fresh = await this.keepReason(route.thread, page, false);
+      if (fresh) return fresh;
+    }
+    const current = await this.root(route.thread);
+    if (!current.page.archived) return "the Slack channel isn't archived anymore";
+    if (!this.runtime.enabled || this.runtime.generation !== generation)
+      throw new Refusal("Grok relay was fenced during retirement");
     this.store.put("operation", id, { generation }, "roster-pending", this.runtime.now());
     try {
       await this.ports.roster.remove(route.rosterId);

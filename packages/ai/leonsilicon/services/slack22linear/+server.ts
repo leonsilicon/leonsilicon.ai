@@ -1,5 +1,5 @@
 export { IssueMetadata } from "#issue-metadata";
-export { deliverRelayWake, readRelayEventBody, relayWake } from "#relay-wake";
+export { deliverRelayWake, readRelayEventBody, readRetirementInput, relayWake } from "#relay-wake";
 export type { Relay, SlackThreadWake, SlackThreadWakeSink } from "#relay-wake";
 export {
   AWAITING_PREFIX,

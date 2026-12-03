@@ -28,17 +28,24 @@ export interface CardRecord {
   closedAt?: number;
   outcome?: string;
   dirty?: boolean;
-  lock?: { id: string; until: number };
+  renderedDigest?: string;
+  lock?: { id: string; until: number; refresh?: boolean };
   typed?: boolean;
 }
 
 export type Action =
-  | { kind: "open"; channel: string; ts: string }
-  | { kind: "option"; option: string; slot: number; channel: string; ts: string }
+  | { kind: "open"; channel: string; ts: string; digest?: string }
+  | { kind: "option"; option: string; slot: number; channel: string; ts: string; digest?: string }
   | { kind: "submit"; opener: string; viewId: string; metadata: string };
 
 export type Reservation =
-  | { state: "ready"; card: GrokCard; channel: string; formPreviouslySubmitted: boolean }
+  | {
+      state: "ready";
+      card: GrokCard;
+      channel: string;
+      digest: string;
+      formPreviouslySubmitted: boolean;
+    }
   | { state: "repeat"; refusal?: string }
   | { state: "busy" | "stale" | "invalid" };
 
@@ -55,6 +62,8 @@ interface Interaction {
   kind: Action["kind"];
   digest: string;
   at: number;
+  option?: string;
+  started?: boolean;
   result?: Finish;
 }
 
@@ -239,7 +248,16 @@ export class ApprovalState {
       const previous = this.interaction(id);
       if (previous) {
         const result = previous.result;
-        return { state: "repeat", refusal: result?.kind === "denied" ? result.refusal : undefined };
+        return {
+          state: "repeat",
+          refusal:
+            result?.kind === "denied"
+              ? result.refusal
+              : previous.kind === "submit" &&
+                  (result?.kind === "canceled" || (!previous.started && now >= previous.at + 3_000))
+                ? "Reopen the card and enter your answer again."
+                : undefined,
+        };
       }
       const row = this.card(key);
       if (
@@ -266,10 +284,19 @@ export class ApprovalState {
         if (action.channel !== row.channel || action.ts !== row.ts) return { state: "invalid" };
         if (action.kind === "option" && card.options?.[action.slot]?.id !== action.option)
           return { state: "invalid" };
+        if (!action.digest || action.digest !== row.digest || row.renderedDigest !== row.digest)
+          return { state: "stale" };
         if (action.kind === "open" && !card.fields?.length) return { state: "invalid" };
       }
       if (row.lock) return { state: "busy" };
-      this.writeInteraction(id, { at: now, kind: action.kind, cardKey: key, digest: row.digest });
+      this.writeInteraction(id, {
+        at: now,
+        kind: action.kind,
+        cardKey: key,
+        digest: row.digest,
+        started: false,
+        ...(action.kind === "option" ? { option: action.option } : {}),
+      });
       if (action.kind !== "open")
         this.writeCard({
           ...row,
@@ -280,6 +307,7 @@ export class ApprovalState {
         state: "ready",
         card,
         channel: row.channel,
+        digest: row.digest,
         formPreviouslySubmitted: row.typed === true,
       };
     });
@@ -296,10 +324,58 @@ export class ApprovalState {
       if (result.kind === "closed") {
         this.writeCard(closedCard(row, now, result.outcome));
       } else if (result.kind === "partial") {
-        this.writeCard({ ...row, lock: { id, until: now } });
+        this.writeCard({ ...row, lock: { id, until: now, refresh: true } });
       } else if (result.kind !== "uncertain") {
         this.writeCard({ ...row, lock: undefined });
       }
+    });
+  }
+
+  readyAnswers(now: number) {
+    const queued: {
+      id: string;
+      option: string;
+      reserved: Extract<Reservation, { state: "ready" }>;
+    }[] = [];
+    const rows = this.sql
+      .exec(
+        `SELECT id, value FROM interaction
+       WHERE json_extract(value, '$.kind') IN ('option','submit')
+         AND json_extract(value, '$.result') IS NULL
+         AND json_extract(value, '$.started') = 0
+       ORDER BY seen_at LIMIT 8`,
+      )
+      .toArray();
+    for (const { id: value, value: encoded } of rows) {
+      const id = String(value);
+      const entry = JSON.parse(String(encoded)) as Interaction;
+      if (entry.kind === "submit" && now < entry.at + 3_000) continue;
+      const row = this.card(entry.cardKey);
+      if (entry.kind === "option" && entry.option && row?.card && this.mayAct(id, now)) {
+        queued.push({
+          id,
+          option: entry.option,
+          reserved: {
+            state: "ready",
+            card: row.card,
+            channel: row.channel,
+            digest: entry.digest,
+            formPreviouslySubmitted: row.typed === true,
+          },
+        });
+      } else {
+        this.finish(id, { kind: "canceled" }, now);
+      }
+    }
+    return queued;
+  }
+
+  beginAnswer(id: string, now: number): boolean {
+    return this.sql.transaction(() => {
+      const entry = this.interaction(id);
+      if (!entry || entry.started || entry.kind === "open" || !this.mayAct(id, now)) return false;
+      this.writeInteraction(id, { ...entry, started: true });
+      return true;
     });
   }
 

@@ -28,6 +28,7 @@ class Handoffs:
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS opens (key TEXT PRIMARY KEY, root TEXT);
+                CREATE TABLE IF NOT EXISTS root_intent (intent TEXT PRIMARY KEY, key TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS handoffs (
                     signature TEXT PRIMARY KEY, team TEXT NOT NULL, operation TEXT NOT NULL
                 );
@@ -41,18 +42,31 @@ class Handoffs:
         with closing(sqlite3.connect(self.file, timeout=3)) as db, db:
             yield db
 
-    async def open(self, key, open_slack):
+    async def open(self, key, open_slack, recover=None, logical=None):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if logical:
+                prior = db.execute("SELECT key FROM root_intent WHERE intent = ?", (logical,)).fetchone()
+                if prior:
+                    key = prior[0]
+                else:
+                    db.execute("INSERT INTO root_intent VALUES (?, ?)", (logical, key))
             acquired = db.execute("INSERT OR IGNORE INTO opens(key) VALUES (?)", (key,)).rowcount
             root, = db.execute("SELECT root FROM opens WHERE key = ?", (key,)).fetchone()
         if root:
             return root
-        if not acquired:
-            raise RemoteError("The Slack thread opening is unresolved. Check Slack for the dedicated root.", "unknown")
-        try:
-            root = await open_slack()
-        except Exception:
-            raise RemoteError("The Slack thread opening is unresolved. Check Slack for the dedicated root.", "unknown") from None
+        if acquired:
+            try:
+                root = await (open_slack(key) if logical else open_slack())
+            except Exception:
+                root = None
+        if not root and recover:
+            try:
+                root = await (recover(key) if logical else recover())
+            except Exception:
+                root = None
+        if not root:
+            raise RemoteError(f"Slack thread opening {key} is unresolved. Retry with the same operation to check its receipt.", "unknown")
         with self.connect() as db:
             db.execute("UPDATE opens SET root = ? WHERE key = ?", (root, key))
         return root

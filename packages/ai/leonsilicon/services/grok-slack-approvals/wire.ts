@@ -166,7 +166,13 @@ export function approvalRoster(upstream: ApprovalUpstream) {
     cards: (track: string[], signal: AbortSignal) =>
       post(upstream, "/cards", { track }, signal, 2_000_000),
     answer: (
-      input: { key: string; option: string; values?: Record<string, string> },
+      input: {
+        key: string;
+        option: string;
+        expectedAction: string;
+        interactionId: string;
+        values?: Record<string, string>;
+      },
       signal: AbortSignal,
     ) => post(upstream, "/cards/answer", input, signal, 32_768),
   };

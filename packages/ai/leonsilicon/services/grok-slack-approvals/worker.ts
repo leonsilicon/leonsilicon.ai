@@ -46,6 +46,12 @@ export class GrokApprovalStateObject extends DurableObject<unknown> {
   finish(id: string, result: Finish, now: number) {
     this.state.finish(id, result, now);
   }
+  readyAnswers(now: number) {
+    return this.state.readyAnswers(now);
+  }
+  beginAnswer(id: string, now: number) {
+    return this.state.beginAnswer(id, now);
+  }
   mayAct(id: string, now: number) {
     return this.state.mayAct(id, now);
   }
@@ -87,7 +93,7 @@ export class GrokApprovalStateObject extends DurableObject<unknown> {
         phase: closed ? "closed" : "posted",
         closedAt: closed ? doneAt : undefined,
         expiresAt: isDeadline(expiresAt) && expiresAt > 0 ? expiresAt : undefined,
-        dirty: false,
+        dirty: !closed,
       };
     });
     this.state.importLegacy(dataset, rows);
