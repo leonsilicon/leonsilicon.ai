@@ -427,10 +427,12 @@ test("purpose-scoped Grok sends, Codex provenance and membership fencing", async
   await assert.rejects(inbox.sendGrok({ roomId, text: "task", idempotencyKey: "grok-1" }), {
     code: "refused",
   });
-  assert.equal(
-    (await inbox.sendGrok({ roomId: grokRoom, text: "task", idempotencyKey: "grok-1" })).status,
-    "sent",
-  );
+  const grok = { roomId: grokRoom, text: "task", idempotencyKey: "grok-1", expectedGeneration: 1 };
+  const sent = await inbox.sendGrok(grok);
+  assert.equal(sent.status, "sent");
+  assert.equal((await inbox.grokSendReceipt(grok))?.event_id, sent.event_id);
+  assert.equal(await inbox.grokSendReceipt({ ...grok, expectedGeneration: 2 }), null);
+  assert.equal(await inbox.grokSendReceipt({ ...grok, text: "unrelated" }), null);
   const fixture = await readGoFixture("handoffBlocks");
   assert.ok(Array.isArray(fixture));
   const channel = "C0TASKS001";
@@ -471,6 +473,16 @@ test("purpose-scoped Grok sends, Codex provenance and membership fencing", async
   assert.equal(
     ok(await authorized.sendCodexFollowUp({ ...follow, generation: 1 })).slack_identifier,
     dot.slack_identifier,
+  );
+  const settled = authorized.codexFollowUpReceipt({ ...follow, generation: 1 });
+  assert.equal(settled.state, "sent");
+  assert.equal(
+    authorized.codexFollowUpReceipt({ ...follow, root: "1795280000.999999", generation: 1 }).state,
+    "unresolved",
+  );
+  assert.equal(
+    authorized.codexFollowUpReceipt({ ...follow, idempotencyKey: "missing", generation: 1 }).state,
+    "absent",
   );
   const followCipher = matrix.wireSends.at(-1)?.content.ciphertext;
   assert.equal(followCipher, JSON.stringify({ msgtype: "m.text", body: followUp }));
@@ -540,6 +552,53 @@ test("checked Linear writes all scopes, reconciles accepted PUT after reopen, an
   writer.directoryRevision++;
   assert.equal(await publish.publishMetadataChecked(issue), "not_attempted");
   assert.equal(matrix.requests.filter((request) => request.method === "PUT").length, 3);
+});
+
+test("Linear releases only an exact pre-dispatch reservation or a fenced confirmed absence", async (t) => {
+  const { sql, database, transport, matrix, writer, account } = setup();
+  t.after(() => sql.close());
+  const input = {
+    type: "ai.leonsilicon.linear.issue" as const,
+    roomId,
+    record: { identifier: "TASK-1" },
+    expectedDirectoryRevision: 2,
+    expectedGeneration: 1,
+  };
+  database.sync = async () => {
+    writer.directoryRevision++;
+  };
+  let publish = new CheckedMetadataWriter(database, transport, account);
+  assert.equal(await publish.publishMetadataChecked(input), "not_attempted");
+  assert.equal(matrix.requests.filter(({ method }) => method === "PUT").length, 0);
+  publish = new CheckedMetadataWriter(database, transport, account);
+  assert.equal(await publish.abandonUnsentMetadata(input), false);
+  assert.equal(
+    await publish.abandonUnsentMetadata({
+      ...input,
+      expectedDirectoryRevision: 3,
+      record: { identifier: "OTHER" },
+    }),
+    false,
+  );
+  assert.equal(
+    await publish.abandonUnsentMetadata({ ...input, expectedDirectoryRevision: 3 }),
+    true,
+  );
+  assert.equal(
+    await publish.publishMetadataChecked({ ...input, expectedDirectoryRevision: 3 }),
+    "not_attempted",
+  );
+  sql.exec("UPDATE inbox_metadata_attempt SET phase=NULL");
+  assert.equal(
+    await publish.abandonUnsentMetadata({ ...input, expectedDirectoryRevision: 4 }),
+    false,
+  );
+  assert.equal(await publish.resolveAbsentMetadata(input), false);
+  writer.mode = "off";
+  writer.enabled = false;
+  assert.equal(await publish.resolveAbsentMetadata({ ...input, expectedGeneration: 2 }), false);
+  assert.equal(await publish.resolveAbsentMetadata(input), true);
+  assert.equal([...metadataAttempts(database)].length, 0);
 });
 
 test("structured explicit keys are scoped to the room when legacy forms collide", (t) => {

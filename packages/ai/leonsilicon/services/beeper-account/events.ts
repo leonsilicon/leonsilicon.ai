@@ -72,6 +72,8 @@ const bridgeReplayAt = "bridge_replay_at";
 const mismatchReplayCutoff = "bridge_mismatch_replay_cutoff";
 type Replay = { kind: "pending" } | { kind: "legacy_bridge"; receivedAt: number };
 
+const verificationLimit = 5;
+
 function retryAt(now: number, error: unknown, fallbackMs = pendingCadence): number {
   const cause = error instanceof VerificationUnavailable ? error.upstream : error;
   const matrix = cause instanceof MatrixError ? cause : undefined;
@@ -384,16 +386,29 @@ export class Events {
     return (
       selectOne(
         this.storage.sql.exec<{ at: number | null }>(
-          "SELECT MIN(due_at) AS at FROM coverage_verification",
+          "SELECT MIN(due_at) AS at FROM coverage_verification WHERE parked=0",
         ),
       )?.at ?? null
     );
   }
 
+  reopenVerification(roomId: string, eventId: string, now: number): boolean {
+    return Boolean(
+      selectOne(
+        this.storage.sql.exec(
+          "UPDATE coverage_verification SET parked=0,attempts=0,due_at=? WHERE room_id=? AND event_id=? AND parked=1 RETURNING id",
+          now,
+          roomId,
+          eventId,
+        ),
+      ),
+    );
+  }
+
   async retryVerification(ctx: RunContext) {
     const row = selectOne(
-      this.storage.sql.exec<{ id: number; payload: string }>(
-        "SELECT id,payload FROM coverage_verification WHERE due_at<=? ORDER BY due_at,id LIMIT 1",
+      this.storage.sql.exec<{ id: number; payload: string; attempts: number }>(
+        "SELECT id,payload,attempts FROM coverage_verification WHERE parked=0 AND due_at<=? ORDER BY due_at,id LIMIT 1",
         ctx.now(),
       ),
     );
@@ -418,8 +433,9 @@ export class Events {
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError) throw error;
       this.storage.sql.exec(
-        "UPDATE coverage_verification SET due_at=? WHERE id=?",
-        retryAt(ctx.now(), error),
+        "UPDATE coverage_verification SET due_at=?,attempts=attempts+1,parked=? WHERE id=?",
+        retryAt(ctx.now(), error, Math.min(300_000, 5_000 * 2 ** row.attempts)),
+        Number(row.attempts + 1 >= verificationLimit),
         row.id,
       );
     }

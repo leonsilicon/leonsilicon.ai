@@ -1,4 +1,5 @@
 import {
+  beeperDataRetention,
   importLegacyState,
   type GrokTool,
   type GrokToolInput,
@@ -17,7 +18,8 @@ import { RelayTools, type ToolSnapshot } from "#tools";
 
 export type RelayResolution =
   | { kind: "mirror"; id: string; proof: string; ts: string | null }
-  | { kind: "retire" | "launch"; id: string; proof: string };
+  | { kind: "retire" | "launch"; id: string; proof: string }
+  | { kind: "matrix"; id: string; proof: string; eventId: string | null };
 
 interface LaunchReceipt {
   id: string;
@@ -249,6 +251,11 @@ export class GrokRelayCore {
         .flatMap(({ id, value }) =>
           !value.slackTs ? [{ id, proof: value.attemptDigest, since: value.started }] : [],
         ),
+      matrix: (["matrix-pending", "matrix-parked"] as const).flatMap((scope) =>
+        this.store
+          .rows<{ digest: string; room: string }>("operation", { scope, limit: 100 })
+          .map(({ id, value }) => ({ id, proof: value.digest, room: value.room })),
+      ),
       retirements: this.store
         .rows("operation", { scope: "roster-pending", limit: 100 })
         .map(({ id, at }) => ({ id, proof: String(at) })),
@@ -288,6 +295,47 @@ export class GrokRelayCore {
           rosterId,
         );
       else this.store.delete("mirror", input.id);
+      return true;
+    }
+    if (input.kind === "matrix") {
+      const scope = this.store.storage
+        .exec("SELECT scope FROM operation WHERE id=?", input.id)
+        .toArray()[0]?.scope;
+      const record = this.store.get<{
+        digest: string;
+        room: string;
+        generation: number;
+        at: number;
+        attempts: number;
+      }>("operation", input.id);
+      if (
+        (scope !== "matrix-parked" && scope !== "matrix-pending") ||
+        !record ||
+        record.digest !== input.proof
+      )
+        return false;
+      this.store.atomic(() => {
+        this.store.put(
+          "operation",
+          input.id,
+          {
+            digest: record.digest,
+            room: record.room,
+            generation: record.generation,
+            at: record.at,
+            attempts: record.attempts,
+            ...(input.eventId
+              ? { state: "sent", eventId: input.eventId }
+              : { state: "failed", error: "Operator verified absence of the original send" }),
+          },
+          input.eventId ? "matrix-sent" : "matrix-failed",
+          record.at,
+        );
+        const budget = this.store.get("budget_send", input.id);
+        if (input.eventId && budget)
+          this.store.put("budget_send", input.id, budget, "sent", record.at);
+        else this.store.delete("budget_send", input.id);
+      });
       return true;
     }
     if (input.kind === "retire") {
@@ -453,6 +501,8 @@ export class GrokRelayCore {
   }
 
   async watchdog() {
+    if (!this.processing && !this.runtime.running.size)
+      this.store.expirePayloads(this.now() - beeperDataRetention.journalMs);
     await this.runtime.arm();
   }
 }

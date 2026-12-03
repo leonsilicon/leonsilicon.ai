@@ -76,6 +76,12 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     db.sql.exec(
       "CREATE TABLE IF NOT EXISTS inbox_metadata_attempt (path TEXT PRIMARY KEY, digest TEXT NOT NULL)",
     );
+    if (
+      ![...db.sql.exec<{ name: string }>("PRAGMA table_info(inbox_metadata_attempt)")].some(
+        ({ name }) => name === "phase",
+      )
+    )
+      db.sql.exec("ALTER TABLE inbox_metadata_attempt ADD COLUMN phase TEXT");
   }
 
   async reconcilePending() {
@@ -164,20 +170,27 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
             !this.mayWrite(writer, input)
           )
             return "unknown";
-          replay = true;
+          replay = pending.phase !== "prepared";
         }
       }
       if (!this.mayWrite(writer, input)) return "not_attempted";
-      if (!replay) {
+      if (!replay && !this.reservation(path)) {
         const before = await this.read(path);
         if (!this.mayWrite(writer, input) || before.state === "unavailable") return "not_attempted";
         if (this.matches(before, digest)) return "verified";
         this.db.sql.exec(
-          "INSERT INTO inbox_metadata_attempt (path, digest) VALUES (?, ?)",
+          "INSERT INTO inbox_metadata_attempt (path, digest, phase) VALUES (?, ?, 'prepared')",
           path,
           digest,
         );
+        await this.db.sync?.();
       }
+      if (!this.mayWrite(writer, input)) return replay ? "unknown" : "not_attempted";
+      this.db.sql.exec(
+        "UPDATE inbox_metadata_attempt SET phase='dispatch' WHERE path=? AND digest=?",
+        path,
+        digest,
+      );
       let refused = false;
       try {
         // The DO output gate makes the reservation durable before this fetch leaves.
@@ -201,10 +214,62 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     }
   }
 
+  async abandonUnsentMetadata(input: MetadataWrite & MetadataFence): Promise<boolean> {
+    const writer = this.account.writer("linear");
+    if (!this.mayWrite(writer, input)) return false;
+    const path = pathFor(writer.userId, input);
+    if (this.active.has(path)) return false;
+    return Boolean(
+      [
+        ...this.db.sql.exec(
+          "DELETE FROM inbox_metadata_attempt WHERE path=? AND digest=? AND phase='prepared' RETURNING digest",
+          path,
+          payloadHash(canonical(input.record)),
+        ),
+      ].length,
+    );
+  }
+
+  async resolveAbsentMetadata(
+    input: MetadataWrite & { expectedGeneration: number },
+  ): Promise<boolean> {
+    const writer = this.account.writer("linear");
+    const fenced = () => {
+      const current = this.account.writer("linear");
+      return (
+        current.mode === "off" &&
+        !current.enabled &&
+        current.generation === input.expectedGeneration &&
+        current.userId === writer.userId &&
+        current.deviceId === writer.deviceId
+      );
+    };
+    if (!writer.userId || !fenced()) return false;
+    const path = pathFor(writer.userId, input);
+    const digest = payloadHash(canonical(input.record));
+    if (this.active.has(path) || this.reservation(path)?.digest !== digest) return false;
+    this.active.add(path);
+    try {
+      const result = await this.read(path);
+      if (!fenced() || result.state === "unavailable" || this.matches(result, digest)) return false;
+      return Boolean(
+        [
+          ...this.db.sql.exec(
+            "DELETE FROM inbox_metadata_attempt WHERE path=? AND digest=? RETURNING digest",
+            path,
+            digest,
+          ),
+        ].length,
+      );
+    } finally {
+      this.active.delete(path);
+    }
+  }
+
   private reservation(path: string) {
     return Array.from(
-      this.db.sql.exec<{ digest: string }>(
-        "SELECT digest FROM inbox_metadata_attempt WHERE path = ?",
+      this.db.sql.exec<{ digest: string; phase: string | null }>(
+        "SELECT digest,phase FROM inbox_metadata_attempt WHERE path = ?",
         path,
       ),
     )[0];

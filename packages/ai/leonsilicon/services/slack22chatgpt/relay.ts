@@ -21,7 +21,7 @@ import {
   slackIdentifier,
   taskName,
 } from "#handoff";
-import { CodexStore, type Route } from "#store";
+import { CodexStore, expireCodexReplies, type Route } from "#store";
 import type {
   CodexInbox,
   CodexSendReceipt,
@@ -168,6 +168,15 @@ export class CodexRelay implements CodexRouter {
   /** Cron can restore the earliest durable deadline when assembly enables the relay. */
   async rearm(): Promise<void> {
     await this.#arm();
+  }
+
+  pruneLocal() {
+    if (!this.#running)
+      expireCodexReplies(this.#settings.sql, this.#clock.now() - beeperDataRetention.journalMs);
+  }
+
+  resolveExpired(thread: SlackThread, ts: string) {
+    return !this.#settings.enabled() && !this.#running && this.#store.resolveExpired(thread, ts);
   }
 
   status() {
@@ -479,6 +488,7 @@ export class CodexRelay implements CodexRouter {
 
   async alarm(): Promise<void> {
     if (this.#running) return;
+    this.pruneLocal();
     this.#running = true;
     try {
       if (!this.#settings.enabled()) return;

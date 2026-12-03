@@ -146,6 +146,18 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
     return this.#core?.installationHeartbeat(token, input) ?? Promise.resolve(false);
   }
 
+  installationRetired(token: string, installation: string) {
+    return this.#core?.installationRetired(token, installation) ?? Promise.resolve(false);
+  }
+
+  reserveUpkeep(operationId: string) {
+    return this.#core?.reserveUpkeep(operationId) ?? Promise.resolve(null);
+  }
+
+  renderUpkeep(reference: string) {
+    return this.#core?.renderUpkeep(reference) ?? Promise.resolve(null);
+  }
+
   beforeSend(operationId: string) {
     return this.#core?.beforeSend(operationId) ?? Promise.resolve("");
   }

@@ -31,7 +31,12 @@ test("configuring a scoped Slack workspace preserves a missing-receipt retry fro
   const retry = (relayTeam?: string, bearer = "legacy-offline", payloadTeam?: string) => {
     const service = new SlackAsLeon(settings, slack, memoryRateStore(), { relayTeam });
     const fetch = createHandler(
-      { token: "legacy-offline", grokRelayToken: "relay-offline", publicOrigin: origin },
+      {
+        token: "legacy-offline",
+        grokRelayToken: "relay-offline",
+        publicOrigin: origin,
+        grokThreads: new Set([channel + "/" + threadTs]),
+      },
       service,
     );
     return fetch(

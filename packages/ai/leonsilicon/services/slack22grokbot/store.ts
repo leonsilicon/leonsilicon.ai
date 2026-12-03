@@ -122,6 +122,40 @@ export class RelayStore {
     );
   }
 
+  expirePayloads(cutoff: number) {
+    this.atomic(() => {
+      this.storage.exec(
+        `INSERT OR IGNORE INTO operation
+         SELECT 'expired-queue:' || id,'queue-expired',at,json_object('room',scope,'at',at) FROM outbox
+         WHERE id IN (SELECT id FROM outbox WHERE at<=? ORDER BY at LIMIT 50)`,
+        cutoff,
+      );
+      this.storage.exec(
+        "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE at<=? ORDER BY at LIMIT 50)",
+        cutoff,
+      );
+      this.storage.exec(
+        `UPDATE operation SET scope='tool-expired',
+           value=json_object('fingerprint',json_extract(value,'$.fingerprint'),'name',json_extract(value,'$.name'),
+             'generation',json_extract(value,'$.generation'),'eventId',json_extract(value,'$.reply.eventId'),
+             'result',json_object('ok',json('false'),'error',json_object('code','payload_expired','message','The Grok operation payload expired.')))
+         WHERE id IN (SELECT id FROM operation WHERE at<=? AND scope IN ('tool-pending','tool-wait','tool-done') ORDER BY at LIMIT 50)`,
+        cutoff,
+      );
+      this.storage.exec(
+        `UPDATE operation SET scope='batch-expired',value=json_remove(value,'$.text','$.upkeep')
+         WHERE id IN (SELECT id FROM operation WHERE at<=? AND scope='batch-pending' ORDER BY at LIMIT 50)`,
+        cutoff,
+      );
+      this.storage.exec(
+        `UPDATE operation SET scope='matrix-parked',
+            value=json_set(json_remove(value,'$.text'),'$.state','parked','$.error','The Grok operation payload expired.')
+         WHERE id IN (SELECT id FROM operation WHERE at<=? AND scope='matrix-pending' ORDER BY at LIMIT 50)`,
+        cutoff,
+      );
+    });
+  }
+
   trimHermes() {
     this.storage.exec(
       "DELETE FROM hermes_sent WHERE id IN (SELECT id FROM hermes_sent ORDER BY at DESC, id DESC LIMIT 100 OFFSET 2000)",

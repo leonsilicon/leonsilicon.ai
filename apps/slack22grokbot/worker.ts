@@ -61,7 +61,7 @@ type ApprovalAdmin = ApprovalStatePort & {
 };
 interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   ASSETS?: Assets;
-  BEEPER_INBOX?: InboxService;
+  BEEPER_INBOX?: InboxService & { maintenanceDue?(): Promise<boolean> };
   BEEPER_GROK_SENDER?: GrokSender;
   BEEPER_GROK_RESERVATIONS?: { reserveGrok(input: GrokSendIntent): Promise<void> };
   SLACK_PUPPET?: ServiceFetcher;
@@ -632,6 +632,15 @@ export default {
               { kind: input.kind, id: input.id, proof: input.proof, ts: input.ts },
               input.expectedGeneration,
             );
+          if (
+            input.kind === "matrix" &&
+            (input.eventId === null ||
+              (typeof input.eventId === "string" && /^\$[^\s]{1,511}$/.test(input.eventId)))
+          )
+            resolved = await host.resolveEffect(
+              { kind: input.kind, id: input.id, proof: input.proof, eventId: input.eventId },
+              input.expectedGeneration,
+            );
           if (input.kind === "retire" || input.kind === "launch")
             resolved = await host.resolveEffect(
               { kind: input.kind, id: input.id, proof: input.proof },
@@ -682,12 +691,17 @@ export default {
           typeof body.sampledAt !== "number"
         )
           return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
-        return (await env.GROK_BOX_STATE.getByName("repair").installationHeartbeat(token, {
-          ...input,
-          installation: body.installation,
-          sampledAt: body.sampledAt,
-        }))
-          ? new Response(null, { status: 204 })
+        const repair = env.GROK_BOX_STATE.getByName("repair");
+        if (
+          await repair.installationHeartbeat(token, {
+            ...input,
+            installation: body.installation,
+            sampledAt: body.sampledAt,
+          })
+        )
+          return new Response(null, { status: 204 });
+        return (await repair.installationRetired(token, body.installation))
+          ? new Response(null, { status: 410 })
           : unauthorized();
       }
     } catch {
@@ -698,7 +712,9 @@ export default {
     );
   },
   async scheduled(_controller: ScheduledController, env: RelayEnv) {
-    if (!env.BEEPER_INBOX || (await env.BEEPER_INBOX.mode()).mode !== "live") return;
-    await relay(env).watchdog();
+    const inbox = env.BEEPER_INBOX;
+    if (!inbox) return;
+    const live = (await inbox.mode()).mode === "live";
+    if (live || (await inbox.maintenanceDue?.())) await relay(env).watchdog();
   },
 };

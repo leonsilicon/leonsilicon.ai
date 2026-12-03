@@ -1,4 +1,4 @@
-import type { GrokBotApi } from "#api";
+import { GrokBotApiError, type GrokBotApi } from "#api";
 
 /** A bot as `ListGrokBotAgents` returns it (the fields used here). */
 export interface ApiBot {
@@ -40,6 +40,12 @@ export interface RosterOptions {
   log?: (event: string, fields: Record<string, unknown>) => void;
 }
 
+export class DeleteReadUnavailable extends Error {
+  constructor() {
+    super("The exact Grok bot could not be checked");
+  }
+}
+
 /** Leon's Grok Bot bots: lists them and deletes any of them. */
 export class Roster {
   private readonly api: GrokBotApi;
@@ -51,8 +57,9 @@ export class Roster {
       options.log ?? ((event, fields) => console.log(JSON.stringify({ event, ...fields })));
   }
 
-  private async apiBots(): Promise<ApiBot[]> {
+  private async apiBots(strict = false): Promise<ApiBot[]> {
     const response = await this.api.call<{ agents?: ApiBot[] }>("ListGrokBotAgents", {});
+    if (strict && !Array.isArray(response.agents)) throw new DeleteReadUnavailable();
     return response.agents ?? [];
   }
 
@@ -63,7 +70,18 @@ export class Roster {
   async delete(args: DeleteArgs): Promise<{ ok: true; deleted: Bot }> {
     const wanted = args.bot.trim();
     if (!wanted) throw new Refused("Say which bot: its ID or agent ID (grok_bots_list has both).");
-    const candidates = (await this.apiBots()).filter((b) =>
+    let roster;
+    try {
+      roster = await this.apiBots(args.expectedTaskName !== undefined);
+    } catch (error) {
+      if (
+        args.expectedTaskName !== undefined &&
+        !(error instanceof GrokBotApiError && error.signedOut)
+      )
+        throw new DeleteReadUnavailable();
+      throw error;
+    }
+    const candidates = roster.filter((b) =>
       args.expectedTaskName === undefined
         ? b.id === wanted || b.agentId === wanted
         : b.id === wanted && b.name === args.expectedTaskName && b.viewerIsOwner !== false,

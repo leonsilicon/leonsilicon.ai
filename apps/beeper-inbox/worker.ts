@@ -14,11 +14,13 @@ import {
   type CodexRouteRequest,
   type ConsumerName,
   type FeedName,
+  type FeedDeliveryRequest,
   type GrokSendIntent,
   type InboxJournal,
   type InboxTool,
   type JournalWake,
   type ModeChange,
+  type MetadataTarget,
   type SessionHandover,
   type SlackThreadWake,
   type ToolInput,
@@ -182,6 +184,8 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
         ),
       });
     }
+    case "GET /admin/linear/effects":
+      return reply(await linearObject(env).inspectAttempts());
     case "GET /admin/device":
       return reply(await account.device());
     case "GET /admin/backup-version":
@@ -275,6 +279,17 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
     case "POST /admin/coverage/retry":
       if (value.kind !== "sync" && value.kind !== "directory") return refused();
       return reply({ accepted: await account.retryCoverage(value.kind) });
+    case "POST /admin/coverage/retry-event":
+      if (
+        typeof value.roomId !== "string" ||
+        !value.roomId.startsWith("!") ||
+        typeof value.eventId !== "string" ||
+        !value.eventId.startsWith("$") ||
+        value.roomId.length > 2048 ||
+        value.eventId.length > 2048
+      )
+        return refused();
+      return reply({ accepted: await account.retryVerification(value.roomId, value.eventId) });
     case "POST /admin/crypto/reconcile": {
       const { deviceId, claim } = value;
       const id = (v: unknown): v is string => typeof v === "string" && /^[!-~]{1,255}$/.test(v);
@@ -293,6 +308,49 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
           claim: { userId: claim.userId, deviceId: claim.deviceId },
         }),
       );
+    }
+    case "POST /admin/codex/resolve-expired": {
+      const { team, channel, root, ts, expectedGeneration } = value;
+      if (
+        typeof team !== "string" ||
+        typeof channel !== "string" ||
+        typeof root !== "string" ||
+        typeof ts !== "string" ||
+        !integer(expectedGeneration)
+      )
+        return refused();
+      const status = await account.status();
+      if (
+        status.mode !== "off" ||
+        status.generation !== expectedGeneration ||
+        (status.effects?.sends ?? []).length ||
+        status.effects?.inFlight
+      )
+        return refused();
+      return reply({
+        resolved: await codexObject(env).resolveExpired({ team, channel, root }, ts),
+      });
+    }
+    case "POST /admin/linear/effects": {
+      const { type, roomId, signature, expectedGeneration } = value;
+      if (typeof signature !== "string" || !integer(expectedGeneration)) return refused();
+      const target: MetadataTarget | null =
+        type === "ai.leonsilicon.linear.project_visibility" && roomId === undefined
+          ? { type }
+          : (type === "ai.leonsilicon.linear.issue" || type === "ai.leonsilicon.linear.project") &&
+              typeof roomId === "string" &&
+              roomId.startsWith("!")
+            ? { type, roomId }
+            : null;
+      return target
+        ? reply({
+            resolved: await linearObject(env).resolveAbsent({
+              ...target,
+              signature,
+              expectedGeneration,
+            }),
+          })
+        : refused();
     }
     case "POST /admin/effects/drain": {
       const { txnId, eventId } = value;
@@ -361,6 +419,10 @@ async function readLive<T>(
 export class GrokInbox extends WorkerEntrypoint<Settings> {
   get #account() {
     return accountObject(this.env);
+  }
+
+  async maintenanceDue() {
+    return this.#account.grokMaintenanceDue();
   }
 
   mode() {
@@ -455,6 +517,10 @@ export class BeeperFeedReader extends WorkerEntrypoint<Settings> {
     return this.#read(feed, () => this.#account.feedChanges(feed, input));
   }
 
+  feedDeliverySnapshot(feed: FeedName, input: FeedDeliveryRequest) {
+    return this.#account.feedDeliverySnapshot(feed, input);
+  }
+
   journalRetentionFloor() {
     return this.#account.journalRetentionFloor();
   }
@@ -477,6 +543,10 @@ export class BeeperFeedReader extends WorkerEntrypoint<Settings> {
 }
 
 export class GrokSender extends WorkerEntrypoint<Settings> {
+  grokSendReceipt(input: GrokSendIntent) {
+    return accountObject(this.env).grokSendReceipt(input);
+  }
+
   sendGrok(input: GrokSendIntent) {
     return accountObject(this.env).sendGrok(input);
   }

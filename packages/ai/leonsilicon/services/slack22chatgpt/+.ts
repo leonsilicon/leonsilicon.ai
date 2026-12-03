@@ -8,6 +8,7 @@ export {
   taskName,
 } from "#handoff";
 export { codexReplyKey, CodexRelay } from "#relay";
+export { expireCodexReplies } from "#store";
 export { createCodexSlackReader } from "#slack-reader";
 export type { CodexRelaySettings } from "#relay";
 export type {

@@ -1,13 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
-import type {
-  CodexRouteRequest,
-  JournalWake,
-  SendReceipt,
-  SlackThreadWake,
+import {
+  beeperDataRetention,
+  type CodexRouteRequest,
+  type JournalWake,
+  type SendReceipt,
+  type SlackThreadWake,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   CodexRelay as Relay,
   createCodexSlackReader,
+  expireCodexReplies,
+  type CodexSql,
   type LegacyCodexRoute,
   type LegacyCodexReply,
 } from "@-/ai.leonsilicon.services.slack22chatgpt";
@@ -22,6 +25,15 @@ export { BeeperAccount } from "#account";
 export class CodexRelay extends DurableObject<Settings> {
   #relay?: Relay;
 
+  #sql(): CodexSql {
+    const { storage } = this.ctx;
+    return {
+      exec: (query, ...values) =>
+        storage.sql.exec<Record<string, string | number | null>>(query, ...values).toArray(),
+      transaction: (run) => storage.transactionSync(run),
+    };
+  }
+
   #controller() {
     const { SLACK_PUPPET, SLACK_PUPPET_CODEX_READ_TOKEN, BEEPER_SLACK_TEAM_ID } = this.env;
     if (!SLACK_PUPPET || !SLACK_PUPPET_CODEX_READ_TOKEN || !BEEPER_SLACK_TEAM_ID)
@@ -32,22 +44,19 @@ export class CodexRelay extends DurableObject<Settings> {
     return (this.#relay ??= new Relay({
       team: BEEPER_SLACK_TEAM_ID,
       enabled: () => storage.kv.get<boolean>("codex-enabled") === true,
-      sql: {
-        exec: (query, ...values) =>
-          storage.sql.exec<Record<string, string | number | null>>(query, ...values).toArray(),
-        transaction: (run) => storage.transactionSync(run),
-      },
+      sql: this.#sql(),
       alarm: storage,
       slack: {
-        thread: async (thread, after) => {
+        thread: async (thread, after, exactTs) => {
           if ((await account.consumerMode("slack22chatgpt")).mode !== "live")
             throw new Error("Codex relay is fenced");
-          return slack.thread(thread, after);
+          return slack.thread(thread, after, exactTs);
         },
       },
       inbox: {
         policy: (roomId) => account.codexPolicy(roomId),
         initialReceipt: (input) => account.initialReceipt(input),
+        followUpReceipt: (input) => account.followUpReceipt(input),
         sendFollowUp: (input) => account.sendFollowUp(input),
       },
     }));
@@ -100,10 +109,20 @@ export class CodexRelay extends DurableObject<Settings> {
       : null;
   }
   async rearm() {
-    if (this.#enabled()) await this.#controller().rearm();
+    if (this.#enabled()) {
+      const relay = this.#controller();
+      relay.pruneLocal();
+      await relay.rearm();
+    } else if (this.ctx.storage.kv.get("codex-history")) {
+      expireCodexReplies(this.#sql(), Date.now() - beeperDataRetention.journalMs);
+    }
+  }
+  async resolveExpired(thread: Parameters<Relay["resolveExpired"]>[0], ts: string) {
+    return this.#controller().resolveExpired(thread, ts);
   }
   async alarm() {
     if (this.#enabled()) await this.#controller().alarm();
+    else await this.rearm();
   }
 }
 
@@ -129,6 +148,8 @@ export class LinearMetadata extends DurableObject<Settings> {
       },
       account: {
         readMetadata: (input) => account.readMetadata(input),
+        abandonUnsentMetadata: (input) => account.abandonUnsentMetadata(input),
+        resolveAbsentMetadata: (input) => account.resolveAbsentMetadata(input),
         publishMetadataChecked: (input) => account.publishMetadataChecked(input),
       },
     }));
@@ -141,6 +162,12 @@ export class LinearMetadata extends DurableObject<Settings> {
     if (!enabled && !this.#enabled()) return this.#publisher?.status();
     this.ctx.storage.kv.put("publisher-enabled", enabled);
     return this.#controller().setEnabled(enabled);
+  }
+  async inspectAttempts() {
+    return this.#controller().inspectAttempts();
+  }
+  resolveAbsent(input: Parameters<Publisher["resolveAbsent"]>[0]) {
+    return this.#controller().resolveAbsent(input);
   }
   async journalChanged(wake: JournalWake) {
     return this.#enabled() ? this.#controller().journalChanged(wake) : ("disabled" as const);

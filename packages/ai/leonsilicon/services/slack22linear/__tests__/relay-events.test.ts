@@ -192,3 +192,36 @@ test(
     assert.deepEqual((await status(second)).jobs, []);
   },
 );
+
+test(
+  "real workerd drains a legacy Linear job before allocating the optional relay backlog budget",
+  { timeout: 80_000 },
+  async (t) => {
+    const receiver = await listenLocal(async () => {
+      await sleep(750);
+      return new Response(null, { status: 503 });
+    });
+    t.after(() => receiver.close());
+    const harness = await createWorkerdHarness();
+    t.after(() => harness.close());
+    const runtime = await harness.start({
+      configs: [config],
+      vars: { RELAY_TEST_UPSTREAM: receiver.origin },
+      readyTimeoutMs: 45_000,
+    });
+    assert.equal(
+      (await runtime.fetch(runtime.origin + "/fixture/relay-backlog", { method: "POST" })).status,
+      204,
+    );
+    await eventually(async () => {
+      const response = await runtime.fetch(runtime.origin + "/admin/status", {
+        headers: { authorization: "Bearer admin-fixture" },
+      });
+      const { jobs } = (await response.json()) as { jobs: { id: string }[] };
+      return (
+        jobs.some(({ id }) => id.startsWith("backlog-")) &&
+        !jobs.some(({ id }) => id === "legacy-behind-relay")
+      );
+    }, 4_000);
+  },
+);

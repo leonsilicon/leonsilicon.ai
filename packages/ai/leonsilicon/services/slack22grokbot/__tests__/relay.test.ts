@@ -397,6 +397,13 @@ function fixture() {
         async beforeSend() {
           return upkeep;
         },
+        async reserveUpkeep() {
+          return upkeep ? "fixture-grant-reference" : null;
+        },
+        async renderUpkeep(reference) {
+          assert.equal(reference, "fixture-grant-reference");
+          return upkeep || null;
+        },
         async tick() {
           return { nextAt: null };
         },
@@ -731,11 +738,22 @@ test("Grok defaults, wait cap, approval quota, overlapping sends, failure rearm 
     await f.drain();
     assert.equal(toolSend(await f.relay.snapshot("urgent" + i)).budget.used, 26 + i);
   }
-  await f.relay.start("grok_bot_send", { ...args, wait_seconds: 0 }, "urgent-over");
+  const privateText = "Private fixture request text";
+  await f.relay.start(
+    "grok_bot_send",
+    { ...args, text: privateText, wait_seconds: 0 },
+    "urgent-over",
+  );
   await f.drain();
   const over = await f.relay.snapshot("urgent-over");
   assert.ok("ok" in over && !over.ok);
   assert.match(over.error.message, /30 of 25/);
+  assert.equal(
+    JSON.stringify(f.relay.store.rows("operation", { scope: "tool-done", limit: 100 })).includes(
+      privateText,
+    ),
+    false,
+  );
   const extend = { ...args, wait_seconds: 0, leon_approved_more: "yes, send twenty-five more" };
   await f.relay.start("grok_bot_send", extend, "approval");
   await f.drain();
@@ -1131,4 +1149,80 @@ test("an explicit browser approval is bound to the exact assignment and Slack ro
   const sent = toolSend(await f.relay.snapshot("approved-variant"));
   assert.equal(sent.launch_accepted, true);
   assert.equal(sent.task_bot_verified, false);
+});
+
+test("fenced Grok maintenance drops retained payloads and parks the exact Matrix effect across reopen", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  const old = f.clock.now() - 8 * 86_400_000;
+  const privateText = "private operation canary";
+  f.relay.store.put("outbox", "item", { text: privateText }, "!fixture:test", old);
+  f.relay.store.put(
+    "operation",
+    "batch:item",
+    { ids: ["item"], text: privateText, key: "fixture" },
+    "batch-pending",
+    old,
+  );
+  f.relay.store.put(
+    "operation",
+    "tool:item",
+    { fingerprint: "request", name: "grok_bot_send", args: { text: privateText } },
+    "tool-pending",
+    old,
+  );
+  f.relay.store.put(
+    "operation",
+    "mx:item",
+    { digest: "digest", room: "!fixture:test", generation: 1, at: old, attempts: 1 },
+    "matrix-pending",
+    old,
+  );
+  await f.relay.enable(false, 1);
+  f.restart();
+  const calls = f.requests.length;
+  await f.relay.watchdog();
+  assert.equal(f.requests.length, calls);
+  assert.equal(f.relay.store.rows("outbox", { limit: 10 }).length, 0);
+  assert.equal(
+    JSON.stringify(f.relay.store.rows("operation", { limit: 10 })).includes(privateText),
+    false,
+  );
+  assert.equal(f.relay.status().unresolved, 1);
+  assert.equal(
+    await f.relay.resolveEffect(
+      { kind: "matrix", id: "mx:item", proof: "changed", eventId: null },
+      1,
+    ),
+    false,
+  );
+  assert.equal(
+    await f.relay.resolveEffect(
+      { kind: "matrix", id: "mx:item", proof: "digest", eventId: "$accepted" },
+      1,
+    ),
+    true,
+  );
+  assert.equal(f.relay.status().unresolved, 0);
+});
+
+test("a launch reuses the stored upkeep reference after a lost send response and restart", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  f.upkeep("fixture-private-enrollment-command");
+  f.loseNextSend();
+  await f.relay.start("grok_bot_send", { ...f.args(), wait_seconds: 0 }, "upkeep-test");
+  await f.drain();
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, /^fixture-private-enrollment-command/);
+  const saved = JSON.stringify(f.relay.store.rows("operation", { limit: 20 }));
+  assert.equal(saved.includes("fixture-private-enrollment-command"), false);
+  assert.ok(saved.includes("fixture-grant-reference"));
+  f.restart();
+  await f.drain(30_000);
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.attempts.length, 2);
+  assert.equal(f.attempts[0], f.attempts[1]);
 });

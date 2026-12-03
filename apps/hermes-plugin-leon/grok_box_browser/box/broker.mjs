@@ -79,7 +79,7 @@ function tailnetProof(home) {
   });
 }
 
-export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch) {
+export async function heartbeatResult(config, brokerHealthy, tailnet, send = fetch) {
   const response = await send(config.url, {
     method: "POST",
     headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
@@ -93,7 +93,15 @@ export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch
     redirect: "error",
   });
   await response.body?.cancel();
-  return response.status === 204;
+  return response.status === 204 ? "accepted" : response.status === 410 ? "retired" : "refused";
+}
+
+export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch) {
+  return (await heartbeatResult(config, brokerHealthy, tailnet, send)) === "accepted";
+}
+
+export function heartbeatDelay(failures) {
+  return Math.min(15 * 60_000, heartbeatEveryMs * 2 ** Math.min(6, failures));
 }
 
 export function settings(env = process.env) {
@@ -730,6 +738,8 @@ async function main() {
   const broker = createBroker(config);
   const heartbeat = heartbeatSettings(config.home, path.resolve(process.argv[1]));
   let pulseTimer;
+  let stopping = false;
+  let failures = 0;
   async function pulse() {
     try {
       const tailnet = await tailnetProof(config.home);
@@ -740,16 +750,24 @@ async function main() {
       })
         .then(async (response) => response.ok && (await response.json()).ok === true)
         .catch(() => false);
-      const sent = await sendHeartbeat(heartbeat, brokerHealthy, tailnet);
-      if (!sent) process.stderr.write("box heartbeat refused\n");
+      const result = await heartbeatResult(heartbeat, brokerHealthy, tailnet);
+      if (result === "retired") {
+        process.stderr.write("box heartbeat retired\n");
+        return;
+      }
+      failures = result === "accepted" ? 0 : failures + 1;
+      if (result === "refused") process.stderr.write("box heartbeat refused\n");
     } catch {
+      failures++;
       process.stderr.write("box heartbeat unavailable\n");
     }
+    if (!stopping) pulseTimer = setTimeout(() => void pulse(), heartbeatDelay(failures)).unref();
   }
   const janitor = setInterval(() => broker.sweep(), 60_000);
   const shutdown = () => {
+    stopping = true;
     clearInterval(janitor);
-    clearInterval(pulseTimer);
+    clearTimeout(pulseTimer);
     broker.server.close();
     void broker.stopAll().finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
@@ -765,10 +783,7 @@ async function main() {
         version: VERSION,
       }) + "\n",
     );
-    if (heartbeat) {
-      void pulse();
-      pulseTimer = setInterval(() => void pulse(), heartbeatEveryMs).unref();
-    }
+    if (heartbeat) void pulse();
   });
 }
 

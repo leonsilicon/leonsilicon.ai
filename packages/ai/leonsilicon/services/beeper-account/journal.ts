@@ -134,6 +134,28 @@ export class Journal {
     );
   }
 
+  delivery(roomId: string, eventId: string, revision: number, boundary: number, now: number) {
+    const row = this.#find(eventId);
+    if (
+      !row ||
+      row.roomId !== roomId ||
+      row.rev !== revision ||
+      row.redacted ||
+      row.pending ||
+      row.ts < boundary ||
+      row.receivedAt < now - beeperDataRetention.journalMs
+    )
+      return null;
+    const unresolved = selectOne(
+      this.storage.sql.exec(
+        "SELECT 1 FROM pending_key WHERE room_id=? AND ts>=? LIMIT 1",
+        roomId,
+        row.ts,
+      ),
+    );
+    return unresolved ? null : entry(row);
+  }
+
   owner(roomId: string, eventId: string): string | undefined {
     const row = this.#find(eventId);
     return row?.roomId === roomId ? row.sender : undefined;

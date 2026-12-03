@@ -4,7 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { heartbeatSettings, heartbeatTailnetState, sendHeartbeat } from "../box/broker.mjs";
+import {
+  heartbeatDelay,
+  heartbeatResult,
+  heartbeatSettings,
+  heartbeatTailnetState,
+  sendHeartbeat,
+} from "../box/broker.mjs";
 
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 const release = {
@@ -56,4 +62,15 @@ test("a broker distinguishes Tailscale online, explicit logout and unknown state
   );
   assert.equal(heartbeatTailnetState({ BackendState: "Stopped" }), "unknown");
   assert.equal(heartbeatTailnetState(null), "unknown");
+});
+
+test("retired heartbeat stops while refusal delays are bounded", async () => {
+  const config = { url: "https://grok-box.test/box/health", token: "fixture", release };
+  const read = (status) =>
+    heartbeatResult(config, true, "online", async () => new Response(null, { status }));
+  assert.equal(await read(410), "retired");
+  assert.equal(await read(503), "refused");
+  assert.equal(heartbeatDelay(0), 20_000);
+  assert.equal(heartbeatDelay(1), 40_000);
+  assert.equal(heartbeatDelay(100), 900_000);
 });

@@ -146,12 +146,17 @@ void test(
         );
       }
       if (path === "/slack/internal/beeper/codex-thread") {
-        const { thread, after } = (await request.json()) as {
+        const { thread, after, exactTs } = (await request.json()) as {
           thread: typeof codexThread;
           after?: string;
+          exactTs?: string;
         };
         assert.deepEqual(thread, codexThread);
-        const replies = after ? codexReplies.filter((reply) => reply.ts > after) : [];
+        const replies = exactTs
+          ? codexReplies.filter((reply) => reply.ts === exactTs)
+          : after
+            ? codexReplies.filter((reply) => reply.ts > after)
+            : [];
         return Response.json({
           channel: thread.channel,
           cursor: replies.at(-1)?.ts ?? thread.root,
@@ -340,6 +345,7 @@ void test(
       const cardKey = "task-id/fixture-card";
       fakes.grok.cards.set(cardKey, {
         key: cardKey,
+        actionVersion: "7".repeat(64),
         bot: taskName,
         type: "widget",
         state: "pending",

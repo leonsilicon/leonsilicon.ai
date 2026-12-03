@@ -1165,41 +1165,89 @@ void test("retention records exact evictions for rows in the transferred journal
   assert.equal((await f.account.changes({ after: 0, roomId: other })).roomFloor, 0);
 });
 
-void test("review: off-mode retention leaves interrupted receive payloads", async (t) => {
+void test("off-mode retention drops abandoned captures and preserves applied scope holds", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
   f.server.addRoom(room);
   await f.open("shadow");
   await f.account.setMode("off", (await f.account.mode()).generation);
-
-  // Recreate durable state left by an interrupted round and a detached blocked gap.
   const captured = f.clock.now();
+  const other = "!other:test";
   f.database
-    .prepare("INSERT INTO sync_round VALUES (1,'sync',NULL,NULL,'capture',?,0,0)")
+    .prepare("INSERT INTO sync_round VALUES (1,'directory',NULL,NULL,'capture',?,0,0)")
     .run(captured);
-  f.database.prepare("INSERT INTO sync_stage VALUES (1,0,1,?,?,?)").run(room, "[]", 2);
   f.database
-    .prepare("INSERT INTO room_gap VALUES (?,'old',NULL,NULL,'blocked',NULL,2,?,1,NULL)")
-    .run(room, captured);
-  f.database.prepare("INSERT INTO gap_event VALUES (2,?,1,?)").run(room, "[]");
-
+    .prepare("INSERT INTO sync_round VALUES (2,'sync','begin','end','timeline',?,0,0)")
+    .run(captured);
+  f.database.prepare("INSERT INTO round_room VALUES (2,?,'join',0,NULL)").run(other);
+  const stage = f.database.prepare(
+    "INSERT INTO sync_stage(round_id,section,ordinal,room_id,payload,bytes) VALUES (?,5,1,?,?,?)",
+  );
+  stage.run(1, room, "[1]", 3);
+  stage.run(2, other, "[2]", 3);
+  f.restart();
   const requests = f.trace.length;
   f.clock.advance(8 * 86_400_000);
   f.account.pruneLocalRetention(f.clock.now());
+  f.restart();
   assert.equal(f.trace.length, requests);
+  assert.deepEqual(f.database.prepare("SELECT payload FROM sync_stage").all(), []);
+  assert.deepEqual(f.database.prepare("SELECT id FROM sync_round").all(), []);
+  const row = f.database
+    .prepare("SELECT room_id,from_token,reason FROM room_gap WHERE round_id=2")
+    .get();
   assert.deepEqual(
-    f.database
-      .prepare("SELECT payload FROM sync_stage")
-      .all()
-      .map((r) => r.payload),
-    ["[]"],
+    { ...row },
+    { room_id: other, from_token: "begin", reason: "sync_payload_expired" },
   );
+});
+
+void test("permanent verifier failures park across restarts and reopen only the exact scope", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  const now = f.clock.now();
+  const seed = f.database.prepare(
+    "INSERT INTO coverage_verification(room_id,event_id,payload,opened_at,due_at) VALUES (?,?,?,?,?)",
+  );
+  for (const id of ["$blocked-a", "$blocked-b"])
+    seed.run(room, id, JSON.stringify([room, id, sender, "m.room.message"]), now, now);
+  let reads = 0;
+  f.server.injectFault(
+    (request) => decodeURIComponent(new URL(request.url).pathname).includes("/event/$blocked-"),
+    {
+      kind: "reply",
+      response: () => {
+        reads++;
+        return Response.json({ errcode: "M_FORBIDDEN" }, { status: 403 });
+      },
+    },
+    11,
+  );
+  for (let step = 0; step < 12; step++) {
+    f.clock.advance(5 * 60_000);
+    await f.run();
+  }
+  assert.equal(reads, 10);
+  assert.equal(f.account.coverage().oldestGap?.reason, "event_verification_parked");
+  f.restart();
+  f.clock.advance(5 * 60_000);
+  await f.run();
+  assert.equal(reads, 10);
+  assert.equal(await f.account.reopenVerification("!wrong:test", "$blocked-a"), false);
+  assert.equal(await f.account.reopenVerification(room, "$blocked-a"), true);
+  await f.run();
+  assert.equal(reads, 11);
+  const states = f.database
+    .prepare("SELECT event_id,parked FROM coverage_verification ORDER BY event_id")
+    .all();
   assert.deepEqual(
-    f.database
-      .prepare("SELECT payload FROM gap_event")
-      .all()
-      .map((r) => r.payload),
-    ["[]"],
+    states.map(({ event_id, parked }) => [event_id, parked]),
+    [
+      ["$blocked-a", 0],
+      ["$blocked-b", 1],
+    ],
   );
 });
 

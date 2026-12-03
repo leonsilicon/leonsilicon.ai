@@ -27,6 +27,16 @@ export interface Reply {
 export type ParkReason = "generation_changed" | "retry_window_expired";
 const coords = (t: SlackThread) => [t.team, t.channel, t.root] as const;
 
+export function expireCodexReplies(sql: CodexSql, cutoff: number) {
+  sql.exec(
+    `UPDATE replies SET text=NULL,
+       park_reason=CASE WHEN started IS NOT NULL OR parked=1 THEN 'payload_expired' ELSE NULL END,
+       parked=CASE WHEN started IS NOT NULL OR parked=1 THEN 1 ELSE 0 END
+       WHERE rowid IN (SELECT rowid FROM replies WHERE text IS NOT NULL AND CAST(ts AS REAL)*1000<=? LIMIT 100)`,
+    cutoff,
+  );
+}
+
 export class CodexStore {
   readonly #sql: CodexSql;
 
@@ -174,7 +184,7 @@ export class CodexStore {
   exportLegacy() {
     if (
       this.#sql.exec(
-        "SELECT 1 FROM replies WHERE text IS NOT NULL AND (started IS NOT NULL OR parked=1) LIMIT 1",
+        "SELECT 1 FROM replies WHERE park_reason='payload_expired' OR (text IS NOT NULL AND (started IS NOT NULL OR parked=1)) LIMIT 1",
       ).length
     )
       throw new Error("Reconcile ambiguous Codex replies before rollback");
@@ -240,13 +250,23 @@ export class CodexStore {
   }
 
   #replyOrder = `NOT EXISTS (SELECT 1 FROM replies e WHERE e.team=p.team AND e.channel=p.channel
-    AND e.root=p.root AND e.text IS NOT NULL AND (length(e.ts), e.ts)<(length(p.ts), p.ts))`;
+    AND e.root=p.root AND (e.text IS NOT NULL OR e.park_reason='payload_expired') AND (length(e.ts), e.ts)<(length(p.ts), p.ts))`;
 
   #dueRoutes = `SELECT team, channel, root, read_due AS at FROM routes
     UNION ALL
     SELECT p.team, p.channel, p.root, p.due AS at
     FROM replies p JOIN routes r USING(team, channel, root)
     WHERE r.archived=0 AND (r.receipt IS NOT NULL OR r.legacy_ready=1) AND p.text IS NOT NULL AND p.parked=0 AND ${this.#replyOrder}`;
+
+  resolveExpired(thread: SlackThread, ts: string): boolean {
+    return (
+      this.#sql.exec(
+        "UPDATE replies SET parked=0,park_reason='operator_resolved' WHERE team=? AND channel=? AND root=? AND ts=? AND park_reason='payload_expired' RETURNING ts",
+        ...coords(thread),
+        ts,
+      ).length === 1
+    );
+  }
 
   nextDue(): number | null {
     const at = this.#sql.exec(`SELECT min(at) as at FROM (${this.#dueRoutes})`)[0]?.at;
@@ -273,7 +293,7 @@ export class CodexStore {
   earliest(route: Route): Reply | undefined {
     const [row] = this.#sql.exec(
       `SELECT ts, text, due, started, generation, parked FROM replies
-       WHERE team=? AND channel=? AND root=? AND text IS NOT NULL ORDER BY length(ts), ts LIMIT 1`,
+       WHERE team=? AND channel=? AND root=? AND (text IS NOT NULL OR park_reason='payload_expired') ORDER BY length(ts), ts LIMIT 1`,
       ...coords(route),
     );
     return (

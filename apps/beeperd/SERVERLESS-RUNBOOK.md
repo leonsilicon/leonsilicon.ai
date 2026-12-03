@@ -149,7 +149,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    inbox status
    ```
 
-4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. Resolve unexplained gaps ahead of the fence. Make an old-side snapshot in shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
+4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. A repeated verification failure parks after five attempts. Once the source is available, use the authenticated `admin /admin/coverage/retry-event "$RETRY_EVENT"` command with JSON containing the held `roomId` and `eventId`. Verify the exact hold clears in status after readback. Resolve unexplained gaps ahead of the fence. Make an old-side snapshot in shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
 
    ```sh
    export_go old-shadow "$SHADOW_GEN"
@@ -182,7 +182,12 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    BEEPERD_HOME="$GO_HOME" sh "$OLD_INSTALL/beeperd/install.sh"
    BEEPERD_BIN="$GO_HOME/bin/beeperd"
    "$BEEPERD_BIN" version
-   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence engage
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence engage > "$PRIVATE_RUN/old-writer-fence.json"
+   GO_FENCE_ID=$(node -e '
+     const fence = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).writer_fence;
+     if (!fence?.id || fence.deviceId !== process.argv[2]) process.exit(1);
+     console.log(fence.id);
+   ' "$PRIVATE_RUN/old-writer-fence.json" "$OLD_DEVICE") || exit 1
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" start
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" status
    ```
@@ -236,6 +241,8 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
    For Grok, verify the scoped roster exposes provider action versions and exact card reads before opening approvals. If enabling exact browser assignment approval, provision `SLACK22GROKBOT_BROWSER_APPROVALS` with the approved assignment hashes before enabling Grok. Existing-task follow-ups use the already verified Slack task route.
 
+   For Linear, inspect `GET /admin/linear/effects` with the inbox admin bearer. After fencing and draining both writers and confirming the exact digest is absent, post its `type`, optional `roomId`, `signature` and current `expectedGeneration` to the same path. Inspect the result and the next status. An imported reservation with no phase is treated as ambiguous.
+
    Use the Grok admin bearer with `GET /admin/effects` to inspect unresolved posts, interactions, mirrors, retirements and overdue launches. After fencing both the account and relay and draining in-flight work, use `POST /admin/effects` with the relay's `expectedGeneration` and the exact inspected identity. For a `mirror`, include `id`, `proof` and the verified receipt `ts`, or `null` after proving absence. For an `approval-post`, use the card key as `id` and include `revision`, `startedAt` and the verified `ts` or `null`. For an `approval-answer`, include the card key as `id`, `revision`, `interaction` and the confirmed `applied` verdict. For `retire` or `launch`, include `id` and `proof`. Release a retirement only after proving the previous delete ended without effect. Release an overdue launch only after confirming the parent will no longer delegate the old receipt. The relay also checks that the exact named task is absent from the current roster.
 
 ## Roll back and retire
@@ -261,7 +268,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    inbox status
    ```
 
-   Require `fenced: true`, an empty ambiguity list, positive downstream drain/receipt checks and no Worker pusher on the intended Matrix device. Check pending Matrix sends, Linear account-data writes, feed marker receipts, Codex replies, Grok route effects, approvals, and repair actions. An already dispatched request may settle after changing mode. Keep unresolved consumers paused. If the Matrix token was revoked, confirm provider-side pusher removal through Leon's verified device. After a shadow-only abort, Leon revokes the exact new device and verifies the old device still exists. Submit the recorded Worker identity to `POST /admin/device/retire` only after the provider-side checks. This endpoint deletes the local shadow object, including session and crypto state, and refuses a promoted account. Re-check empty device status after the object reopens.
+   Require `fenced: true`, an empty ambiguity list, positive downstream drain/receipt checks and no Worker pusher on the intended Matrix device. Check pending Matrix sends, Linear account-data writes, feed marker receipts, Codex replies, Grok route effects, approvals, and repair actions. An already dispatched request may settle after changing mode. Keep unresolved consumers paused. If a Grok Matrix operation payload expired, inspect its exact room, key and digest through `GET /admin/effects`. Reconcile the corresponding inbox transaction first. Then post `kind: "matrix"`, the inspected `id` and `proof`, the relay's `expectedGeneration`, and the verified `eventId` or `null` after proving absence. For an expired Codex reply, reconcile the Matrix ledger, then post the exact `team`, `channel`, `root`, `ts` and inbox `expectedGeneration` to `/admin/codex/resolve-expired`. These operations settle holds without replaying expired text. If the Matrix token was revoked, confirm provider-side pusher removal through Leon's verified device. After a shadow-only abort, Leon revokes the exact new device and verifies the old device still exists. Submit the recorded Worker identity to `POST /admin/device/retire` only after the provider-side checks. This endpoint deletes the local shadow object, including session and crypto state, and refuses a promoted account. Re-check empty device status after the object reopens.
 
    While off and idle, `inbox drain-account` retires local send attempts with no first event PUT and reconciles account-data. For a dispatched send, use `inbox drain-account --txn "$TXN" --event "$MATRIX_EVENT_ID"` to verify the exact event. Omit `--event` to search the latest room page. Check that the transaction disappears from `effects.sends`. Unmatched or inaccessible receipts stay parked.
 
@@ -276,17 +283,20 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
 3. After completed promotion, export both sides while old outputs remain fenced. Take the Go export after stopping its receive-only daemon with `stop_checked`, or against a coherent stopped copy. Pass the same explicit Codex and repair paths as for `final-go`. If the old host differs from the operator host, transfer the complete `reverse-baseline` directory to the operator's `$PRIVATE_RUN`, compare checksums for every file before materializing, and transfer the complete audited `restore` directory back before installing. Keep the old daemon and producer processes quiesced from the final Go snapshot through installation. Run rollback preview before materializing a fresh private Go-compatible directory.
 
-   ```sh
-   inbox migration export-worker --output "$PRIVATE_RUN/reverse"
-   # Run on the old host, with the same OFF_GEN and actual paths from final-go.
-   stop_checked || exit 1
+   ```bash
    # Stopped Go rollback checkpoint
+   stop_checked || exit 1
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence checkpoint | node -e '
      const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
      if (!process.argv[1] || result.writer_fence?.id !== process.argv[1]) process.exit(1);
    ' "${GO_FENCE_ID:?}" || exit 1
    ( flock -n 9 && export_go reverse-baseline "$OFF_GEN" ) 9>> "$GO_HOME/state/owner.lock"
-   # Continue on the operator host after verifying the transferred reverse-baseline.
+   ```
+
+   After verifying the transferred reverse baseline, continue on the operator host.
+
+   ```sh
+   inbox migration export-worker --output "$PRIVATE_RUN/reverse"
    inbox migration prepare-rollback --source "$PRIVATE_RUN/reverse" --baseline "$PRIVATE_RUN/reverse-baseline" --cutover "$PRIVATE_RUN/final-go" --device "$OLD_DEVICE" --output "$PRIVATE_RUN/restore" --dry-run
    inbox migration prepare-rollback --source "$PRIVATE_RUN/reverse" --baseline "$PRIVATE_RUN/reverse-baseline" --cutover "$PRIVATE_RUN/final-go" --device "$OLD_DEVICE" --output "$PRIVATE_RUN/restore"
    ```

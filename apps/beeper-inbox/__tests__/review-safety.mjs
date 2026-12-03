@@ -370,6 +370,12 @@ test("the final Go rollback snapshot requires a stopped receiver and the same fe
     checkpointdir=$(mktemp -d)
     trap 'rm -rf "$checkpointdir"' EXIT
     cd "$checkpointdir"
+    mkdir -p "$GO_HOME/state"
+    stop_checked() {
+      result=$(BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop) || return 1
+      test "$result" = '{"stopped":true}' && test ! -S "$OLD_SOCKET"
+    }
+    flock() { test "$*" = "-n 9"; }
     export_go() { test -f stop-marker && printf '%s\\n' "$*"; }
     ${script}
   `,

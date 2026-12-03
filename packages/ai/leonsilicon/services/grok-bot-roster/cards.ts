@@ -8,6 +8,7 @@
  * the card's outcome in sibling fields (`respondedValue`, `credentialResolution`, …) or in the
  * card's own `status`. Shapes and calls are from Grok Bot 1.3.0 (2026-11-30).
  */
+import { createHash } from "node:crypto";
 import { grokApprovalDigest, normalizeGrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { GrokBotApiError, type GrokBotApi } from "#api";
 import type { ApiBot } from "#roster";
@@ -37,6 +38,7 @@ export interface CardField {
 export interface Card {
   /** `<agent ID>/<entry ID>`. */
   key: string;
+  actionVersion?: string;
   agent_id: string;
   entry_id: string;
   /** The bot's name. */
@@ -956,6 +958,8 @@ export interface CardList {
   gone: string[];
   /** A bot is working or a card is waiting: worth asking again in a few seconds. */
   hot: boolean;
+  exact?: string;
+  unavailable?: string[];
 }
 
 export interface AnswerArgs {
@@ -963,7 +967,10 @@ export interface AnswerArgs {
   option: string;
   values?: Record<string, string>;
   expectedAction?: string;
+  expectedVersion?: string;
   interactionId?: string;
+  scoped?: boolean;
+  legacyPresentation?: boolean;
 }
 
 export interface Answered {
@@ -972,6 +979,55 @@ export interface Answered {
   done: boolean;
   outcome?: string;
   note?: string;
+}
+
+/** Include the resolver's native calls using synthetic input and every advertised option mapping. */
+function actionVersion(draft: Draft, agentId: string, entryId: string, thread: Card["slack"]) {
+  if (draft.state !== "pending" || !draft.act || draft.onepassword) return undefined;
+  const { act, fields: _fields, ...presentation } = draft;
+  const fields = draft.fields;
+  const values = Object.fromEntries(
+    fields.map((field) => [field.key, field.choices?.[0]?.value ?? "fixture-field-" + field.key]),
+  );
+  const options = draft.options.map(({ id }) => id);
+  if (fields.length && !options.includes("submit")) options.push("submit");
+  if (options.length + fields.reduce((n, field) => n + (field.choices?.length ?? 0), 0) > 512)
+    return undefined;
+  const sample = (option: string, form: Record<string, string>) => {
+    try {
+      return act(option, form).calls;
+    } catch (error) {
+      if (!(error instanceof CardRefused)) throw error;
+      return null;
+    }
+  };
+  const actions = options.map((option) => [option, sample(option, values)]);
+  const mappings = fields.flatMap((field) =>
+    (field.choices ?? []).map((choice) => [
+      field.key,
+      choice.value,
+      sample("submit", { ...values, [field.key]: choice.value }),
+    ]),
+  );
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        agentId,
+        entryId,
+        thread,
+        presentation,
+        fields.map(({ initial: _initial, ...field }) => field),
+        actions,
+        mappings,
+      ]),
+    )
+    .digest("hex");
+}
+
+export class CardReadUnavailable extends Error {
+  constructor() {
+    super("The exact Grok card read is unavailable");
+  }
 }
 
 /** Leon's bots' cards: lists the ones waiting for him, and answers one. */
@@ -995,9 +1051,30 @@ export class Cards {
    * The cards waiting for Leon, plus the current state of each card in `track` (the ones Hermes has
    * on screen). Reads the transcript of every bot that worked lately or has a tracked card.
    */
-  async list(track: string[] = []): Promise<CardList> {
+  async list(track: string[] = [], scoped = false, exact?: string): Promise<CardList> {
+    if (scoped && exact) {
+      const [agentId, entryId] = split(exact);
+      const bot = (await this.bots(true)).find((candidate) => candidate.agentId === agentId);
+      if (!bot || !entryId) return { cards: [], gone: [exact], hot: false, exact };
+      try {
+        const read = await this.read(
+          bot,
+          new Set([entryId]),
+          this.now(),
+          this.lookups(),
+          false,
+          true,
+        );
+        const card = read.find(({ card }) => card.key === exact)?.card;
+        return card
+          ? { cards: [card], gone: [], hot: card.state === "pending", exact }
+          : { cards: [], gone: [exact], hot: false, exact };
+      } catch {
+        return { cards: [], gone: [], unavailable: [exact], hot: false, exact };
+      }
+    }
     const now = this.now();
-    const bots = await this.bots();
+    const bots = await this.bots(scoped);
     const tracked = new Map<string, Set<string>>();
     for (const key of track) {
       const [agentId, entryId] = split(key);
@@ -1030,8 +1107,24 @@ export class Cards {
     const read = bots.filter(
       (bot) => working(bot) || idle(bot) < ACTIVE_MS || tracked.has(bot.agentId ?? ""),
     );
+    const unavailable: string[] = [];
     const found = await Promise.all(
-      read.map((bot) => this.read(bot, tracked.get(bot.agentId ?? "") ?? new Set(), now, lookups)),
+      read.map(async (bot) => {
+        try {
+          return await this.read(
+            bot,
+            tracked.get(bot.agentId ?? "") ?? new Set(),
+            now,
+            lookups,
+            false,
+            scoped,
+          );
+        } catch (error) {
+          if (!scoped) throw error;
+          unavailable.push(...track.filter((key) => split(key)[0] === bot.agentId));
+          return [];
+        }
+      }),
     );
     const cards: Card[] = [];
     for (const [index, drafts] of found.entries()) {
@@ -1051,6 +1144,7 @@ export class Cards {
     return {
       cards,
       gone,
+      ...(unavailable.length ? { unavailable } : {}),
       hot:
         cards.some((card) => card.state === "pending") ||
         bots.some((bot) => working(bot) || idle(bot) < HOT_MS),
@@ -1063,12 +1157,27 @@ export class Cards {
     option,
     values = {},
     expectedAction,
+    expectedVersion,
     interactionId,
+    scoped,
+    legacyPresentation,
   }: AnswerArgs): Promise<Answered> {
     const [agentId, entryId] = split(key);
-    const bot = (await this.bots()).find((candidate) => candidate.agentId === agentId);
-    if (!bot || !entryId) throw new CardRefused("That bot is gone, and its card with it.");
-    const drafts = await this.read(bot, new Set([entryId]), this.now(), this.lookups(), true);
+    let drafts;
+    let bot;
+    try {
+      bot = (await this.bots(scoped)).find((candidate) => candidate.agentId === agentId);
+      if (!bot || !entryId) throw new CardRefused("That bot is gone, and its card with it.");
+      drafts = await this.read(bot, new Set([entryId]), this.now(), this.lookups(), true, scoped);
+    } catch (error) {
+      if (
+        scoped &&
+        !(error instanceof CardRefused) &&
+        !(error instanceof GrokBotApiError && error.signedOut)
+      )
+        throw new CardReadUnavailable();
+      throw error;
+    }
     const found = drafts.find(({ card }) => card.entry_id === entryId);
     if (!found) throw new CardRefused("That card is no longer in the bot's recent history.");
     if (found.card.state !== "pending")
@@ -1078,11 +1187,14 @@ export class Cards {
     const step = found.act(option, values);
     const taken = { agent_id: agentId, entry_id: entryId, type: found.card.type, option };
     if (expectedAction !== undefined || interactionId !== undefined) {
-      const normalized = normalizeGrokCard(found.card);
+      const normalized = normalizeGrokCard(
+        legacyPresentation ? { ...found.card, actionVersion: undefined } : found.card,
+      );
       if (
         !expectedAction ||
         !interactionId ||
         !normalized ||
+        (scoped && (!expectedVersion || normalized.actionVersion !== expectedVersion)) ||
         (await grokApprovalDigest(normalized)) !== expectedAction
       )
         throw new CardRefused("The pending card changed. Refresh the Slack approval.");
@@ -1146,8 +1258,9 @@ export class Cards {
     };
   }
 
-  private async bots(): Promise<Bot[]> {
+  private async bots(strict = false): Promise<Bot[]> {
     const response = await this.api.call<{ agents?: Bot[] }>("ListGrokBotAgents", {});
+    if (strict && !Array.isArray(response.agents)) throw new CardReadUnavailable();
     return (response.agents ?? []).filter((bot) => bot.agentId);
   }
 
@@ -1187,6 +1300,7 @@ export class Cards {
     now: number,
     lookups: Lookups,
     withActs = false,
+    strict = false,
   ): Promise<{ card: Card; act?: Act }[]> {
     const agentId = bot.agentId ?? "";
     const rows: Row[] = [];
@@ -1202,16 +1316,22 @@ export class Cards {
           ...(before ? { beforeSeq: before } : {}),
         },
       );
+      if (strict && !Array.isArray(response.entries)) throw new CardReadUnavailable();
       const entries = response.entries ?? [];
       for (const entry of entries) {
         const row = entry.body ? decode(entry.body) : null;
+        if (!row && strict) throw new CardReadUnavailable();
         if (!row) continue;
         rows.push(row);
         if (row.id) missing.delete(row.id);
       }
       // Newest first: the last row is the oldest, and the next page ends before it.
-      before = entries.at(-1)?.seq;
-      if (!missing.size || !before || entries.length < (page === 0 ? TAIL : PAGE)) break;
+      const next = entries.at(-1)?.seq;
+      const complete = entries.length < (page === 0 ? TAIL : PAGE);
+      if (strict && missing.size && !complete && (!next || next === before || page === MAX_PAGES))
+        throw new CardReadUnavailable();
+      before = next;
+      if (!missing.size || !before || complete) break;
     }
     rows.reverse();
 
@@ -1248,6 +1368,7 @@ export class Cards {
           lookups,
         });
       } catch (error) {
+        if (strict && wanted.has(row.id)) throw new CardReadUnavailable();
         this.log("card_unreadable", {
           agent_id: agentId,
           entry_id: row.id,
@@ -1259,6 +1380,7 @@ export class Cards {
       if (!draft) continue;
       const { act, ...shown } = draft;
       const asked = number(row.timestampMs);
+      const version = actionVersion(draft, agentId, row.id, thread);
       found.push({
         card: {
           key: `${agentId}/${row.id}`,
@@ -1266,6 +1388,7 @@ export class Cards {
           entry_id: row.id,
           bot: bot.name ?? "",
           ...shown,
+          ...(version ? { actionVersion: version } : {}),
           title: clip(oneLine(shown.title), 300),
           lines: shown.lines.map((line) => clip(line.trim(), 600)).filter(Boolean),
           ...(shown.code ? { code: clip(shown.code, 1500) } : {}),

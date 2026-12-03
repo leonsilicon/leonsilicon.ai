@@ -1,7 +1,7 @@
 import { GrokBotApiError, type GrokBotApi } from "#api";
-import { CardRefused, type Cards } from "#cards";
+import { CardReadUnavailable, CardRefused, type Cards } from "#cards";
 import type { RosterConfig } from "#config";
-import { Refused, type Roster } from "#roster";
+import { DeleteReadUnavailable, Refused, type Roster } from "#roster";
 
 export const VERSION = "2.3.0";
 
@@ -27,6 +27,8 @@ async function run(work: () => Promise<unknown>): Promise<ToolResult> {
   try {
     return result(await work());
   } catch (error) {
+    if (error instanceof DeleteReadUnavailable)
+      return result({ ok: false, error: error.message, notAttempted: true }, true);
     if (error instanceof Refused) return result({ ok: false, refused: error.message }, true);
     if (error instanceof GrokBotApiError && error.signedOut)
       return result(
@@ -113,6 +115,8 @@ async function serveCards(
 ): Promise<Response> {
   let body: {
     track?: unknown;
+    exact?: unknown;
+    expectedVersion?: unknown;
     key?: unknown;
     option?: unknown;
     values?: unknown;
@@ -129,15 +133,27 @@ async function serveCards(
       const track = Array.isArray(body.track)
         ? body.track.filter((key): key is string => typeof key === "string").slice(0, 100)
         : [];
-      const result = await cards.list(track);
+      const exact = scoped && typeof body.exact === "string" ? body.exact : undefined;
+      if (
+        scoped &&
+        body.exact !== undefined &&
+        (!exact || exact.length > 512 || !exact.includes("/"))
+      )
+        return reply(400, { ok: false, error: "invalid_exact_card" });
+      const result = await cards.list(track, scoped, exact);
       return reply(200, {
         ok: true,
         ...result,
-        cards: scoped ? result.cards.filter((card) => !card.onepassword) : result.cards,
+        cards: scoped
+          ? result.cards.filter((card) => !card.onepassword)
+          : result.cards.map(({ actionVersion: _version, ...card }) => card),
       });
     }
     const expectedAction = text(body.expectedAction);
     const interactionId = text(body.interactionId);
+    const expectedVersion = text(body.expectedVersion);
+    if (scoped && !/^[a-f0-9]{64}$/.test(expectedVersion))
+      return reply(400, { ok: false, error: "invalid_action_version" });
     if (
       (scoped || expectedAction || interactionId) &&
       (!/^[a-f0-9]{64}$/.test(expectedAction) || !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(interactionId))
@@ -154,9 +170,12 @@ async function serveCards(
         option: text(body.option),
         values,
         ...(expectedAction ? { expectedAction, interactionId } : {}),
+        ...(scoped ? { scoped, expectedVersion } : { legacyPresentation: true }),
       }),
     );
   } catch (error) {
+    if (scoped && error instanceof CardReadUnavailable)
+      return reply(200, { ok: false, error: error.message, notAttempted: true });
     if (error instanceof CardRefused) return reply(200, { ok: false, error: error.message });
     if (error instanceof GrokBotApiError && error.signedOut)
       return reply(502, {

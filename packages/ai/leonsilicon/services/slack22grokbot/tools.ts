@@ -52,6 +52,7 @@ interface Plan {
   sentAt: number;
   key: string;
   text: string;
+  upkeep?: string;
 }
 interface ToolIntent {
   fingerprint: string;
@@ -287,7 +288,11 @@ export class RelayTools {
           "operation",
           row.id,
           {
-            ...row.value,
+            fingerprint: row.value.fingerprint,
+            generation: row.value.generation,
+            name: row.value.name,
+            started: row.value.started,
+            attempts: row.value.attempts,
             result: toolError(
               "The cached Grok result has expired. Read the task before sending again.",
             ),
@@ -300,12 +305,12 @@ export class RelayTools {
     return expired.length === 25;
   }
 
-  budgetError(target: Bot, text: string) {
+  budgetError() {
     const budget = this.runtime.budget();
     return (
       `Hourly budget reached: ${budget.used} of ${budget.limit} relayed Grok bot messages in the last hour (frees up in about ${budget.resetsInMinutes} min). ` +
       "Grok usage is limited, so Leon wants to be asked before more go out. Ask Leon in Slack (his DM or the task thread) whether to keep going, " +
-      `and quote what you still need to send to ${target.name}: "${prefix(text.trim(), 300)}". Do not retry until he answers. ` +
+      "Do not retry until he answers. " +
       "If he says yes, call grok_bot_send again with leon_approved_more set to his exact words; that allows 25 more this hour."
     );
   }
@@ -346,7 +351,7 @@ export class RelayTools {
     this.runtime.authorize(id, args.approval);
     const budget = this.runtime.budget();
     if (budget.remaining <= 0 && !(args.urgent && budget.urgentOver < 5))
-      throw new Refusal(this.budgetError(target, args.text));
+      throw new Refusal(this.budgetError());
     const pending = this.store.count("outbox", target.chatID);
     const claimed = !route && this.store.get<string>("relay_meta", "launch:" + identifier(thread));
     if (
@@ -386,6 +391,7 @@ export class RelayTools {
     }
     const key = "send-" + id.slice(5, 45);
     const text = compose([item], true);
+    const upkeep = await this.reserveUpkeep(key, item.followUp);
     const plan = {
       target,
       asked: asked.name,
@@ -396,6 +402,7 @@ export class RelayTools {
       key,
       text,
       routeId: route?.rosterId,
+      upkeep,
     };
     await this.runtime.checkLive(op.generation);
     this.store.atomic(() => {
@@ -476,6 +483,21 @@ export class RelayTools {
       throw new Refusal("The Grok parent bot's room changed");
   }
 
+  private async reserveUpkeep(key: string, followUp: boolean) {
+    if (followUp) return undefined;
+    return (await this.ports.box?.reserveUpkeep?.(key)) ?? undefined;
+  }
+
+  private async withUpkeep(text: string, reference?: string) {
+    if (!reference) return text;
+    const block = await this.ports.box?.renderUpkeep?.(reference);
+    if (!block) throw new Error("The original Grok upkeep grant is unavailable");
+    const result = block + "\n\n" + text;
+    if (result.length > 20_000)
+      throw new Refusal("Grok launch and upkeep exceed the Matrix message limit");
+    return result;
+  }
+
   async send(id: string, op: ToolIntent, args: SendArgs) {
     const plan = op.plan ?? (await this.plan(id, op, args));
     if (!plan) return;
@@ -483,7 +505,7 @@ export class RelayTools {
     await this.runtime.matrix({
       key: plan.key,
       room: plan.target.chatID,
-      text: plan.text,
+      text: await this.withUpkeep(plan.text, plan.upkeep),
       generation,
       urgent: args.urgent,
       budgeted: true,
@@ -725,6 +747,7 @@ export class RelayTools {
       text: string;
       generation: number;
       routeId?: string;
+      upkeep?: string;
     }>("operation", batchId);
     if (!saved) {
       const threadId = identifier(first.value.thread);
@@ -813,7 +836,9 @@ export class RelayTools {
       );
       await this.runtime.lease(this.runtime.defer(hotLease), true, generation);
       await this.runtime.checkLive(generation);
-      saved = { ids: items.map(({ id }) => id), key, text, generation, routeId };
+      const upkeep = await this.reserveUpkeep(key, Boolean(routeId));
+      await this.runtime.checkLive(generation);
+      saved = { ids: items.map(({ id }) => id), key, text, generation, routeId, upkeep };
       this.store.atomic(() => {
         for (const { value } of items) this.claim(value, batchId);
         this.store.put("operation", batchId, saved, "batch-pending", this.now());
@@ -829,7 +854,7 @@ export class RelayTools {
       await this.runtime.matrix({
         key: batch.key,
         room,
-        text: batch.text,
+        text: await this.withUpkeep(batch.text, batch.upkeep),
         generation,
         budgeted: true,
         fresh: async (reconciling) => {

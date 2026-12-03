@@ -223,6 +223,17 @@ export class BeeperInbox implements GrokSender {
         }
       };
       await authorize();
+      const writer = this.options.account.writer("codex");
+      if (writer.enabled && writer.generation === input.generation) {
+        this.ledger.scopedIntent(
+          roomId,
+          input.idempotencyKey,
+          JSON.stringify(["codex", input.team, input.channel, input.root]),
+          payloadHash("text", body, ""),
+          input.generation,
+          (this.options.clock ?? systemClock).now(),
+        );
+      }
       const delivery = await this.send.run({
         roomId,
         kind: "text",
@@ -245,6 +256,39 @@ export class BeeperInbox implements GrokSender {
             : { code: "unavailable", message: "the inbox request could not be completed" },
       };
     }
+  }
+
+  codexFollowUpReceipt(input: CodexFollowUp) {
+    const handoff = codexHandoff(input.channel, input.root, true);
+    const result = this.ledger.scopedIntent(
+      roomIdOf(input.roomId),
+      input.idempotencyKey,
+      JSON.stringify(["codex", input.team, input.channel, input.root]),
+      payloadHash("text", input.text, ""),
+      input.generation,
+    );
+    return result.state === "sent"
+      ? {
+          state: "sent" as const,
+          receipt: { ...result.receipt, slack_identifier: handoff.identifier },
+        }
+      : result;
+  }
+
+  async grokSendReceipt(input: {
+    roomId: string;
+    idempotencyKey: string;
+    text: string;
+    expectedGeneration: number;
+  }) {
+    const result = this.ledger.scopedIntent(
+      roomIdOf(input.roomId),
+      input.idempotencyKey,
+      "grok",
+      payloadHash("text", input.text, ""),
+      input.expectedGeneration,
+    );
+    return result.state === "sent" ? result.receipt : null;
   }
 
   initialCodexReceipt(input: CodexRouteRequest) {
@@ -493,6 +537,15 @@ export class BeeperInbox implements GrokSender {
     };
     const authority = await authorize();
     const hash = payloadHash("text", body, replyTo);
+    if (purpose === "grok" && explicit && scope.expectedGeneration !== undefined)
+      this.ledger.scopedIntent(
+        roomId,
+        explicit,
+        "grok",
+        hash,
+        scope.expectedGeneration,
+        (this.options.clock ?? systemClock).now(),
+      );
     if (provenance && authority) {
       this.ledger.rememberCodex(
         roomId,

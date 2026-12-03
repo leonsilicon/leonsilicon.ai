@@ -19,6 +19,7 @@ import {
   type ConsumerName,
   type Conversation,
   type DeviceStatus,
+  type FeedDeliveryRequest,
   type InboxAdminStatus,
   type InboxCallOptions,
   type InboxJournal,
@@ -210,6 +211,7 @@ export class BeeperAccount extends DurableObject<Settings> {
       mode:
         this.ctx.storage.kv.get("writer-transfer") &&
         mode === "live" &&
+        (this.#changing || !this.ctx.storage.kv.get("first-live-attempt")) &&
         this.#gates()[consumer] === true
           ? "live"
           : "off",
@@ -1175,6 +1177,17 @@ export class BeeperAccount extends DurableObject<Settings> {
     );
   }
 
+  grokMaintenanceDue() {
+    const kv = this.ctx.storage.kv;
+    return Boolean(this.#setup() && (kv.get("grok-native-state") || kv.get("migration-active")));
+  }
+
+  async grokSendReceipt(input: GrokSendIntent) {
+    if (!this.#setup()) return null;
+    const inbox = (await this.#components()).inbox;
+    return inbox.grokSendReceipt(input);
+  }
+
   async codexPolicy(roomId: string) {
     const gate = this.#writer("codex");
     if (!gate.enabled || !gate.verified) return { allowed: false, generation: gate.generation };
@@ -1197,6 +1210,11 @@ export class BeeperAccount extends DurableObject<Settings> {
     return (await this.#components()).inbox.initialCodexReceipt(input);
   }
 
+  async followUpReceipt(input: CodexFollowUpRequest) {
+    if (!this.#setup()) return { state: "unresolved" } as const;
+    return (await this.#components()).inbox.codexFollowUpReceipt(input);
+  }
+
   async sendFollowUp(input: CodexFollowUpRequest) {
     if (!this.#writer("codex").enabled) return offline();
     return this.#track(async () => (await this.#components()).inbox.sendCodexFollowUp(input));
@@ -1212,6 +1230,20 @@ export class BeeperAccount extends DurableObject<Settings> {
     return this.#track(async () =>
       (await this.#components()).metadata.publishMetadataChecked(input),
     );
+  }
+
+  async abandonUnsentMetadata(
+    input: Parameters<NonNullable<MetadataAccount["abandonUnsentMetadata"]>>[0],
+  ) {
+    if (!this.#writer("linear").enabled) return false;
+    return (await this.#components()).metadata.abandonUnsentMetadata(input);
+  }
+
+  async resolveAbsentMetadata(
+    input: Parameters<NonNullable<MetadataAccount["resolveAbsentMetadata"]>>[0],
+  ) {
+    if (this.#mutations || this.#changing || this.#writer("linear").mode !== "off") return false;
+    return (await this.#components()).metadata.resolveAbsentMetadata(input);
   }
 
   async requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
@@ -1276,6 +1308,10 @@ export class BeeperAccount extends DurableObject<Settings> {
     return this.#controller().retryBlockedCoverage(kind);
   }
 
+  retryVerification(roomId: string, eventId: string) {
+    return this.#controller().reopenVerification(roomId, eventId);
+  }
+
   async refreshDirectory() {
     if ((await this.mode()).mode === "off") throw new Error("Account receive disabled");
     const dueAt = Date.now();
@@ -1327,6 +1363,36 @@ export class BeeperAccount extends DurableObject<Settings> {
       return { entries: [], head: 0, floor: 0, cursor: input.after, coveredSince: 0, more: false };
     return this.#controller().changes(input);
   }
+  feedDeliverySnapshot(feed: FeedName, input: FeedDeliveryRequest) {
+    if (
+      !feedNames.includes(feed) ||
+      typeof input?.roomId !== "string" ||
+      typeof input.eventId !== "string" ||
+      !Number.isSafeInteger(input.revision) ||
+      !this.#setup()
+    )
+      return null;
+    const controller = this.#controller();
+    return this.ctx.storage.transactionSync(() => {
+      const state = this.#modeState();
+      if (
+        state.mode !== "live" ||
+        state.signed_out ||
+        this.#gates()[feed] !== true ||
+        !this.ctx.storage.kv.get("writer-transfer") ||
+        this.ctx.storage.kv.get("first-live-attempt")
+      )
+        return null;
+      const snapshot = controller.feedDelivery(
+        input.roomId,
+        input.eventId,
+        input.revision,
+        feed.slice(0, -"2slack".length),
+      );
+      return snapshot ? { generation: state.generation, ...snapshot } : null;
+    });
+  }
+
   async feedChanges(feed: FeedName, input: Parameters<InboxJournal["changes"]>[0]) {
     if (!feedNames.includes(feed)) throw new Error("Invalid feed scope");
     const state = this.#modeState();

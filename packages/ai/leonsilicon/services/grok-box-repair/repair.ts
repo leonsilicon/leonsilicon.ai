@@ -325,6 +325,11 @@ export class GrokBoxRepairCore implements RelayBox {
     return true;
   }
 
+  async installationRetired(token: string, installation: string): Promise<boolean> {
+    if (!(await equalSecret(token, await this.#installationToken(installation)))) return false;
+    return this.#store.get<{ id: string }>("installation")?.id !== installation;
+  }
+
   async #installationToken(id: string): Promise<string> {
     const { release, origin } = this.#options;
     return (
@@ -383,11 +388,15 @@ export class GrokBoxRepairCore implements RelayBox {
   }
 
   async beforeSend(operationId: string) {
+    const reference = await this.reserveUpkeep(operationId);
+    return reference ? ((await this.renderUpkeep(reference)) ?? "") : "";
+  }
+
+  async reserveUpkeep(operationId: string): Promise<string | null> {
     if (!operationId || operationId.length > 512) throw new TypeError("Invalid relay operation ID");
+    if (!(await this.#canWrite())) return null;
     const grant = this.#store.lookup<Enrollment | null>("upkeep", operationId);
-    if (grant !== undefined)
-      return grant && this.#grantCurrent(grant) ? upkeepBlock(await this.#command(grant)) : "";
-    if (!(await this.#canWrite())) return "";
+    if (grant !== undefined) return grant?.id ?? null;
     const selected = this.#store.storage.transactionSync(() => {
       const raced = this.#store.lookup<Enrollment | null>("upkeep", operationId);
       if (raced !== undefined) return raced;
@@ -404,7 +413,13 @@ export class GrokBoxRepairCore implements RelayBox {
       this.#store.remember("upkeep", operationId, this.#at(ledgerMs), next);
       return next;
     });
-    return selected ? upkeepBlock(await this.#command(selected)) : "";
+    return selected?.id ?? null;
+  }
+
+  async renderUpkeep(reference: string): Promise<string | null> {
+    if (!(await this.#canWrite())) return null;
+    const grant = this.#store.lookup<Enrollment>("grant", reference);
+    return grant && this.#grantCurrent(grant) ? upkeepBlock(await this.#command(grant)) : null;
   }
 
   #finish(status: BoxRepairStatus) {

@@ -1,5 +1,7 @@
 import {
   isRecord,
+  grokApprovalDigest,
+  normalizeGrokCard,
   type GrokCard,
   type GrokRosterBot,
   type JsonObject,
@@ -221,14 +223,18 @@ export function fakeGrok() {
         });
       }
       case "/cards": {
+        const exact = typeof body.exact === "string" ? body.exact : undefined;
         const track: readonly unknown[] = Array.isArray(body.track) ? body.track : [];
-        const waiting = [...cards.values()].filter(
-          (card) => card.state === "pending" || track.includes(card.key),
+        const waiting = [...cards.values()].filter((card) =>
+          exact ? card.key === exact : card.state === "pending" || track.includes(card.key),
         );
         return Response.json({
           ok: true,
           cards: waiting,
-          gone: track.filter((key) => typeof key === "string" && !cards.has(key)),
+          gone: (exact ? [exact] : track).filter(
+            (key) => typeof key === "string" && !cards.has(key),
+          ),
+          ...(exact ? { exact } : {}),
           hot: waiting.some((card) => card.state === "pending"),
         });
       }
@@ -237,6 +243,15 @@ export function fakeGrok() {
         const card = cards.get(key);
         if (!card || card.state !== "pending")
           return Response.json({ ok: false, error: "card has ended" });
+        if (body.expectedVersion !== undefined) {
+          const current = normalizeGrokCard(card);
+          if (
+            !current ||
+            body.expectedVersion !== current.actionVersion ||
+            body.expectedAction !== (await grokApprovalDigest(current))
+          )
+            return Response.json({ ok: false, error: "card action changed" });
+        }
         card.state = "done";
         card.outcome = "answered";
         answered.push(key);

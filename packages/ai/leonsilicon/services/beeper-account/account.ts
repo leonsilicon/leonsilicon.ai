@@ -365,6 +365,19 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return reserved;
   }
 
+  async reopenVerification(roomId: string, eventId: string): Promise<boolean> {
+    const state = this.#state();
+    if (state.mode === "off" || state.signed_out || this.#running) return false;
+    const now = this.#clock.now();
+    const reopened = this.storage.transactionSync(() => {
+      if (!this.#events.reopenVerification(roomId, eventId, now)) return false;
+      this.#setJob("verification", now, 0);
+      return true;
+    });
+    await this.rearm();
+    return reopened;
+  }
+
   async requestDirectoryRefresh(maxAgeMs = 0): Promise<void> {
     const state = this.#state();
     if (state.mode === "off" || state.signed_out) return;
@@ -500,6 +513,31 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     );
   }
 
+  feedDelivery(roomId: string, eventId: string, revision: number, network: string) {
+    const room = this.#directory.roomInfo(roomId);
+    if (room?.network !== network) return null;
+    try {
+      const boundary = this.#readBoundary(roomId);
+      const round = this.#receive.round("sync");
+      if (
+        round &&
+        selectOne(
+          this.storage.sql.exec(
+            "SELECT 1 FROM round_room WHERE round_id=? AND room_id=?",
+            round.id,
+            roomId,
+          ),
+        )
+      )
+        return null;
+      const entry = this.#journal.delivery(roomId, eventId, revision, boundary, this.#clock.now());
+      return entry ? { room, entry } : null;
+    } catch (error) {
+      if (error instanceof RetryReceive) return null;
+      throw error;
+    }
+  }
+
   journalRetentionFloor() {
     return this.#journal.retentionFloor();
   }
@@ -536,7 +574,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         LEFT JOIN coverage_gap_job j USING(round_id,room_id)
         WHERE (j.detached=1 OR (r.phase<>'capture' AND r.kind='sync' AND g.state<>'closed'))
         UNION ALL
-        SELECT room_id,event_id,opened_at,'unresolved_event_verification','blocked' FROM coverage_verification
+        SELECT room_id,event_id,opened_at,CASE parked WHEN 1 THEN 'event_verification_parked' ELSE 'unresolved_event_verification' END,'blocked' FROM coverage_verification
       ) gaps WHERE (? IS NULL OR room_id=?)
         AND (? IS NULL OR COALESCE((SELECT network FROM rooms WHERE room_id=gaps.room_id),'unknown') IN (?,'unknown',''))
         ORDER BY opened_at,room_id LIMIT 1`,

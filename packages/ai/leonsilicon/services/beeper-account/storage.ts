@@ -178,8 +178,15 @@ export function migrate(storage: AccountStorage): void {
   const version = selectOne(
     storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
   )?.version;
-  if (version === 5) return;
-  if (version !== undefined && version !== 1 && version !== 2 && version !== 3 && version !== 4)
+  if (version === 6) return;
+  if (
+    version !== undefined &&
+    version !== 1 &&
+    version !== 2 &&
+    version !== 3 &&
+    version !== 4 &&
+    version !== 5
+  )
     throw new Error("Unsupported Beeper account schema");
   storage.transactionSync(() => {
     storage.sql.exec(schema);
@@ -192,6 +199,8 @@ export function migrate(storage: AccountStorage): void {
       )
         storage.sql.exec("ALTER TABLE " + table + " ADD COLUMN " + column);
     };
+    addColumn("coverage_verification", "attempts INTEGER NOT NULL DEFAULT 0");
+    addColumn("coverage_verification", "parked INTEGER NOT NULL DEFAULT 0");
     addColumn("gap_event", "received_at INTEGER NOT NULL DEFAULT 0");
     addColumn("gap_event", "bytes INTEGER NOT NULL DEFAULT 0");
     addColumn("coverage_gap_job", "due_at INTEGER NOT NULL DEFAULT 0");
@@ -228,8 +237,8 @@ export function migrate(storage: AccountStorage): void {
       AFTER DELETE ON gap_event BEGIN
         UPDATE coverage_gap_job SET staged_bytes=staged_bytes-OLD.bytes WHERE round_id=OLD.round_id AND room_id=OLD.room_id;
       END`);
-    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=5");
-    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (5)");
+    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=6");
+    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (6)");
   });
 }
 

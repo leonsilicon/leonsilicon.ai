@@ -121,6 +121,9 @@ export class SendLedger {
         "CREATE TABLE IF NOT EXISTS inbox_send_media (id TEXT, principal_hash TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (id, principal_hash))",
       );
       db.sql.exec(
+        "CREATE TABLE IF NOT EXISTS inbox_scoped_send (key TEXT PRIMARY KEY, scope TEXT NOT NULL, digest TEXT NOT NULL, generation INTEGER NOT NULL, at INTEGER NOT NULL)",
+      );
+      db.sql.exec(
         "CREATE TABLE IF NOT EXISTS inbox_codex_intent (key TEXT PRIMARY KEY, team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, at INTEGER NOT NULL)",
       );
     });
@@ -189,6 +192,64 @@ export class SendLedger {
       root,
     );
     return record ?? null;
+  }
+
+  scopedIntent(
+    room: string,
+    explicit: string,
+    scope: string,
+    digest: string,
+    generation: number,
+    at?: number,
+  ) {
+    const key = keyFor(explicit, room, "text", digest);
+    const [binding] = this.db.sql.exec<{ scope: string; digest: string; generation: number }>(
+      "SELECT scope,digest,generation FROM inbox_scoped_send WHERE key=?",
+      key,
+    );
+    const legacy = "k:" + room + ":" + explicit.trim();
+    const [row] = this.db.sql.exec<SendRecord>(
+      `SELECT s.* FROM sends s LEFT JOIN inbox_send_alias a ON s.key=a.send_key
+       WHERE s.room_id=? AND (s.key IN (?,?) OR a.key IN (?,?)) LIMIT 1`,
+      room,
+      key,
+      legacy,
+      key,
+      legacy,
+    );
+    if (at !== undefined && !binding && !row) {
+      this.db.sql.exec(
+        "INSERT INTO inbox_scoped_send VALUES (?,?,?,?,?)",
+        key,
+        scope,
+        digest,
+        generation,
+        at,
+      );
+      return { state: "unresolved" } as const;
+    }
+    if (!binding) {
+      if (row && at !== undefined)
+        throw new InboxToolError("refused", "The operation key has no exact scoped receipt");
+      return { state: row ? "unresolved" : "absent" } as const;
+    }
+    if (binding.scope !== scope || binding.digest !== digest || binding.generation !== generation) {
+      if (at !== undefined) throw new InboxToolError("refused", "The scoped operation changed");
+      return { state: "unresolved" } as const;
+    }
+    if (row?.status !== "sent" || !row.event_id || row.payload_hash !== digest)
+      return { state: "unresolved" } as const;
+    return {
+      state: "sent",
+      receipt: {
+        status: "sent",
+        room_id: row.room_id,
+        event_id: row.event_id,
+        txn_id: row.txn_id,
+        deduplicated: true,
+        bridge_status: { status: "not_observed" },
+      },
+    } as const;
   }
 
   find(room: string, kind: SendKind, hash: string, explicit: string | undefined, now: number) {
@@ -473,6 +534,10 @@ export class SendLedger {
   }
 
   prune(now: number) {
+    this.db.sql.exec(
+      "DELETE FROM inbox_scoped_send WHERE rowid IN (SELECT rowid FROM inbox_scoped_send WHERE at<? LIMIT 500)",
+      now - beeperDataRetention.journalMs,
+    );
     const cutoff = now - beeperDataRetention.sendLedgerMs;
     this.db.transactionSync(() => {
       this.db.sql.exec(

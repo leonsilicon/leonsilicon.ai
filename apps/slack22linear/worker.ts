@@ -585,22 +585,29 @@ export class SyncObject {
     this.#draining = true;
     try {
       let sync = relayWorkspace(this.#env) ? undefined : this.#sync();
-      let relayArmed = false;
+      const enabled = Boolean(relayWorkspace(this.#env));
       let relayCount = 0;
-      let relayDeadline = 0;
+      let relayDeadline: number | undefined;
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
-        const jobs = this.#store.dueJobs(Date.now(), 10);
+        const now = Date.now();
+        const legacy = enabled
+          ? this.#store.dueJobs(now, 10, "legacy")
+          : this.#store.dueJobs(now, 10);
+        const optional =
+          enabled && relayCount < 32 && (relayDeadline === undefined || now < relayDeadline)
+            ? this.#store.dueJobs(now, 1, "relay")
+            : [];
+        const jobs = [...legacy, ...optional];
         if (!jobs.length) break;
         for (const job of jobs) {
           const relay = relayKind(job.kind);
           if (relay) {
-            if (relayArmed && (relayCount >= 32 || Date.now() >= relayDeadline)) return;
+            if (relayDeadline !== undefined && Date.now() >= relayDeadline) continue;
             relayCount++;
-            if (!relayArmed) {
+            if (relayDeadline === undefined) {
               const alarm = await this.#state.storage.getAlarm();
               if (alarm === null) await this.#state.storage.setAlarm(Date.now() + 60_000);
-              relayArmed = true;
               relayDeadline = Date.now() + 15_000;
             }
           }

@@ -31,8 +31,38 @@ function enabled(env: Env): Env {
 }
 
 export class TestSync extends SyncObject {
+  readonly #state: ConstructorParameters<typeof SyncObject>[0];
+
   constructor(state: ConstructorParameters<typeof SyncObject>[0], env: Env) {
     super(state, enabled(env));
+    this.#state = state;
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname !== "/fixture/relay-backlog") return super.fetch(request);
+    const now = Date.now();
+    for (let index = 0; index < 35; index++) {
+      const id = "backlog-" + index;
+      this.#state.storage.sql.exec(
+        "INSERT INTO queue(id,kind,payload,attempts,created_at,not_before) VALUES (?,?,?,0,?,?)",
+        id,
+        "relay-grok",
+        JSON.stringify({
+          eventId: id,
+          thread: { team: "TLOCAL", channel: "G00000010", root: "1800000000.123456" },
+          ts: "1800000001.123456",
+        }),
+        now - 10,
+        now,
+      );
+    }
+    this.#state.storage.sql.exec(
+      "INSERT INTO queue(id,kind,payload,attempts,created_at,not_before) VALUES ('legacy-behind-relay','linear','{}',0,?,?)",
+      now,
+      now,
+    );
+    await this.#state.storage.setAlarm(now);
+    return new Response(null, { status: 204 });
   }
 }
 
@@ -40,6 +70,8 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/healthz") return new Response("ready");
+    if (path === "/fixture/relay-backlog")
+      return env.SYNC.get(env.SYNC.idFromName("sync")).fetch(request);
     if (path === "/legacy" || path === "/relays-off" || path === "/relay-unavailable") {
       const actions: { path: string; body: unknown }[] = [];
       const legacyEnv = {

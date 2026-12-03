@@ -21,6 +21,7 @@ export interface InboxDatabase {
     ): Iterable<Row>;
   };
   transactionSync<T>(fn: () => T): T;
+  sync?(): Promise<void>;
 }
 
 export type CodexFollowUp = CodexFollowUpRequest;
