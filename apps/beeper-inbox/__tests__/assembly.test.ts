@@ -1788,22 +1788,109 @@ void test(
 );
 
 void test(
-  "shadow retirement checks the exact device and clears local state through restart",
+  "shadow receives direct bridge keys, preserves the old pusher and retires the exact device",
   { timeout: 100_000 },
   async () => {
     let matrix: FakeHomeserver;
     const calls: string[] = [];
     const local = await listenLocal((request) => {
-      calls.push(new URL(request.url).pathname);
+      if (request.headers.get("authorization") === "Bearer " + matrix.session.accessToken)
+        calls.push(request.method + " " + new URL(request.url).pathname);
       return matrix.handle(request);
     });
     matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const owner = matrix.session.userId;
+    const old = matrix.addDevice({ userId: owner, deviceId: "OLD-FIXTURE" });
+    const bridge = matrix.addDevice({ userId: "@bridge:example.test", deviceId: "BRIDGE-FIXTURE" });
+    const member = "@member:example.test";
+    const room = "!shadow:example.test";
+    const matrixApi = "/_matrix/client/v3";
+    matrix.addRoom(room, {
+      members: [member],
+      encrypted: true,
+      creator: bridge.userId,
+      bridgeBot: bridge.userId,
+      bridge: { protocol: { id: "whatsapp" }, bridgebot: bridge.userId },
+    });
+    const oldClient = createMatrixClient(old, { fetch: matrix.fetch });
+    const oldPusher = {
+      app_id: "fixture.old",
+      pushkey: "fixture-old-pusher",
+      app_display_name: "Old fixture",
+      device_display_name: "Old fixture",
+      lang: "en",
+      data: { url: "https://old-push.invalid/notify" },
+    };
+    await oldClient.setPusher(oldPusher);
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-retire-"));
     try {
       const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
       let runtime = await harness.start(options);
+      const status = () => json<InboxAdminStatus>(runtime, "/admin/status");
+      const mode = (mode: "shadow" | "off", expectedGeneration: number) =>
+        json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", { mode, expectedGeneration });
       await verify(runtime, matrix);
+      const savedBackup = await oldClient.backupVersion();
+      const shadow = await mode("shadow", 0);
+      await json(runtime, "/admin/pusher", "PUT", { enabled: true });
+      assert.deepEqual((await oldClient.listPushers()).map(({ app_id }) => app_id).sort(), [
+        "ai.leonsilicon.beeper-inbox",
+        oldPusher.app_id,
+      ]);
+      await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      const wire = await encryptedBridgeBatch(runtime, matrix, bridge, room, [
+        { id: "$shadow-member", sender: member, content: { msgtype: "m.text", body: "Member" } },
+        { id: "$shadow-owner", sender: owner, content: { msgtype: "m.text", body: "Owner" } },
+      ]);
+      for (const event of wire) matrix.injectTimelineEvent(room, event);
+      await json(runtime, "/admin/sweep", "POST", {});
+      await waitFor(status, ({ journalHead }) => journalHead === 2);
+      const dataset = join(dir, "shadow");
+      await exportWorker(
+        migrationAdmin(() => runtime),
+        dataset,
+      );
+      const journal = await readFile(join(dataset, "journal.ndjson"), "utf8");
+      const rows = journal
+        .trimEnd()
+        .split("\n")
+        .slice(1)
+        .flatMap((line) => {
+          const record: unknown = JSON.parse(line);
+          if (!isRecord(record) || record.table !== "journal" || !isRecord(record.row)) return [];
+          const { event_id, sender, is_me, text } = record.row;
+          return [[event_id, sender, is_me, text]];
+        });
+      assert.deepEqual(rows, [
+        ["$shadow-member", member, 0, "Member"],
+        ["$shadow-owner", owner, 1, "Owner"],
+      ]);
+      assert.deepEqual(await oldClient.backupVersion(), savedBackup);
+      assert.deepEqual(await json(runtime, "/fixture/shadow-capabilities"), [
+        "rejected",
+        "rejected",
+        "rejected",
+      ]);
+      await mode("off", shadow.generation);
+      assert.deepEqual(await json(runtime, "/admin/pusher", "PUT", { enabled: false }), {
+        enabled: false,
+      });
+      assert.deepEqual(
+        (await oldClient.listPushers()).map(({ app_id }) => app_id),
+        [oldPusher.app_id],
+      );
+      const allowed = new Set(
+        ["keys/upload", "keys/query", "keys/signatures/upload", "pushers/set"].map(
+          (path) => "POST " + matrixApi + "/" + path,
+        ),
+      );
+      assert.deepEqual(
+        calls.filter((call) => !call.startsWith("GET ") && !allowed.has(call)),
+        [],
+      );
+      matrix.signOut(matrix.session);
+      assert.equal((await oldClient.whoami()).device_id, old.deviceId);
       const before = calls.length;
       const identity = { userId: matrix.session.userId, deviceId: matrix.session.deviceId };
       const retire = (deviceId: string) =>
