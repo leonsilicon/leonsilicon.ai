@@ -1,5 +1,9 @@
 # leonsilicon.ai
 
+<p align="center">
+  <img src=".github/assets/clippy.png" alt="Clippy, the Microsoft Office paperclip assistant" width="240">
+</p>
+
 Leon's AI setup, in public: what runs on `leonsilicon.ai` and its subdomains, the Hermes plugins and agent tooling around it, organized as a [Flatcap](https://github.com/leonsilicon/flatcap) workspace with Vite+. Secrets and anything identifying (Slack IDs, tailnet hosts, usernames, private paths) live in Infisical, not here.
 
 Each site's entrypoint is `www/<hostname, labels reversed>/index.html`: `cronometer.leonsilicon.ai` is [`www/ai/leonsilicon/cronometer/index.html`](www/ai/leonsilicon/cronometer/index.html).
