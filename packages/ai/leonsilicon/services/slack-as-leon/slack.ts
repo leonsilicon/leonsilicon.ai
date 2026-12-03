@@ -38,6 +38,34 @@ export function sessionClient(session: SlackSession, fetchImpl: typeof fetch = f
   return slackClient({ Cookie: `d=${session.cookie}` }, session.token, fetchImpl);
 }
 
+/** Relay reads return transient failures to the durable caller for alarm-based retry. */
+export function privateSessionClient(
+  session: SlackSession,
+  fetchImpl: typeof fetch = fetch,
+): SlackCall {
+  return slackClient({ Cookie: `d=${session.cookie}` }, session.token, fetchImpl, true);
+}
+
+async function boundedSlackJson(response: Response): Promise<SlackResponse> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Slack response is missing");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0;
+  let body = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(body + decoder.decode()) as SlackResponse;
+      size += value.byteLength;
+      if (size > 1_048_576) throw new Error("Slack response is too large");
+      body += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 /** Slack's Web API with a bot token. */
 export function botClient(token: string, fetchImpl: typeof fetch = fetch): SlackCall {
   return slackClient({ Authorization: `Bearer ${token}` }, undefined, fetchImpl);
@@ -47,6 +75,7 @@ function slackClient(
   headers: Record<string, string>,
   token: string | undefined,
   fetchImpl: typeof fetch,
+  privateRead = false,
 ): SlackCall {
   const call = async (method: string, params: SlackParams = {}, retried = false) => {
     const body = new URLSearchParams(token === undefined ? undefined : { token });
@@ -56,11 +85,12 @@ function slackClient(
       method: "POST",
       body,
       headers,
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(privateRead ? 3500 : 20_000),
     });
     if (response.status === 429) {
+      if (privateRead) await response.body?.cancel();
       const wait = Number(response.headers.get("retry-after") ?? "1");
-      if (!retried && wait <= MAX_RETRY_AFTER_SECONDS) {
+      if (!privateRead && !retried && wait <= MAX_RETRY_AFTER_SECONDS) {
         await new Promise((resolve) => setTimeout(resolve, wait * 1000));
         return call(method, params, true);
       }
@@ -68,7 +98,9 @@ function slackClient(
     }
     let data: SlackResponse;
     try {
-      data = (await response.json()) as SlackResponse;
+      data = privateRead
+        ? await boundedSlackJson(response)
+        : ((await response.json()) as SlackResponse);
     } catch {
       throw new SlackError(method, `http_${response.status}`);
     }

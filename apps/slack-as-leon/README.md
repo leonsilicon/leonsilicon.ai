@@ -39,3 +39,9 @@ Check: `curl -s https://slack-puppet.leonsilicon.ai/healthz` (`"session":"ok"`; 
 - **Allow Silicon Dot, or block someone else.** Change `SLACK_AS_LEON_BLOCKED_USERS` in Infisical (comma-separated user IDs; empty allows everyone) and deploy.
 - **Turn it off.** `vpx wrangler delete --config apps/slack-as-leon/wrangler.jsonc`. To kill the session itself, sign out of that Slack browser session (Slack → profile → Sign out, or "Sign out of all other sessions").
 - **Security.** The `xoxc` token and `d` cookie are a full Slack login as Leon, kept in Infisical and stored as Cloudflare Worker secrets: Infisical and Cloudflare can read them, Hermes can't. Through this Worker Hermes can post as Leon anywhere he can, and read only the answers to its own posts. Bots and people can't tell those posts from Leon's own, which is the point.
+
+## Beeper relay reads
+
+Grant the inbox Worker a separate Slack Puppet bearer for `POST /internal/beeper/codex-thread`. Grant callers that reconcile Slack message delivery a separate bearer for `POST /internal/beeper/slack-marker`. Call both paths through the existing app's service binding. The paths are gated by the corresponding token and target settings and return the existing 404 when unconfigured.
+
+Configure `SLACK_PUPPET_RELAY_TEAM` with Leon's Slack workspace. The Codex read uses `SLACK_PUPPET_CODEX_READ_TOKEN` and the space- or comma-delimited `SLACK_PUPPET_CODEX_APP_USERS` list of trusted Slack app user IDs. The marker read uses `SLACK_PUPPET_MARKER_READ_TOKEN`, `SLACK_PUPPET_MARKER_CHANNELS` and `SLACK_PUPPET_MARKER_WRITERS`. The last two lists contain exact conversation IDs and permitted Slack bot or user IDs. See the service README for the request shapes and marker contract.

@@ -1,6 +1,6 @@
 # @-/ai.leonsilicon.services.slack-as-leon
 
-An MCP server that lets Hermes post in Slack as Leon, with no bot marker, using Leon's own Slack web session: a double puppet of his Slack account, in chat-bridge terms. It is served as `slack-puppet.leonsilicon.ai` and named `slack-puppet` in Hermes. It is a plain fetch handler with no Node or npm dependencies, and runs as a Cloudflare Worker. Deployment is in [`apps/slack-as-leon`](../../../../../apps/slack-as-leon/README.md).
+An MCP server that lets Hermes post in Slack as Leon, with no bot marker, using Leon's own Slack web session: a double puppet of his Slack account, in chat-bridge terms. It is served as `slack-puppet.leonsilicon.ai` and named `slack-puppet` in Hermes. It runs as a Cloudflare Worker. Deployment is in [`apps/slack-as-leon`](../../../../../apps/slack-as-leon/README.md).
 
 ## Why
 
@@ -56,3 +56,10 @@ node --test packages/ai/leonsilicon/services/slack-as-leon/__tests__/*.test.ts
 ```
 
 The tests use a fake Slack and a fake clock, so they need no session.
+
+## Scoped Beeper reads
+
+- `POST /internal/beeper/codex-thread` accepts `{thread: {team, channel, root}, after?}`. It verifies Leon's workspace, the exact non-shared Slack channel and an app-authored `leonsilicon_agent_thread/codex` root. Omit `after` to validate a route. Set it to the returned `cursor` to read one page. Each reply carries `ts`, `actor`, `principal`, `text` and `files`. The principal is `owner`, `workspace_bot` or `participant`. The cursor advances across skipped messages, and `more` requests another reconciliation pass. Codex's own posts, gateway notices and progress notes are skipped.
+- `POST /internal/beeper/slack-marker` accepts `{channel, threadTs?, key, since}`. The channel and sending bot or user must be explicitly configured. Match the exact key in `metadata.event_payload.marker`, `client_msg_id` or a block ID. The result is `{ts}` for one matching post, `{missing: true}` after a complete scan, or `{uncertain: true}` on conflicting markers, read failure or an incomplete scan. Feed and card writers should set the metadata marker and persist the attempt time before posting. A caller must reconcile a lost write according to its own delivery policy.
+
+These endpoints use separate bearer credentials from the MCP and legacy Grok bridge scopes. They perform bounded Slack reads. A rate limit returns to the caller so its durable alarm can schedule the retry.

@@ -207,3 +207,9 @@ node --test packages/ai/leonsilicon/services/slack22linear/__tests__/*.test.ts
 ```
 
 The tests use a fake Linear (whose Slack app makes project channels), a fake Slack (bot and session views of one workspace, sidebar included) and an in-memory SQLite.
+
+## Beeper relay wake jobs
+
+With an expected workspace and a private relay binding, the signed Slack endpoint queues `relay-grok` or `relay-codex` under `relay:<target>:<event_id>`. A job carries only `{eventId, thread: {team, channel, root}, ts}`. The queue records the event separately for each target, so one target's success survives the other's failure. Each target accepts a wake via `slackThreadChanged`. Both `accepted` and `disabled` complete the job. On transport failure the existing queue retries with its six-attempt cap and records a dead job if retries run out.
+
+The event's provenance marker suppresses each relay's own messages for that target. The other relay can reconcile the message as peer input. Consumers use Slack history for provenance, text, file references and missing events. The signed request never authorizes a relay send by itself.

@@ -15,14 +15,19 @@
     "#store": "./store.ts",
     "#sync": "./sync.ts",
     "#verify": "./verify.ts",
-    "#wake": "./wake.ts"
+    "#wake": "./wake.ts",
+    "#relay-wake": "./relay-wake.ts"
   },
   "exports": {
     ".": "./+server.ts"
   },
   "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
     "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
     "@-/com.npmjs.citty": "workspace:*",
     "@-/com.npmjs.yaml": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
   }
 }

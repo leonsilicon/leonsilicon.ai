@@ -2,7 +2,9 @@
   "name": "@-apps/slack22linear",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#worker": "./worker.ts"
+  },
   "dependencies": {
     "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
     "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
