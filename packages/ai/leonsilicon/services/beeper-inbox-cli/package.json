@@ -1,8 +1,14 @@
 {
   "name": "@-/ai.leonsilicon.services.beeper-inbox-cli",
   "private": true,
+  "bin": {
+    "_beeper-inbox": "./_beeper-inbox.ts",
+    "beeper-inbox": "./_beeper-inbox.ts"
+  },
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#*": "./*.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },

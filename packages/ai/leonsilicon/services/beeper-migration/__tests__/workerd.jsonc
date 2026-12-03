@@ -1,0 +1,7 @@
+{
+  "name": "beeper-migration-test",
+  "main": "worker-fixture.ts",
+  "compatibility_date": "2026-06-01",
+  "durable_objects": { "bindings": [{ "name": "IMPORTS", "class_name": "ImportFixture" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ImportFixture"] }],
+}
