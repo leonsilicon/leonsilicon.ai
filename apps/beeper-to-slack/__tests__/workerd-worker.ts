@@ -24,11 +24,12 @@ export class TestSlackFeed extends DurableObject<Env> {
     const inbox: FeedRuntime["BEEPER_INBOX"] = {
       journalHead: () => peer.journalHead(origin.origin),
       mode: () => peer.mode(origin.origin),
-      changes: (input) => peer.changes(origin.origin, input),
+      consumerMode: () => peer.mode(origin.origin),
+      feedChanges: (_feed, input) => peer.changes(origin.origin, input),
+      rooms: (_feed, ids) => peer.rooms(origin.origin, ids),
       feedDeliverySnapshot: (_, input) => peer.deliverySnapshot(origin.origin, input),
-      rooms: (ids) => peer.rooms(origin.origin, ids),
       senderNames: () => peer.senderNames(origin.origin),
-      callInbox: (name) => peer.callInbox<typeof name>(origin.origin),
+      refreshDirectory: () => peer.callInbox<"list_conversations">(origin.origin),
     };
     if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" || !origin.port)
       throw new Error("expected loopback fixture");

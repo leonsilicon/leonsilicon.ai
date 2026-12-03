@@ -8,6 +8,7 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-account";
 import {
   feedNames,
+  beeperDataRetention,
   type FeedName,
   type GrokSendIntent,
   isJsonObject,
@@ -82,6 +83,7 @@ import { StateMigration } from "#migration";
 import type { WriterFence } from "@-/ai.leonsilicon.services.beeper-migration/wire";
 
 type WriterTransfer = { dataset: string; fence: WriterFence; generation: number };
+type FirstLiveAttempt = { dataset: string; original: number; fenced?: number };
 
 type Gates = Partial<Record<ConsumerName, boolean>>;
 
@@ -152,7 +154,9 @@ export class BeeperAccount extends DurableObject<Settings> {
   #ledger?: SendLedger;
   #migrationState?: StateMigration;
   #exporting = false;
+  #pruning = false;
   #mutations = 0;
+  #receives = 0;
   #changing = false;
   readonly #started = Date.now();
 
@@ -251,13 +255,15 @@ export class BeeperAccount extends DurableObject<Settings> {
       enabled:
         mode === "live" &&
         Boolean(this.ctx.storage.kv.get("writer-transfer")) &&
+        !this.ctx.storage.kv.get("first-live-attempt") &&
         !signed_out &&
-        (purpose === "inbox" ||
-          gates[
-            { grok: "slack22grokbot", codex: "slack22chatgpt", linear: "linear-issue-metadata" }[
-              purpose
-            ] as ConsumerName
-          ] === true),
+        (purpose === "inbox"
+          ? this.env.BEEPER_INBOX_AGENT_WRITES === "1"
+          : gates[
+              { grok: "slack22grokbot", codex: "slack22chatgpt", linear: "linear-issue-metadata" }[
+                purpose
+              ] as ConsumerName
+            ] === true),
       directoryRevision: setup ? this.#controller().directoryStatus().revision : 0,
     };
   }
@@ -438,20 +444,43 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
 
   async #prune() {
-    const kv = this.ctx.storage.kv;
-    const now = Date.now();
-    const retention = kv.get<{ next: number; index: number; cursor?: string }>("media-retention");
-    if (retention && retention.next > now) return;
-    (this.#ledger ??= new SendLedger(this.ctx.storage)).prune(now);
-    if (!this.env.BEEPER_ATTACHMENTS) return;
-    const kinds = ["uploads", "temporary", "downloads"] as const;
-    const index = retention?.index ?? 0;
-    const { media } = await this.#components();
-    if (!this.#writer("inbox").enabled) return;
-    const cursor = await media.prune(kinds[index], retention?.cursor);
-    if (cursor) kv.put("media-retention", { next: now, index, cursor });
-    else if (index + 1 < kinds.length) kv.put("media-retention", { next: now, index: index + 1 });
-    else kv.put("media-retention", { next: now + 86_400_000, index: 0 });
+    if (this.#pruning) return;
+    this.#pruning = true;
+    try {
+      const { kv, sql } = this.ctx.storage;
+      const now = Date.now();
+      (this.#ledger ??= new SendLedger(this.ctx.storage)).prune(now);
+      sql.exec(
+        `UPDATE send_attempt SET wire_payload=NULL WHERE key IN (
+           SELECT a.key FROM send_attempt a JOIN sends USING (key)
+           WHERE a.wire_payload IS NOT NULL AND COALESCE(a.first_put_at, sends.created_at) <= ?
+           ORDER BY sends.created_at LIMIT 500
+         )`,
+        now - beeperDataRetention.journalMs,
+      );
+      const bucket = this.env.BEEPER_ATTACHMENTS;
+      if (!bucket) return;
+      const retention = kv.get<{ next: number; cursor?: string }>("attachment-retention-v2");
+      if (retention && retention.next > now) return;
+      const page = await bucket.list({ limit: 100, prefix: "inbox/", cursor: retention?.cursor });
+      const keys = page.objects
+        .filter(({ key, uploaded }) => {
+          const age = key.startsWith("inbox/verified/")
+            ? beeperDataRetention.verifiedAttachmentsMs
+            : key.startsWith("inbox/staged/")
+              ? beeperDataRetention.stagedAttachmentsMs
+              : null;
+          return age !== null && uploaded.getTime() <= now - age;
+        })
+        .map(({ key }) => key);
+      if (keys.length) await bucket.delete(keys);
+      kv.put(
+        "attachment-retention-v2",
+        page.truncated ? { next: now, cursor: page.cursor } : { next: now + 60_000 },
+      );
+    } finally {
+      this.#pruning = false;
+    }
   }
 
   #effectStatus() {
@@ -496,6 +525,7 @@ export class BeeperAccount extends DurableObject<Settings> {
       receiveRounds?: { sync: string | null; directory: string | null };
       migrationProgress?: ReturnType<StateMigration["progress"]>;
       writerTransfer?: WriterTransfer;
+      firstLiveActivation?: FirstLiveAttempt;
       coverage?: ReturnType<AccountController["coverage"]>;
       cryptoEffects?: { upload: boolean; claims: { userId: string; deviceId: string }[] };
     }
@@ -544,6 +574,7 @@ export class BeeperAccount extends DurableObject<Settings> {
       cryptoEffects,
       effects: this.#effectStatus(),
       writerTransfer: this.ctx.storage.kv.get<WriterTransfer>("writer-transfer"),
+      firstLiveActivation: this.ctx.storage.kv.get<FirstLiveAttempt>("first-live-attempt"),
       ...(coverage.lastSuccessfulSync === null ? {} : { lastSyncOk: coverage.lastSuccessfulSync }),
     };
   }
@@ -594,7 +625,11 @@ export class BeeperAccount extends DurableObject<Settings> {
     };
   }
 
-  async handover(input: SessionHandover): Promise<DeviceStatus> {
+  handover(input: SessionHandover): Promise<DeviceStatus> {
+    return this.#track(() => this.#handover(input));
+  }
+
+  async #handover(input: SessionHandover): Promise<DeviceStatus> {
     const { setupId } = input;
     const trusted = this.env.BEEPER_MATRIX_ORIGIN ?? defaultMatrixOrigin;
     const proposed = sessionInput(input.session, trusted);
@@ -666,18 +701,20 @@ export class BeeperAccount extends DurableObject<Settings> {
     const setup = this.#setup();
     if (!setup || setup.identity.deviceId !== input.deviceId)
       throw new Error("Crypto reconciliation requires the original device");
-    return this.#controller().withCrypto(async (device) => {
-      if (input.claim) {
-        device.crypto.abandonClaim?.(input.claim.userId, input.claim.deviceId);
-      } else {
-        if (!device.crypto.reconcileUpload) throw new Error("Crypto reconciliation unavailable");
-        await device.crypto.reconcileUpload(device.client.request);
-        const current = this.#setup()!;
-        if (!current.keysUploaded)
-          this.ctx.storage.kv.put(setupKey, { ...current, keysUploaded: true });
-      }
-      return this.#cryptoEffectStatus();
-    });
+    return this.#track(() =>
+      this.#controller().withCrypto(async (device) => {
+        if (input.claim) {
+          device.crypto.abandonClaim?.(input.claim.userId, input.claim.deviceId);
+        } else {
+          if (!device.crypto.reconcileUpload) throw new Error("Crypto reconciliation unavailable");
+          await device.crypto.reconcileUpload(device.client.request);
+          const current = this.#setup()!;
+          if (!current.keysUploaded)
+            this.ctx.storage.kv.put(setupKey, { ...current, keysUploaded: true });
+        }
+        return this.#cryptoEffectStatus();
+      }),
+    );
   }
 
   async device() {
@@ -710,7 +747,11 @@ export class BeeperAccount extends DurableObject<Settings> {
     return { version: version.version, algorithm: version.algorithm, publicKey };
   }
 
-  async uploadSignatures(signed: JsonObject) {
+  uploadSignatures(signed: JsonObject) {
+    return this.#track(() => this.#uploadSignatures(signed));
+  }
+
+  async #uploadSignatures(signed: JsonObject) {
     const setup = this.#setup();
     if (!setup?.keysUploaded || (await this.mode()).mode === "live")
       throw new Error("Device setup unavailable");
@@ -728,7 +769,11 @@ export class BeeperAccount extends DurableObject<Settings> {
     });
   }
 
-  async installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus> {
+  installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus> {
+    return this.#track(() => this.#installBackupKey(input));
+  }
+
+  async #installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus> {
     const setup = this.#setup();
     if (!setup?.signatureUploaded || (await this.mode()).mode === "live")
       throw new Error("Device setup unavailable");
@@ -794,7 +839,42 @@ export class BeeperAccount extends DurableObject<Settings> {
     await this.#controller().wakeForPush(hint);
   }
 
-  async changeMode(input: ModeChange) {
+  async retireShadowDevice(identity: MatrixIdentity) {
+    const setup = this.#setup();
+    if (!setup) return { state: "empty" as const };
+    const kv = this.ctx.storage.kv;
+    if (
+      setup.identity.userId !== identity.userId ||
+      setup.identity.deviceId !== identity.deviceId ||
+      this.#modeState().mode !== "off" ||
+      this.#changing ||
+      this.#exporting ||
+      this.#mutations ||
+      this.#receives ||
+      this.#pruning ||
+      kv.get("pusher-enabled") === true ||
+      kv.get("migration-active") ||
+      kv.get("migration-imported") ||
+      kv.get("writer-transfer")
+    )
+      throw new Error("Shadow device retirement unavailable");
+    return this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      this.#account = undefined;
+      this.#runtime = undefined;
+      this.#componentsPromise = undefined;
+      this.#ledger = undefined;
+      this.#migrationState = undefined;
+      return { state: "empty" as const };
+    });
+  }
+
+  recoverFirstLive(expectedGeneration: number) {
+    return this.changeMode({ mode: "off", expectedGeneration }, true);
+  }
+
+  async changeMode(input: ModeChange, recoverFirstLive = false) {
     if (this.#changing) throw new Error("Mode change already running");
     this.#changing = true;
     try {
@@ -807,10 +887,23 @@ export class BeeperAccount extends DurableObject<Settings> {
       }
       if (this.ctx.storage.kv.get("migration-active"))
         throw new Error("Finish the staged migration first");
-      const transfer = this.ctx.storage.kv.get<WriterTransfer>("writer-transfer");
+      const kv = this.ctx.storage.kv;
+      const transfer = kv.get<WriterTransfer>("writer-transfer");
+      const attempt = kv.get<FirstLiveAttempt>("first-live-attempt");
+      const sameAttempt =
+        attempt &&
+        transfer &&
+        attempt.dataset === transfer.dataset &&
+        attempt.original === transfer.generation;
+      if (recoverFirstLive && !sameAttempt) throw new Error("No interrupted first activation");
+      const resuming =
+        sameAttempt && previous.mode === "off" && attempt.fenced === previous.generation;
       if (
         input.mode === "live" &&
-        (!transfer || (previous.mode !== "live" && transfer.generation !== previous.generation))
+        (!transfer ||
+          (attempt
+            ? !resuming
+            : previous.mode !== "live" && transfer.generation !== previous.generation))
       )
         throw new Error("The imported old writer transfer is required before enabling live writes");
       const requested = input.consumers ?? {};
@@ -824,7 +917,6 @@ export class BeeperAccount extends DurableObject<Settings> {
           gates[name] = requested[name];
         }
       const controller = this.#controller();
-      const kv = this.ctx.storage.kv;
       const awaiting = new Set(kv.get<ConsumerName[]>("consumer-fence") ?? []);
       const targets = consumerNames.filter(
         (name) =>
@@ -832,27 +924,35 @@ export class BeeperAccount extends DurableObject<Settings> {
           (previousGates[name] === true && (input.mode !== "live" || requested[name] === false)) ||
           requested[name] === true,
       );
+      const firstLive = input.mode === "live" && previous.mode !== "live" && transfer;
+      if (firstLive)
+        kv.put("first-live-attempt", {
+          dataset: firstLive.dataset,
+          original: firstLive.generation,
+        });
+      if (recoverFirstLive && attempt)
+        kv.put("first-live-attempt", { dataset: attempt.dataset, original: attempt.original });
       for (const name of targets) awaiting.add(name);
       kv.put("consumer-fence", [...awaiting]);
       // Close local effects before doing RPC. The downstream gate reads this durable state.
       this.ctx.storage.kv.put("consumer-gates", input.mode === "live" ? gates : {});
-      const revoke = Boolean(
-        transfer && (input.rollbackFence || (previous.mode === "live" && input.mode !== "live")),
-      );
+      const revoke =
+        !recoverFirstLive &&
+        Boolean(
+          (transfer || attempt) &&
+          (input.mode === "off" || (previous.mode === "live" && input.mode !== "live")),
+        );
       const actual = await controller.setMode(
         input.mode,
         previous.generation,
         revoke
           ? () => {
               kv.delete("writer-transfer");
+              kv.delete("first-live-attempt");
             }
           : undefined,
       );
-      const effects = this.#effectStatus();
-      const ambiguous = effects.sends;
-      if (effects.inFlight) ambiguous.push("account-in-flight");
-      if (effects.accountData.length) ambiguous.push("matrix-account-data");
-
+      let ambiguous: string[];
       try {
         for (const name of targets) {
           const enabled = actual.mode === "live" && gates[name] === true;
@@ -871,11 +971,18 @@ export class BeeperAccount extends DurableObject<Settings> {
             );
           } else {
             const status = await this.env.FEED_CONTROLS?.setEnabled(name, enabled);
-            resolved = Boolean(status && !status.unresolved.length);
+            resolved = Boolean(status && !status.unresolved.length && !status.provisioning?.length);
           }
+          if (enabled && firstLive && !resolved)
+            throw new Error("Consumer activation is unresolved");
           if (enabled || resolved) awaiting.delete(name);
           kv.put("consumer-fence", [...awaiting]);
         }
+        const effects = this.#effectStatus();
+        ambiguous = effects.sends;
+        if (effects.inFlight) ambiguous.push("account-in-flight");
+        if (effects.accountData.length) ambiguous.push("matrix-account-data");
+        if (firstLive && ambiguous.length) throw new Error("Account effects are unresolved");
       } catch {
         this.ctx.storage.kv.put("consumer-gates", {});
         for (const name of consumerNames) if (gates[name] === true) awaiting.add(name);
@@ -884,6 +991,9 @@ export class BeeperAccount extends DurableObject<Settings> {
         throw new Error("Consumer transition failed");
       }
       ambiguous.push(...awaiting);
+      if (firstLive) kv.delete("first-live-attempt");
+      if (recoverFirstLive && attempt && ambiguous.length === 0)
+        kv.put("first-live-attempt", { ...attempt, fenced: actual.generation });
       return {
         ...actual,
         fenced: actual.mode !== "live" && ambiguous.length === 0,
@@ -909,7 +1019,8 @@ export class BeeperAccount extends DurableObject<Settings> {
       );
     if (name === "linear-issue-metadata")
       return Boolean(this.env.LINEAR_SNAPSHOT && this.env.LINEAR_ISSUE_METADATA_TOKEN);
-    if (name === "slack22grokbot") return Boolean(this.env.GROK_CONTROLS);
+    if (name === "slack22grokbot")
+      return Boolean(this.env.GROK_CONTROLS && this.#grokHourlyLimit());
     return Boolean(this.env.FEED_CONTROLS);
   }
 
@@ -921,7 +1032,15 @@ export class BeeperAccount extends DurableObject<Settings> {
   ): Promise<ToolResult<ToolOutput[InboxTool]>> {
     if (name === "inbox_status") return { ok: true, value: await this.#inboxStatus() };
     const { mode } = await this.mode();
-    if (mode === "off" || (mode !== "live" && name === "download_attachment")) return offline();
+    if (
+      mode === "off" ||
+      ((name === "download_attachment" ||
+        name === "send_message" ||
+        name === "send_file" ||
+        name === "send_reaction") &&
+        !this.#writer("inbox").enabled)
+    )
+      return offline();
     return this.#track(async () => {
       const { inbox } = await this.#components();
       if (
@@ -936,8 +1055,17 @@ export class BeeperAccount extends DurableObject<Settings> {
     });
   }
 
-  async listConversations(input: ToolInput["list_conversations"]) {
-    if ((await this.mode()).mode === "off") return offline();
+  async listConversations(
+    input: ToolInput["list_conversations"],
+    consumer?: FeedName | "slack22grokbot",
+  ) {
+    const state = this.#modeState();
+    if (
+      state.mode === "off" ||
+      state.signed_out ||
+      (consumer && (state.mode !== "live" || this.#gates()[consumer] !== true))
+    )
+      return offline();
     if (input.refresh) await this.#controller().requestDirectoryRefresh(86_400_000);
     const { inbox } = await this.#components();
     return inbox.callInbox("list_conversations", { ...input, refresh: false });
@@ -981,8 +1109,17 @@ export class BeeperAccount extends DurableObject<Settings> {
     };
   }
 
+  #grokHourlyLimit() {
+    const value = Number(this.env.BEEPER_GROK_RESERVATIONS_PER_HOUR);
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  }
+
   reserveGrok(input: GrokSendIntent) {
     const { key, digest } = this.#grokReservation(input);
+    const pins: unknown = JSON.parse(this.env.BEEPER_INBOX_BRIDGE_ROOMS ?? "{}");
+    const room = isJsonObject(pins) && Object.hasOwn(pins, input.roomId) && pins[input.roomId];
+    if (!isJsonObject(room) || room.network !== "grok")
+      throw new Error("Grok room was not approved by the account operator");
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     sql.exec(
@@ -992,15 +1129,25 @@ export class BeeperAccount extends DurableObject<Settings> {
       "DELETE FROM grok_reservation WHERE rowid IN (SELECT rowid FROM grok_reservation WHERE expires<=? LIMIT 500)",
       now,
     );
-    const prior = sql
-      .exec<{ digest: string; expires: number }>(
-        "SELECT digest,expires FROM grok_reservation WHERE key=?",
-        key,
-      )
-      .toArray()[0];
-    if (prior && prior.expires > now && prior.digest !== digest)
-      throw new Error("Grok reservation changed");
-    sql.exec("INSERT OR REPLACE INTO grok_reservation VALUES (?,?,?)", key, digest, now + 30_000);
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`CREATE TABLE IF NOT EXISTS grok_reservation_budget (
+        key TEXT PRIMARY KEY, digest TEXT NOT NULL, at INTEGER NOT NULL
+      )`);
+      sql.exec("DELETE FROM grok_reservation_budget WHERE at <= ?", now - 3_600_000);
+      const prior = sql
+        .exec<{ digest: string }>("SELECT digest FROM grok_reservation_budget WHERE key = ?", key)
+        .toArray()[0];
+      if (prior && prior.digest !== digest) throw new Error("Grok reservation changed");
+      if (!prior) {
+        const used = sql
+          .exec<{ count: number }>("SELECT COUNT(*) AS count FROM grok_reservation_budget")
+          .one().count;
+        if (used >= this.#grokHourlyLimit())
+          throw new Error("Grok account reservation budget reached");
+        sql.exec("INSERT INTO grok_reservation_budget VALUES (?,?,?)", key, digest, now);
+      }
+      sql.exec("INSERT OR REPLACE INTO grok_reservation VALUES (?,?,?)", key, digest, now + 30_000);
+    });
   }
 
   async sendGrok(input: GrokSendIntent) {
@@ -1069,7 +1216,16 @@ export class BeeperAccount extends DurableObject<Settings> {
 
   async requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
     if (!this.#setup() || (input.reason === "grok" && !this.#writer("grok").enabled)) return;
-    await this.#controller().requestSync(input);
+    await this.#receiving(() => this.#controller().requestSync(input));
+  }
+
+  async #receiving(run: () => Promise<void>) {
+    this.#receives++;
+    try {
+      await run();
+    } finally {
+      this.#receives--;
+    }
   }
 
   #migration() {
@@ -1173,8 +1329,28 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
   async feedChanges(feed: FeedName, input: Parameters<InboxJournal["changes"]>[0]) {
     if (!feedNames.includes(feed)) throw new Error("Invalid feed scope");
-    if (!this.#setup()) return this.changes(input);
-    return this.#controller().changes(input, feed.slice(0, -"2slack".length));
+    const state = this.#modeState();
+    if (
+      state.mode !== "live" ||
+      state.signed_out ||
+      this.#gates()[feed] !== true ||
+      !this.ctx.storage.kv.get("writer-transfer")
+    )
+      throw new Error("Feed reads are disabled");
+    const network = feed.slice(0, -"2slack".length);
+    const controller = this.#controller();
+    if (input.roomId && controller.roomRecord(input.roomId)?.network !== network)
+      throw new Error("Feed room is outside this capability");
+    const page = await controller.changes(input, network);
+    const entries = [];
+    let unclassified = 0;
+    for (const entry of page.entries) {
+      if (controller.roomRecord(entry.roomId)?.network === network) entries.push(entry);
+      else unclassified = Math.max(unclassified, entry.rev);
+    }
+    return unclassified
+      ? { ...page, entries, roomFloor: Math.max(page.roomFloor ?? 0, unclassified) }
+      : page;
   }
   journalRetentionFloor() {
     return this.#setup() ? this.#controller().journalRetentionFloor() : 0;
@@ -1192,23 +1368,39 @@ export class BeeperAccount extends DurableObject<Settings> {
     return this.#setup() ? this.#controller().senderNames(ids) : {};
   }
 
+  async feedSenderNames(network: string, ids: string[]) {
+    const requested = [...new Set(ids.slice(0, 100))];
+    if (!requested.length || !this.#setup()) return {};
+    const senders = this.ctx.storage.sql.exec<{ sender: string; name: string }>(
+      `SELECT journal.sender, MIN(COALESCE(room_profile.name, sender_profile.name)) AS name
+         FROM journal JOIN rooms USING (room_id)
+         LEFT JOIN room_profile ON room_profile.room_id=journal.room_id AND room_profile.user_id=journal.sender
+         LEFT JOIN sender_profile ON sender_profile.user_id=journal.sender
+         WHERE rooms.network = ? AND journal.sender IN (${requested.map(() => "?").join(",")})
+         GROUP BY journal.sender HAVING MIN(COALESCE(room_profile.name, sender_profile.name)) IS NOT NULL`,
+      network,
+      ...requested,
+    );
+    return Object.fromEntries(Array.from(senders, ({ sender, name }) => [sender, name]));
+  }
+
   async maintainMigrationRetention() {
     if (!this.#setup() || this.#changing || this.#exporting) return;
     const now = Date.now();
-    if (!this.ctx.storage.kv.get("migration-active")) this.#controller().pruneLocalRetention(now);
+    this.#controller().pruneLocalRetention(now);
     if (
-      !this.ctx.storage.sql
+      this.ctx.storage.sql
         .exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_manifest'")
         .toArray().length
     )
-      return;
-    this.#migration().pruneRetention(now);
+      this.#migration().pruneRetention(now);
+    await this.#prune();
   }
 
   async rearm() {
     if ((await this.mode()).mode !== "off") await this.#controller().rearm();
   }
   async alarm() {
-    if ((await this.mode()).mode !== "off") await this.#controller().alarm();
+    if ((await this.mode()).mode !== "off") await this.#receiving(() => this.#controller().alarm());
   }
 }

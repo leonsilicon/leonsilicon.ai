@@ -517,7 +517,7 @@ function migrationAdmin(
 
 void test(
   "assembled admin stages and fences a Go fixture, compares shadow and reverse-exports progress across restart",
-  { timeout: 175_000 },
+  { timeout: 220_000 },
   async () => {
     let matrix: FakeHomeserver;
     const local = await listenLocal((req) => matrix.handle(req));
@@ -566,6 +566,8 @@ void test(
         content: { msgtype: "m.text", body: "Old content" },
       });
       await waitFor(state, ({ journalHead }) => journalHead === 2);
+      const shadowCapabilities = () => json<string[]>(runtime, "/fixture/shadow-capabilities");
+      assert.deepEqual(await shadowCapabilities(), ["rejected", "rejected", "rejected"]);
       const shadowManifest = await exportWorker(control, shadow);
       assert.equal(shadowManifest.journalHead, 2);
       assert.equal(matrix.sends.length, 0);
@@ -704,6 +706,7 @@ void test(
       await stageImport(control, old);
       await runtime.stop();
       runtime = await harness.start(options);
+      assert.deepEqual(await shadowCapabilities(), ["rejected", "rejected", "rejected"]);
       await assert.rejects(promoteBundle(control, old, generation, fenceAt - 1));
       assert.equal((await state()).journalHead, 5);
       await assert.rejects(promoteBundle(control, old, generation, fenceAt));
@@ -722,7 +725,7 @@ void test(
         { name: "instagram2slack", phase: "started" },
       ]);
       await runtime.stop();
-      options.configs = await configs(local.origin, dir);
+      options.configs = await configs(local.origin, dir, {}, "activation");
       runtime = await harness.start(options);
       const abort = () =>
         json(runtime, `/admin/import/${dataset}/abort`, "POST", { expectedGeneration: generation });
@@ -737,7 +740,29 @@ void test(
       assert.equal(afterPromote.generation, generation + 1);
       assert.equal(afterPromote.mode, "off");
       assert.equal(afterPromote.journalHead, 5);
-      generation = (await mode("live", afterPromote.generation)).generation;
+      const activate = (expectedGeneration: number) =>
+        json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", {
+          mode: "live",
+          expectedGeneration,
+          consumers: { discord2slack: true },
+        });
+      await assert.rejects(activate(afterPromote.generation));
+      await runtime.stop();
+      options.configs = await configs(local.origin, dir);
+      const feedOnly = { ...options, vars: { BEEPER_INBOX_AGENT_WRITES: "0" } };
+      runtime = await harness.start(feedOnly);
+      const interruptedMode = await state();
+      await assert.rejects(activate(interruptedMode.generation));
+      const recovery = await json<{
+        generation: number;
+        fenced: boolean;
+        ambiguousOperations: string[];
+      }>(runtime, "/admin/mode/recover-first-live", "POST", {
+        expectedGeneration: interruptedMode.generation,
+      });
+      assert.equal(recovery.fenced, true);
+      assert.deepEqual(recovery.ambiguousOperations, []);
+      generation = (await activate(recovery.generation)).generation;
       const send = (key?: string, text = "New owner sends once") =>
         json<{ result: { structuredContent?: { event_id: string } } }>(
           runtime,
@@ -758,6 +783,13 @@ void test(
           },
           agentToken,
         );
+      assert.equal(
+        (await send("feed-only-rehearsal")).result.structuredContent?.event_id,
+        undefined,
+      );
+      assert.equal(matrix.sends.length, 0);
+      await runtime.stop();
+      runtime = await harness.start(options);
       const sent = await send("migration-rehearsal");
       const alias = await send("migration-alias");
       const derived = await send();
@@ -771,7 +803,11 @@ void test(
         sent.result.structuredContent.event_id,
       );
       assert.equal(matrix.sends.length, 1);
-      await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 5);
+      await json(runtime, "/admin/sweep", "POST", {});
+      await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 5, 60_000);
+      const feedStatus = () =>
+        json<{ consumers: Record<string, { cursor: number }> }>(runtime, "/admin/status");
+      await waitFor(feedStatus, ({ consumers }) => consumers.discord2slack.cursor >= 5);
       matrix.injectFault(
         (request) => new URL(request.url).pathname.includes("/send/m.room.message/"),
         {
@@ -799,6 +835,7 @@ void test(
       assert.deepEqual((await drain(matrix.sends[0].eventId)).sends, [unknown.transactionId]);
       assert.deepEqual((await drain(unknown.eventId)).sends, []);
       assert.equal((await mode("off", off.generation)).fenced, true);
+      const fencedFeeds = (await feedStatus()).consumers;
       const exported = await exportWorker(control, reverse);
       assert.ok(exported.journalHead > before.journalHead);
       // The old receiver caught one more event after its early snapshot, before it stopped.
@@ -895,7 +932,7 @@ void test(
         const state = JSON.parse(await readFile(join(rollback, name, "state.json"), "utf8")) as {
           cursor: number;
         };
-        assert.equal(state.cursor, 1);
+        assert.equal(state.cursor, name === "discord2slack" ? fencedFeeds[name].cursor : 1);
       }
     } finally {
       await harness.close();
@@ -967,16 +1004,23 @@ async function completeTransfer(
   return generation + 1;
 }
 
-async function configs(origin: string, dir: string, pins: JsonObject = {}, failImport = false) {
+async function configs(
+  origin: string,
+  dir: string,
+  pins: JsonObject = {},
+  fault: boolean | "activation" = false,
+) {
   const inbox = {
     ...worker("beeper-inbox", app("./entry.ts")),
     ...objects({ ACCOUNT: "BeeperAccount", CODEX: "CodexRelay", LINEAR: "LinearMetadata" }),
     vars: {
       BEEPER_MATRIX_ORIGIN: origin,
       BEEPER_INBOX_BRIDGE_ROOMS: JSON.stringify(pins),
+      BEEPER_GROK_RESERVATIONS_PER_HOUR: "30",
       BEEPER_INBOX_PUBLIC_ORIGIN: accountOrigin,
       BEEPER_INBOX_ADMIN_TOKEN: adminToken,
       BEEPER_INBOX_MCP_TOKEN: agentToken,
+      BEEPER_INBOX_AGENT_WRITES: "1",
       BEEPER_CODEX_ROUTE_TOKEN: routeToken,
       BEEPER_SLACK_TEAM_ID: ws,
       SLACK_PUPPET_CODEX_READ_TOKEN: "offline-codex",
@@ -1001,15 +1045,19 @@ async function configs(origin: string, dir: string, pins: JsonObject = {}, failI
       service("FIXTURE_PEERS", "assembly-fakes", "FixturePeers"),
       service("FIXTURE_GROK", "slack22grokbot"),
       service("FIXTURE_SLACK_WAKE", "beeper-inbox", "BeeperSlackEvents"),
+      service("FIXTURE_FEED_READ", "beeper-inbox", "BeeperFeedReader"),
+      service("FIXTURE_GROK_READ", "beeper-inbox", "GrokInbox"),
     ],
   };
   const feeds = {
-    ...worker(
-      "beeper-to-slack",
-      app(failImport ? "./feed-peer.ts" : "../../beeper-to-slack/worker.ts"),
-    ),
+    ...worker("beeper-to-slack", app(fault ? "./feed-peer.ts" : "../../beeper-to-slack/worker.ts")),
     ...objects({ SLACK_FEEDS: "SlackFeed" }),
-    vars: { SLACK_BOT_TOKEN: "offline-slack", OPENAI_API_KEY: "offline-decisions" },
+    vars: {
+      SLACK_BOT_TOKEN: "offline-slack",
+      OPENAI_API_KEY: "offline-decisions",
+      ...(fault === true ? { FIXTURE_FAIL_IMPORT: "1" } : {}),
+      ...(fault === "activation" ? { FIXTURE_DROP_ACTIVATION: "1" } : {}),
+    },
     services: [
       service("BEEPER_INBOX", "beeper-inbox", "BeeperFeedReader"),
       service("FEED_UPSTREAM", "assembly-fakes"),
@@ -1031,7 +1079,7 @@ async function configs(origin: string, dir: string, pins: JsonObject = {}, failI
       SLACK22GROKBOT_MCP_TOKEN: agentToken,
       SLACK22GROKBOT_APP_ID: grokApp,
       SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
-      SLACK22GROKBOT_SLACK_BOT_TOKEN: "offline-approvals",
+      SLACK22GROKBOT_WORKER_BOT_TOKEN: "offline-approvals",
       SLACK_LEON_USER_ID: slackOwner,
       LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
       SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
@@ -1085,8 +1133,12 @@ async function json<T>(
   assert.ok(response.ok, method + " " + path + " returned " + response.status + " " + detail);
   return detail ? (JSON.parse(detail) as T) : (undefined as T);
 }
-async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
-  const deadline = Date.now() + 30_000;
+async function waitFor<T>(
+  read: () => Promise<T>,
+  ready: (value: T) => boolean,
+  timeoutMs = 30_000,
+) {
+  const deadline = Date.now() + timeoutMs;
   let result: T;
   do {
     result = await read();
@@ -1725,6 +1777,47 @@ void test(
       await harness.close();
       await local.close();
       await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+void test(
+  "shadow retirement checks the exact device and clears local state through restart",
+  { timeout: 100_000 },
+  async () => {
+    let matrix: FakeHomeserver;
+    const calls: string[] = [];
+    const local = await listenLocal((request) => {
+      calls.push(new URL(request.url).pathname);
+      return matrix.handle(request);
+    });
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-retire-"));
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      await verify(runtime, matrix);
+      const before = calls.length;
+      const identity = { userId: matrix.session.userId, deviceId: matrix.session.deviceId };
+      const retire = (deviceId: string) =>
+        http(runtime, "/admin/device/retire", "POST", {
+          ...identity,
+          deviceId,
+          confirmedProviderRetired: true,
+        });
+      assert.equal((await retire("wrong-device")).status, 503);
+      assert.equal((await retire(identity.deviceId)).status, 200);
+      await runtime.stop();
+      runtime = await harness.start(options);
+      const state = await json<InboxAdminStatus>(runtime, "/admin/status");
+      assert.equal(state.device.state, "empty");
+      assert.equal(state.pusherEnabled, false);
+      assert.equal(calls.length, before);
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { recursive: true, force: true });
     }
   },
 );

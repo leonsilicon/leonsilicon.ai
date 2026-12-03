@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   InvalidBody,
   matrixPushLimits,
+  readBoundedJson,
   readMatrixPush,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 
@@ -36,6 +37,19 @@ test("a valid wake coexists with stale entries and never reflects any active key
     wake: null,
     rejected: [],
   });
+});
+
+test("a slow JSON body releases its reader even when upstream cancellation never settles", async () => {
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    cancel() {
+      cancelled = true;
+      return new Promise<void>(() => {});
+    },
+  });
+  await assert.rejects(readBoundedJson({ headers: new Headers(), body }, 64, 20), InvalidBody);
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
 });
 
 test("streamed size and device count are checked before auth work", async () => {

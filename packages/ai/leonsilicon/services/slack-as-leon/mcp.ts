@@ -306,6 +306,7 @@ export function createHandler(
   config: Pick<SlackAsLeonConfig, "token" | "publicOrigin" | "grokToken" | "codexToken"> & {
     grokMarkerToken?: string;
     grokRelayToken?: string;
+    grokThreads?: ReadonlySet<string>;
   },
   service: SlackAsLeon,
   base = "",
@@ -366,6 +367,8 @@ export function createHandler(
       try {
         const args = await readBoundedJson(request, 4096);
         if (!isRecord(args)) return reply(400, { error: "invalid_json" });
+        if (markerOnly && !config.grokThreads?.has(`${text(args.channel)}/${text(args.threadTs)}`))
+          return reply(403, { error: "thread_not_approved" });
         return reply(
           200,
           await service.grokMarker({
@@ -396,6 +399,8 @@ export function createHandler(
         team: relayOnly ? optionalText(args.team) : undefined,
       };
       if (relayOnly && !target.team) return reply(403, { error: "workspace_required" });
+      if (relayOnly && !config.grokThreads?.has(`${target.channel}/${target.threadTs}`))
+        return reply(403, { error: "thread_not_approved" });
       try {
         const value = bridgeRead
           ? await service.grokThread({ ...target, after: optionalText(args.after) })

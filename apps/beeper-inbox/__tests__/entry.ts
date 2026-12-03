@@ -1,12 +1,12 @@
 import { readBoundedJson, type SlackThreadWake } from "@-/ai.leonsilicon.services.beeper-contracts";
 import worker from "#worker";
 import { BeeperSlackEvents } from "#worker";
+import type { BeeperFeedReader, GrokInbox } from "#worker";
 import type { Settings } from "#config";
 export {
   BeeperAccount,
   CodexRelay,
   LinearMetadata,
-  InboxService,
   BeeperFeedReader,
   GrokInbox,
   GrokSender,
@@ -18,12 +18,22 @@ type Env = Settings & {
   FIXTURE_PEERS: { control(input: unknown): Promise<unknown> };
   FIXTURE_GROK: { fetch(request: Request): Promise<Response> };
   FIXTURE_SLACK_WAKE: Pick<BeeperSlackEvents, "slackThreadChanged">;
+  FIXTURE_FEED_READ: Pick<BeeperFeedReader, "feedChanges">;
+  FIXTURE_GROK_READ: Pick<GrokInbox, "callInbox"> & { requestSync(input: unknown): Promise<void> };
 };
 
 export default {
   ...worker,
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/fixture/shadow-capabilities") {
+      const attempts = await Promise.allSettled([
+        env.FIXTURE_FEED_READ.feedChanges("discord2slack", { after: 0 }),
+        env.FIXTURE_GROK_READ.callInbox("list_conversations", {}),
+        env.FIXTURE_GROK_READ.requestSync({ reason: "tool" }),
+      ]);
+      return Response.json(attempts.map(({ status }) => status));
+    }
     if (url.pathname === "/fixture/crypto" && request.method === "POST")
       return Response.json(
         await env.FIXTURE_PEERS.control(await readBoundedJson(request, 64 * 1024)),

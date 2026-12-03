@@ -120,7 +120,6 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       matrix.href !== matrix.origin + "/" ||
       !env.BEEPER_ATTACHMENTS ||
       !env.BEEPER_JOURNAL_WAKE ||
-      !env.BEEPER_INBOX_MCP_TOKEN ||
       !env.BEEPER_INBOX_PUSH_KEY ||
       new Set(credentials).size !== credentials.length
     )
@@ -228,6 +227,18 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
     }
     case "POST /admin/import":
       return reply(await account.beginImport(value));
+    case "POST /admin/device/retire":
+      if (
+        typeof value.userId !== "string" ||
+        !/^@[!-~]{1,254}$/.test(value.userId) ||
+        typeof value.deviceId !== "string" ||
+        !/^[!-~]{1,255}$/.test(value.deviceId) ||
+        value.confirmedProviderRetired !== true
+      )
+        return refused();
+      return reply(
+        await account.retireShadowDevice({ userId: value.userId, deviceId: value.deviceId }),
+      );
     case "PUT /admin/session":
       if (typeof value.setupId !== "string" || !isRecord(value.session)) return refused();
       return reply(await account.handover(value as unknown as SessionHandover));
@@ -248,6 +259,9 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       const input = modeInput(value);
       return input ? reply(await account.changeMode(input)) : refused();
     }
+    case "POST /admin/mode/recover-first-live":
+      if (!integer(value.expectedGeneration)) return refused();
+      return reply(await account.recoverFirstLive(value.expectedGeneration));
     case "PUT /admin/pusher":
       return typeof value.enabled === "boolean"
         ? reply(await account.pusher(value.enabled))
@@ -326,79 +340,91 @@ async function routes(request: Request, env: Settings) {
   return reply(await relay.reserveRoute(value as unknown as CodexRouteRequest));
 }
 
-export class InboxService extends WorkerEntrypoint<Settings> {
+async function requireLive(account: ReturnType<typeof accountObject>, consumer: ConsumerName) {
+  const mode = await account.consumerMode(consumer);
+  if (mode.mode !== "live") throw new Error("Consumer reads are disabled");
+  return mode.generation;
+}
+
+async function readLive<T>(
+  account: ReturnType<typeof accountObject>,
+  consumer: ConsumerName,
+  read: () => Promise<T>,
+) {
+  const generation = await requireLive(account, consumer);
+  const data = await read();
+  if ((await requireLive(account, consumer)) !== generation)
+    throw new Error("Consumer generation changed");
+  return data;
+}
+
+export class GrokInbox extends WorkerEntrypoint<Settings> {
   get #account() {
     return accountObject(this.env);
   }
+
   mode() {
-    return this.#account.mode();
+    return this.#account.consumerMode("slack22grokbot");
   }
-  consumerMode(name: ConsumerName) {
-    return this.#account.consumerMode(name);
-  }
+
   journalHead() {
     return this.#account.journalHead();
   }
-  changes(input: Parameters<InboxJournal["changes"]>[0]) {
-    return this.#account.changes(input);
-  }
-  latest(input: Parameters<InboxJournal["latest"]>[0]) {
-    return this.#account.latest(input);
-  }
-  rooms(ids: string[]) {
-    return this.#account.rooms(ids);
-  }
-  connections() {
-    return this.#account.connections();
-  }
-  senderNames(ids: string[]) {
-    return this.#account.senderNames(ids);
-  }
-  callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
-    if (
-      name !== "list_conversations" &&
-      name !== "get_conversation" &&
-      name !== "list_messages" &&
-      name !== "get_message" &&
-      name !== "inbox_status"
-    )
-      return Promise.resolve({
-        ok: false as const,
-        error: { code: "refused", message: "Tool is outside this capability" },
-      });
-    return this.#account.callInbox(name, input, undefined, true);
-  }
-  requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
-    return this.#account.requestSync(input);
-  }
-}
 
-export class GrokInbox extends InboxService {
-  override mode() {
-    return accountObject(this.env).consumerMode("slack22grokbot");
+  async #rooms(ids: string[]) {
+    return (await this.#account.rooms(ids.slice(0, 100))).filter(
+      (room) => room.network === "grok" && room.isDirect,
+    );
   }
-  async #requireGrokRoom(roomId: unknown) {
-    if (
-      typeof roomId !== "string" ||
-      !roomId.startsWith("!") ||
-      !(await super.rooms([roomId])).some(
-        (room) => room.roomId === roomId && room.network === "grok",
-      )
-    )
-      throw new Error("Grok room is outside this capability");
+
+  async #inRoom<T>(roomId: unknown, read: () => Promise<T>) {
+    return readLive(this.#account, "slack22grokbot", async () => {
+      if (typeof roomId !== "string" || !(await this.#rooms([roomId])).length)
+        throw new Error("Grok room is outside this capability");
+      const result = await read();
+      if (!(await this.#rooms([roomId])).length) throw new Error("Grok room scope changed");
+      return result;
+    });
   }
-  override async changes(input: Parameters<InboxJournal["changes"]>[0]) {
-    await this.#requireGrokRoom(input.roomId);
-    return super.changes(input);
+
+  rooms(ids: string[]) {
+    return readLive(this.#account, "slack22grokbot", () => this.#rooms(ids));
   }
-  override async latest(input: Parameters<InboxJournal["latest"]>[0]) {
-    await this.#requireGrokRoom(input.roomId);
-    return super.latest(input);
+
+  changes(input: Parameters<InboxJournal["changes"]>[0]) {
+    return this.#inRoom(input.roomId, () => this.#account.changes(input));
   }
-  override async callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
+
+  latest(input: Parameters<InboxJournal["latest"]>[0]) {
+    return this.#inRoom(input.roomId, () => this.#account.latest(input));
+  }
+
+  callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
+    if (name === "list_conversations")
+      return readLive(this.#account, "slack22grokbot", () =>
+        this.#account.listConversations(
+          {
+            ...(input as ToolInput["list_conversations"]),
+            network: "grok",
+            direct_only: true,
+          },
+          "slack22grokbot",
+        ),
+      );
     if (name === "get_conversation" || name === "get_message" || name === "list_messages")
-      await this.#requireGrokRoom((input as { room_id?: unknown }).room_id);
-    return super.callInbox(name, input);
+      return this.#inRoom((input as { room_id?: unknown }).room_id, () =>
+        this.#account.callInbox(name, input, undefined, true),
+      );
+    return Promise.resolve({
+      ok: false as const,
+      error: { code: "refused", message: "Tool is outside this capability" },
+    });
+  }
+
+  async requestSync(input: { reason: "grok"; activeUntil?: number }) {
+    if (input.reason !== "grok") throw new Error("Use the Grok refresh scope");
+    await requireLive(this.#account, "slack22grokbot");
+    await this.#account.requestSync({ reason: "grok", activeUntil: input.activeUntil });
   }
 }
 
@@ -406,35 +432,47 @@ export class BeeperFeedReader extends WorkerEntrypoint<Settings> {
   get #account() {
     return accountObject(this.env);
   }
+
   mode() {
     return this.#account.mode();
   }
+
   consumerMode(feed: FeedName) {
     if (!feedNames.includes(feed)) throw new Error("Use a named feed scope");
     return this.#account.consumerMode(feed);
   }
+
+  #read<T>(feed: FeedName, read: (network: string) => Promise<T>) {
+    if (!feedNames.includes(feed)) throw new Error("Use a named feed scope");
+    return readLive(this.#account, feed, () => read(feed.slice(0, -"2slack".length)));
+  }
+
   journalHead() {
     return this.#account.journalHead();
   }
+
   feedChanges(feed: FeedName, input: Parameters<InboxJournal["changes"]>[0]) {
-    return this.#account.feedChanges(feed, input);
+    return this.#read(feed, () => this.#account.feedChanges(feed, input));
   }
+
   journalRetentionFloor() {
     return this.#account.journalRetentionFloor();
   }
-  rooms(ids: string[]) {
-    return this.#account.rooms(ids);
+
+  rooms(feed: FeedName, ids: string[]) {
+    return this.#read(feed, async (network) =>
+      (await this.#account.rooms(ids.slice(0, 100))).filter((room) => room.network === network),
+    );
   }
-  senderNames(ids: string[]) {
-    return this.#account.senderNames(ids);
+
+  senderNames(feed: FeedName, ids: string[]) {
+    return this.#read(feed, (network) => this.#account.feedSenderNames(network, ids));
   }
-  callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
-    if (name !== "list_conversations")
-      return Promise.resolve({
-        ok: false as const,
-        error: { code: "refused", message: "Tool is outside this capability" },
-      });
-    return this.#account.listConversations(input as ToolInput["list_conversations"]);
+
+  refreshDirectory(feed: FeedName) {
+    return this.#read(feed, (network) =>
+      this.#account.listConversations({ network, refresh: true, limit: 1 }, feed),
+    );
   }
 }
 
@@ -467,6 +505,12 @@ export default {
       if (path === "/healthz" && request.method === "GET")
         return reply({ service: "beeper-inbox", version: "1", up: true });
       if (path === NOTIFY_PATH) {
+        if (request.method === "POST") {
+          const limit = await env.BEEPER_MATRIX_PUSH_LIMIT?.limit({
+            key: request.headers.get("cf-connecting-ip") ?? "unknown",
+          });
+          if (limit && !limit.success) return new Response(null, { status: 429 });
+        }
         const keys = [env.BEEPER_INBOX_PUSH_KEY, env.BEEPER_INBOX_PUSH_KEY_PREVIOUS].filter(
           (key): key is string => Boolean(key),
         );
@@ -555,9 +599,12 @@ export default {
 
   async scheduled(_event: unknown, env: Settings) {
     const account = accountObject(env);
-    await account.maintainMigrationRetention();
-    const { mode } = await account.mode();
-    if (mode === "off") return;
-    await Promise.all([account.rearm(), codexObject(env).rearm(), linearObject(env).rearm()]);
+    await Promise.all([
+      account.maintainMigrationRetention(),
+      (async () => {
+        if ((await account.mode()).mode === "off") return;
+        await Promise.all([account.rearm(), codexObject(env).rearm(), linearObject(env).rearm()]);
+      })(),
+    ]);
   },
 };

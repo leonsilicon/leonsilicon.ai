@@ -15,6 +15,7 @@ export interface Settings {
   LINEAR: NamedObject<LinearMetadata>;
   BEEPER_ATTACHMENTS?: BeeperInboxBindings["BEEPER_ATTACHMENTS"];
   BEEPER_JOURNAL_WAKE?: { send(wake: JournalWake): Promise<void> };
+  BEEPER_MATRIX_PUSH_LIMIT?: { limit(input: { key: string }): Promise<{ success: boolean }> };
   BEEPER_TO_SLACK?: JournalWakeSink;
   SLACK22GROKBOT?: JournalWakeSink;
   GROK_CONTROLS?: {
@@ -33,7 +34,10 @@ export interface Settings {
     exportLegacy(): Promise<JsonObject>;
   };
   FEED_CONTROLS?: {
-    setEnabled(name: FeedName, enabled: boolean): Promise<{ unresolved: unknown[] }>;
+    setEnabled(
+      name: FeedName,
+      enabled: boolean,
+    ): Promise<{ unresolved: unknown[]; provisioning?: unknown[] }>;
     status(name: FeedName): Promise<unknown>;
     resolve(name: FeedName, eventId: string, ts: string | null): Promise<void>;
     importLegacy(
@@ -49,7 +53,9 @@ export interface Settings {
   LINEAR_SNAPSHOT?: { fetch(request: Request): Promise<Response> };
   BEEPER_INBOX_ADMIN_TOKEN?: string;
   BEEPER_INBOX_MCP_TOKEN?: string;
+  BEEPER_INBOX_AGENT_WRITES?: string;
   BEEPER_INBOX_BRIDGE_ROOMS?: string;
+  BEEPER_GROK_RESERVATIONS_PER_HOUR?: string;
   BEEPER_CODEX_ROUTE_TOKEN?: string;
   BEEPER_INBOX_PUSH_KEY?: string;
   BEEPER_INBOX_PUSH_KEY_PREVIOUS?: string;

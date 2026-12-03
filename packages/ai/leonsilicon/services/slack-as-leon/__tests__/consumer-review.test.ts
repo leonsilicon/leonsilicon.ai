@@ -117,3 +117,63 @@ test("serverless Grok thread reads keep a forged marker attributed and reject Sl
     /outside the local Grok relay/,
   );
 });
+
+test("provisioning scoped Slack capabilities preserves legacy thread reads through restart", async () => {
+  const channel = "C12345678";
+  const threadTs = "1800000000.000001";
+  const team = "T12345678";
+  const token = "fixture-only";
+  const publicOrigin = "https://slack-puppet.invalid";
+  const calls: string[] = [];
+  const slack: SlackCall = async (method) => {
+    calls.push(method);
+    switch (method) {
+      case "auth.test":
+        throw new Error("scoped identity is unavailable");
+      case "conversations.info":
+        return { ok: true, channel: { id: channel, is_shared: true } };
+      case "conversations.replies":
+        return { ok: true, messages: [{ ts: threadTs }] };
+      default:
+        throw new Error("Unexpected fake Slack method");
+    }
+  };
+  const request = async (relayTeam?: string, scoped = false, root = threadTs) => {
+    const service = new SlackAsLeon(
+      { maxPerHour: 30, blockedUsers: [], maxWaitSeconds: 150 },
+      slack,
+      memoryRateStore(),
+      { relayTeam },
+    );
+    return createHandler(
+      {
+        token,
+        publicOrigin,
+        grokRelayToken: "scoped-relay",
+        grokMarkerToken: "scoped-marker",
+        grokThreads: new Set([`${channel}/${threadTs}`]),
+      },
+      service,
+    )(
+      new Request(publicOrigin + "/slack22grokbot/thread", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + (scoped ? "scoped-relay" : token),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ channel, threadTs: root, ...(scoped ? { team } : {}) }),
+      }),
+    );
+  };
+
+  assert.equal((await request()).status, 200);
+  assert.ok(!calls.includes("auth.test"));
+  calls.length = 0;
+  assert.equal((await request(team, true)).status, 502);
+  assert.ok(calls.includes("auth.test"));
+  calls.length = 0;
+  assert.equal((await request(team, true, "1800000000.000002")).status, 403);
+  assert.equal(calls.length, 0);
+  assert.equal((await request(team)).status, 200);
+  assert.deepEqual(calls, ["conversations.replies", "conversations.info"]);
+});

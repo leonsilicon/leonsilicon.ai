@@ -55,6 +55,13 @@
       "bucket_name": "beeper-attachments",
     },
   ],
+  "ratelimits": [
+    {
+      "name": "BEEPER_MATRIX_PUSH_LIMIT",
+      "namespace_id": "22032026",
+      "simple": { "limit": 120, "period": 60 },
+    },
+  ],
   "queues": {
     "producers": [
       {

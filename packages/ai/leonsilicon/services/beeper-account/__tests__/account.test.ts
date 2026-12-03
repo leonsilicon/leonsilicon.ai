@@ -1165,6 +1165,44 @@ void test("retention records exact evictions for rows in the transferred journal
   assert.equal((await f.account.changes({ after: 0, roomId: other })).roomFloor, 0);
 });
 
+void test("review: off-mode retention leaves interrupted receive payloads", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  await f.account.setMode("off", (await f.account.mode()).generation);
+
+  // Recreate durable state left by an interrupted round and a detached blocked gap.
+  const captured = f.clock.now();
+  f.database
+    .prepare("INSERT INTO sync_round VALUES (1,'sync',NULL,NULL,'capture',?,0,0)")
+    .run(captured);
+  f.database.prepare("INSERT INTO sync_stage VALUES (1,0,1,?,?,?)").run(room, "[]", 2);
+  f.database
+    .prepare("INSERT INTO room_gap VALUES (?,'old',NULL,NULL,'blocked',NULL,2,?,1,NULL)")
+    .run(room, captured);
+  f.database.prepare("INSERT INTO gap_event VALUES (2,?,1,?)").run(room, "[]");
+
+  const requests = f.trace.length;
+  f.clock.advance(8 * 86_400_000);
+  f.account.pruneLocalRetention(f.clock.now());
+  assert.equal(f.trace.length, requests);
+  assert.deepEqual(
+    f.database
+      .prepare("SELECT payload FROM sync_stage")
+      .all()
+      .map((r) => r.payload),
+    ["[]"],
+  );
+  assert.deepEqual(
+    f.database
+      .prepare("SELECT payload FROM gap_event")
+      .all()
+      .map((r) => r.payload),
+    ["[]"],
+  );
+});
+
 void test("shadow pruning continues but only live dispatches backup uploads", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
