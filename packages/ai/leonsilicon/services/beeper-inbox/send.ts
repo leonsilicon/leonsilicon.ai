@@ -2,16 +2,14 @@ import {
   isRecord,
   type Clock,
   type JsonObject,
-  type MatrixCryptoDevice,
   type MessageSendReceipt,
-  type RoomEncryptionContext,
   type SendReceipt,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { InboxToolError } from "#args";
 import type { InboxHistory } from "#history";
 import { SendLedger, payloadHash, type FrozenSend, type SendKind } from "#ledger";
 import { httpStatus, roomPath } from "#matrix";
-import type { InboxAccount, InboxMatrix } from "#ports";
+import type { InboxAccount, InboxCrypto, InboxEncryptionRoom, InboxMatrix } from "#ports";
 
 export type SendPurpose = "inbox" | "grok" | "codex";
 type Route = NonNullable<Awaited<ReturnType<InboxAccount["sendRoom"]>>>;
@@ -26,6 +24,7 @@ export type SendIntent = {
   target?: string;
   mediaRef?: string;
   recheck?: () => Promise<void>;
+  expectedGeneration?: number;
   content(encrypted: boolean): Promise<JsonObject>;
 };
 
@@ -43,7 +42,7 @@ export class InboxSend {
   private queue = Promise.resolve();
 
   private readonly matrix: InboxMatrix;
-  private readonly crypto: MatrixCryptoDevice;
+  private readonly crypto: InboxCrypto;
   private readonly account: InboxAccount;
   private readonly ledger: SendLedger;
   private readonly history: InboxHistory;
@@ -52,7 +51,7 @@ export class InboxSend {
 
   constructor(
     matrix: InboxMatrix,
-    crypto: MatrixCryptoDevice,
+    crypto: InboxCrypto,
     account: InboxAccount,
     ledger: SendLedger,
     history: InboxHistory,
@@ -103,7 +102,11 @@ export class InboxSend {
     }
     const encryption =
       intent.kind === "reaction" ? null : await this.matrix.encryption(intent.roomId);
-    const room: RoomEncryptionContext | null = encryption && { ...encryption, joinedUsers: joined };
+    const room: InboxEncryptionRoom | null = encryption && {
+      ...encryption,
+      joinedUsers: joined,
+      ...(route.bridgeSender ? { expectedBridgeUserId: route.bridgeSender } : {}),
+    };
     const digest = payloadHash(
       route.network,
       route.bridgeSender ?? "",
@@ -129,6 +132,12 @@ export class InboxSend {
   private async dispatch(intent: SendIntent): Promise<Delivery> {
     const { roomId, kind, purpose } = intent;
     const writer = this.account.writer(purpose);
+    if (
+      intent.expectedGeneration !== undefined &&
+      writer.generation !== intent.expectedGeneration
+    ) {
+      throw new InboxToolError("refused", "Codex route generation changed");
+    }
     const route = await this.route(roomId, kind, purpose);
     if (route.network !== intent.expectedNetwork)
       throw new InboxToolError("refused", "room network changed");
@@ -156,9 +165,22 @@ export class InboxSend {
     }
 
     let wire: FrozenSend | null = null;
+    let latestRoute = route;
     try {
       if (intent.target) await this.history.envelope(roomId, intent.target);
       const current = await this.policy(intent);
+      const refreshRoom = async () => {
+        const fresh = await this.policy(intent);
+        if (!fresh.room || fresh.digest !== current.digest) {
+          throw new InboxToolError("unavailable", "room policy changed before encryption or send");
+        }
+        this.assertWriter(writer, purpose);
+        return fresh.room;
+      };
+      const guardedCryptoTransport: InboxMatrix["request"] = (method, path, body) => {
+        this.assertWriter(writer, purpose);
+        return this.matrix.request(method, path, body);
+      };
       wire = this.ledger.frozen(reservation);
       if (firstPut != null && (!wire || wire.policy !== current.digest)) {
         throw new InboxToolError(
@@ -172,18 +194,17 @@ export class InboxSend {
         let content = body;
         if (room) {
           content = await this.withCrypto(async () => {
-            const fresh = await this.policy(intent);
-            if (fresh.digest !== current.digest)
-              throw new InboxToolError("unavailable", "room policy changed before encryption");
-            this.assertWriter(writer, purpose);
             return this.crypto.encryptMessage({
-              room,
+              room: await refreshRoom(),
               content: body,
-              transport: this.matrix.request.bind(this.matrix),
+              transport: guardedCryptoTransport,
+              refreshRoom,
             });
           });
           if (
             content.algorithm !== room.algorithm ||
+            typeof content.session_id !== "string" ||
+            !content.session_id ||
             typeof content.ciphertext !== "string" ||
             !content.ciphertext
           ) {
@@ -199,10 +220,18 @@ export class InboxSend {
         };
         this.ledger.prepare(row.key, wire);
       }
+      await intent.recheck?.();
+      const session = wire.content.session_id;
+      if (firstPut == null && current.room && typeof session === "string") {
+        const room = current.room;
+        await this.withCrypto(() =>
+          this.crypto.assertOutboundCurrent(room, session, guardedCryptoTransport, refreshRoom),
+        );
+      }
       const final = await this.policy(intent);
       if (final.digest !== wire.policy)
         throw new InboxToolError("unavailable", "room policy changed before sending");
-      await intent.recheck?.();
+      latestRoute = final.route;
       this.assertWriter(writer, purpose);
     } catch (error) {
       const unknown = firstPut != null;
@@ -258,7 +287,7 @@ export class InboxSend {
     this.ledger.finish(row.key, "sent", this.clock.now(), response.event_id, null);
     return {
       base: { ...base, event_id: response.event_id },
-      route,
+      route: latestRoute,
       encrypted: wire.eventType === "m.room.encrypted",
       resent: firstPut != null,
     };
@@ -267,6 +296,9 @@ export class InboxSend {
   private assertWriter(expected: ReturnType<InboxAccount["writer"]>, purpose: SendPurpose) {
     const writer = this.account.writer(purpose);
     if (
+      !expected.enabled ||
+      expected.mode !== "live" ||
+      !expected.verified ||
       !writer.enabled ||
       !writer.verified ||
       writer.mode !== "live" ||

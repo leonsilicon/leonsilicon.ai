@@ -3,11 +3,12 @@ import {
   isRecord,
   systemClock,
   type Clock,
+  type CodexRouteRequest,
   type GrokSender,
   type InboxTool,
   type JsonObject,
-  type MatrixCryptoDevice,
   type MatrixIdentity,
+  type SendReceipt,
   type ToolInput,
   type ToolOutput,
   type ToolResult,
@@ -28,7 +29,7 @@ import { codexHandoff } from "#handoff";
 import { InboxHistory } from "#history";
 import { payloadHash, SendLedger } from "#ledger";
 import { attachmentRefs, formatMessage } from "#message";
-import type { InboxAccount, InboxDatabase, InboxMatrix } from "#ports";
+import type { CodexFollowUp, InboxAccount, InboxCrypto, InboxDatabase, InboxMatrix } from "#ports";
 import { InboxSend, type SendPurpose } from "#send";
 
 type CallScope = { mediaCapability?: string; idempotencyKey?: string };
@@ -43,7 +44,7 @@ export interface InboxOptions {
   database: InboxDatabase;
   account: InboxAccount;
   matrix: InboxMatrix;
-  crypto: MatrixCryptoDevice;
+  crypto: InboxCrypto;
   identity: MatrixIdentity;
   media: BeeperMedia;
   clock?: Clock;
@@ -54,14 +55,16 @@ export interface InboxOptions {
     roomId: string;
     channel: string;
     root: string;
-    idempotencyKey?: string;
+    idempotencyKey: string;
     followUp: boolean;
-  }) => Promise<boolean>;
+    team?: string;
+  }) => Promise<{ team: string } | null>;
   recordCodexReceipt?: (input: {
     roomId: string;
     channel: string;
     root: string;
-    idempotencyKey?: string;
+    idempotencyKey: string;
+    team: string;
     receipt: TextReceipt;
   }) => Promise<void>;
 }
@@ -157,9 +160,78 @@ export class BeeperInbox implements GrokSender {
     );
   }
 
-  /** Internal binding for attributed replies. The public argument decoder refuses this flag. */
-  sendCodexFollowUp(args: TextInput) {
-    return this.sendText(args, "codex", {}, true);
+  /** Task 11 has already formatted the reply and the Go follow-up block. */
+  async sendCodexFollowUp(
+    input: CodexFollowUp,
+  ): Promise<ToolResult<SendReceipt & { slack_identifier: string }>> {
+    try {
+      const roomId = roomIdOf(input.roomId);
+      const handoff = codexHandoff(input.channel, input.root, true);
+      const body = str(input.text);
+      if (!body.endsWith("\n\n" + handoff.block) || body.length > 20_000) {
+        throw new InboxToolError("bad_argument", "invalid Codex follow-up text");
+      }
+      const authorize = async () => {
+        const { team, channel, root, idempotencyKey } = input;
+        const authority =
+          idempotencyKey &&
+          (await this.options.authorizeCodex?.({
+            team,
+            channel,
+            root,
+            idempotencyKey,
+            roomId,
+            followUp: true,
+          }));
+        if (!authority || authority.team !== team) {
+          throw new InboxToolError("refused", "a matching authorized Codex route is required");
+        }
+      };
+      await authorize();
+      const delivery = await this.send.run({
+        roomId,
+        kind: "text",
+        purpose: "codex",
+        expectedNetwork: "chatgpt",
+        explicit: input.idempotencyKey,
+        expectedGeneration: input.generation,
+        hash: payloadHash("text", body, ""),
+        recheck: authorize,
+        content: async () => ({ msgtype: "m.text", body }),
+      });
+      const { result } = await this.send.readback(delivery);
+      return { ok: true, value: { ...result, slack_identifier: handoff.identifier } };
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof InboxToolError
+            ? { code: error.code, message: error.message }
+            : { code: "unavailable", message: "the inbox request could not be completed" },
+      };
+    }
+  }
+
+  initialCodexReceipt(input: CodexRouteRequest) {
+    const handoff = codexHandoff(input.channel, input.root, false);
+    const row = this.ledger.codexReceipt(
+      input.roomId,
+      input.idempotencyKey,
+      input.team,
+      handoff.channel,
+      handoff.root,
+    );
+    if (!row?.event_id) return null;
+    return {
+      status: "sent" as const,
+      room_id: row.room_id,
+      event_id: row.event_id,
+      txn_id: row.txn_id,
+      deduplicated: true,
+      bridge_status: { status: "not_observed" },
+      slack_identifier: handoff.identifier,
+      codex_session_title: handoff.title,
+    };
   }
 
   private async listConversations(
@@ -347,7 +419,6 @@ export class BeeperInbox implements GrokSender {
     args: TextInput,
     purpose: SendPurpose,
     scope: CallScope = {},
-    followUp = false,
   ): Promise<TextReceipt> {
     const roomId = roomIdOf(args.room_id);
     const given = str(args.text);
@@ -359,9 +430,7 @@ export class BeeperInbox implements GrokSender {
     const replyTo =
       args.reply_to == null || args.reply_to === "" ? "" : eventIdOf(args.reply_to, "reply_to");
     const handoff =
-      network === "chatgpt"
-        ? codexHandoff(args.slack_channel, args.slack_thread_ts, followUp)
-        : null;
+      network === "chatgpt" ? codexHandoff(args.slack_channel, args.slack_thread_ts, false) : null;
     if (
       !handoff &&
       (Object.hasOwn(args, "slack_channel") || Object.hasOwn(args, "slack_thread_ts"))
@@ -374,24 +443,46 @@ export class BeeperInbox implements GrokSender {
     const body = handoff ? given.trim() + "\n\n" + handoff.block : given;
     if (body.length > 20_000)
       throw new InboxToolError("bad_argument", "text is over 20000 characters");
-    const provenance = handoff
-      ? { roomId, channel: handoff.channel, root: handoff.root, idempotencyKey: explicit }
-      : null;
+    if (handoff && !explicit)
+      throw new InboxToolError("bad_argument", "a Codex operation key is required");
+    const provenance =
+      handoff && explicit
+        ? { roomId, channel: handoff.channel, root: handoff.root, idempotencyKey: explicit }
+        : null;
     const authorize = async () => {
-      if (provenance && !(await this.options.authorizeCodex?.({ ...provenance, followUp }))) {
+      if (!provenance) return null;
+      const authority = await this.options.authorizeCodex?.({ ...provenance, followUp: false });
+      if (!authority?.team)
         throw new InboxToolError("refused", "a matching authorized Codex route is required");
-      }
+      return authority;
     };
-    await authorize();
+    const authority = await authorize();
+    const hash = payloadHash("text", body, replyTo);
+    if (provenance && authority) {
+      this.ledger.rememberCodex(
+        roomId,
+        provenance.idempotencyKey,
+        authority.team,
+        provenance.channel,
+        provenance.root,
+        hash,
+        (this.options.clock ?? systemClock).now(),
+      );
+    }
     const delivery = await this.send.run({
       roomId,
       kind: "text",
       purpose: handoff ? "codex" : purpose,
       expectedNetwork: network,
       explicit,
-      hash: payloadHash("text", body, replyTo),
+      hash,
       target: replyTo,
-      recheck: handoff ? authorize : undefined,
+      recheck: authority
+        ? async () => {
+            if ((await authorize())?.team !== authority.team)
+              throw new InboxToolError("refused", "Codex route workspace changed");
+          }
+        : undefined,
       content: async (): Promise<JsonObject> =>
         replyTo
           ? { msgtype: "m.text", body, "m.relates_to": { "m.in_reply_to": { event_id: replyTo } } }
@@ -408,8 +499,9 @@ export class BeeperInbox implements GrokSender {
         ? { slack_identifier: handoff.identifier, codex_session_title: handoff.title }
         : {}),
     };
-    if (provenance && !followUp)
-      await this.options.recordCodexReceipt?.({ ...provenance, receipt });
+    if (provenance && authority) {
+      await this.options.recordCodexReceipt?.({ ...provenance, team: authority.team, receipt });
+    }
     return receipt;
   }
 
@@ -419,7 +511,12 @@ export class BeeperInbox implements GrokSender {
     if (!str(args.upload_id)) throw new InboxToolError("bad_argument", "upload_id is required");
     const media = this.options.media;
     const capability = scope.mediaCapability ?? "";
-    const info = await media.uploadInfo(args.upload_id, capability);
+    const info = await media.uploadInfo(args.upload_id, capability).catch((error: unknown) => {
+      if (!(error instanceof MediaError) || error.code !== "not_found") throw error;
+      const remembered = this.ledger.rememberedUpload(args.upload_id, capability);
+      if (!remembered) throw error;
+      return remembered;
+    });
     const filename = safeFilename(
       str(args.filename).trim() ? str(args.filename) : info.filename,
       "file",
@@ -434,13 +531,23 @@ export class BeeperInbox implements GrokSender {
     if (caption.length > 20_000)
       throw new InboxToolError("bad_argument", "caption is over 20000 characters");
     const sendAs = args.send_as === "file" ? "file" : "auto";
+    const explicit = this.key(args, scope);
+    const hash = payloadHash("file", info.sha256, filename, content_type, caption, sendAs);
+    const clock = this.options.clock ?? systemClock;
+    if (
+      info.expires_at <= clock.now() &&
+      !this.ledger.find(roomId, "file", hash, explicit, clock.now())
+    ) {
+      throw new InboxToolError("not_found", "media handle unavailable");
+    }
+    this.ledger.rememberUpload(info, capability);
     const delivery = await this.send.run({
       roomId,
       kind: "file",
       purpose: "inbox",
       expectedNetwork: network,
-      explicit: this.key(args, scope),
-      hash: payloadHash("file", info.sha256, filename, content_type, caption, sendAs),
+      explicit,
+      hash,
       mediaRef: info.upload_id,
       content: async (encrypted) => ({
         msgtype: "m." + mediaKind(content_type, sendAs),

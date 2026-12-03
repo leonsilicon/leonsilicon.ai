@@ -1,0 +1,12 @@
+{
+  "name": "beeper-inbox-test",
+  "main": "workerd-worker.ts",
+  "compatibility_date": "2026-11-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "dev": { "inspector_port": 0 },
+  "durable_objects": {
+    "bindings": [{ "name": "DEVICE", "class_name": "InboxTestObject" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["InboxTestObject"] }],
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "beeper-inbox-test-media" }],
+}

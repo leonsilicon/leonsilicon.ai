@@ -11,5 +11,13 @@ export {
   type MetadataTarget,
   type MetadataWriteOutcome,
 } from "#metadata";
-export type { InboxAccount, InboxDatabase, InboxMatrix, InboxWriter } from "#ports";
+export type {
+  CodexFollowUp,
+  InboxAccount,
+  InboxCrypto,
+  InboxDatabase,
+  InboxEncryptionRoom,
+  InboxMatrix,
+  InboxWriter,
+} from "#ports";
 export { createInboxMatrix } from "#matrix";

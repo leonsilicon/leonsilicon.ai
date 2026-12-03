@@ -1,9 +1,11 @@
 import type {
   AccountMode,
   Conversation,
+  CodexRouteRequest,
   InboxStatus,
   JsonObject,
   MatrixBridgeReceipt,
+  MatrixCryptoDevice,
   MatrixIdentity,
   MatrixTransport,
   RoomEncryptionContext,
@@ -19,6 +21,11 @@ export interface InboxDatabase {
     ): Iterable<Row>;
   };
   transactionSync<T>(fn: () => T): T;
+}
+
+export interface CodexFollowUp extends CodexRouteRequest {
+  text: string;
+  generation: number;
 }
 
 export interface InboxWriter extends MatrixIdentity, AccountMode {
@@ -63,6 +70,25 @@ export interface InboxAccount {
   }): Promise<MatrixBridgeReceipt | null>;
   /** Schedule backup of outbound keys outside this call. Implements the account's durable retry policy. */
   backupOutbound(roomId: string): Promise<void>;
+}
+
+export interface InboxCrypto extends MatrixCryptoDevice {
+  encryptMessage(input: {
+    room: InboxEncryptionRoom;
+    content: JsonObject;
+    transport: MatrixTransport["request"];
+    refreshRoom?: () => Promise<InboxEncryptionRoom>;
+  }): Promise<JsonObject>;
+  assertOutboundCurrent(
+    room: InboxEncryptionRoom,
+    sessionId: string,
+    transport: MatrixTransport["request"],
+    refreshRoom?: () => Promise<InboxEncryptionRoom>,
+  ): Promise<void>;
+}
+
+export interface InboxEncryptionRoom extends RoomEncryptionContext {
+  expectedBridgeUserId?: string;
 }
 
 export interface InboxMatrix extends MatrixTransport {

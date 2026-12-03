@@ -3,10 +3,9 @@ import {
   isRecord,
   type JsonObject,
   type JsonValue,
-  type MatrixCryptoDevice,
   type MatrixTransport,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
-import type { InboxAccount, InboxWriter } from "../+.ts";
+import type { InboxAccount, InboxCrypto, InboxWriter } from "../+.ts";
 
 export const userId = "@me:example.test";
 export const bridgeUser = "@bot:example.test";
@@ -107,12 +106,13 @@ export function fakeAccount(writer: InboxWriter): InboxAccount {
 }
 
 /** Synthetic codec for wire/transaction tests. The account supplies the real SDK in production. */
-export function fakeCrypto(calls?: string[][]): MatrixCryptoDevice {
+export function fakeCrypto(calls?: string[][]): InboxCrypto {
   let recovered = false;
   return {
     identity: () => ({ ed25519: "test", curve25519: "test" }),
     async receive() {},
     async flush() {},
+    async assertOutboundCurrent() {},
     async restoreFromBackup(_room, session, reader) {
       if (session !== "recover") return false;
       await reader("1");

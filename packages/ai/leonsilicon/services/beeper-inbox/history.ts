@@ -69,13 +69,13 @@ export class InboxHistory {
     return raw;
   }
 
-  async convert(raw: MatrixEnvelope): Promise<Converted> {
+  async convert(raw: MatrixEnvelope, takeBackup: () => boolean = () => true): Promise<Converted> {
     if (isRedacted(raw)) return { raw, message: null };
     if (!isEncryptedEnvelope(raw))
       return { raw, message: decodeMessage(raw, raw.content, this.userId) };
     return this.withCrypto(async () => {
       let result = await this.crypto.decrypt(raw);
-      if (result.kind === "missing_key") {
+      if (result.kind === "missing_key" && takeBackup()) {
         const session = result.sessionId;
         try {
           const restored = await this.crypto.restoreFromBackup(raw.roomId, session, (version) =>
@@ -122,7 +122,10 @@ export class InboxHistory {
     return this.applyBundle(item);
   }
 
-  private async applyBundle(item: Converted): Promise<Converted> {
+  private async applyBundle(
+    item: Converted,
+    takeLookup: () => boolean = () => true,
+  ): Promise<Converted> {
     const bundle = item.raw.unsigned?.["m.relations"];
     const marker = isJsonObject(bundle) ? bundle["m.replace"] : undefined;
     if (!item.message || !isJsonObject(marker)) return item;
@@ -133,7 +136,7 @@ export class InboxHistory {
     });
     const edit = embedded
       ? await this.convert(embedded)
-      : id.startsWith("$")
+      : id.startsWith("$") && takeLookup()
         ? await this.convert(await this.envelope(item.raw.roomId, id)).catch(() => null)
         : null;
     if (
@@ -158,6 +161,12 @@ export class InboxHistory {
       throw new InboxToolError("unavailable", "couldn't read " + input.roomId + "'s history");
     });
     const converted: Converted[] = [];
+    let backupReads = 0;
+    let extraReads = 0;
+    const lookupStart = performance.now();
+    const lookupBudget = () => performance.now() - lookupStart < 5_000;
+    const takeLookup = () => lookupBudget() && extraReads++ < 12;
+    const takeBackup = () => lookupBudget() && backupReads++ < 8;
     const omitted = {
       thread_replies: [] as OmittedEvent[],
       other_events: [] as OmittedEvent[],
@@ -187,7 +196,7 @@ export class InboxHistory {
           });
         continue;
       }
-      const item = await this.convert(raw);
+      const item = await this.convert(raw, takeBackup);
       converted.push(item);
       if (!item.message || item.message.threadRoot) continue;
       if (item.message.replacement) {
@@ -210,7 +219,7 @@ export class InboxHistory {
         )
         .sort((a, b) => b.raw.originServerTs - a.raw.originServerTs);
       const latest = candidates[0];
-      const selected = await this.applyBundle(base);
+      const selected = await this.applyBundle(base, takeLookup);
       if (selected.error) {
         base.error = selected.error;
         continue;
@@ -227,6 +236,7 @@ export class InboxHistory {
     // trusting the replacement's sender, identity or redaction state.
     for (const [eventId, versions] of edits) {
       if (bases.has(eventId) || versions.some((edit) => edit.raw.eventId === eventId)) continue;
+      if (!takeLookup()) break;
       const original = await this.envelope(input.roomId, eventId).catch(() => null);
       if (
         !original ||

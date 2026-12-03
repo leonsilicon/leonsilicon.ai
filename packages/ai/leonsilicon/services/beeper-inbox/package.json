@@ -27,6 +27,8 @@
     "@-/ai.leonsilicon.services.beeper-media": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
   }
 }

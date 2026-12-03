@@ -3,6 +3,7 @@ import {
   beeperDataRetention,
   isRecord,
   type JsonObject,
+  type UploadReceipt,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { InboxToolError } from "#args";
 import type { InboxDatabase } from "#ports";
@@ -113,6 +114,12 @@ export class SendLedger {
       db.sql.exec(
         "CREATE INDEX IF NOT EXISTS inbox_send_alias_source ON inbox_send_alias (send_key)",
       );
+      db.sql.exec(
+        "CREATE TABLE IF NOT EXISTS inbox_send_media (id TEXT, principal_hash TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (id, principal_hash))",
+      );
+      db.sql.exec(
+        "CREATE TABLE IF NOT EXISTS inbox_codex_intent (key TEXT PRIMARY KEY, team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL, digest TEXT NOT NULL, at INTEGER NOT NULL)",
+      );
     });
   }
 
@@ -124,6 +131,59 @@ export class SendLedger {
   private attempt(key: string) {
     const [row] = this.db.sql.exec<SendAttempt>("SELECT * FROM send_attempt WHERE key = ?", key);
     return row ?? null;
+  }
+
+  rememberCodex(
+    roomId: string,
+    explicit: string,
+    team: string,
+    channel: string,
+    root: string,
+    digest: string,
+    at: number,
+  ) {
+    const key = keyFor(explicit, roomId, "text", digest);
+    const [record] = this.db.sql.exec<{
+      team: string;
+      channel: string;
+      root: string;
+      digest: string;
+    }>("SELECT team, channel, root, digest FROM inbox_codex_intent WHERE key = ?", key);
+    if (
+      record &&
+      (record.team !== team ||
+        record.channel !== channel ||
+        record.root !== root ||
+        record.digest !== digest)
+    ) {
+      throw new InboxToolError(
+        "bad_argument",
+        "the idempotency key already names another Codex intent",
+      );
+    }
+    if (!record) {
+      this.db.sql.exec(
+        "INSERT INTO inbox_codex_intent VALUES (?, ?, ?, ?, ?, ?)",
+        key,
+        team,
+        channel,
+        root,
+        digest,
+        at,
+      );
+    }
+  }
+
+  codexReceipt(roomId: string, explicit: string, team: string, channel: string, root: string) {
+    const key = keyFor(explicit, roomId, "text", "");
+    const [record] = this.db.sql.exec<SendRecord>(
+      "SELECT s.* FROM inbox_codex_intent i LEFT JOIN inbox_send_alias a ON i.key = a.key JOIN sends s ON s.key = COALESCE(a.send_key, i.key) WHERE i.key = ? AND i.team = ? AND i.channel = ? AND i.root = ? AND i.digest = s.payload_hash AND s.status = 'sent'",
+      key,
+      team,
+      channel,
+      root,
+    );
+    return record ?? null;
   }
 
   find(room: string, kind: SendKind, hash: string, explicit: string | undefined, now: number) {
@@ -317,6 +377,29 @@ export class SendLedger {
     });
   }
 
+  rememberUpload(info: UploadReceipt, capability: string) {
+    this.db.sql.exec(
+      "INSERT OR IGNORE INTO inbox_send_media VALUES (?, ?, ?, ?, ?, ?, ?)",
+      info.upload_id,
+      payloadHash(capability),
+      info.filename,
+      info.content_type,
+      info.bytes,
+      info.sha256,
+      info.expires_at,
+    );
+  }
+
+  rememberedUpload(upload_id: string, capability: string): UploadReceipt | null {
+    if (!capability) return null;
+    const [row] = this.db.sql.exec<Omit<UploadReceipt, "upload_id">>(
+      "SELECT filename, content_type, bytes, sha256, expires_at FROM inbox_send_media WHERE id = ? AND principal_hash = ?",
+      upload_id,
+      payloadHash(capability),
+    );
+    return row ? { upload_id, ...row } : null;
+  }
+
   recent(limit = 20) {
     return Array.from(
       this.db.sql.exec<SendRecord>(
@@ -347,6 +430,8 @@ export class SendLedger {
         cutoff,
       );
       this.db.sql.exec("DELETE FROM sends WHERE updated_at < ?", cutoff);
+      this.db.sql.exec("DELETE FROM inbox_send_media WHERE expires_at < ?", cutoff);
+      this.db.sql.exec("DELETE FROM inbox_codex_intent WHERE at < ?", cutoff);
     });
   }
 }

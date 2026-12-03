@@ -110,7 +110,7 @@ export const inboxCatalog = {
     {
       name: "get_message",
       description:
-        "Download a message's attachment as real, decrypted bytes. Returns an authenticated download handle, filename, media type, byte count and SHA-256. Limit 64 MiB.",
+        "One original message by room_id and event_id, decrypted, with its full text (up to 20,000 characters), reply link and attachments. Says so explicitly if it can't be decrypted.",
       inputSchema: {
         type: "object",
         properties: {
@@ -135,7 +135,7 @@ export const inboxCatalog = {
     {
       name: "download_attachment",
       description:
-        "Download a message's attachment as real, decrypted bytes and save it on Hermes's persistent volume. Returns the file path (open it with your file or vision tools), filename, media type, byte count and SHA-256. Limit 64 MB.",
+        "Download a message's attachment as real, decrypted bytes. Returns an authenticated download handle, filename, media type, byte count and SHA-256. Limit 64 MiB.",
       inputSchema: {
         type: "object",
         properties: {
@@ -201,7 +201,7 @@ export const inboxCatalog = {
               "Silicon Dot's chats only (required there): the thread's ts, e.g. 1795280000.123456, your Source line's \"thread: <ts>\", or Leon's message's ts when there is no thread.",
           },
         },
-        required: ["room_id", "upload_id"],
+        required: ["room_id", "text"],
         additionalProperties: false,
       },
       annotations: {
@@ -214,7 +214,7 @@ export const inboxCatalog = {
     {
       name: "send_file",
       description:
-        "Send a file from Hermes's machine as Leon in an existing conversation, with its filename and media type. Images, video and audio are sent as media unless send_as is \"file\". Up to 50 MB (networks may allow less). Credentials, hidden files and this service's state can't be sent. Returns the event_id and checks the upload by downloading it back.",
+        "Send a file staged through the authenticated media upload endpoint as Leon in an existing conversation, with its filename and media type. Images, video and audio are sent as media unless send_as is \"file\". Up to 50 MiB (networks may allow less). Credentials, hidden files and this service's state can't be sent. Returns the event_id and checks the upload by downloading it back for files up to 16 MiB.",
       inputSchema: {
         type: "object",
         properties: {
@@ -223,9 +223,9 @@ export const inboxCatalog = {
             description:
               'Matrix room ID exactly as listed, e.g. "!AbCdEfGh:beeper.local" (the chat ID in Slack #feed- posts).',
           },
-          path: {
+          upload_id: {
             type: "string",
-            description: "Absolute path, e.g. /opt/data/artifacts/report.pdf.",
+            description: "Opaque handle returned by the authenticated media upload endpoint.",
           },
           filename: {
             type: "string",
@@ -251,7 +251,7 @@ export const inboxCatalog = {
               "Optional key that makes retries safe: the same key never sends twice. Without one, the identical content to the same room within 15 minutes counts as a retry and isn't sent again.",
           },
         },
-        required: ["room_id", "path"],
+        required: ["room_id", "upload_id"],
         additionalProperties: false,
       },
       annotations: {
