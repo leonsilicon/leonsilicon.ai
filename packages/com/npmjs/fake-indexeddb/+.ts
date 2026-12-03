@@ -1,1 +1,2 @@
-// oxlint-disable unicorn/no-empty-file -- Reserved for this package's public exports.
+export { default } from "fake-indexeddb";
+export * from "fake-indexeddb";
