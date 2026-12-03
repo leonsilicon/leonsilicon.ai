@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
-import { affectedWorkers, readWorkspace } from "#deploy-targets";
+import { affectedWorkers, connectedBeeperApps, readWorkspace } from "#deploy-targets";
 
 const root = fileURLToPath(new URL("../../../../../../", import.meta.url));
 const workspace = readWorkspace(root);
@@ -158,4 +160,122 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     affected("packages/ai/leonsilicon/services/slack-as-leon/__tests__/service.test.ts"),
     [],
   );
+});
+
+const planner = fileURLToPath(new URL("../_deploy-targets.ts", import.meta.url));
+
+test("CI holds the connected quartet on push, recovery and manual release until bootstrap", () => {
+  const all = workspace.workers.map(({ app }) => app);
+  const released = [...connectedBeeperApps];
+  const before = all.filter((app) => !connectedBeeperApps.has(app));
+  const plan = (args: string[], release = "") =>
+    spawnSync(process.execPath, [planner, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, BEEPER_CONNECTED_RELEASE: release },
+    });
+  for (const args of [["--all"], ["--only", "all"], ["--base", "0"]]) {
+    const result = plan(args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), before);
+  }
+  const push = plan(["--base", "HEAD", "--head", "HEAD"]);
+  assert.equal(push.status, 0, push.stderr);
+  assert.ok(JSON.parse(push.stdout).every((app: string) => !connectedBeeperApps.has(app)));
+  const request = ["--only", released.join(",")];
+  assert.equal(plan(request).status, 2);
+  assert.deepEqual(JSON.parse(plan(request, "enabled").stdout), released);
+  assert.deepEqual(JSON.parse(plan(["--all"], "enabled").stdout), all);
+});
+
+interface WranglerProfile {
+  name: string;
+  main: string;
+  workers_dev: boolean;
+  preview_urls: boolean;
+  routes?: unknown;
+  triggers?: unknown;
+  assets?: unknown;
+  services?: { service: string; entrypoint?: string }[];
+  queues?: unknown;
+  vars?: unknown;
+  secrets?: unknown;
+  durable_objects: unknown;
+  migrations: unknown;
+}
+
+const profile = (app: string, bootstrap = false): WranglerProfile =>
+  JSON.parse(
+    readFileSync(`${root}apps/${app}/wrangler${bootstrap ? ".bootstrap" : ""}.jsonc`, "utf8")
+      .replace(/^\s*\/\/[^\n]*/gm, "")
+      .replace(/,\s*([}\]])/g, "$1"),
+  ) as WranglerProfile;
+
+test("first uploads register real entrypoints and migrations without external dependencies", () => {
+  const available = new Set(["slack-as-leon", "grok-bot-roster", "linear-slack-sync"]);
+  const bootstrap = ["beeper-inbox", "beeper-to-slack", "slack22grokbot"];
+  for (const app of bootstrap) {
+    const inert = profile(app, true);
+    const connected = profile(app);
+    for (const key of ["name", "main", "durable_objects", "migrations"] as const)
+      assert.deepEqual(inert[key], connected[key], `${app} ${key}`);
+    assert.equal(inert.workers_dev, false);
+    assert.equal(inert.preview_urls, false);
+    for (const key of [
+      "routes",
+      "triggers",
+      "assets",
+      "services",
+      "queues",
+      "vars",
+      "secrets",
+    ] as const)
+      assert.equal(inert[key], undefined, `${app} ${key}`);
+    available.add(inert.name);
+  }
+  for (const app of connectedBeeperApps)
+    for (const service of profile(app).services ?? [])
+      assert.ok(available.has(service.service), `${app} binds unavailable ${service.service}`);
+});
+
+test("Grok's legacy env contains the full daemon configuration and the Worker uses separate scopes", () => {
+  const schema = readFileSync(`${root}.env.schema`, "utf8");
+  const tag = (name: string) =>
+    Object.keys(
+      parseEnv(
+        [...schema.matchAll(/^# @tag\(([^)]+)\)[^\n]*\n([A-Z0-9_]+)=.*$/gm)]
+          .filter(([, tags]) =>
+            tags
+              .split(",")
+              .map((tag) => tag.trim())
+              .includes(name),
+          )
+          .map(([, , key]) => `${key}=synthetic`)
+          .join("\n"),
+      ),
+    ).sort();
+  assert.deepEqual(tag("slack22grokbot-legacy"), [
+    "GROK_BOT_ROSTER_MCP_TOKEN",
+    "GROK_BOT_ROSTER_PUBLIC_ORIGIN",
+    "LINEAR_ISSUE_METADATA_TOKEN",
+    "SLACK22GROKBOT_SLACK_APP_TOKEN",
+    "SLACK22GROKBOT_SLACK_BOT_TOKEN",
+    "SLACK_AS_LEON_MCP_TOKEN",
+    "SLACK_AS_LEON_PUBLIC_ORIGIN",
+    "SLACK_HERMES_USER_ID",
+    "SLACK_LEON_USER_ID",
+  ]);
+  const worker = tag("slack22grokbot");
+  for (const key of [
+    "SLACK22GROKBOT_SLACK_APP_TOKEN",
+    "SLACK_AS_LEON_MCP_TOKEN",
+    "GROK_BOT_ROSTER_MCP_TOKEN",
+  ])
+    assert.ok(!worker.includes(key), key);
+  for (const key of ["SLACK_PUPPET_GROK_RELAY_TOKEN", "GROK_ROSTER_RELAY_TOKEN"])
+    assert.ok(worker.includes(key), key);
+  assert.ok(tag("slack22linear").includes("SLACK_RELAY_TEAM_ID"));
+  for (const name of ["beeper-inbox", "slack-as-leon", "slack22grokbot"])
+    assert.ok(!tag(name).includes("SLACK_RELAY_TEAM_ID"), name);
+  assert.ok(tag("beeper-inbox").includes("BEEPER_SLACK_TEAM_ID"));
+  assert.match(schema, /^SLACK_PUPPET_RELAY_TEAM=\$BEEPER_SLACK_TEAM_ID$/m);
 });

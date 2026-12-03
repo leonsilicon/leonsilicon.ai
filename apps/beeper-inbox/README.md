@@ -10,6 +10,8 @@ Hosts one independently signed-in Matrix device and the Codex and Linear control
 | `POST /routes/codex`, `POST /routes/codex/receipt`             | Separate route bearer. A ready result requires the matching initial Matrix receipt.                                       |
 | `InboxService`, `GrokInbox`, `GrokSender`, `BeeperSlackEvents` | Private service entrypoints. Only `GrokSender` permits a Grok room send.                                                  |
 
+Authenticated `GET /admin/setup/preflight` checks the configuration needed before creating a device. `PUT /admin/pusher` can disable and verify removal of the configured pushers while the account is off.
+
 The account starts off. A signed-in device can enter shadow and a verified device can enter live. Each consumer additionally requires its account gate and its own settings or switch. The journal queue carries generation and revision watermarks. Its consumer coalesces a batch and retries when any bound target fails. The dead-letter consumer records the unresolved watermark in authenticated status. `POST /admin/journal/redrive` resends the current committed head.
 
 Follow the [offline rehearsal and operations runbook](../beeperd/SERVERLESS-RUNBOOK.md) and the [migration plan](../beeperd/SERVERLESS.md). The checked bindings are the connected topology. Bootstrap the scripts and storage before adding the cross-Worker bindings.

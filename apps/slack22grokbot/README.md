@@ -1,7 +1,7 @@
 # @-apps/slack22grokbot
 
 The Worker serves authenticated Grok MCP over Streamable HTTP and exports the SQLite `GrokRelay`
-Durable Object under the fixed name `relay`. Its private `GrokService` receives journal and Slack
+Durable Object under the fixed name `relay`. Its private `GrokJournalWakes` and `GrokService` receive journal and Slack
 thread wake hints. Its private `GrokRepairHost` provides the box module's budgeted parent send.
 
 The checked `wrangler.jsonc` describes the connected topology, including approval and repair state.

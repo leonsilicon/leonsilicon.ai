@@ -51,10 +51,13 @@ jobs:
           sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # A repository variable is absent until the three script names and exports exist.
+      # Both a push and a manual dispatch must respect the same hold.
       - name: Choose the Workers
         id: plan
         env:
           BASE: ${{ steps.base.outputs.sha }}
+          BEEPER_CONNECTED_RELEASE: ${{ vars.BEEPER_CONNECTED_RELEASE }}
           ONLY: ${{ inputs.workers }}
         run: |
           targets=packages/ai/leonsilicon/configs/deploy-targets/_deploy-targets.ts

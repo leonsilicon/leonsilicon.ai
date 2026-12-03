@@ -92,7 +92,7 @@
     {
       "binding": "SLACK22GROKBOT",
       "service": "slack22grokbot",
-      "entrypoint": "GrokService",
+      "entrypoint": "GrokJournalWakes",
     },
     {
       "binding": "GROK_CONTROLS",

@@ -30,6 +30,8 @@ jobs:
       - run: git diff --exit-code -- 'apps/hermes-plugin-*/policy.cjs' 'apps/hermes-plugin-*/*/policy.cjs' packages/ai/leonsilicon/configs/hermes-mirrors/bridge.cjs
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Test Hermes plugins
+        env:
+          PYTHONPATH: apps/hermes-plugin-leon/__tests__
         run: |
           uv run --no-project --python 3.14 --with pygls==2.1.1 --with cryptography --with fastapi --with httpx --with pytest python -m pytest \
             --rootdir=. --import-mode=importlib \
@@ -41,7 +43,17 @@ jobs:
             apps/hermes-plugin-leon/__tests__/test_slack22orca.py \
             apps/hermes-plugin-leon/__tests__/test_hermes22muse.py \
             apps/muse-gadget/__tests__
+          uv run --no-project --python 3.14 --with pygls==2.1.1 python -m unittest discover \
+            -s apps/hermes-plugin-leon/grok_box_browser/__tests__ -p test_worker_repair.py
       - run: vp build
+      - name: Bundle the Beeper bootstrap and connected Worker configs offline
+        run: |
+          for app in beeper-inbox beeper-to-slack slack22grokbot; do
+            node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.bootstrap.jsonc" || exit
+          done
+          for app in beeper-inbox beeper-to-slack slack22grokbot slack22linear slack-as-leon grok-bot-roster feedwaker autolinear grokbot22zami; do
+            node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.jsonc" || exit
+          done
 
   # Pushes to main deploy the Cloudflare Workers they changed, once the checks above pass.
   deploy:

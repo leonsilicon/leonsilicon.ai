@@ -47,7 +47,7 @@ export interface Settings {
   BEEPER_SWEEP_MS?: string;
   BEEPER_ACTIVE_SWEEP_MS?: string;
   BEEPER_POST_SEND_SWEEP_MS?: string;
-  SLACK_RELAY_TEAM_ID?: string;
+  BEEPER_SLACK_TEAM_ID?: string;
   SLACK_PUPPET_CODEX_READ_TOKEN?: string;
   SLACK_AS_LEON_PUBLIC_ORIGIN?: string;
   LINEAR_ISSUE_METADATA_TOKEN?: string;
