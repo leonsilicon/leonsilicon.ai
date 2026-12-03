@@ -261,6 +261,7 @@ test("Grok's legacy env contains the full daemon configuration and the Worker us
     "SLACK22GROKBOT_SLACK_BOT_TOKEN",
     "SLACK_AS_LEON_MCP_TOKEN",
     "SLACK_AS_LEON_PUBLIC_ORIGIN",
+    "SLACK_HERMES_USER_ID",
     "SLACK_LEON_USER_ID",
   ]);
   const worker = tag("slack22grokbot");
