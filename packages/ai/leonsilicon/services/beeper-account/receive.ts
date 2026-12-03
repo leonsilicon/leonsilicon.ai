@@ -289,7 +289,7 @@ export class Receive {
               : cursor && !recovering
                 ? "incremental"
                 : "bootstrap",
-          ...(cursor && !recovering ? { since: cursor } : {}),
+          ...(cursor && !recovering ? { since: cursor } : { captureTimeoutMs: 80_000 }),
           signal: ctx.signal,
         },
         (record) => {

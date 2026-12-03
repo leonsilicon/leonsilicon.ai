@@ -83,6 +83,7 @@ export interface SyncOptions {
   /** Directory snapshots never send the account cursor. Room scoping is for diagnostic/read requests. */
   roomIds?: readonly string[];
   signal?: AbortSignal;
+  captureTimeoutMs?: number;
 }
 
 export interface CompletedSync {

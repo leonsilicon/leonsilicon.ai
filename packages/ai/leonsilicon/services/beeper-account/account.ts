@@ -37,6 +37,7 @@ const minute = 60_000;
 const continuation = 1_000;
 const leaseMs = 45_000;
 const activationMs = 25_000;
+const snapshotActivationMs = 90_000;
 const pendingIn = 30 * minute;
 const maxActive = 10 * minute;
 const afterSendWindow = 8_000;
@@ -832,9 +833,17 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     let attempts = 0;
     const activation = new AbortController();
     this.#activation = activation;
-    const signal = AbortSignal.any([AbortSignal.timeout(activationMs), activation.signal]);
+    const ordinarySignal = AbortSignal.any([AbortSignal.timeout(activationMs), activation.signal]);
+    const snapshotSignal = AbortSignal.any([
+      AbortSignal.timeout(snapshotActivationMs),
+      activation.signal,
+    ]);
     try {
-      for (let steps = 0; steps < 12 && !signal.aborted && (ctx?.requests ?? 0) < 16; steps++) {
+      for (
+        let steps = 0;
+        steps < 12 && !snapshotSignal.aborted && (ctx?.requests ?? 0) < 16;
+        steps++
+      ) {
         const state = this.#state();
         const now = this.#clock.now();
         this.#logicallyDue(now);
@@ -849,10 +858,15 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
             : [];
         })[0];
         if (!job) return;
+        const largeCapture =
+          job.kind === "directory" ||
+          (job.kind === "sync" && (state.last_sync_ok === null || state.recovery));
+        const signal = largeCapture ? snapshotSignal : ordinarySignal;
+        if (signal.aborted) return;
         this.storage.transactionSync(() => {
           this.storage.sql.exec(
             "UPDATE jobs SET lease_until=? WHERE kind=? AND scope=''",
-            now + leaseMs,
+            now + (largeCapture ? snapshotActivationMs + 10_000 : leaseMs),
             job.kind,
           );
           if (job.kind === "sync") this.storage.sql.exec("UPDATE account SET wake=0 WHERE id=1");
@@ -870,6 +884,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
               cryptoWork: (work) => this.#exclusiveCrypto(work),
             };
           }
+          if (ctx) ctx.signal = signal;
           if (job.kind === "sync") attempts++;
           if (activation.signal.aborted) return;
           await this.#execute(job, state, ctx);

@@ -242,6 +242,7 @@ export function matrixHttp(homeserver: string, token: string, options: MatrixCli
     read: BodyReader<T>,
     signal?: AbortSignal,
     media = false,
+    timeoutOverrideMs?: number,
   ): Promise<T> {
     if (!path.startsWith("/_matrix/") || /[\\#\r\n\t]/.test(path))
       throw new MatrixError("Matrix requests require a homeserver-relative path.");
@@ -249,7 +250,10 @@ export function matrixHttp(homeserver: string, token: string, options: MatrixCli
     if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname + "_matrix/"))
       throw new MatrixError("Invalid Matrix request destination.");
 
-    const deadline = new Deadline(media ? mediaTimeout : requestTimeout, signal);
+    const deadline = new Deadline(
+      limitDeadline(timeoutOverrideMs, media ? mediaTimeout : requestTimeout, 120_000),
+      signal,
+    );
     let response: Response | undefined;
     let body: ReadableStream<Uint8Array> | undefined;
     try {
