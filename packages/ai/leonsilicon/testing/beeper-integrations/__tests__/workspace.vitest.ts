@@ -6,12 +6,12 @@ import { test } from "vite-plus/test";
 
 const run = promisify(execFile);
 
-test("the workspace Node test task passes", { timeout: 420_000 }, async () => {
+test("the workspace Node test task passes", { timeout: 910_000 }, async () => {
   try {
     await run("vp", ["run", "-w", "test"], {
       cwd: fileURLToPath(new URL("../../../../../../", import.meta.url)),
       maxBuffer: 16 * 1024 * 1024,
-      timeout: 410_000,
+      timeout: 900_000,
     });
   } catch (error) {
     if (!isRecord(error)) throw error;

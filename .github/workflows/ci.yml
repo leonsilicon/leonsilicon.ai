@@ -19,6 +19,7 @@ jobs:
           cache: true
       - run: vp check
       - run: vpr -w typecheck
+      - run: node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts --help
       - run: vpr -w test
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

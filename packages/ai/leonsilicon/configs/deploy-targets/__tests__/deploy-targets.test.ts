@@ -224,15 +224,8 @@ test("first uploads register real entrypoints and migrations without external de
       assert.deepEqual(inert[key], connected[key], `${app} ${key}`);
     assert.equal(inert.workers_dev, false);
     assert.equal(inert.preview_urls, false);
-    for (const key of [
-      "routes",
-      "triggers",
-      "assets",
-      "services",
-      "queues",
-      "vars",
-      "secrets",
-    ] as const)
+    assert.deepEqual(inert.triggers, { crons: [] }, app);
+    for (const key of ["routes", "assets", "services", "queues", "vars", "secrets"] as const)
       assert.equal(inert[key], undefined, `${app} ${key}`);
     available.set(inert.name, app);
   }
@@ -284,15 +277,26 @@ test("Grok's legacy env contains the full daemon configuration and the Worker us
   const worker = tag("slack22grokbot");
   for (const key of [
     "SLACK22GROKBOT_SLACK_APP_TOKEN",
+    "SLACK22GROKBOT_SLACK_BOT_TOKEN",
     "SLACK_AS_LEON_MCP_TOKEN",
     "GROK_BOT_ROSTER_MCP_TOKEN",
   ])
     assert.ok(!worker.includes(key), key);
-  for (const key of ["SLACK_PUPPET_GROK_RELAY_TOKEN", "GROK_ROSTER_RELAY_TOKEN"])
+  for (const key of [
+    "SLACK_PUPPET_GROK_RELAY_TOKEN",
+    "GROK_ROSTER_RELAY_TOKEN",
+    "SLACK22GROKBOT_WORKER_BOT_TOKEN",
+  ])
     assert.ok(worker.includes(key), key);
+  for (const key of ["SLACK_BOT_TOKEN", "OPENAI_API_KEY", "FEED_INVITE"])
+    assert.ok(!tag("beeper-to-slack").includes(key), key);
   assert.ok(tag("slack22linear").includes("SLACK_RELAY_TEAM_ID"));
   for (const name of ["beeper-inbox", "slack-as-leon", "slack22grokbot"])
     assert.ok(!tag(name).includes("SLACK_RELAY_TEAM_ID"), name);
   assert.ok(tag("beeper-inbox").includes("BEEPER_SLACK_TEAM_ID"));
-  assert.match(schema, /^SLACK_PUPPET_RELAY_TEAM=\$BEEPER_SLACK_TEAM_ID$/m);
+  assert.match(schema, /^SLACK_PUPPET_CODEX_TEAM=\$BEEPER_SLACK_TEAM_ID$/m);
+  assert.match(
+    schema,
+    /^SLACK_PUPPET_RELAY_TEAM=fallback\(infisical\(.*"SLACK_PUPPET_RELAY_TEAM", "\/slack-as-leon"/m,
+  );
 });

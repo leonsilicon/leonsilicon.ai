@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { StateMigration } from "#migration";
+import { BeeperAccount } from "#account";
 import { encodeLine, migrationKinds } from "@-/ai.leonsilicon.services.beeper-migration/wire";
 
 export class MigrationFixture extends DurableObject {
@@ -111,9 +112,96 @@ export class MigrationFixture extends DurableObject {
   }
 }
 
+export class AccountRetentionFixture extends BeeperAccount {
+  async seed() {
+    const { kv, sql } = this.ctx.storage;
+    kv.put("worker-session-v1", {
+      identity: { userId: "@fixture:matrix.test", deviceId: "OFFLINE" },
+      verifiedAt: 1,
+    });
+    await this.status();
+    const now = Date.now();
+    sql.exec(
+      `INSERT INTO journal(seq,rev,room_id,event_id,sender,is_me,type,text,ts,received_at)
+      VALUES (1,1,'!fixture:matrix.test','$expired','@fixture:matrix.test',0,'m.text','aged body',?,?)`,
+      now,
+      now,
+    );
+    sql.exec(
+      `INSERT INTO sends(key,derived,room_id,kind,payload_hash,txn_id,status,created_at,updated_at)
+      VALUES ('key',0,'!fixture:matrix.test','message','stable-digest','stable-txn','unknown',?,?)`,
+      now,
+      now,
+    );
+    sql.exec(
+      `INSERT INTO send_attempt(key,device_id,phase,wire_payload,first_put_at)
+      VALUES ('key','OFFLINE','put','aged wire body',?)`,
+      now,
+    );
+    kv.put("migration-active", { dataset: "partial" });
+    await this.env.BEEPER_ATTACHMENTS.put("inbox/verified/fixture", "aged verified bytes");
+    kv.put("fixture-future-clock", now + 8 * 86_400_000);
+  }
+
+  async expire() {
+    const { kv, sql } = this.ctx.storage;
+    const clock = Date.now;
+    Date.now = () => kv.get("fixture-future-clock");
+    try {
+      await this.maintainMigrationRetention();
+    } finally {
+      Date.now = clock;
+    }
+    return {
+      mode: await this.mode(),
+      active: kv.get("migration-active"),
+      journal: sql.exec("SELECT COUNT(*) AS count FROM journal").one().count,
+      receipt: sql
+        .exec(
+          "SELECT payload_hash, txn_id, status, wire_payload FROM sends JOIN send_attempt USING (key)",
+        )
+        .one(),
+      attachment: Boolean(await this.env.BEEPER_ATTACHMENTS.head("inbox/verified/fixture")),
+    };
+  }
+
+  testReservations(first) {
+    const { kv, sql } = this.ctx.storage;
+    kv.put("consumer-gates", { slack22grokbot: true });
+    kv.put("writer-transfer", { generation: 1, dataset: "fixture" });
+    sql.exec("UPDATE account SET mode='live', generation=1 WHERE id=1");
+    const reserve = (roomId, idempotencyKey, text) => {
+      try {
+        this.reserveGrok({ roomId, idempotencyKey, text, expectedGeneration: 1 });
+        return "allowed";
+      } catch {
+        return "refused";
+      }
+    };
+    const approved = "!approved:matrix.test";
+    const same = reserve(approved, "stable", "approved text");
+    const results = first
+      ? [same, reserve("!other:matrix.test", "other-room", "unapproved")]
+      : [same, reserve(approved, "stable", "changed"), reserve(approved, "new", "over budget")];
+    sql.exec("UPDATE account SET mode='off', generation=0 WHERE id=1");
+    kv.delete("consumer-gates");
+    kv.delete("writer-transfer");
+    return results;
+  }
+}
+
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname === "/healthz") return new Response("ok");
+    const path = new URL(request.url).pathname;
+    if (path === "/healthz") return new Response("ok");
+    if (path === "/seed") {
+      await env.RETENTION.getByName("retention").seed();
+      return Response.json(await env.RETENTION.getByName("retention").testReservations(true));
+    }
+    if (path === "/reservations")
+      return Response.json(await env.RETENTION.getByName("retention").testReservations(false));
+    if (path === "/expire")
+      return Response.json(await env.RETENTION.getByName("retention").expire());
     return Response.json(await env.MIGRATION.getByName("expired-fixtures").verify());
   },
 };

@@ -14,6 +14,7 @@ export class InvalidBody extends Error {
 export async function readBoundedJson(
   request: Pick<Request, "headers" | "body">,
   maxBytes: number,
+  timeoutMs?: number,
 ): Promise<unknown> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RangeError("invalid body limit");
   const declared = request.headers.get("content-length");
@@ -26,9 +27,18 @@ export async function readBoundedJson(
   let length = 0;
   let text = "";
   let complete = false;
+  let timedOut = false;
+  const deadline =
+    timeoutMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          timedOut = true;
+          void reader.cancel().catch(() => {});
+        }, timeoutMs);
   try {
     for (;;) {
       const item = await reader.read();
+      if (timedOut) throw new InvalidBody(400);
       if (item.done) break;
       length += item.value.byteLength;
       if (length > maxBytes) throw new InvalidBody(413);
@@ -41,7 +51,11 @@ export async function readBoundedJson(
     if (error instanceof InvalidBody) throw error;
     throw new InvalidBody(400);
   } finally {
-    if (!complete) await reader.cancel().catch(() => {});
+    clearTimeout(deadline);
+    if (!complete && !timedOut) {
+      const cancelled = reader.cancel().catch(() => {});
+      if (timeoutMs === undefined) await cancelled;
+    }
     reader.releaseLock();
   }
 }
@@ -61,7 +75,7 @@ export async function readMatrixPush(
   request: Request,
   check: PushKeyCheck,
 ): Promise<{ wake: MatrixWakeHint | null; rejected: string[] }> {
-  const body = await readBoundedJson(request, matrixPushLimits.maxBytes);
+  const body = await readBoundedJson(request, matrixPushLimits.maxBytes, 5_000);
   const notification = isRecord(body) && body.notification;
   if (!isRecord(notification) || !Array.isArray(notification.devices)) throw new InvalidBody(400);
   if (notification.devices.length > matrixPushLimits.maxDevices) throw new InvalidBody(413);

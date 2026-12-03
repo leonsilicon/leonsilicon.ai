@@ -76,7 +76,7 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   SLACK22GROKBOT_TEAM_ID?: string;
   SLACK22GROKBOT_APP_ID?: string;
   SLACK22GROKBOT_SLACK_SIGNING_SECRET?: string;
-  SLACK22GROKBOT_SLACK_BOT_TOKEN?: string;
+  SLACK22GROKBOT_WORKER_BOT_TOKEN?: string;
   SLACK_LEON_USER_ID?: string;
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
   SLACK_PUPPET_GROK_MARKER_TOKEN?: string;
@@ -337,7 +337,7 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
   async exportLegacy(): Promise<JsonObject> {
     const env = this.env;
     const files = await relay(env).exportLegacy();
-    if (env.APPROVAL_STATE && env.SLACK22GROKBOT_SLACK_BOT_TOKEN) {
+    if (env.APPROVAL_STATE && env.SLACK22GROKBOT_WORKER_BOT_TOKEN) {
       files["slack22grokbot/state/approvals.json"] =
         await env.APPROVAL_STATE.getByName("approvals").exportLegacy();
     }
@@ -349,7 +349,7 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
     return { ...(await relay(this.env).status()), approvals: await this.#approvals() };
   }
   #approvals() {
-    return this.env.SLACK22GROKBOT_SLACK_BOT_TOKEN
+    return this.env.SLACK22GROKBOT_WORKER_BOT_TOKEN
       ? this.env.APPROVAL_STATE?.getByName("approvals").status()
       : null;
   }
@@ -401,7 +401,7 @@ export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements Approva
       SLACK22GROKBOT_APP_ID: app,
       SLACK_LEON_USER_ID: owner,
       SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
-      SLACK22GROKBOT_SLACK_BOT_TOKEN: slackToken,
+      SLACK22GROKBOT_WORKER_BOT_TOKEN: slackToken,
       GROK_ROSTER_RELAY_TOKEN: rosterToken,
     } = env;
     if (
@@ -545,9 +545,8 @@ export default {
           : json({ error: "invalid_repair_request" }, 400);
       }
       if (path === "/box/health" && request.method === "POST") {
-        const box = env.GROK_BOX_STATE?.getByName("repair");
         if (
-          !box ||
+          !env.GROK_BOX_STATE ||
           !env.SLACK22GROKBOT_REPAIR_TOKEN ||
           !env.SLACK22GROKBOT_HEARTBEAT_TOKEN ||
           env.SLACK22GROKBOT_REPAIR_TOKEN === env.SLACK22GROKBOT_HEARTBEAT_TOKEN
@@ -557,7 +556,12 @@ export default {
           request.headers.get("authorization") ?? "",
         )?.[1];
         if (!token) return unauthorized();
-        const body = await readBoundedJson(request, 4096);
+        const limit = await env.GROK_ENROLL_LIMIT?.limit({
+          key: `heartbeat:${request.headers.get("cf-connecting-ip") ?? "unknown"}`,
+        });
+        if (limit && !limit.success) return json({ error: "rate_limited" }, 429);
+        if (!(await accountLive(env))) return off();
+        const body = await readBoundedJson(request, 4096, 5_000);
         const input = heartbeat(body);
         if (
           !input ||
@@ -567,7 +571,7 @@ export default {
           typeof body.sampledAt !== "number"
         )
           return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
-        return (await box.installationHeartbeat(token, {
+        return (await env.GROK_BOX_STATE.getByName("repair").installationHeartbeat(token, {
           ...input,
           installation: body.installation,
           sampledAt: body.sampledAt,

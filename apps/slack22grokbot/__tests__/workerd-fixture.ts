@@ -106,7 +106,25 @@ export class Upstreams extends WorkerEntrypoint<FakeEnv> {
   }
 }
 export default {
-  fetch(request: Request, env: Parameters<typeof worker.fetch>[1]) {
+  async fetch(request: Request, env: Parameters<typeof worker.fetch>[1]) {
+    if (new URL(request.url).pathname === "/box/health") {
+      let opened = false;
+      const response = await worker.fetch(request, {
+        ...env,
+        SLACK22GROKBOT_REPAIR_TOKEN: "fixture-repair",
+        SLACK22GROKBOT_HEARTBEAT_TOKEN: "fixture-heartbeat",
+        BEEPER_INBOX: { ...env.BEEPER_INBOX!, mode: async () => ({ mode: "off", generation: 1 }) },
+        GROK_BOX_STATE: new Proxy({} as NonNullable<typeof env.GROK_BOX_STATE>, {
+          get() {
+            opened = true;
+            throw new Error("An off heartbeat must not resolve the repair stub");
+          },
+        }),
+      });
+      const headers = new Headers(response.headers);
+      headers.set("fixture-opened", String(opened));
+      return new Response(response.body, { status: response.status, headers });
+    }
     if (new URL(request.url).pathname === "/box/enroll") {
       return worker.fetch(request, {
         ...env,

@@ -83,7 +83,13 @@ test(
       }
     };
     const puppet = createHandler(
-      { token: "offline-slack", publicOrigin: "https://slack.invalid" },
+      {
+        token: "offline-legacy",
+        publicOrigin: "https://slack.invalid",
+        grokRelayToken: "offline-slack",
+        grokMarkerToken: "offline-slack-marker",
+        grokThreads: new Set([`${channel.id}/${root.ts}`]),
+      },
       new SlackAsLeon(
         { maxPerHour: 30, maxWaitSeconds: 150, blockedUsers: [] },
         slack,
@@ -215,6 +221,21 @@ test(
     assert.equal(limited.status, 429);
     await malformed.body?.cancel();
     await limited.body?.cancel();
+    const heartbeat = (authorization: string) =>
+      first.fetch(first.origin + "/box/health", {
+        method: "POST",
+        headers: { authorization },
+        body: "not json",
+      });
+    const incompatibleHeartbeat = await heartbeat("Bearer malformed");
+    assert.equal(incompatibleHeartbeat.status, 401);
+    await incompatibleHeartbeat.body?.cancel();
+    const disabledHeartbeat = await heartbeat(
+      "Bearer gbb-heartbeat-v1.00000000-0000-0000-0000-000000000000." + "0".repeat(64),
+    );
+    assert.equal(disabledHeartbeat.status, 503);
+    assert.equal(disabledHeartbeat.headers.get("fixture-opened"), "false");
+    await disabledHeartbeat.body?.cancel();
     const activate = await first.fetch(first.origin + "/admin/mode", {
       method: "PUT",
       headers: { Authorization: "Bearer offline-admin" },
