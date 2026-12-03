@@ -2,7 +2,16 @@
   "name": "@-/ai.leonsilicon.services.beeper-matrix",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#client": "./client.ts",
+    "#gap": "./gap.ts",
+    "#http": "./http.ts",
+    "#json-stream": "./json-stream.ts",
+    "#media": "./media.ts",
+    "#notify": "./notify.ts",
+    "#sync": "./sync.ts",
+    "#wire": "./wire.ts"
+  },
   "exports": {
     ".": "./+.ts"
   },
