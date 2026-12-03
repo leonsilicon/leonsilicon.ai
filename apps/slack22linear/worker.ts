@@ -232,7 +232,8 @@ export default {
           body,
           now,
         );
-      if (team && secret && !(await signed())) return json({ error: "bad signature" }, 401);
+      if (team && !secret) return json({ error: "not configured" }, 503);
+      if (team && !(await signed())) return json({ error: "bad signature" }, 401);
       type Envelope = Record<string, unknown> & { event_id?: string; event?: SlackEventPayload };
       let payload: Envelope;
       try {

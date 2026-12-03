@@ -361,9 +361,28 @@ export class GrokInbox extends InboxService {
   override mode() {
     return accountObject(this.env).consumerMode("slack22grokbot");
   }
-  override changes(input: Parameters<InboxJournal["changes"]>[0]) {
-    if (!input.roomId) throw new Error("Use an exact Grok journal room");
+  async #requireGrokRoom(roomId: unknown) {
+    if (
+      typeof roomId !== "string" ||
+      !roomId.startsWith("!") ||
+      !(await super.rooms([roomId])).some(
+        (room) => room.roomId === roomId && room.network === "grok",
+      )
+    )
+      throw new Error("Grok room is outside this capability");
+  }
+  override async changes(input: Parameters<InboxJournal["changes"]>[0]) {
+    await this.#requireGrokRoom(input.roomId);
     return super.changes(input);
+  }
+  override async latest(input: Parameters<InboxJournal["latest"]>[0]) {
+    await this.#requireGrokRoom(input.roomId);
+    return super.latest(input);
+  }
+  override async callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
+    if (name === "get_conversation" || name === "get_message" || name === "list_messages")
+      await this.#requireGrokRoom((input as { room_id?: unknown }).room_id);
+    return super.callInbox(name, input);
   }
 }
 
