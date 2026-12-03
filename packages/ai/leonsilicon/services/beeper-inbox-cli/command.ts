@@ -214,6 +214,46 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
         meta: { name: "sweep", description: "Reserve a sync sweep" },
         run: ({ args }) => invoke(args, async () => (await admin()).sweep()),
       }),
+      "reconcile-crypto": defineCommand({
+        meta: {
+          name: "reconcile-crypto",
+          description: "Retry an exact key upload or release a reviewed claim reservation",
+        },
+        args: {
+          device: required("Worker Matrix device ID"),
+          user: optional("Recipient user ID for a parked claim"),
+          "claim-device": optional("Recipient device ID for a parked claim"),
+        },
+        run: ({ args }) =>
+          invoke(args, async () => {
+            if (Boolean(args.user) !== Boolean(args["claim-device"]))
+              throw new CliError("Provide both claim coordinates.");
+            return (await admin()).reconcileCrypto(
+              args.device,
+              args.user && args["claim-device"]
+                ? { userId: args.user, deviceId: args["claim-device"] }
+                : undefined,
+            );
+          }),
+      }),
+      "retry-coverage": defineCommand({
+        meta: {
+          name: "retry-coverage",
+          description: "Retry blocked room pagination from its saved boundary",
+        },
+        args: { directory: { type: "boolean" } },
+        run: ({ args }) =>
+          invoke(args, async () =>
+            (await admin()).retryCoverage(args.directory ? "directory" : "sync"),
+          ),
+      }),
+      "drain-account": defineCommand({
+        meta: {
+          name: "drain-account",
+          description: "Reconcile old Worker write receipts while off",
+        },
+        run: ({ args }) => invoke(args, async () => (await admin()).drainAccount()),
+      }),
       "refresh-directory": defineCommand({
         meta: { name: "refresh-directory", description: "Reserve a room directory refresh" },
         run: ({ args }) => invoke(args, async () => (await admin()).refreshDirectory()),

@@ -7,6 +7,7 @@ import {
   appendSyncCrypto,
   assessGapPage,
   MatrixError,
+  MatrixUnknownTokenError,
   syncFilterVersion,
   type SyncRecord,
 } from "@-/ai.leonsilicon.services.beeper-matrix";
@@ -29,8 +30,11 @@ type Stage = { ordinal: number; payload: string; bytes: number };
 type Gap = {
   room_id: string;
   from_token: string;
-  to_token: string;
+  round_id: number;
+  to_token: string | null;
   page_token: string;
+  anchor_id: string | null;
+  cutoff: number | null;
   pages: number;
   state: string;
   reason: string | null;
@@ -145,6 +149,7 @@ export class Receive {
       return false;
     this.storage.transactionSync(() => {
       this.storage.sql.exec("DELETE FROM round_room WHERE round_id=?", round.id);
+      this.storage.sql.exec("DELETE FROM coverage_gap_job WHERE round_id=?", round.id);
       this.storage.sql.exec("DELETE FROM room_gap WHERE round_id=?", round.id);
       this.storage.sql.exec("DELETE FROM gap_event WHERE round_id=?", round.id);
       this.storage.sql.exec("DELETE FROM gap_cursor WHERE round_id=?", round.id);
@@ -352,10 +357,6 @@ export class Receive {
     await ctx.cryptoWork(async () => {
       if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
       await ctx.crypto.receive(input);
-      await ctx.crypto.flush((method, path, body) => {
-        ctx.requests++;
-        return ctx.client.request(method, path, body, ctx.signal);
-      });
     });
     this.storage.transactionSync(() => {
       const changed = [...new Set([...input.deviceLists.changed, ...input.deviceLists.left])];
@@ -373,6 +374,10 @@ export class Receive {
             revision,
           );
       }
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO jobs(kind,scope,due_at) VALUES ('replenish','',?)",
+        ctx.now(),
+      );
       for (const row of messages) this.#removeRow(round, sections.device, row.ordinal);
       if (first)
         this.storage.sql.exec(
@@ -417,62 +422,114 @@ export class Receive {
           round.id,
         );
       }
+    } else {
+      const cutoff = this.#account().cutoff ?? round.captured_at;
+      this.storage.sql.exec(
+        `INSERT OR IGNORE INTO room_gap
+         (room_id,from_token,page_token,state,reason,round_id,opened_at)
+         SELECT room_id,'bootstrap:' || round_id,prev_batch,
+           CASE WHEN prev_batch IS NULL THEN 'blocked' ELSE 'open' END,
+           CASE WHEN prev_batch IS NULL THEN 'missing_boundary' END,round_id,?
+         FROM round_room WHERE round_id=? AND membership IN ('join','leave') AND limited=1`,
+        cutoff,
+        round.id,
+      );
     }
+    this.storage.sql.exec(
+      `INSERT OR IGNORE INTO coverage_gap_job(round_id,room_id,initial_token,anchor_id,cutoff)
+       SELECT g.round_id,g.room_id,g.page_token,a.event_id,?
+       FROM room_gap g LEFT JOIN room_anchor a ON a.room_id=g.room_id WHERE g.round_id=?`,
+      round.from_token ? null : (this.#account().cutoff ?? round.captured_at),
+      round.id,
+    );
   }
 
-  async #gapStep(round: Round, ctx: RunContext): Promise<boolean> {
-    const gap = selectOne(
+  #activeGap(round: Round) {
+    return selectOne(
       this.storage.sql.exec<Gap>(
-        `SELECT * FROM room_gap WHERE round_id=? AND state='open'
-      ORDER BY room_id LIMIT 1`,
+        `SELECT g.*,j.anchor_id,j.cutoff FROM room_gap g
+       LEFT JOIN coverage_gap_job j USING(round_id,room_id)
+       WHERE g.round_id=? AND g.state='open' AND COALESCE(j.detached,0)=0 AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id) ORDER BY g.pages,g.room_id LIMIT 1`,
         round.id,
       ),
     );
-    if (!gap) {
-      const blocked = selectOne(
-        this.storage.sql.exec<Gap>(
-          "SELECT * FROM room_gap WHERE round_id=? AND state='blocked' ORDER BY room_id LIMIT 1",
-          round.id,
-        ),
-      );
-      if (blocked) throw new RetryReceive(blocked.reason ?? "coverage_gap");
-      this.#phase(round, "metadata");
-      return true;
-    }
+  }
+
+  async #gapStep(gap: Gap, ctx: RunContext, recovering = false): Promise<boolean> {
     const histories = [
       ...this.storage.sql.exec<{ token: string }>(
         "SELECT token FROM gap_cursor WHERE round_id=? AND room_id=?",
-        round.id,
+        gap.round_id,
         gap.room_id,
       ),
     ];
-    const anchor = selectOne(
-      this.storage.sql.exec<{ event_id: string }>(
-        "SELECT event_id FROM room_anchor WHERE room_id=?",
-        gap.room_id,
-      ),
-    )?.event_id;
-    ctx.requests++;
     const request = {
       roomId: gap.room_id,
       from: gap.page_token,
-      to: gap.to_token,
+      to: gap.to_token ?? "",
       seen: new Set(histories.map(({ token }) => token)),
-      anchorEventId: anchor,
+      anchorEventId:
+        gap.anchor_id ??
+        selectOne(
+          this.storage.sql.exec<{ event_id: string }>(
+            "SELECT event_id FROM room_anchor WHERE room_id=?",
+            gap.room_id,
+          ),
+        )?.event_id,
       limit: 40,
       signal: ctx.signal,
     };
-    const page = await ctx.client.gapPage(request).catch(async (error: unknown) => {
-      // A server can forget the account token while keeping room pagination usable.
-      if (!round.recovering || !(error instanceof MatrixError) || error.status !== 400) throw error;
+    const history = () => {
       ctx.requests++;
-      const history = await ctx.client.messages(gap.room_id, {
+      return ctx.client.messages(gap.room_id, {
         from: request.from,
         limit: request.limit,
         signal: ctx.signal,
       });
-      return assessGapPage(history, request);
+    };
+    const page = await (async () => {
+      if (gap.cutoff != null) {
+        const result = await history();
+        const assessed = assessGapPage(result, request);
+        const cutoff = gap.cutoff;
+        // Keep origin-time eligibility per event even when the server sends an old event
+        // after a recent one. The page start must still bind to this request.
+        if (assessed.kind === "blocked" && assessed.reason !== "missing_boundary") return assessed;
+        if (
+          (result.end === undefined &&
+            result.start === request.from &&
+            result.events.length < request.limit) ||
+          (result.events.length > 0 &&
+            result.events.every((event) => event.originServerTs < cutoff))
+        )
+          return {
+            kind: "complete",
+            boundary: "anchor",
+            events: result.events.filter((event) => event.originServerTs >= cutoff),
+          } as const;
+        return {
+          ...assessed,
+          events: assessed.events.filter((event) => event.originServerTs >= cutoff),
+        };
+      }
+      ctx.requests++;
+      try {
+        return await ctx.client.gapPage(request);
+      } catch (error) {
+        if (
+          !recovering ||
+          !(error instanceof MatrixError) ||
+          error.status !== 400 ||
+          ctx.requests >= 16
+        )
+          throw error;
+        return assessGapPage(await history(), request);
+      }
+    })().catch((error: unknown) => {
+      if (error instanceof MatrixUnknownTokenError || ctx.signal.aborted) throw error;
+      return { kind: "blocked", reason: "history_unavailable", events: [] } as const;
     });
+    let blocked = false;
     this.storage.transactionSync(() => {
       const state =
         page.kind === "complete"
@@ -480,19 +537,26 @@ export class Receive {
           : page.kind === "blocked" || gap.pages >= 127
             ? "blocked"
             : "open";
+      blocked = state === "blocked";
       const reason =
         page.kind === "blocked" ? page.reason : state === "blocked" ? "page_limit" : null;
       if (page.kind === "continue" && state === "open")
         this.storage.sql.exec(
           "INSERT INTO gap_cursor VALUES (?,?,?)",
-          round.id,
+          gap.round_id,
           gap.room_id,
           gap.page_token,
+        );
+      if (state === "open" && gap.pages >= 15)
+        this.storage.sql.exec(
+          "UPDATE coverage_gap_job SET detached=1 WHERE round_id=? AND room_id=?",
+          gap.round_id,
+          gap.room_id,
         );
       for (const [index, event] of page.events.entries())
         this.storage.sql.exec(
           "INSERT INTO gap_event VALUES (?,?,?,?)",
-          round.id,
+          gap.round_id,
           gap.room_id,
           (gap.pages * 100 + index) * -1,
           JSON.stringify(event),
@@ -507,7 +571,7 @@ export class Receive {
         gap.from_token,
       );
     });
-    return false;
+    return blocked;
   }
 
   async #replayGaps(round: Round, ctx: RunContext): Promise<boolean> {
@@ -516,7 +580,9 @@ export class Receive {
       if (ctx.signal.aborted || ctx.requests >= 16 || bytes >= stageByteLimit) return false;
       const row = selectOne(
         this.storage.sql.exec<{ room_id: string; ordinal: number; payload: string }>(
-          "SELECT * FROM gap_event WHERE round_id=? ORDER BY room_id,ordinal LIMIT 1",
+          `SELECT e.* FROM gap_event e WHERE e.round_id=?
+           AND NOT EXISTS (SELECT 1 FROM room_gap g WHERE g.round_id=e.round_id AND g.room_id=e.room_id AND g.state<>'closed')
+           ORDER BY e.room_id,e.ordinal LIMIT 1`,
           round.id,
         ),
       );
@@ -578,9 +644,28 @@ export class Receive {
         );
         this.#removeRow(round, sections.timeline, row.ordinal);
       };
-      if ((round.from_token && !round.recovering) || event.originServerTs >= cutoff)
-        await this.events.apply(event, ctx, finish);
-      else
+      if ((round.from_token && !round.recovering) || event.originServerTs >= cutoff) {
+        const blocked = selectOne(
+          this.storage.sql.exec<{ round_id: number }>(
+            `SELECT g.round_id FROM room_gap g LEFT JOIN coverage_gap_job j USING(round_id,room_id)
+           WHERE g.room_id=? AND (g.state<>'closed' OR j.detached=1)
+           ORDER BY g.round_id DESC LIMIT 1`,
+            event.roomId,
+          ),
+        );
+        if (blocked) {
+          this.storage.transactionSync(() => {
+            this.storage.sql.exec(
+              "INSERT INTO gap_event VALUES (?,?,?,?)",
+              blocked.round_id,
+              event.roomId,
+              round.id * 250_001 + row.ordinal,
+              JSON.stringify(event),
+            );
+            this.#removeRow(round, sections.timeline, row.ordinal);
+          });
+        } else await this.events.apply(event, ctx, finish);
+      } else
         this.storage.transactionSync(() => {
           this.directory.touch(event);
           finish();
@@ -609,8 +694,18 @@ export class Receive {
         last_error=NULL,failure_count=0,recovery=0 WHERE id=1`,
           ctx.now(),
         );
-      this.storage.sql.exec("DELETE FROM gap_cursor WHERE round_id=?", round.id);
-      this.storage.sql.exec("DELETE FROM room_gap WHERE round_id=?", round.id);
+      this.storage.sql.exec("DELETE FROM room_gap WHERE round_id=? AND state='closed'", round.id);
+      this.storage.sql.exec(
+        `DELETE FROM gap_cursor WHERE round_id=? AND NOT EXISTS
+        (SELECT 1 FROM room_gap g WHERE g.round_id=gap_cursor.round_id AND g.room_id=gap_cursor.room_id)`,
+        round.id,
+      );
+      this.storage.sql.exec(
+        `DELETE FROM coverage_gap_job WHERE round_id=? AND NOT EXISTS
+        (SELECT 1 FROM room_gap g WHERE g.round_id=coverage_gap_job.round_id AND g.room_id=coverage_gap_job.room_id)`,
+        round.id,
+      );
+      this.storage.sql.exec("UPDATE coverage_gap_job SET detached=1 WHERE round_id=?", round.id);
       this.storage.sql.exec("DELETE FROM round_room WHERE round_id=?", round.id);
       this.storage.sql.exec("DELETE FROM sync_round WHERE id=?", round.id);
       if (!snapshot) {
@@ -625,16 +720,93 @@ export class Receive {
 
   retryBlockedRound(kind: RoundKind): boolean {
     const round = this.round(kind);
-    if (round?.phase !== "gaps") return false;
-    const blocked = selectOne(
+    const where = kind === "sync" ? "(j.detached=1 OR g.round_id=?)" : "g.round_id=?";
+    const jobs = [
+      ...this.storage.sql.exec<{ round_id: number; room_id: string; initial_token: string }>(
+        `SELECT j.* FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
+       WHERE g.state='blocked' AND j.initial_token IS NOT NULL AND ` + where,
+        round?.id ?? -1,
+      ),
+    ];
+    for (const job of jobs) {
       this.storage.sql.exec(
-        "SELECT 1 FROM room_gap WHERE round_id=? AND state='blocked' LIMIT 1",
-        round.id,
+        "DELETE FROM gap_cursor WHERE round_id=? AND room_id=?",
+        job.round_id,
+        job.room_id,
+      );
+      this.storage.sql.exec(
+        "DELETE FROM gap_event WHERE round_id=? AND room_id=? AND ordinal<=0",
+        job.round_id,
+        job.room_id,
+      );
+      this.storage.sql.exec(
+        "UPDATE room_gap SET state='open',reason=NULL,page_token=?,pages=0 WHERE round_id=? AND room_id=?",
+        job.initial_token,
+        job.round_id,
+        job.room_id,
+      );
+    }
+    return jobs.length > 0;
+  }
+
+  get hasGapWork(): boolean {
+    return Boolean(
+      selectOne(
+        this.storage.sql.exec(
+          "SELECT 1 FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id) WHERE j.detached=1 AND g.state IN ('open','closed') AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id) AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id) LIMIT 1",
+        ),
       ),
     );
-    if (!blocked) return false;
-    this.#phase(round, "recapture");
-    return true;
+  }
+
+  async repairGap(ctx: RunContext): Promise<void> {
+    const gap = selectOne(
+      this.storage.sql.exec<Gap>(
+        `SELECT g.*,j.anchor_id,j.cutoff FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
+      WHERE j.detached=1 AND g.state IN ('open','closed') AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id)
+      AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id)
+      ORDER BY g.pages,g.round_id,g.room_id LIMIT 1`,
+      ),
+    );
+    if (!gap) return;
+    if (gap.state === "open") {
+      await this.#gapStep(gap, ctx, true);
+      return;
+    }
+    for (let i = 0; i < 100 && ctx.requests < 16 && !ctx.signal.aborted; i++) {
+      const row = selectOne(
+        this.storage.sql.exec<{ ordinal: number; payload: string }>(
+          "SELECT ordinal,payload FROM gap_event WHERE round_id=? AND room_id=? ORDER BY ordinal LIMIT 1",
+          gap.round_id,
+          gap.room_id,
+        ),
+      );
+      if (!row) {
+        this.storage.transactionSync(() => {
+          for (const table of ["gap_cursor", "room_gap", "coverage_gap_job"])
+            this.storage.sql.exec(
+              "DELETE FROM " + table + " WHERE round_id=? AND room_id=?",
+              gap.round_id,
+              gap.room_id,
+            );
+        });
+        return;
+      }
+      const event = decodeStored<MatrixEnvelope>(row.payload);
+      await this.events.apply(event, ctx, () => {
+        this.storage.sql.exec(
+          "DELETE FROM gap_event WHERE round_id=? AND room_id=? AND ordinal=?",
+          gap.round_id,
+          gap.room_id,
+          row.ordinal,
+        );
+        this.storage.sql.exec(
+          "INSERT OR REPLACE INTO room_anchor VALUES (?,?)",
+          gap.room_id,
+          event.eventId,
+        );
+      });
+    }
   }
 
   async run(kind: RoundKind, ctx: RunContext): Promise<boolean> {
@@ -661,9 +833,12 @@ export class Receive {
             this.#phase(round, "gaps");
           });
           break;
-        case "gaps":
-          await this.#gapStep(round, ctx);
+        case "gaps": {
+          const gap = this.#activeGap(round);
+          if (!gap) this.#phase(round, "metadata");
+          else if (await this.#gapStep(gap, ctx, Boolean(round.recovering))) return false;
           break;
+        }
         case "metadata":
           if (!this.#localRows(round, sections.metadata, ctx, snapshot)) return false;
           this.#phase(round, "state_changes");

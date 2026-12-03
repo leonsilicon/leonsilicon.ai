@@ -58,6 +58,23 @@ export const schema = `
     round_id INTEGER NOT NULL, room_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
     payload TEXT NOT NULL, PRIMARY KEY(round_id, room_id, ordinal)
   );
+  CREATE TABLE IF NOT EXISTS coverage_gap_job (
+    round_id INTEGER NOT NULL, room_id TEXT NOT NULL, initial_token TEXT,
+    anchor_id TEXT, cutoff INTEGER, detached INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(round_id, room_id)
+  );
+  CREATE TABLE IF NOT EXISTS coverage_verification (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    payload TEXT NOT NULL, opened_at INTEGER NOT NULL, due_at INTEGER NOT NULL,
+    UNIQUE(room_id,event_id)
+  );
+  CREATE INDEX IF NOT EXISTS coverage_verification_due ON coverage_verification(due_at,id);
+  CREATE TABLE IF NOT EXISTS bridge_candidate (
+    room_id TEXT NOT NULL, event_id TEXT NOT NULL, sender TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, payload TEXT NOT NULL, ts INTEGER NOT NULL,
+    PRIMARY KEY(room_id,event_id,sender)
+  );
+  CREATE INDEX IF NOT EXISTS bridge_candidate_expiry ON bridge_candidate(expires_at);
   CREATE TABLE IF NOT EXISTS event_seen (
     room_id TEXT NOT NULL, event_id TEXT NOT NULL, ts INTEGER NOT NULL,
     disposition TEXT NOT NULL, PRIMARY KEY(room_id, event_id)
@@ -78,7 +95,21 @@ export const schema = `
   CREATE INDEX IF NOT EXISTS journal_room_rev ON journal(room_id, rev);
   CREATE INDEX IF NOT EXISTS journal_room_ts ON journal(room_id, ts);
   CREATE INDEX IF NOT EXISTS journal_received ON journal(received_at);
+  CREATE INDEX IF NOT EXISTS journal_active_edit ON journal(room_id,edit_id)
+    WHERE redacted=0 AND edit_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS journal_message_source (
+    room_id TEXT NOT NULL, original_id TEXT NOT NULL, source_id TEXT NOT NULL,
+    ts INTEGER NOT NULL, edited INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(room_id,original_id,source_id)
+  );
+  CREATE INDEX IF NOT EXISTS journal_message_source_event ON journal_message_source(room_id,source_id);
+  CREATE TABLE IF NOT EXISTS journal_source_truncated (
+    room_id TEXT NOT NULL, original_id TEXT NOT NULL, PRIMARY KEY(room_id,original_id)
+  );
+  CREATE TABLE IF NOT EXISTS journal_eviction (
+    event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, rev INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS pending_key (
     event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, session_id TEXT NOT NULL,
     due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -140,12 +171,21 @@ export function migrate(storage: AccountStorage): void {
   const version = selectOne(
     storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
   )?.version;
-  if (version === 2) return;
-  if (version !== undefined && version !== 1) throw new Error("Unsupported Beeper account schema");
+  if (version === 3) return;
+  if (version !== undefined && version !== 1 && version !== 2)
+    throw new Error("Unsupported Beeper account schema");
   storage.transactionSync(() => {
     storage.sql.exec(schema);
-    if (version === 1) storage.sql.exec("UPDATE beeper_account_schema SET version=2");
-    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (2)");
+    storage.sql.exec(`
+      INSERT OR IGNORE INTO coverage_gap_job(round_id,room_id,initial_token,anchor_id,cutoff)
+      SELECT g.round_id,g.room_id,r.prev_batch,a.event_id,
+        CASE WHEN s.from_token IS NULL THEN (SELECT cutoff FROM account WHERE id=1) END
+      FROM room_gap g INNER JOIN sync_round s ON s.id=g.round_id
+      LEFT JOIN round_room r ON r.room_id=g.room_id AND r.round_id=g.round_id
+      LEFT JOIN room_anchor a ON a.room_id=g.room_id WHERE s.kind='sync'
+    `);
+    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=3");
+    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (3)");
   });
 }
 

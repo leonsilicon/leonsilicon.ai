@@ -1,10 +1,10 @@
+import { verifyMatrixSignature } from "@-/ai.leonsilicon.services.beeper-crypto-device";
 import { Buffer } from "node:buffer";
-import { createPublicKey, verify } from "node:crypto";
+
 import {
   isJsonObject,
   isRecord,
   type JsonObject,
-  type JsonValue,
   type MatrixSession,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { MatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
@@ -12,7 +12,6 @@ import type { MatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
 const prefix = "/_matrix/client/v3";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const ed25519Prefix = Buffer.from("302a300506032b6570032100", "hex");
 
 function bytes(value: string, size: number) {
   if (!/^[a-zA-Z0-9+/]+={0,2}$/.test(value)) throw new Error("Invalid key encoding");
@@ -75,37 +74,6 @@ export function verificationDataType(type: string) {
   );
 }
 
-function canonical(value: JsonValue): string {
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  if (!isJsonObject(value)) return JSON.stringify(value);
-  return (
-    "{" +
-    Object.keys(value)
-      .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-      .map((key) => JSON.stringify(key) + ":" + canonical(value[key]))
-      .join(",") +
-    "}"
-  );
-}
-
-function signature(publicKey: string, encoded: string, row: JsonObject): boolean {
-  const { signatures: _signatures, unsigned: _unsigned, ...signed } = row;
-  try {
-    return verify(
-      null,
-      Buffer.from(canonical(signed)),
-      createPublicKey({
-        key: Buffer.concat([ed25519Prefix, bytes(publicKey, 32)]),
-        format: "der",
-        type: "spki",
-      }),
-      bytes(encoded, 64),
-    );
-  } catch {
-    return false;
-  }
-}
-
 function map(value: unknown): JsonObject {
   return isJsonObject(value) ? value : {};
 }
@@ -156,10 +124,10 @@ export async function verifyDeviceSignature(
     typeof publicKey !== "string" ||
     keyId !== "ed25519:" + publicKey ||
     typeof encoded !== "string" ||
-    !signature(publicKey, encoded, device)
+    !verifyMatrixSignature(publicKey, encoded, device)
   )
     throw new Error("Invalid device cross-signature");
-  return { keyId, encoded };
+  return { keyId, encoded, publicKey };
 }
 
 export async function uploadDeviceSignature(
@@ -168,10 +136,16 @@ export async function uploadDeviceSignature(
   signed: JsonObject,
   expected: { ed25519: string; curve25519: string },
 ) {
-  const { keyId, encoded } = await verifyDeviceSignature(matrix, session, signed, expected);
+  const { keyId, encoded, publicKey } = await verifyDeviceSignature(
+    matrix,
+    session,
+    signed,
+    expected,
+  );
   const response = map(await matrix.request("POST", prefix + "/keys/signatures/upload", signed));
   if (Object.keys(map(response.failures)).length) throw new Error("Matrix declined the signature");
   const uploaded = await deviceKeys(matrix, session);
   if (map(map(uploaded.signatures)[session.userId])[keyId] !== encoded)
     throw new Error("Matrix hasn't confirmed the device signature");
+  return publicKey;
 }

@@ -44,9 +44,13 @@ export interface InboxAccount {
   conversation(roomId: string): Promise<Conversation | null>;
   senderNames(userIds: string[]): Promise<Record<string, string>>;
   /** A fresh authenticated bridge/route lookup immediately before a send. Unknown rooms return null. */
-  sendRoom(
-    roomId: string,
-  ): Promise<{ network: string; bridgeSender: string | null; isDirect: boolean } | null>;
+  sendRoom(roomId: string): Promise<{
+    network: string;
+    bridgeSender: string | null;
+    isDirect: boolean;
+    encrypted?: boolean;
+    ownerSelfSigningKey?: string;
+  } | null>;
   /** Synchronous, local to the account DO. Read current mode, user/device, purpose and revision. */
   writer(purpose: "inbox" | "grok" | "codex" | "linear"): InboxWriter;
   /** Invalidate on relevant sync device-list changes. */

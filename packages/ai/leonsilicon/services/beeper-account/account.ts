@@ -18,6 +18,10 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { CryptoDevice } from "@-/ai.leonsilicon.services.beeper-crypto-device";
 import {
+  CryptoRequestDeferred,
+  CryptoRequestParked,
+} from "@-/ai.leonsilicon.services.beeper-crypto-device/errors";
+import {
   MatrixError,
   MatrixJsonError,
   MatrixUnknownTokenError,
@@ -36,7 +40,18 @@ const activationMs = 25_000;
 const pendingIn = 30 * minute;
 const maxActive = 10 * minute;
 const afterSendWindow = 8_000;
-const jobKinds = ["sync", "pending", "wake", "directory", "mutes", "maintenance", "keys"] as const;
+const jobKinds = [
+  "sync",
+  "pending",
+  "verification",
+  "gap",
+  "wake",
+  "directory",
+  "mutes",
+  "maintenance",
+  "replenish",
+  "keys",
+] as const;
 type JobKind = (typeof jobKinds)[number];
 
 export type AccountDevice = MatrixIdentity & {
@@ -45,7 +60,13 @@ export type AccountDevice = MatrixIdentity & {
     Partial<
       Pick<
         CryptoDevice,
-        "stats" | "flushBackup" | "prune" | "setBackupKey" | "assertOutboundCurrent"
+        | "stats"
+        | "flushBackup"
+        | "prune"
+        | "setBackupKey"
+        | "assertOutboundCurrent"
+        | "reconcileUpload"
+        | "abandonClaim"
       >
     >;
 };
@@ -317,6 +338,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         input.eventId,
         input.bridgeSender,
       );
+      this.#events.matchBridgeWatch(input.roomId, input.eventId, input.bridgeSender, now);
       this.#reservation(now);
     });
     await this.rearm();
@@ -443,20 +465,22 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
   }
 
   #readBoundary(roomId?: string): number {
-    const phase = this.#receive.round("sync")?.phase;
-    if (phase === "gap_replay" || phase === "timeline" || phase === "commit")
+    const round = this.#receive.round("sync");
+    const phase = round?.phase;
+    if (
+      (phase === "gap_replay" || phase === "timeline" || phase === "commit") &&
+      (!roomId ||
+        selectOne(
+          this.storage.sql.exec(
+            "SELECT 1 FROM round_room WHERE round_id=? AND room_id=?",
+            round?.id ?? -1,
+            roomId,
+          ),
+        ))
+    )
       throw new RetryReceive("sync_applying");
     const state = this.#state();
-    const gap = selectOne(
-      this.storage.sql.exec(
-        "SELECT 1 FROM room_gap JOIN sync_round ON sync_round.id=room_gap.round_id " +
-          "WHERE sync_round.kind='sync' AND sync_round.phase<>'capture' AND state<>'closed'" +
-          (roomId ? " AND room_id=?" : "") +
-          " LIMIT 1",
-        ...(roomId ? [roomId] : []),
-      ),
-    );
-    if (state.recovery || gap) throw new RetryReceive("coverage_gap");
+    if (state.recovery || this.#coverageGap(roomId)) throw new RetryReceive("coverage_gap");
     return state.coverage_anchor ?? 0;
   }
 
@@ -468,16 +492,29 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return this.#journal.latest(input, this.#readBoundary(input.roomId));
   }
 
+  #coverageGap(roomId?: string) {
+    return selectOne(
+      this.storage.sql.exec<OldestGap>(
+        `
+      SELECT * FROM (
+        SELECT g.room_id,g.event_id,g.opened_at,g.reason,g.state FROM room_gap g
+        LEFT JOIN sync_round r ON r.id=g.round_id
+        LEFT JOIN coverage_gap_job j USING(round_id,room_id)
+        WHERE (j.detached=1 OR (r.phase<>'capture' AND r.kind='sync' AND g.state<>'closed'))
+        UNION ALL
+        SELECT room_id,event_id,opened_at,'unresolved_event_verification','blocked' FROM coverage_verification
+      ) WHERE (? IS NULL OR room_id=?) ORDER BY opened_at,room_id LIMIT 1`,
+        roomId ?? null,
+        roomId ?? null,
+      ),
+    );
+  }
+
   coverage(): CoverageReport {
     const state = this.#state();
     const lagMs =
       state.last_sync_ok === null ? null : Math.max(0, this.#clock.now() - state.last_sync_ok);
-    const gap = selectOne(
-      this.storage.sql.exec<OldestGap>(`SELECT room_id,event_id,opened_at,reason,state
-      FROM room_gap INNER JOIN sync_round ON sync_round.id=room_gap.round_id
-      WHERE room_gap.state<>'closed' AND sync_round.phase<>'capture' AND sync_round.kind='sync'
-      ORDER BY opened_at,room_id LIMIT 1`),
-    );
+    const gap = this.#coverageGap();
     let status: CoverageReport["state"] = "covered";
     if (state.signed_out) status = "signed_out";
     else if (state.mode === "off") status = "off";
@@ -602,6 +639,10 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       (!retry || pending < retry.due_at)
     )
       this.#setJob("pending", Math.max(now, pending), 0);
+    const verification = this.#events.verificationDueAt;
+    if (verification !== null && !this.#job("verification"))
+      this.#setJob("verification", Math.max(now, verification), 0);
+    if (this.#receive.hasGapWork && !this.#job("gap")) this.#setJob("gap", now, 0);
     const mint = this.#watermark();
     const state = this.#state();
     const wake = this.#job("wake");
@@ -667,6 +708,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         const more = this.#journal.prune(now);
         this.storage.sql.exec("DELETE FROM sent_watch WHERE until_at<?", now - 7 * 86_400_000);
         this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
+        this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
         this.#setJob("maintenance", now + (more ? continuation : minute), 0);
       });
       if (state.mode === "live") await this.options.maintain?.();
@@ -707,6 +749,15 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         );
         break;
       }
+      case "gap":
+        await this.#receive.repairGap(ctx);
+        if (this.#receive.hasGapWork) this.#setJob("gap", ctx.now() + continuation, 0);
+        else this.#deleteJob("gap");
+        break;
+      case "verification":
+        await this.#events.retryVerification(ctx);
+        this.#deleteJob("verification");
+        break;
       case "pending":
         await this.#events.retryPending(ctx);
         this.#deleteJob("pending");
@@ -719,30 +770,56 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         }
         this.#setJob("mutes", (this.#state().muted_at ?? ctx.now()) + mutedMaxAge, 0);
         break;
+      case "replenish": {
+        try {
+          await ctx.cryptoWork(() =>
+            ctx.crypto.flush((method, path, body) => {
+              if (ctx.signal.aborted || ctx.requests >= 16) throw new CryptoRequestDeferred();
+              ctx.requests++;
+              return ctx.client.request(method, path, body, ctx.signal);
+            }),
+          );
+          this.#deleteJob("replenish");
+        } catch (error) {
+          if (error instanceof CryptoRequestParked)
+            this.#setJob("replenish", ctx.now() + minute, 0);
+          else if (error instanceof CryptoRequestDeferred)
+            this.#setJob("replenish", ctx.now() + continuation, 0);
+          else throw error;
+        }
+        break;
+      }
       case "keys": {
         const crypto = (await this.#loadDevice(state)).crypto;
         const send: MatrixClient["request"] = (method, path, body) => {
+          if (ctx.signal.aborted || ctx.requests >= 16) throw new CryptoRequestDeferred();
           ctx.requests++;
           return ctx.client.request(method, path, body, ctx.signal);
         };
         const more = await ctx.cryptoWork(async () => {
-          const backup = await crypto.flushBackup?.(send);
           const retention = await crypto.prune?.(send, {
             now,
             deadlineAt: ctx.now() + 1_000,
-            limit: 16,
+            limit: Math.max(1, 15 - ctx.requests),
             protectedSession: (roomId, sessionId) =>
               Boolean(
                 selectOne(
                   this.storage.sql.exec(
-                    "SELECT 1 FROM pending_key WHERE room_id=? AND session_id=?",
+                    "SELECT 1 FROM pending_key WHERE room_id=? AND (session_id=? OR session_id='')",
                     roomId,
                     sessionId,
                   ),
                 ),
               ),
           });
-          return backup || retention?.more;
+          if (ctx.requests >= 16) return true;
+          try {
+            const backup = await crypto.flushBackup?.(send);
+            return backup || retention?.more;
+          } catch (error) {
+            if (!(error instanceof CryptoRequestDeferred)) throw error;
+            return true;
+          }
         });
         this.#setJob("keys", ctx.now() + (more ? 10_000 : minute), 0);
         break;

@@ -72,7 +72,7 @@ export function keyFor(explicit: string | undefined, room: string, kind: SendKin
       "idempotency_key must be 1-128 characters of letters, digits and . : @ ! # + = _ -",
     );
   }
-  return "k:" + room + ":" + value;
+  return "k2:" + JSON.stringify([room, value]);
 }
 
 function unknownDelivery(row: SendRecord) {
@@ -177,8 +177,10 @@ export class SendLedger {
   codexReceipt(roomId: string, explicit: string, team: string, channel: string, root: string) {
     const key = keyFor(explicit, roomId, "text", "");
     const [record] = this.db.sql.exec<SendRecord>(
-      "SELECT s.* FROM inbox_codex_intent i LEFT JOIN inbox_send_alias a ON i.key = a.key JOIN sends s ON s.key = COALESCE(a.send_key, i.key) WHERE i.key = ? AND i.team = ? AND i.channel = ? AND i.root = ? AND i.digest = s.payload_hash AND s.status = 'sent'",
+      "SELECT s.* FROM inbox_codex_intent i LEFT JOIN inbox_send_alias a ON i.key = a.key JOIN sends s ON s.key = COALESCE(a.send_key, i.key) WHERE i.key IN (?,?) AND s.room_id = ? AND i.team = ? AND i.channel = ? AND i.root = ? AND i.digest = s.payload_hash AND s.status = 'sent'",
       key,
+      "k:" + roomId + ":" + explicit.trim(),
+      roomId,
       team,
       channel,
       root,
@@ -188,11 +190,20 @@ export class SendLedger {
 
   find(room: string, kind: SendKind, hash: string, explicit: string | undefined, now: number) {
     const key = keyFor(explicit, room, kind, hash);
-    const [alias] = this.db.sql.exec<SendRecord>(
-      "SELECT s.* FROM inbox_send_alias a JOIN sends s ON s.key = a.send_key WHERE a.key = ?",
+    const legacy = explicit === undefined ? key : "k:" + room + ":" + explicit.trim();
+    const [rowByKey] = this.db.sql.exec<SendRecord>(
+      `SELECT s.* FROM sends s LEFT JOIN inbox_send_alias a ON s.key=a.send_key
+        WHERE s.room_id=? AND (s.key IN (?,?) OR a.key IN (?,?))
+        ORDER BY CASE WHEN s.key=? OR a.key=? THEN 0 ELSE 1 END LIMIT 1`,
+      room,
+      key,
+      legacy,
+      key,
+      legacy,
+      key,
       key,
     );
-    let row = this.get(key) ?? alias;
+    let row = rowByKey;
     if (row && (row.payload_hash !== hash || row.kind !== kind)) {
       throw new InboxToolError(
         "bad_argument",
@@ -422,14 +433,17 @@ export class SendLedger {
     const cutoff = now - beeperDataRetention.sendLedgerMs;
     this.db.transactionSync(() => {
       this.db.sql.exec(
-        "DELETE FROM inbox_send_alias WHERE send_key IN (SELECT key FROM sends WHERE updated_at < ?)",
+        "DELETE FROM inbox_send_alias WHERE send_key IN (SELECT key FROM sends WHERE updated_at < ? AND status IN ('sent','failed'))",
         cutoff,
       );
       this.db.sql.exec(
-        "DELETE FROM send_attempt WHERE key IN (SELECT key FROM sends WHERE updated_at < ?)",
+        "DELETE FROM send_attempt WHERE key IN (SELECT key FROM sends WHERE updated_at < ? AND status IN ('sent','failed'))",
         cutoff,
       );
-      this.db.sql.exec("DELETE FROM sends WHERE updated_at < ?", cutoff);
+      this.db.sql.exec(
+        "DELETE FROM sends WHERE updated_at < ? AND status IN ('sent','failed')",
+        cutoff,
+      );
       this.db.sql.exec("DELETE FROM inbox_send_media WHERE expires_at < ?", cutoff);
       this.db.sql.exec("DELETE FROM inbox_codex_intent WHERE at < ?", cutoff);
     });

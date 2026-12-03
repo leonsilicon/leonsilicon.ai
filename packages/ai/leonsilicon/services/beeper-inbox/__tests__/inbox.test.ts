@@ -16,6 +16,8 @@ import {
 import {
   BeeperInbox,
   CheckedMetadataWriter,
+  metadataAttempts,
+  SendLedger,
   createInboxMatrix,
   createInboxMcp,
   inboxCatalog,
@@ -23,6 +25,8 @@ import {
   txnIdFor,
   type InboxDatabase,
 } from "../+.ts";
+import { InboxHistory } from "#history";
+import { InboxSend } from "#send";
 import { fakeMatrix } from "./fake-matrix.ts";
 import {
   bridgeUser,
@@ -474,8 +478,9 @@ test("purpose-scoped Grok sends, Codex provenance and membership fencing", async
     ...options,
     crypto: {
       ...fakeCrypto(),
-      async assertOutboundCurrent() {
+      async assertOutboundCurrent(_room, _session, _transport, refreshRoom) {
         matrix.members.set(roomId, [userId]);
+        await refreshRoom?.();
       },
     },
   });
@@ -508,10 +513,21 @@ test("checked Linear writes all scopes, reconciles accepted PUT after reopen, an
     record: { channels: [] as string[] },
     ...fence,
   } as const;
-  matrix.faults.inject((req) => req.method === "GET" && req.url.endsWith(issue.type), dropReply);
+  matrix.faults.inject(
+    (req) =>
+      req.method === "GET" &&
+      req.url.endsWith(issue.type) &&
+      [...matrix.metadata.keys()].some((path) => path.endsWith(issue.type)),
+    dropReply,
+  );
   assert.equal(await publish.publishMetadataChecked(issue), "unknown");
   assert.equal(await publish.publishMetadataChecked(project), "verified");
   publish = new CheckedMetadataWriter(database, transport, account);
+  assert.equal([...metadataAttempts(database)].length, 1);
+  writer.mode = "off";
+  await publish.reconcilePending();
+  assert.equal([...metadataAttempts(database)].length, 0);
+  writer.mode = "live";
   assert.equal(await publish.publishMetadataChecked(issue), "verified");
   assert.equal(await publish.publishMetadataChecked(visibility), "verified");
   assert.equal(matrix.requests.filter((request) => request.method === "PUT").length, 3);
@@ -524,4 +540,100 @@ test("checked Linear writes all scopes, reconciles accepted PUT after reopen, an
   writer.directoryRevision++;
   assert.equal(await publish.publishMetadataChecked(issue), "not_attempted");
   assert.equal(matrix.requests.filter((request) => request.method === "PUT").length, 3);
+});
+
+test("structured explicit keys are scoped to the room when legacy forms collide", (t) => {
+  const { sql, database, clock, writer } = setup();
+  t.after(() => sql.close());
+  const ledger = new SendLedger(database);
+  const hash = payloadHash("same body");
+  const short = { room: "!channel:example.test", explicit: "443:ticket" };
+  const port = { room: "!channel:example.test:443", explicit: "ticket" };
+  const input = { kind: "text" as const, hash, deviceId: writer.deviceId, now: clock.now() };
+  const legacy = "k:!channel:example.test:443:ticket";
+  sql
+    .prepare("INSERT INTO sends VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(
+      legacy,
+      0,
+      port.room,
+      "text",
+      hash,
+      "old-txn",
+      "sent",
+      "$legacy",
+      null,
+      1,
+      clock.now(),
+      clock.now(),
+    );
+  const newRoom = ledger.reserve({ ...input, ...short });
+  assert.equal(newRoom.deduplicated, false);
+  assert.notEqual(newRoom.row.txn_id, "old-txn");
+  const original = ledger.reserve({ ...input, ...port });
+  assert.equal(original.deduplicated, true);
+  assert.equal(original.row.event_id, "$legacy");
+  assert.equal(ledger.reserve({ ...input, ...short }).row.txn_id, newRoom.row.txn_id);
+});
+
+test("disagreeing Matrix encryption views refuse the file before its upload", async (t) => {
+  const { sql, database, account, clock, options } = setup();
+  t.after(() => sql.close());
+  account.sendRoom = async () => ({
+    network: "beeper",
+    bridgeSender: null,
+    isDirect: true,
+    encrypted: true,
+  });
+  const matrix = { ...options.matrix, encryption: async () => null };
+  const history = new InboxHistory(matrix, options.crypto, account, userId, options.withCrypto);
+  const sender = new InboxSend(
+    matrix,
+    options.crypto,
+    account,
+    new SendLedger(database),
+    history,
+    clock,
+    options.withCrypto,
+  );
+  let prepared = false;
+  await assert.rejects(
+    sender.run({
+      roomId: plainRoom,
+      kind: "file",
+      purpose: "inbox",
+      expectedNetwork: "beeper",
+      hash: payloadHash("fixture"),
+      async content() {
+        prepared = true;
+        return { msgtype: "m.file", body: "fixture" };
+      },
+    }),
+  );
+  assert.equal(prepared, false);
+});
+
+test("an ambiguous encrypted retry checks the device snapshot again before a repeat PUT", async (t) => {
+  const { sql, options, matrix } = setup();
+  t.after(() => sql.close());
+  const args = {
+    room_id: roomId,
+    text: "sender still has a frozen ciphertext",
+    idempotency_key: "device-change",
+  };
+  let eligible = true;
+  const inbox = new BeeperInbox({
+    ...options,
+    crypto: {
+      ...options.crypto,
+      async assertOutboundCurrent() {
+        if (!eligible) throw new Error("snapshot changed");
+      },
+    },
+  });
+  matrix.faults.inject((req) => req.url.includes("/send/"), dropReply, { phase: "before" });
+  failed(await inbox.callInbox("send_message", args), "delivery_unknown");
+  eligible = false;
+  failed(await inbox.callInbox("send_message", args), "delivery_unknown");
+  assert.equal(matrix.wireSends.length, 0);
 });

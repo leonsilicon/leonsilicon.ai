@@ -15,6 +15,8 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   const seqs = new Map<number, string>();
   const revs = new Set<number>();
   const journal = new Map<string, { seq: number; rev: number }>();
+  const evictions = new Map<string, { seq: number; rev: number }>();
+  let journalFloor = 0;
   const journalPayloads = new Map<string, string>();
   const statusCounts = { pending: 0, unknown: 0, failed: 0, sent: 0 };
   const counts: Record<string, number> = {};
@@ -25,6 +27,12 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   for (const manifest of manifests) {
     for await (const { records } of readChunks(directory, manifest)) {
       for (const record of records) {
+        if (record.type === "writer-fence") continue;
+        if (record.type === "journal-eviction") {
+          requireMigration(!evictions.has(record.eventId), "Duplicate journal eviction.");
+          evictions.set(record.eventId, { seq: record.seq, rev: record.rev });
+          continue;
+        }
         if (record.type === "hold") {
           holds++;
           continue;
@@ -66,6 +74,13 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
           requireMigration(position(row.value), "Invalid journal head.");
           head = row.value;
         }
+        if (table === "journal_meta" && row.key === "floor") {
+          requireMigration(
+            position(row.value) && row.value <= first.journalHead,
+            "Invalid journal floor.",
+          );
+          journalFloor = row.value;
+        }
         if (table === "journal_meta" && row.key === "covered_since") {
           requireMigration(position(row.value), "Invalid journal coverage.");
           coveredSince = row.value;
@@ -79,6 +94,11 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
       }
     }
   }
+  for (const [id, eviction] of evictions)
+    requireMigration(
+      eviction.rev <= journalFloor && !journal.has(id) && !seqs.has(eviction.seq),
+      "Journal eviction conflicts with retained history.",
+    );
   requireMigration(head === first.journalHead, "Journal head differs from manifest.");
   const feeds: Record<
     string,
@@ -156,6 +176,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   return {
     hashes,
     journal,
+    evictions,
     journalPayloads,
     files,
     manifests,

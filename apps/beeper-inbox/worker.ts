@@ -32,18 +32,14 @@ import {
   matrixNotify,
   NOTIFY_PATH,
 } from "@-/ai.leonsilicon.services.beeper-matrix";
-import {
-  accountObject,
-  codexObject,
-  defaultAppId,
-  inboxPrincipal,
-  linearObject,
-  type Settings,
-} from "#config";
+import { accountObject, codexObject, defaultAppId, linearObject, type Settings } from "#config";
 import { consumerNames } from "#account";
 import { verificationDataType } from "#device";
 
 export { BeeperAccount, CodexRelay, LinearMetadata } from "#objects";
+
+const mediaPrincipal = (token: string) =>
+  createHash("sha256").update("beeper-inbox-media\0").update(token).digest("base64url");
 
 const counters = ["generation", "head", "directoryRevision"] as const;
 const noStore = { "cache-control": "no-store" };
@@ -207,6 +203,30 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       await account.requestSync({ reason: "tool" });
       return reply({ jobId: "sync", dueAt });
     }
+    case "POST /admin/coverage/retry":
+      if (value.kind !== "sync" && value.kind !== "directory") return refused();
+      return reply({ accepted: await account.retryCoverage(value.kind) });
+    case "POST /admin/crypto/reconcile": {
+      const { deviceId, claim } = value;
+      const id = (v: unknown): v is string => typeof v === "string" && /^[!-~]{1,255}$/.test(v);
+      if (!id(deviceId)) return refused();
+      if (claim === undefined) return reply(await account.reconcileCrypto({ deviceId }));
+      if (
+        !isJsonObject(claim) ||
+        !id(claim.userId) ||
+        !claim.userId.startsWith("@") ||
+        !id(claim.deviceId)
+      )
+        return refused();
+      return reply(
+        await account.reconcileCrypto({
+          deviceId,
+          claim: { userId: claim.userId, deviceId: claim.deviceId },
+        }),
+      );
+    }
+    case "POST /admin/effects/drain":
+      return reply(await account.drainAccount());
     case "POST /admin/directory/refresh":
       return reply(await account.refreshDirectory());
     case "POST /admin/journal/redrive":
@@ -330,13 +350,16 @@ export default {
         return createInboxMcp({
           allowedOrigins: env.BEEPER_INBOX_PUBLIC_ORIGIN ? [env.BEEPER_INBOX_PUBLIC_ORIGIN] : [],
           authorize: async (req) =>
-            bearer(req, env.BEEPER_INBOX_MCP_TOKEN) ? { mediaCapability: inboxPrincipal } : null,
+            env.BEEPER_INBOX_MCP_TOKEN && bearer(req, env.BEEPER_INBOX_MCP_TOKEN)
+              ? { mediaCapability: mediaPrincipal(env.BEEPER_INBOX_MCP_TOKEN) }
+              : null,
           call: (name, args, options) => accountObject(env).callInbox(name, args, options),
         })(request);
       if (path === inboxMediaHttp.upload || path.startsWith(inboxMediaHttp.downloadPrefix)) {
-        if (!bearer(request, env.BEEPER_INBOX_MCP_TOKEN)) return needAuth();
+        if (!env.BEEPER_INBOX_MCP_TOKEN || !bearer(request, env.BEEPER_INBOX_MCP_TOKEN))
+          return needAuth();
         if (request.headers.has("origin")) return new Response(null, { status: 403 });
-        return await accountObject(env).media(request);
+        return await accountObject(env).media(request, mediaPrincipal(env.BEEPER_INBOX_MCP_TOKEN));
       }
       if (path.startsWith("/admin/")) return await admin(request, url, env);
       if (path === "/routes/codex" || path === "/routes/codex/receipt")

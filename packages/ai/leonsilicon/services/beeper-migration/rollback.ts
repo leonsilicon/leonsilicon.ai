@@ -43,6 +43,8 @@ export async function prepareRollback(input: {
   );
   for (const [eventId, row] of cutover.journal) {
     const next = candidate.journal.get(eventId);
+    const eviction = candidate.evictions.get(eventId);
+    if (!next && eviction?.seq === row.seq && eviction.rev >= row.rev) continue;
     requireMigration(
       next && next.seq === row.seq && next.rev >= row.rev,
       "Rollback journal requires a reconciled overlay.",

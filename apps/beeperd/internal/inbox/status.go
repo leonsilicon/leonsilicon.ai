@@ -55,6 +55,11 @@ func (ib *Inbox) Status(ctx context.Context) map[string]any {
 			"thread replies in bridged rooms (Beeper refuses /relations there)",
 		},
 	}
+	if fence, err := ib.paths.ReadWriterFence(); err != nil {
+		out["writer_fence"] = map[string]any{"state": "unreadable"}
+	} else if fence != nil {
+		out["writer_fence"] = fence
+	}
 	if stateError != "" {
 		out["state_error"] = stateError
 	}

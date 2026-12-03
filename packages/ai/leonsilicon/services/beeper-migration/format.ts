@@ -21,8 +21,28 @@ export type RowTable =
   | "sends"
   | "routes"
   | "replies";
+export type WriterFence = { id: string; userId: string; deviceId: string; fencedAt: number };
+
+export function writerFence(value: unknown): WriterFence {
+  requireMigration(
+    isRecord(value) &&
+      typeof value.id === "string" &&
+      /^[a-f0-9]{32}$/.test(value.id) &&
+      typeof value.userId === "string" &&
+      /^@[^\s]{1,254}$/.test(value.userId) &&
+      typeof value.deviceId === "string" &&
+      /^[!-~]{1,255}$/.test(value.deviceId) &&
+      position(value.fencedAt) &&
+      value.fencedAt > 0,
+    "Invalid old writer fence.",
+  );
+  return { id: value.id, userId: value.userId, deviceId: value.deviceId, fencedAt: value.fencedAt };
+}
+
 export type StateRecord =
   | { type: "row"; table: RowTable; row: JsonObject }
+  | { type: "writer-fence"; fence: WriterFence }
+  | { type: "journal-eviction"; eventId: string; seq: number; rev: number }
   | { type: "hold"; reason: "ambiguous-effect" | "legacy-provisioning"; id: string }
   | { type: "file"; name: string; path: (string | number)[]; value: JsonValue };
 
@@ -140,6 +160,20 @@ export function decodeRecords(bytes: Uint8Array, kind: ExportKind): StateRecord[
       requireMigration(
         typeof value.table === "string" && tables.includes(value.table) && isRecord(value.row),
         "Unexpected migration table.",
+      );
+    } else if (value.type === "writer-fence") {
+      requireMigration(kind === "sends", "Unexpected writer fence.");
+      writerFence(value.fence);
+    } else if (value.type === "journal-eviction") {
+      requireMigration(
+        kind === "journal" &&
+          typeof value.eventId === "string" &&
+          /^\$[^\s]{1,511}$/.test(value.eventId) &&
+          position(value.seq) &&
+          position(value.rev) &&
+          value.seq > 0 &&
+          value.rev >= value.seq,
+        "Invalid journal eviction.",
       );
     } else if (value.type === "hold") {
       requireMigration(

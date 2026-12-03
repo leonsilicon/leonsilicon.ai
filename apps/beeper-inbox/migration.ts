@@ -24,6 +24,7 @@ import {
   sha256,
   splitFile,
   type StateRecord,
+  type WriterFence,
 } from "@-/ai.leonsilicon.services.beeper-migration/wire";
 import { redactBoxEnrollment } from "@-/ai.leonsilicon.services.grok-box-repair";
 import type { LegacyCodexReply, LegacyCodexRoute } from "@-/ai.leonsilicon.services.slack22chatgpt";
@@ -284,7 +285,10 @@ export class StateMigration {
   private applyShadow(head: number, fenceAt: number | undefined) {
     const sql = this.storage.sql;
     const now = Date.now();
-    const sources = new Set<string>();
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS migration_sources (event_id TEXT PRIMARY KEY); DELETE FROM migration_sources",
+    );
+
     const rows = sql.exec<{
       row: string;
       baseline: string | null;
@@ -309,7 +313,9 @@ export class StateMigration {
             tail.source_at <= now &&
             tail.source_id !== null &&
             tail.source_id.startsWith("$") &&
-            !sources.has(tail.source_id) &&
+            !sql
+              .exec("SELECT 1 FROM migration_sources WHERE event_id=?", tail.source_id)
+              .toArray()[0] &&
             current.pending === 0 &&
             (old
               ? old.room_id === current.room_id &&
@@ -318,7 +324,7 @@ export class StateMigration {
                 (current.redacted === 1 || current.edited === 1 || old.pending === 1)
               : current.redacted === 0 && current.edited === 0),
         );
-        sources.add(tail.source_id);
+        sql.exec("INSERT INTO migration_sources VALUES (?)", tail.source_id);
         head++;
         requireState(Number.isSafeInteger(head));
         const canonical =
@@ -344,7 +350,9 @@ export class StateMigration {
           id,
         );
     }
-    sql.exec("DELETE FROM migration_tail; DELETE FROM migration_base;");
+    sql.exec(
+      "DELETE FROM migration_tail; DELETE FROM migration_base; DELETE FROM migration_sources;",
+    );
     sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('head',?)", head);
     sql.exec(
       "DELETE FROM pending_key WHERE event_id IN (SELECT event_id FROM journal WHERE pending=0)",
@@ -359,22 +367,26 @@ export class StateMigration {
       .toArray();
     requireState(pendingWrites.length === 0);
     requireState(!sql.exec("SELECT 1 FROM sync_round LIMIT 1").toArray()[0]);
+    requireState(!sql.exec("SELECT 1 FROM room_gap LIMIT 1").toArray()[0]);
+    requireState(!sql.exec("SELECT 1 FROM coverage_verification LIMIT 1").toArray()[0]);
     // A second dataset must be reconciled with the currently imported/account-ledger progress.
     requireState(!sql.exec("SELECT 1 FROM sends LIMIT 1").toArray()[0]);
     this.collectShadow(dataset);
     sql.exec("DELETE FROM journal; DELETE FROM journal_meta; DELETE FROM sends;");
-    const seen = new Set<string>();
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS migration_seen (key TEXT PRIMARY KEY); DELETE FROM migration_seen",
+    );
     for (const kind of ["journal", "directory", "sends"] as const) {
       for (const record of this.records(dataset + "." + kind)) {
         if (record.type !== "row") continue;
         const key = record.table + ":" + rowKey(record.table, record.row);
-        requireState(!seen.has(key));
-        seen.add(key);
+        sql.exec("INSERT INTO migration_seen VALUES (?)", key);
         const table = localTables.find((table) => table === record.table);
         requireState(table);
         this.insertRow(table, record.row);
       }
     }
+    sql.exec("DELETE FROM migration_seen");
     const head = sql
       .exec<{ head: number; largest: number }>(`
       SELECT (SELECT COALESCE(MAX(value),0) FROM journal_meta WHERE key='head') AS head,
@@ -383,6 +395,8 @@ export class StateMigration {
       .one();
     requireState(head.head === journalHead && head.largest <= journalHead);
     const finalHead = this.applyShadow(journalHead, shadowFenceAt);
+    sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('transfer_head',?)", journalHead);
+
     sql.exec(`INSERT OR IGNORE INTO event_seen(room_id,event_id,ts,disposition)
         SELECT room_id,event_id,ts,'imported' FROM journal WHERE pending=0;
       INSERT OR IGNORE INTO pending_key(event_id,room_id,session_id,due_at,attempts,sender,ts)
@@ -414,6 +428,21 @@ export class StateMigration {
           this.receipt(manifestId(item), item.chunks.length).state === "validated",
       ),
     );
+    let fence: WriterFence | undefined;
+    for (const record of this.records(dataset + ".sends")) {
+      if (record.type !== "writer-fence") continue;
+      requireState(!fence);
+      fence = record.fence;
+    }
+    if (fence)
+      requireState(
+        state.device.state !== "empty" &&
+          fence.userId === state.device.identity.userId &&
+          fence.deviceId === manifest.sourceDeviceId &&
+          fence.deviceId !== state.device.identity.deviceId &&
+          fence.fencedAt <= Date.now() &&
+          (shadowFenceAt === undefined || shadowFenceAt === fence.fencedAt),
+      );
     const kv = this.storage.kv;
     const active = kv.get<string>("migration-active");
     requireState(!active || active === dataset);
@@ -426,7 +455,7 @@ export class StateMigration {
     if (!active)
       this.storage.transactionSync(() => {
         if (kv.get<string>("migration-active") === dataset) return;
-        this.applyLocal(dataset, manifest.journalHead, shadowFenceAt);
+        this.applyLocal(dataset, manifest.journalHead, fence?.fencedAt ?? shadowFenceAt);
         kv.put("migration-active", dataset);
       });
     for (const name of feedNames) {
@@ -467,6 +496,8 @@ export class StateMigration {
         expectedGeneration,
       );
       kv.put("migration-imported", dataset);
+      if (fence) kv.put("writer-transfer", { dataset, fence, generation: expectedGeneration + 1 });
+
       if (grokHeld) kv.put("migration-grok-held", true);
       else if (legacyGrok.size) kv.put("grok-native-state", true);
       kv.delete("migration-active");
@@ -476,13 +507,30 @@ export class StateMigration {
 
   private freezeTable(kind: ExportKind, table: LocalTable, deviceId: string) {
     const fields = columns[table].map(([name]) => [name, `${table}.${name}`]);
-    if (table === "sends") fields.push(["origin_device_id", "COALESCE(send_attempt.device_id,?)"]);
+
+    const goKey = (key: string) => `CASE WHEN substr(${key},1,3)='k2:' THEN
+      'k:' || json_extract(substr(${key},4),'$[0]') || ':' || json_extract(substr(${key},4),'$[1]')
+      ELSE ${key} END`;
+    const sendRows =
+      table === "sends"
+        ? `WITH send_rows AS (
+        SELECT s.key AS wire_key,s.*,a.device_id FROM sends s LEFT JOIN send_attempt a ON a.key=s.key
+        UNION ALL
+        SELECT x.key AS wire_key, s.*,a.device_id FROM inbox_send_alias x
+        JOIN sends s ON s.key=x.send_key LEFT JOIN send_attempt a ON a.key=s.key
+        WHERE NOT EXISTS (SELECT 1 FROM sends own WHERE own.key=x.key)
+      ) `
+        : "";
+    const relation = table === "sends" ? "send_rows AS sends" : table;
+    if (table === "sends") {
+      fields[0] = ["key", goKey("sends.wire_key")];
+      fields.push(["origin_device_id", "COALESCE(sends.device_id,?)"]);
+    }
     const json = fields.map(([name, value]) => `'${name}',${value}`).join(",");
-    const join = table === "sends" ? " LEFT JOIN send_attempt USING (key)" : "";
     const params = table === "sends" ? [deviceId] : [];
     this.storage.sql.exec(
-      `INSERT INTO migration_frozen(kind,record) SELECT ?,json_object('type','row','table','${table}','row',json_object(${json}))
-       FROM ${table}${join} ORDER BY ${ordering[table]
+      `${sendRows}INSERT INTO migration_frozen(kind,record) SELECT ?,json_object('type','row','table','${table}','row',json_object(${json}))
+       FROM ${relation} ORDER BY ${ordering[table]
          .split(", ")
          .map((field) => table + "." + field)
          .join(",")}`,
@@ -528,9 +576,20 @@ export class StateMigration {
       this.storage.sql.exec("DELETE FROM migration_frozen");
       this.freezeTable("journal", "journal", sourceDeviceId);
       this.freezeTable("journal", "journal_meta", sourceDeviceId);
+      this.storage.sql.exec(
+        `INSERT INTO migration_frozen SELECT 'journal',json_object(
+          'type','journal-eviction','eventId',event_id,'seq',seq,'rev',rev) FROM journal_eviction ORDER BY seq`,
+      );
+
       this.freezeTable("directory", "rooms", sourceDeviceId);
       this.freezeTable("directory", "directory_meta", sourceDeviceId);
       this.freezeTable("sends", "sends", sourceDeviceId);
+      this.storage.sql.exec(
+        `INSERT INTO migration_frozen SELECT 'sends',json_object('type','hold',
+          'reason','ambiguous-effect','id','matrix-account-data:' || digest)
+          FROM inbox_metadata_attempt ORDER BY path`,
+      );
+
       if (imported)
         for (const kind of ["grok", "feed"] as const) {
           for (const record of this.records(imported + "." + kind)) {

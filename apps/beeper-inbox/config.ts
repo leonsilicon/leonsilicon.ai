@@ -36,6 +36,7 @@ export interface Settings {
   LINEAR_SNAPSHOT?: { fetch(request: Request): Promise<Response> };
   BEEPER_INBOX_ADMIN_TOKEN?: string;
   BEEPER_INBOX_MCP_TOKEN?: string;
+  BEEPER_INBOX_BRIDGE_ROOMS?: string;
   BEEPER_CODEX_ROUTE_TOKEN?: string;
   BEEPER_INBOX_PUSH_KEY?: string;
   BEEPER_INBOX_PUSH_KEY_PREVIOUS?: string;
@@ -64,6 +65,5 @@ export const codexObject = (env: Settings) => env.CODEX.getByName("relay");
 export const linearObject = (env: Settings) => env.LINEAR.getByName("publisher");
 
 export const modeOff = { mode: "off", generation: 0 } as const;
-export const inboxPrincipal = "inbox-agent";
 export const defaultMatrixOrigin = "https://matrix.beeper.com";
 export const defaultAppId = "ai.leonsilicon.beeper-inbox";

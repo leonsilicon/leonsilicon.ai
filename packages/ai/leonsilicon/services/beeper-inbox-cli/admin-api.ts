@@ -42,7 +42,14 @@ export type SignedDeviceKeys = MatrixDeviceKeys & {
   signatures: NonNullable<MatrixDeviceKeys["signatures"]>;
 };
 
-export type AdminClient = InboxAdmin;
+export type AdminClient = InboxAdmin & {
+  retryCoverage(kind: "sync" | "directory"): Promise<JsonObject>;
+  drainAccount(): Promise<JsonObject>;
+  reconcileCrypto(
+    deviceId: string,
+    claim?: { userId: string; deviceId: string },
+  ): Promise<JsonObject>;
+};
 export type SafeStatus = InboxAdminStatus;
 
 const invalid = () => new CliError("The Worker returned an invalid admin response.");
@@ -186,7 +193,15 @@ export function createAdminClient(options: {
     return decoded as JsonObject;
   }
   return {
-    status: async () => status(await json("GET", "/admin/status")),
+    status: async () => {
+      const wire = await json("GET", "/admin/status");
+      const { coverage, effects, writerTransfer, cryptoEffects } = wire;
+      return { ...status(wire), coverage, effects, writerTransfer, cryptoEffects };
+    },
+    retryCoverage: (kind: "sync" | "directory") => json("POST", "/admin/coverage/retry", { kind }),
+    reconcileCrypto: (deviceId, claim) =>
+      json("POST", "/admin/crypto/reconcile", { deviceId, ...(claim ? { claim } : {}) }),
+    drainAccount: () => json("POST", "/admin/effects/drain", {}),
     handover: async (input) =>
       deviceStatus(
         await json("PUT", "/admin/session", { ...input, session: { ...input.session } }),

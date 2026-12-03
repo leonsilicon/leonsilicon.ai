@@ -103,20 +103,28 @@ export class InboxSend {
     }
     const encryption =
       intent.kind === "reaction" ? null : await this.matrix.encryption(intent.roomId);
+    if (
+      intent.kind !== "reaction" &&
+      route.encrypted !== undefined &&
+      route.encrypted !== Boolean(encryption)
+    )
+      throw new InboxToolError("unavailable", "Matrix encryption state is inconsistent");
     const room: InboxEncryptionRoom | null = encryption && {
       ...encryption,
       joinedUsers: joined,
+      ...(route.ownerSelfSigningKey ? { ownerSelfSigningKey: route.ownerSelfSigningKey } : {}),
       ...(route.bridgeSender ? { expectedBridgeUserId: route.bridgeSender } : {}),
     };
+    const revision = this.account.deviceRevision(intent.roomId, joined);
     const digest = payloadHash(
       route.network,
       route.bridgeSender ?? "",
       String(route.isDirect),
       JSON.stringify(room),
       JSON.stringify(joined),
-      String(this.account.deviceRevision(intent.roomId, joined)),
+      String(revision),
     );
-    return { route, room, digest };
+    return { route, room, digest, joined, revision };
   }
 
   run(intent: SendIntent) {
@@ -174,6 +182,7 @@ export class InboxSend {
     let wire: FrozenSend | null = null;
     let latestRoute = route;
     try {
+      wire = this.ledger.frozen(reservation);
       if (intent.target) await this.history.envelope(roomId, intent.target);
       const current = await this.policy(intent);
       const refreshRoom = async () => {
@@ -188,7 +197,6 @@ export class InboxSend {
         this.assertWriter(writer, purpose);
         return this.matrix.request(method, path, body);
       };
-      wire = this.ledger.frozen(reservation);
       if (firstPut != null && (!wire || wire.policy !== current.digest)) {
         throw new InboxToolError(
           "delivery_unknown",
@@ -229,19 +237,34 @@ export class InboxSend {
       }
       await intent.recheck?.();
       const session = wire.content.session_id;
-      if (firstPut == null && current.room && typeof session === "string") {
+      const final = await this.policy(intent);
+      if (final.digest !== wire.policy)
+        throw new InboxToolError("unavailable", "room policy changed before sending");
+      latestRoute = final.route;
+      if (current.room && typeof session === "string") {
         const room = current.room;
         await this.withCrypto(() =>
           this.crypto.assertOutboundCurrent(room, session, guardedCryptoTransport, refreshRoom),
         );
       }
-      const final = await this.policy(intent);
-      if (final.digest !== wire.policy)
-        throw new InboxToolError("unavailable", "room policy changed before sending");
-      latestRoute = final.route;
+      if (this.account.deviceRevision(roomId, final.joined) !== final.revision)
+        throw new InboxToolError("unavailable", "recipient devices changed before sending");
       this.assertWriter(writer, purpose);
     } catch (error) {
       const unknown = firstPut != null;
+      if (unknown && wire) {
+        const eventId = await this.history.findSent(roomId, row.txn_id, wire).catch(() => null);
+        if (eventId) {
+          this.ledger.finish(row.key, "sent", this.clock.now(), eventId, null);
+          return {
+            base: { ...base, event_id: eventId, deduplicated: true },
+            route: latestRoute,
+            encrypted: wire.eventType === "m.room.encrypted",
+            resent: false,
+            generation: writer.generation,
+          };
+        }
+      }
       this.ledger.finish(
         row.key,
         unknown ? "unknown" : "failed",
@@ -342,17 +365,17 @@ export class InboxSend {
     }
     const scope = { roomId: base.room_id, eventId: base.event_id, bridgeSender };
     const until = this.clock.now() + 8_000;
-    if (!base.deduplicated) {
+    let receipt = base.deduplicated
+      ? await this.account.bridgeStatus(scope).catch(() => null)
+      : null;
+    if (!receipt) {
       await this.account
         .watchBridge({ ...scope, until, generation: delivery.generation })
         .catch(() => undefined);
+      receipt = await this.account
+        .bridgeStatus({ ...scope, ...(!base.deduplicated ? { until } : {}) })
+        .catch(() => null);
     }
-    const receipt = await this.account
-      .bridgeStatus({
-        ...scope,
-        ...(!base.deduplicated ? { until } : {}),
-      })
-      .catch(() => null);
     const observed = receipt?.eventId === scope.eventId ? receipt : null;
     const bridge_status = observed
       ? {

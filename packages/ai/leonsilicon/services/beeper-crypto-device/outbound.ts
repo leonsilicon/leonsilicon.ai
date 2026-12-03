@@ -10,9 +10,10 @@ import {
 import { loadMatrixCrypto, type OlmMachine } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 import type { SqlStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
 import type { CryptoStorage } from "#crypto-device";
+import { CryptoRequestParked } from "#errors";
+import { verifyMatrixSignature } from "#signature";
 import {
   acknowledge,
-  CryptoRequestParked,
   digest,
   isDefiniteRejection,
   isJsonObject,
@@ -39,32 +40,35 @@ const histories = {
 const retryWindowMs = 30 * 60_000;
 
 function scope(room: OutboundRoom, owner: string) {
-  const users = [...new Set(room.joinedUsers)].sort();
+  const joined = [...new Set(room.joinedUsers)].sort();
   if (
     !room.roomId.startsWith("!") ||
     room.algorithm !== megolm ||
     !Object.hasOwn(histories, room.historyVisibility) ||
-    !users.includes(owner) ||
-    users.length > 256 ||
-    users.some((user) => !user.startsWith("@") || user.length > 255) ||
+    !joined.includes(owner) ||
+    joined.length > 256 ||
+    joined.some((user) => !user.startsWith("@") || user.length > 255) ||
     (room.expectedBridgeUserId !== undefined &&
-      (room.expectedBridgeUserId === owner || !users.includes(room.expectedBridgeUserId)))
+      (room.expectedBridgeUserId === owner || !joined.includes(room.expectedBridgeUserId)))
   )
     throw new Error("Invalid Matrix outbound room or joined recipients");
   for (const value of [room.rotationPeriodMs, room.rotationPeriodMessages]) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
       throw new Error("Invalid Matrix rotation setting");
   }
+  const users = room.expectedBridgeUserId ? [owner, room.expectedBridgeUserId].sort() : [owner];
   return {
     users,
     policy: JSON.stringify([
       room.roomId,
+      joined,
       users,
       room.algorithm,
       room.historyVisibility,
       room.rotationPeriodMs,
       room.rotationPeriodMessages,
       room.expectedBridgeUserId,
+      room.ownerSelfSigningKey ?? null,
     ]),
   };
 }
@@ -104,6 +108,7 @@ async function refreshFromMatrix(room: OutboundRoom, send: Send): Promise<Outbou
     rotationPeriodMs: ms,
     rotationPeriodMessages: messages,
     expectedBridgeUserId: room.expectedBridgeUserId,
+    ownerSelfSigningKey: room.ownerSelfSigningKey,
   };
 }
 
@@ -112,6 +117,7 @@ async function deviceSnapshot(
   users: string[],
   who: MatrixIdentity,
   send: Send,
+  selfSigningKey: string | undefined,
 ) {
   const c = loadMatrixCrypto();
   using query = machine.queryKeysForUsers(users.map((id) => new c.UserId(id)));
@@ -178,7 +184,18 @@ async function deviceSnapshot(
           (advertised.algorithms.includes(olm) && advertised.algorithms.includes(megolm))
         )
           throw new Error("Matrix device algorithms failed SDK validation");
-        const excluded = device.isBlacklisted() || !supported;
+        const signatures = isJsonObject(advertised.signatures)
+          ? advertised.signatures[id]
+          : undefined;
+        const ownerSignature =
+          selfSigningKey && isJsonObject(signatures) && signatures["ed25519:" + selfSigningKey];
+        const excluded =
+          device.isBlacklisted() ||
+          !supported ||
+          (selfSigningKey !== undefined &&
+            id === who.userId &&
+            (typeof ownerSignature !== "string" ||
+              !verifyMatrixSignature(selfSigningKey, ownerSignature, advertised)));
         if (!excluded) eligible.add(deviceName);
         fingerprint.push([
           id,
@@ -299,6 +316,13 @@ export function initializeOutbound(sql: SqlStorage) {
     retry_until INTEGER, acknowledged INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID`);
   sql.exec("CREATE INDEX IF NOT EXISTS beeper_crypto_share_room ON beeper_crypto_share (room_id)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS beeper_outbound_snapshot (
+    room_id TEXT NOT NULL, session_id TEXT NOT NULL, digest TEXT NOT NULL, seen_at INTEGER NOT NULL,
+    PRIMARY KEY(room_id,session_id)
+  ) WITHOUT ROWID`);
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS beeper_outbound_snapshot_seen ON beeper_outbound_snapshot(seen_at)",
+  );
 }
 
 async function readSnapshot(
@@ -308,7 +332,13 @@ async function readSnapshot(
   send: Send,
 ) {
   const { users, policy } = scope(room, who.userId);
-  const { recipients, fingerprint } = await deviceSnapshot(machine, users, who, send);
+  const { recipients, fingerprint } = await deviceSnapshot(
+    machine,
+    users,
+    who,
+    send,
+    room.ownerSelfSigningKey,
+  );
   if (room.expectedBridgeUserId && !recipients.get(room.expectedBridgeUserId)?.size)
     throw new Error("No eligible Matrix bridge recipient");
   return { users, recipients, digest: await digest(JSON.stringify([policy, fingerprint])) };
@@ -326,15 +356,15 @@ export async function assertOutboundCurrent(
   const fresh = await refreshRoom();
   const snapshot = await readSnapshot(machine, who, fresh, send);
   const previous = storage.sql
-    .exec<RoomRecord>(
-      "SELECT digest, session_id FROM beeper_crypto_room WHERE room_id = ?",
+    .exec<{ digest: string }>(
+      "SELECT digest FROM beeper_outbound_snapshot WHERE room_id=? AND session_id=?",
       room.roomId,
+      sessionId,
     )
     .toArray()[0];
   if (
     scope(fresh, who.userId).policy !== scope(room, who.userId).policy ||
-    previous?.digest !== snapshot.digest ||
-    previous?.session_id !== sessionId
+    previous?.digest !== snapshot.digest
   )
     throw new Error("Stale Matrix encrypted send intent");
 }
@@ -514,6 +544,15 @@ export async function encryptOutbound(
     "UPDATE beeper_crypto_room SET session_id = ? WHERE room_id = ?",
     encrypted.session_id,
     room.roomId,
+  );
+  const now = Date.now();
+  sql.exec("DELETE FROM beeper_outbound_snapshot WHERE seen_at<?", now - retryWindowMs);
+  sql.exec(
+    "INSERT OR REPLACE INTO beeper_outbound_snapshot VALUES (?,?,?,?)",
+    room.roomId,
+    encrypted.session_id,
+    snapshot.digest,
+    now,
   );
   return encrypted;
 }

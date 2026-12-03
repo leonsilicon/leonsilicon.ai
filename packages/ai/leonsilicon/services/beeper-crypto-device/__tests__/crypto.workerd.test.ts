@@ -155,6 +155,7 @@ void test(
       const missingKeyRoom = {
         ...room,
         roomId: "!missing:test",
+        expectedBridgeUserId: withoutKey.userId,
         joinedUsers: [...room.joinedUsers, withoutKey.userId],
       };
       server.rooms.set(missingKeyRoom.roomId, missingKeyRoom);
@@ -172,7 +173,10 @@ void test(
       server.claimUnavailable.clear();
       const first = await outbound(room, text("outbound text"));
       const firstEvent = wire(roomId, owner.userId, first);
-      await receives([bridge, second, departed], firstEvent, text("outbound text"), true);
+      await receives([bridge, second], firstEvent, text("outbound text"), true);
+      assert.deepEqual(server.drain(departed), []);
+      await assert.rejects(run(fixture(departed, "decrypt", { event: firstEvent })));
+      assert.ok(server.queries.every((users) => !users.includes(departed.userId)));
       assert.deepEqual(server.drain(unrelated), []);
       assert.ok(server.queries.every((users) => !users.includes(unrelated.userId)));
 
@@ -194,6 +198,7 @@ void test(
       const claimRoom = {
         ...retryRoom,
         roomId: "!claim:test",
+        expectedBridgeUserId: ambiguous.userId,
         joinedUsers: [...retryRoom.joinedUsers, ambiguous.userId],
       };
       server.rooms.set(claimRoom.roomId, claimRoom);

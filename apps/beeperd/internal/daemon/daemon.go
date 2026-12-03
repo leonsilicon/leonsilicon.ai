@@ -79,6 +79,10 @@ func Run(options Options) int {
 	_ = core.Start(ctx)
 
 	var services []running
+	// A watchdog can restart with the ordinary env. The home fence also suspends extensions.
+	if paths.RequireWriter() != nil {
+		options.Services = nil
+	}
 	for _, service := range options.Services {
 		home := filepath.Join(paths.Home, service.Name())
 		if err := os.MkdirAll(home, 0o700); err != nil {
