@@ -227,8 +227,6 @@ export function createMatrixClient(session: MatrixSession, options: MatrixClient
         matrixLimits.syncBytes,
         (body) => captureMatrixSync(body, stage),
         input.signal,
-        false,
-        input.captureTimeoutMs,
       );
     },
     async event(roomId: string, eventId: string, signal?: AbortSignal) {

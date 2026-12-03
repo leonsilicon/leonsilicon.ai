@@ -198,7 +198,7 @@ void test(
 
 void test(
   "profiles real account directory streaming and a 2,400-room crypto store in workerd",
-  { timeout: 230_000 },
+  { timeout: 155_000 },
   async (t) => {
     const profile = await accountProfileConfig();
     const { server, http } = await fixture();
@@ -249,7 +249,7 @@ void test(
           status,
           (value) =>
             value.directory.revision > before.directory.revision && !value.directory.rebuilding,
-          115_000,
+          50_000,
         );
         const page = await call<DirectoryPage>(account, "/page", { after: ids.at(-2) });
         assert.equal(page.rooms[0]?.roomId, ids.at(-1));

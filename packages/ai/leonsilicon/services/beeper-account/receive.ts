@@ -229,6 +229,7 @@ export class Receive {
         break;
       }
       case "oversized":
+        if (snapshot) throw new RetryReceive("oversized_directory_record");
         this.storage.sql.exec(
           `INSERT OR IGNORE INTO room_gap
           (room_id,from_token,round_id,state,reason,opened_at,event_id) VALUES (?,?,?,'blocked','oversized',?,?)`,
@@ -289,7 +290,7 @@ export class Receive {
               : cursor && !recovering
                 ? "incremental"
                 : "bootstrap",
-          ...(cursor && !recovering ? { since: cursor } : { captureTimeoutMs: 80_000 }),
+          ...(cursor && !recovering ? { since: cursor } : {}),
           signal: ctx.signal,
         },
         (record) => {
@@ -854,6 +855,10 @@ export class Receive {
           await this.#crypto(round, ctx);
           break;
         case "seed_gaps":
+          if (snapshot) {
+            this.#phase(round, "metadata");
+            break;
+          }
           this.storage.transactionSync(() => {
             this.#seedGaps(round);
             this.#phase(round, "gaps");
