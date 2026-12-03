@@ -96,8 +96,15 @@ void test(
   { timeout: 130_000 },
   async () => {
     const { server, wakes, cursors, http } = await fixture();
-    server.addRoom(secure, { encrypted: true, members: [bridge.userId] });
-    server.addRoom(recovery, { encrypted: true, members: [bridge.userId] });
+    const member = "@bridged-member:example.test";
+    const bridged = {
+      encrypted: true,
+      creator: bridge.userId,
+      members: [member],
+      bridge: { bridgebot: bridge.userId, protocol: { id: "whatsapp" } },
+    };
+    server.addRoom(secure, bridged);
+    server.addRoom(recovery, bridged);
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
     const options = {
@@ -122,6 +129,7 @@ void test(
       const [first] = await call<Share[]>(peer, "/bridge/share", {
         rooms: [secure],
         message: "ordered encrypted message",
+        sender: member,
       });
       assert.ok(first?.keys.length);
       server.injectTimelineEvent(secure, first.wire);
@@ -136,17 +144,29 @@ void test(
       await waitFor(status, (value) => value.coverage.failureCount === 1);
       await account.stop();
       account = await accounts.start(options);
-      await waitFor(status, (value) => value.head.head === 1 && value.coverage.state === "covered");
+      await waitFor(
+        () => call<{ event_id: string; disposition: string }[]>(account, "/dispositions"),
+        (rows) => rows.some((row) => row.event_id === first.wire.event_id),
+      );
+      await waitFor(status, (value) => value.coverage.state === "covered");
       const news = await call<JournalPage>(account, "/changes", { after: 0 });
       assert.deepEqual(
-        news.entries.map(({ seq, rev, eventId, text }) => [seq, rev, eventId, text]),
-        [[1, 1, first.wire.event_id, "ordered encrypted message"]],
+        news.entries.map(({ seq, rev, eventId, text, sender, isMe }) => [
+          seq,
+          rev,
+          eventId,
+          text,
+          sender,
+          isMe,
+        ]),
+        [[1, 1, first.wire.event_id, "ordered encrypted message", member, false]],
       );
       assert.equal(cursors[1], cursors[2]);
       const [late] = await call<Share[]>(peer, "/bridge/share", {
         rooms: [recovery],
         message: "verified backup",
         makeBackup: true,
+        sender: owner.userId,
       });
       assert.ok(late?.backup);
       server.injectTimelineEvent(recovery, late.wire);
@@ -176,8 +196,8 @@ void test(
       );
       const recovered = await call<JournalPage>(account, "/changes", { after: head });
       assert.deepEqual(
-        recovered.entries.map(({ seq, rev, text }) => [seq, rev, text]),
-        [[head, head + 1, "verified backup"]],
+        recovered.entries.map(({ seq, rev, text, sender, isMe }) => [seq, rev, text, sender, isMe]),
+        [[head, head + 1, "verified backup", owner.userId, true]],
       );
       await waitFor(
         async () => wakes,

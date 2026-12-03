@@ -35,7 +35,7 @@ export interface BridgeDevice {
   encryptRoomEvent(
     roomId: string,
     content: JsonObject,
-    envelope?: { type?: string; event_id?: string; origin_server_ts?: number },
+    envelope?: { type?: string; event_id?: string; origin_server_ts?: number; sender?: string },
   ): Promise<JsonObject>;
   /** Create a Matrix v1 backup of a session the bridge already shared. */
   backupSession(
@@ -127,6 +127,7 @@ export async function createBridgeDevice(who: MatrixIdentity): Promise<BridgeDev
       using room = new c.RoomId(roomId);
       using settings = new c.EncryptionSettings();
       settings.sharingStrategy = c.CollectStrategy.allDevices();
+      // The SDK places signed sender_device_keys in the directly shared Olm payload.
       const requests = await machine.shareRoomKey(room, [new c.UserId(target.userId)], settings);
       const toDevice: JsonObject[] = [];
       try {
@@ -159,7 +160,7 @@ export async function createBridgeDevice(who: MatrixIdentity): Promise<BridgeDev
         type: "m.room.encrypted",
         event_id: envelope?.event_id ?? `$${crypto.randomUUID()}`,
         origin_server_ts: envelope?.origin_server_ts ?? Date.now(),
-        sender: userId,
+        sender: envelope?.sender ?? userId,
         room_id: roomId,
         content: encrypted,
       };

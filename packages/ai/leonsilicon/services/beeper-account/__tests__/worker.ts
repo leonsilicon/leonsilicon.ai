@@ -133,10 +133,11 @@ export class AccountFixture {
       }
       case "/bridge/share": {
         this.#bridge ??= await createBridgeDevice(bridge);
-        const { rooms, message, makeBackup } = await json<{
+        const { rooms, message, makeBackup, sender } = await json<{
           rooms: string[];
           message?: string;
           makeBackup?: boolean;
+          sender?: string;
         }>(request);
         const send = this.#client(bridge).request;
         await this.#bridge.flush(send);
@@ -151,7 +152,7 @@ export class AccountFixture {
             result.push({ keys });
             continue;
           }
-          const wire = await this.#bridge.encryptRoomEvent(id, text(message));
+          const wire = await this.#bridge.encryptRoomEvent(id, text(message), { sender });
           const sessionId = (wire.content as JsonObject).session_id;
           if (typeof sessionId !== "string") throw new Error("Fixture session ID missing");
           const backup = makeBackup ? await this.#bridge.backupSession(id, sessionId) : undefined;
@@ -159,6 +160,12 @@ export class AccountFixture {
         }
         return result;
       }
+      case "/dispositions":
+        return [
+          ...this.#ctx.storage.sql.exec(
+            "SELECT event_id,disposition FROM event_seen ORDER BY event_id",
+          ),
+        ];
       default:
         throw new Error("Unexpected account fixture path");
     }
