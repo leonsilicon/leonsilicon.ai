@@ -62,10 +62,16 @@ function setup() {
   const server = createFakeHomeserver({ syncWire: { roomsFirst: true } });
   const trace: (string | null)[] = [];
   const history = { requests: 0 };
+  let beforeNextSync: (() => void) | undefined;
   const client = createMatrixClient(server.session, {
     fetch: async (request, init) => {
       const url = new URL(request instanceof Request ? request.url : request.toString());
-      if (url.pathname.endsWith("/sync")) trace.push(url.searchParams.get("since"));
+      if (url.pathname.endsWith("/sync")) {
+        trace.push(url.searchParams.get("since"));
+        const before = beforeNextSync;
+        beforeNextSync = undefined;
+        before?.();
+      }
       if (url.pathname.endsWith("/messages")) history.requests++;
       return server.fetch(request, init);
     },
@@ -156,8 +162,93 @@ function setup() {
     dropNextWake() {
       dropWake = true;
     },
+    beforeNextSync(run: () => void) {
+      beforeNextSync = run;
+    },
   };
 }
+
+void test("shadow bootstrap covers every message after its recorded cutoff", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.beforeNextSync(() => {
+      f.clock.advance(1);
+      f.say("$during-bootstrap-first", "first");
+      f.clock.advance(1);
+      f.say("$during-bootstrap-second", "second");
+    });
+    await f.open("shadow");
+    f.restart();
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(f.account.coverage().state, "covered");
+    assert.deepEqual(
+      (await f.account.changes({ after: 0 })).entries.map((entry) => entry.eventId),
+      ["$during-bootstrap-first", "$during-bootstrap-second"],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("a redaction target lookup failure leaves another room ingesting", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.server.addRoom(other);
+    await f.open("shadow");
+    f.say("$original", "original");
+    await f.account.requestSync({ reason: "tool" });
+    const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    await client.redact(room, "$original", "redact-once");
+    f.say("$other-room", "independent message", other);
+    f.server.injectFault(
+      (request) => decodeURIComponent(new URL(request.url).pathname).endsWith("/event/$original"),
+      { kind: "reply", response: () => Response.json({ errcode: "M_FORBIDDEN" }, { status: 403 }) },
+      10,
+    );
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    f.clock.advance(2_000);
+    await f.run();
+    assert.deepEqual(
+      (await f.account.changes({ after: 0, roomId: other })).entries.map((entry) => entry.eventId),
+      ["$other-room"],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("a bridge receipt that sync sees before the watch remains available", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room, { bridgeBot: sender });
+    f.server.setSendStatus(room, "FAIL_PERMANENT");
+    await f.open();
+    const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    const { eventId } = await client.sendEvent(room, "m.room.message", "early-status", {
+      msgtype: "m.text",
+      body: "message",
+    });
+    assert.equal(
+      (await client.bridgeStatus(room, sender, eventId)).receipt?.status,
+      "FAIL_PERMANENT",
+    );
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    await f.account.afterSend({
+      roomId: room,
+      eventId,
+      bridgeSender: sender,
+      generation: (await f.account.mode()).generation,
+    });
+    await f.run();
+    assert.equal(f.account.bridgeStatus(room, eventId)?.status, "FAIL_PERMANENT");
+  } finally {
+    f.database.close();
+  }
+});
 
 void test("Go journal positions, edit-first, confirmed redaction, replay and sparse cursors", async () => {
   const f = setup();
