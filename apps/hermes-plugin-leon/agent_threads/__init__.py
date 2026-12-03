@@ -10,6 +10,8 @@ import uuid
 from contextlib import suppress
 
 from .codex import CodexRelay, codex_post, receipt
+from .remote_routes import KEY, PRIVATE_ARGS, Handoffs, operation_id
+from .remote_transport import RemoteError, remote_enabled
 
 LOG = logging.getLogger(__name__)
 CHANNEL = re.compile(r"[CG][A-Z0-9]+")
@@ -101,21 +103,29 @@ async def open_thread(adapter, team, channel, source, agent, key):
 
 
 async def get_or_open(adapter, team, channel, source, agent, key):
+    existing = await find_thread(adapter, team, channel, source, agent)
+    return existing or await open_thread(adapter, team, channel, source, agent, key)
+
+
+async def find_thread(adapter, team, channel, source, agent, *, strict=False):
     client = slack_client(adapter, team, channel)
     history = await asyncio.wait_for(client.conversations_history(
         channel=channel, oldest=source, latest=source, inclusive=True, limit=1,
     ), 8)
+    if strict and not history.get("ok"):
+        raise RemoteError("Could not read the dedicated Slack thread.")
     own_user = getattr(adapter, "_team_bot_user_ids", {}).get(team)
     for message in history.get("messages") or []:
         if (message.get("ts") == source and own_user and message.get("user") == own_user
                 and any(block.get("block_id") == f"{THREAD_EVENT}/{THREAD_LABELS[agent]}"
                         for block in message.get("blocks") or [])):
             return source
-    return await open_thread(adapter, team, channel, source, agent, key)
+    return None
 
 
 def register(ctx):
     live = getattr(sys, LIVE_THREADS, None)
+    remote = remote_enabled()
 
     def wire(_native, adapter):
         nonlocal live
@@ -125,11 +135,12 @@ def register(ctx):
             return
         from hermes_constants import get_hermes_home
 
-        codex = CodexRelay(get_hermes_home() / "agent-threads")
+        home = get_hermes_home()
+        codex = Handoffs(home) if remote else CodexRelay(home / "agent-threads")
         live = adapter, asyncio.get_running_loop(), codex
         adapter._leon_agent_threads = live
         setattr(sys, LIVE_THREADS, live)
-        worker = asyncio.create_task(codex.run())
+        worker = None if remote else asyncio.create_task(codex.run())
         def receive_codex_reply(event, team, channel, root, ts, actor, text):
             if codex_post(event):
                 return False
@@ -137,16 +148,17 @@ def register(ctx):
             own = actor == getattr(adapter, "_team_bot_user_ids", {}).get(team)
             return codex.enqueue(team, channel, root, ts, attributed_reply(event, actor, text, owner, own))
 
-        unwire_replies = wire_replies(adapter, receive_codex_reply)
+        unwire_replies = (lambda: None) if remote else wire_replies(adapter, receive_codex_reply)
         disconnect = adapter.disconnect
 
         @functools.wraps(disconnect)
         async def stop(*args, **kwargs):
             nonlocal live
-            worker.cancel()
             try:
-                with suppress(asyncio.CancelledError):
-                    await worker
+                if worker is not None:
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
             finally:
                 unwire_replies()
                 adapter.disconnect = disconnect
@@ -160,11 +172,13 @@ def register(ctx):
     def route_mcp(tool_name="", args=None, tool_call_id="", **_):
         args = args or {}
         if tool_name == "grok_bot_send" or tool_name.endswith("_grok_bot_send"):
-            agent = "Grok Bot"
+            agent, name = "Grok Bot", "grok_bot_send"
+        elif remote and (tool_name == "grok_task_complete" or tool_name.endswith("_grok_task_complete")):
+            agent, name = "Grok Bot", "grok_task_complete"
         elif ((tool_name == "send_message" or tool_name.endswith("_send_message")) and args.get("room_id")
               and ("slack_channel" in args or "slack_thread_ts" in args)):
             # Beeper accepts these arguments only for a handoff to Silicon Dot.
-            agent = "Codex"
+            agent, name = "Codex", "send_message"
         else:
             return None
 
@@ -194,21 +208,54 @@ def register(ctx):
                 return refuse("The Slack conversation could not be opened from this tool context.")
         except RuntimeError:
             pass
-        future = asyncio.run_coroutine_threadsafe(
-            get_or_open(adapter, team, channel, source, agent, tool_call_id or str(uuid.uuid4())), loop,
-        )
+        call_id = tool_call_id or str(uuid.uuid4())
+        if remote:
+            operation = operation_id(name, [team, channel, source, call_id, args])
+            if PRIVATE_ARGS.intersection(args):
+                return refuse("Internal relay and upload arguments are reserved.")
+            if agent == "Codex":
+                key = args.get("idempotency_key", operation)
+                if not isinstance(key, str) or not KEY.fullmatch(key):
+                    return refuse("Invalid idempotency key.")
+                try:
+                    codex.bind_codex({**args, "idempotency_key": key}, key)
+                except RemoteError as exc:
+                    return refuse(str(exc))
+
+            async def verified_root():
+                existing = await find_thread(adapter, team, channel, source, agent, strict=True)
+                if existing:
+                    return existing
+                if name == "grok_task_complete":
+                    raise RemoteError("Use the exact root of the dedicated Grok Slack thread.", "refused")
+                return await codex.open(operation, lambda: open_thread(
+                    adapter, team, channel, source, agent, operation,
+                ))
+
+            pending = verified_root()
+        else:
+            pending = get_or_open(adapter, team, channel, source, agent, call_id)
+        future = asyncio.run_coroutine_threadsafe(pending, loop)
         try:
             root = future.result(timeout=20)
-            if agent == "Codex" and not codex.route(team, channel, root, args["room_id"]):
+            changed = {"slack_channel": channel, "slack_thread_ts": root}
+            if remote:
+                if agent == "Codex":
+                    changed["idempotency_key"] = key
+                    operation = key
+                codex.save(name, {**args, **changed}, team, operation)
+            elif agent == "Codex" and not codex.route(team, channel, root, args["room_id"]):
                 return refuse("That Codex conversation is already bound to another Beeper chat.")
+        except RemoteError as exc:
+            return refuse(str(exc))
         except Exception as exc:
             future.cancel()
             LOG.warning("Could not open %s thread in %s (%s)", agent, channel, type(exc).__name__)
             return refuse(f"Could not open the {agent} Slack conversation. Check channel access.")
-        return {"action": "modify", "args": {"slack_channel": channel, "slack_thread_ts": root}}
+        return {"action": "modify", "args": changed}
 
     def confirm_codex(tool_name="", args=None, result=None, **_):
-        if (live is None or not args or not args.get("room_id") or not
+        if (remote or live is None or not args or not args.get("room_id") or not
                 (tool_name == "send_message" or tool_name.endswith("_send_message"))):
             return
         channel, root = args.get("slack_channel"), args.get("slack_thread_ts")

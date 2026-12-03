@@ -154,14 +154,15 @@ export class SlackGateway {
     this.autoJoinStatePath = path.join(autoJoinDir, "state.json");
     this.loadAutoJoinState();
 
-    this.codexRelay = !this.isDisabled("agent_threads")
-      ? new CodexRelay({
-          dataDir: opts.config.dataDir,
-          beeperBin: opts.config.beeperBin,
-          beeperHome: opts.config.beeperHome,
-          log: (level, msg) => this.log(level, msg),
-        })
-      : null;
+    this.codexRelay =
+      !opts.config.beeperRemote && !this.isDisabled("agent_threads")
+        ? new CodexRelay({
+            dataDir: opts.config.dataDir,
+            beeperBin: opts.config.beeperBin,
+            beeperHome: opts.config.beeperHome,
+            log: (level, msg) => this.log(level, msg),
+          })
+        : null;
 
     if (
       opts.config.slackSocketModeEnabled &&
