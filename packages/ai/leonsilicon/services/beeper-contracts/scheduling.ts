@@ -27,8 +27,10 @@ export const beeperDataRetention = {
 const maxDateMs = 8_640_000_000_000_000;
 
 /** All persisted alarm deadlines are representable epoch milliseconds. */
-export function isDeadline(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0 && value <= maxDateMs;
+export function isDeadline(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maxDateMs
+  );
 }
 
 export function boundedDelayMs(

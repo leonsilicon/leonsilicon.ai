@@ -1,4 +1,4 @@
-import type { GrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { LegacyMigrationHold, type GrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { keepClosed, viewMetadata } from "#cards";
 
 export interface ApprovalSql {
@@ -192,6 +192,46 @@ export class ApprovalState {
       }
       return this.writeCard(row);
     });
+  }
+
+  importLegacy(id: string, rows: CardRecord[]) {
+    this.sql.transaction(() => {
+      const prior = this.read<string>("SELECT value FROM approval_meta WHERE key='legacyDataset'");
+      if (prior === id) return;
+      if (
+        prior ||
+        this.sql.exec("SELECT 1 FROM approval LIMIT 1").toArray().length ||
+        rows.length > maxOpen
+      )
+        throw new LegacyMigrationHold("Existing or oversized approval state must be reconciled");
+      for (const row of rows) this.writeCard(row);
+      this.sql.exec("INSERT INTO approval_meta VALUES ('legacyDataset',?)", JSON.stringify(id));
+    });
+  }
+
+  exportLegacy() {
+    const rows = this.sql.exec("SELECT value FROM approval ORDER BY card_key LIMIT 2001").toArray();
+    if (rows.length > 2000) throw new Error("Approval export exceeds its bound");
+    return Object.fromEntries(
+      rows.map((entry) => {
+        const row = JSON.parse(String(entry.value)) as CardRecord;
+        if (row.lock || (row.phase !== "posted" && row.phase !== "closed") || !row.ts || row.dirty)
+          throw new Error("Reconcile approval effects before reverse export");
+        return [
+          row.key,
+          {
+            channel: row.channel,
+            ts: row.ts,
+            state: row.phase === "closed" ? "done" : "pending",
+            digest: row.digest,
+            at: row.startedAt,
+            doneAt: row.closedAt ?? 0,
+            expiresAt: row.expiresAt ?? 0,
+            card: row.card,
+          },
+        ];
+      }),
+    );
   }
 
   reserve(id: string, key: string, action: Action, now: number): Reservation {

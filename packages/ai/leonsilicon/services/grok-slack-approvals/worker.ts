@@ -1,6 +1,14 @@
 // oxlint-disable-next-line flatcap/no-undeclared-dependencies -- Built into the workerd runtime.
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState } from "@cloudflare/workers-types/index.ts";
+import {
+  isDeadline,
+  isJsonObject,
+  importLegacyState,
+  LegacyMigrationHold,
+  type JsonValue,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import { readCard, slackChannel, slackTs, validKey } from "#cards";
 import { ApprovalState, type Action, type CardRecord, type Finish } from "#state";
 
 /** Private SQLite binding. Application code passes a named stub as the approval state port. */
@@ -43,5 +51,49 @@ export class GrokApprovalStateObject extends DurableObject<unknown> {
   }
   status(now?: number) {
     return this.state.status(now);
+  }
+
+  importLegacy(dataset: string, input: JsonValue) {
+    return importLegacyState(() => this.readLegacy(dataset, input));
+  }
+
+  private readLegacy(dataset: string, input: JsonValue) {
+    if (!isJsonObject(input) || !isJsonObject(input.cards))
+      throw new LegacyMigrationHold("Invalid legacy approvals");
+    const rows = Object.entries(input.cards).map(([key, value]): CardRecord => {
+      if (!validKey(key) || !isJsonObject(value))
+        throw new LegacyMigrationHold("Invalid legacy approval");
+      const { state, channel, ts, digest, at, doneAt, expiresAt } = value;
+      const card = readCard(value.card);
+      const closed = state === "done" && isDeadline(doneAt) && doneAt > 0;
+      if (
+        (!closed && (state !== "pending" || !card || card.key !== key)) ||
+        !slackChannel(channel) ||
+        !slackTs(ts) ||
+        typeof digest !== "string" ||
+        digest.length > 128 ||
+        !isDeadline(at)
+      )
+        throw new LegacyMigrationHold("Legacy approval needs receipt reconciliation");
+      return {
+        key,
+        revision: 0,
+        card: card ?? null,
+        digest,
+        channel,
+        ts,
+        startedAt: at,
+        dueAt: at,
+        phase: closed ? "closed" : "posted",
+        closedAt: closed ? doneAt : undefined,
+        expiresAt: isDeadline(expiresAt) && expiresAt > 0 ? expiresAt : undefined,
+        dirty: false,
+      };
+    });
+    this.state.importLegacy(dataset, rows);
+  }
+
+  exportLegacy() {
+    return { cards: this.state.exportLegacy() };
   }
 }

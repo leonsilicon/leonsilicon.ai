@@ -102,9 +102,28 @@ export interface InboxAdmin {
     request: ReadableStream<Uint8Array>,
   ): Promise<ImportStatus>;
   /** Atomically commit the complete dataset while fenced. Replay returns the promoted receipt. */
-  promoteImport(id: string, expectedGeneration: number): Promise<ImportStatus>;
+  promoteImport(
+    id: string,
+    expectedGeneration: number,
+    shadowFenceAt?: number,
+  ): Promise<ImportStatus>;
   /** The journal chooses a frozen dataset. Subsequent kinds read it by ID. Manifest line precedes NDJSON. */
   export(kind: ExportKind, datasetId?: string): Promise<ReadableStream<Uint8Array>>;
+}
+
+/** A provider receipt or legacy shape needs operator reconciliation before activation. */
+export class LegacyMigrationHold extends Error {}
+
+export type LegacyImportResult = "imported" | "held";
+
+export function importLegacyState(run: () => void): LegacyImportResult {
+  try {
+    run();
+    return "imported";
+  } catch (error) {
+    if (error instanceof LegacyMigrationHold) return "held";
+    throw error;
+  }
 }
 
 export const inboxMediaHttp = {

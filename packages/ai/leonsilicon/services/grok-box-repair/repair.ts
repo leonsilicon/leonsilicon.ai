@@ -1,6 +1,8 @@
 import {
   boundedRetryAt,
   isDeadline,
+  LegacyMigrationHold,
+  isRecord,
   settleAlarm,
   type BoxRepairRequest,
   type BoxRepairStatus,
@@ -132,6 +134,62 @@ export class GrokBoxRepairCore implements RelayBox {
 
   status() {
     return Promise.resolve(this.#status());
+  }
+
+  importLegacy(dataset: string, input: unknown) {
+    if (this.#running) throw new Error("Box state is busy");
+    if (!isRecord(input)) throw new LegacyMigrationHold("Invalid legacy box state");
+    const prior = this.#store.get<string>("legacyDataset");
+    if (prior === dataset) return;
+    if (prior || this.#episode() || this.#store.get("status"))
+      throw new LegacyMigrationHold("Reconcile existing box state first");
+    const { repairAt, failures, result, detail, verifyAt, retryAt, upkeepAt } = input;
+    if (
+      result !== undefined &&
+      result !== null &&
+      result !== "ok" &&
+      result !== "sent" &&
+      result !== "skipped" &&
+      result !== "failed"
+    )
+      throw new LegacyMigrationHold("Unresolved legacy box result");
+    if (result === "sent" && (!isDeadline(verifyAt) || !verifyAt))
+      throw new LegacyMigrationHold("Missing legacy box verification deadline");
+    this.#store.storage.transactionSync(() => {
+      const sent = isDeadline(repairAt) && repairAt > 0 ? repairAt : null;
+      this.#store.put("status", {
+        repairAt: sent,
+        failures: isDeadline(failures) ? failures : 0,
+        result: result ?? null,
+        detail: typeof detail === "string" ? detail.slice(0, 500) : null,
+      });
+      if (isDeadline(upkeepAt) && upkeepAt > 0) this.#store.put("upkeepAt", upkeepAt);
+      const verify = isDeadline(verifyAt) && verifyAt > 0;
+      if (verify || (isDeadline(retryAt) && retryAt > 0))
+        this.#store.put("episode", {
+          id: "legacy-" + dataset,
+          requestedAt: sent ?? this.#now(),
+          callerProbe: "unreachable",
+          phase: verify ? "verify" : "probe",
+          dueAt: verify ? verifyAt : retryAt,
+        });
+      this.#store.put("legacyDataset", dataset);
+    });
+  }
+
+  exportLegacy() {
+    const episode = this.#episode();
+    if (this.#running || episode?.phase === "send" || episode?.phase === "parked")
+      throw new Error("Reconcile box delivery before reverse export");
+    if (!episode && !this.#store.get("status") && !this.#store.get("upkeepAt")) return null;
+    const status = this.#status();
+    const verifying = episode?.phase === "verify" || episode?.phase === "wake-verify";
+    return {
+      ...status,
+      upkeepAt: this.#store.get<number>("upkeepAt") ?? 0,
+      verifyAt: verifying ? episode.dueAt : 0,
+      retryAt: episode && !verifying ? episode.dueAt : 0,
+    };
   }
 
   #nextAt() {

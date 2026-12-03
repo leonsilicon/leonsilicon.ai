@@ -1,4 +1,4 @@
-export { inboxMediaHttp } from "#admin";
+export { inboxMediaHttp, LegacyMigrationHold, importLegacyState } from "#admin";
 export type {
   BackupKeyInstall,
   BackupVersion,
@@ -11,6 +11,7 @@ export type {
   InboxAdmin,
   InboxAdminStatus,
   JobReceipt,
+  LegacyImportResult,
   ModeChange,
   ModeChangeResult,
   SessionHandover,

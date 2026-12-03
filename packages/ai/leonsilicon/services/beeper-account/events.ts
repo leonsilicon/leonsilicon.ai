@@ -199,7 +199,7 @@ export class Events {
     this.storage.transactionSync(() => {
       const now = ctx.now();
       if (!retry) this.journal.markSeen(event, now, result?.kind ?? event.outerType);
-      if (redaction) this.journal.redact(event.roomId, redaction, now);
+      if (redaction) this.journal.redact(event, redaction, now);
       if (replacement && replacementMissing)
         this.journal.pending(replacement, replacementMissing, now);
       if (message) {

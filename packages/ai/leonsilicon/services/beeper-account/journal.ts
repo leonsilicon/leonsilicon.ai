@@ -265,7 +265,8 @@ export class Journal {
     }
   }
 
-  redact(roomId: string, eventId: string, now: number): void {
+  redact(event: MatrixEnvelope, eventId: string, now: number): void {
+    const { roomId } = event;
     this.storage.sql.exec(
       "INSERT OR IGNORE INTO redaction_target VALUES (?,?,?)",
       roomId,
@@ -273,6 +274,14 @@ export class Journal {
       now,
     );
     const old = this.#find(eventId);
+    if (!old || (old.roomId === roomId && !old.redacted))
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO journal_redaction_source VALUES (?,?,?,?)",
+        roomId,
+        eventId,
+        event.eventId,
+        event.originServerTs,
+      );
     if (!old || old.redacted || old.roomId !== roomId) return;
     this.storage.sql.exec(
       "UPDATE journal SET rev=?, redacted=1, pending=0, text='', html=NULL WHERE event_id=?",
@@ -394,6 +403,11 @@ export class Journal {
     this.storage.sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('floor',?)", floor);
     this.storage.sql.exec(
       "DELETE FROM event_seen WHERE rowid IN (SELECT rowid FROM event_seen WHERE ts<? LIMIT 1000)",
+      cutoff,
+    );
+    this.storage.sql.exec(
+      `DELETE FROM journal_redaction_source WHERE (room_id,event_id) IN
+       (SELECT room_id,event_id FROM redaction_target WHERE at<? LIMIT 500)`,
       cutoff,
     );
     this.storage.sql.exec(

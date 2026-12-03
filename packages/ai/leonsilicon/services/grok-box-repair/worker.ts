@@ -4,6 +4,7 @@ import type { DurableObjectState } from "@cloudflare/workers-types/index.ts";
 import type { RelayBox } from "@-/ai.leonsilicon.services.slack22grokbot";
 import {
   isRecord,
+  importLegacyState,
   systemClock,
   type BoxRepairRequest,
   type BrokerHeartbeat,
@@ -114,6 +115,16 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
       this.#core?.status() ??
       Promise.resolve({ repairAt: null, failures: 0, result: null, detail: null })
     );
+  }
+
+  async importLegacy(dataset: string, input: unknown) {
+    const core = this.#core;
+    if (!core) return "held" as const;
+    return importLegacyState(() => core.importLegacy(dataset, input));
+  }
+
+  async exportLegacy() {
+    return this.#core?.exportLegacy() ?? null;
   }
 
   heartbeat(input: BrokerHeartbeat) {

@@ -276,11 +276,21 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
               name: "promote",
               description: "Promote a checked bundle while outputs are fenced",
             },
-            args: { source, generation },
+            args: {
+              source,
+              generation,
+              "shadow-fence-at": optional("Confirmed old writer fence in epoch milliseconds"),
+            },
             run: ({ args }) =>
-              invoke(args, async () =>
-                promoteBundle(await admin(), args.source, readGeneration(args.generation)),
-              ),
+              invoke(args, async () => {
+                const fence = args["shadow-fence-at"];
+                return promoteBundle(
+                  await admin(),
+                  args.source,
+                  readGeneration(args.generation),
+                  fence === undefined ? undefined : readGeneration(fence),
+                );
+              }),
           }),
           "export-worker": defineCommand({
             meta: {

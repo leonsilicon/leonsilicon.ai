@@ -1,9 +1,12 @@
 import {
+  importLegacyState,
   type GrokTool,
   type GrokToolInput,
   type JournalWake,
+  type JsonObject,
   type SlackThreadWake,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { importLegacy, exportLegacy, resumeLegacyQueue } from "#legacy";
 import { validChannel, validSlackTs } from "#policy";
 import type { RelayPorts } from "#ports";
 import { RelayRoutes } from "#routes";
@@ -33,6 +36,26 @@ export class GrokRelayCore {
     return this.runtime.now();
   }
 
+  importLegacy(dataset: string, files: JsonObject, head: number) {
+    if (this.runtime.enabled || this.processing || this.runtime.running.size)
+      throw new Error("Grok relay must be fenced before migration");
+    return importLegacyState(() =>
+      importLegacy(this.store, dataset, files, this.ports.team, head, this.now()),
+    );
+  }
+
+  exportLegacy() {
+    if (
+      this.runtime.enabled ||
+      this.processing ||
+      this.runtime.running.size ||
+      this.status().unresolved ||
+      this.store.count("operation", "batch-pending")
+    )
+      throw new Error("Reconcile Grok effects before reverse export");
+    return exportLegacy(this.store);
+  }
+
   async enable(enabled: boolean, expectedGeneration: number) {
     const old = this.runtime.generation;
     if (expectedGeneration < old) throw new Error("Grok relay generation has advanced");
@@ -51,7 +74,16 @@ export class GrokRelayCore {
     if (mode.generation !== expectedGeneration || !this.ports.enabled || mode.mode !== "live") {
       throw new Error("Grok relay mode or credentials do not match");
     }
-    if (old !== -1 && old !== mode.generation) {
+    if (
+      old !== -1 &&
+      old !== mode.generation &&
+      (this.runtime.enabled ||
+        this.status().unresolved ||
+        this.store.rows("outbox", { limit: 1 }).length ||
+        this.store.count("operation", "batch-pending") ||
+        this.store.count("operation", "tool-pending") ||
+        this.store.count("operation", "tool-wait"))
+    ) {
       throw new Error("Grok relay generation requires an explicit migrated checkpoint");
     }
     const head = !this.store.get("relay_meta", "start")
@@ -69,6 +101,13 @@ export class GrokRelayCore {
       this.runtime.schedule("prune", "", this.runtime.defer(86_400_000));
       if (this.ports.approvals) this.runtime.schedule("cards", "", this.now());
       if (this.ports.box) this.runtime.schedule("box", "", this.now());
+      for (const room of resumeLegacyQueue(this.store, mode.generation))
+        this.runtime.schedule("flush", room, this.now());
+      for (const route of this.routes.all()) {
+        this.runtime.schedule("mirror", route.rosterId, this.now());
+        this.runtime.schedule("forward", route.rosterId, this.now());
+        if (route.closing) this.runtime.schedule("closing", route.rosterId, this.now());
+      }
     });
     await this.runtime.arm();
     return this.status();

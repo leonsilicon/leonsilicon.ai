@@ -259,10 +259,11 @@ export function createAdminClient(options: {
         ),
       );
     },
-    promoteImport: async (id, expectedGeneration) =>
+    promoteImport: async (id, expectedGeneration, shadowFenceAt) =>
       importStatus(
         await json("POST", `/admin/import/${encodeURIComponent(id)}/promote`, {
           expectedGeneration,
+          ...(shadowFenceAt === undefined ? {} : { shadowFenceAt }),
         }),
       ),
     export: async (kind, datasetId) => {

@@ -42,6 +42,7 @@ export async function promoteBundle(
   admin: Transfer,
   directory: string,
   expectedGeneration: number,
+  shadowFenceAt?: number,
 ) {
   const { manifests, summary } = await inspectBundle(directory);
   requireMigration(
@@ -51,7 +52,7 @@ export async function promoteBundle(
   const imports = await stage(admin, directory, manifests);
   const anchor = imports.find(({ kind }) => kind === "journal");
   requireMigration(anchor, "Missing journal promotion anchor.");
-  const receipt = await admin.promoteImport(anchor.id, expectedGeneration);
+  const receipt = await admin.promoteImport(anchor.id, expectedGeneration, shadowFenceAt);
   requireMigration(
     receipt.id === anchor.id && receipt.state === "promoted",
     "Worker has yet to promote the staged bundle.",

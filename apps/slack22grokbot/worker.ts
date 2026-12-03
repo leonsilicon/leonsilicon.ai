@@ -15,6 +15,8 @@ import {
   type InboxService,
   type JournalWake,
   type JsonObject,
+  type JsonValue,
+  type LegacyImportResult,
   type SlackMarker,
   type SlackThreadWake,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
@@ -43,6 +45,10 @@ export { GrokApprovalStateObject, GrokBoxRepair };
 interface ServiceFetcher {
   fetch(request: Request): Promise<Response>;
 }
+type ApprovalAdmin = ApprovalStatePort & {
+  importLegacy(dataset: string, data: JsonValue): Promise<LegacyImportResult>;
+  exportLegacy(): Promise<JsonObject>;
+};
 interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   ASSETS?: Assets;
   BEEPER_INBOX?: InboxService;
@@ -53,7 +59,7 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   GROK_APPROVALS?: ApprovalRelay;
   GROK_BOX?: RelayBox;
   GROK_BOX_STATE?: DurableObjectNamespace<GrokBoxRepair>;
-  APPROVAL_STATE?: { getByName(name: string): ApprovalStatePort };
+  APPROVAL_STATE?: { getByName(name: string): ApprovalAdmin };
   APPROVAL_SLACK?: ServiceFetcher;
   GROK_REPAIR_GATE?: { canWrite(): Promise<boolean> };
   SLACK22GROKBOT_TEAM_ID?: string;
@@ -175,6 +181,12 @@ export class GrokRelay extends DurableObject<RelayEnv> {
     if (!this.core) throw new Error("Grok relay is unavailable");
     return this.core.enable(enabled, generation);
   }
+  async importLegacy(dataset: string, files: JsonObject, head: number) {
+    return this.core?.importLegacy(dataset, files, head) ?? "held";
+  }
+  async exportLegacy() {
+    return this.core?.exportLegacy() ?? {};
+  }
   async start<N extends GrokTool>(name: N, args: GrokToolInput[N], key?: string) {
     if (!this.core)
       return {
@@ -238,6 +250,37 @@ export class GrokRepairHost extends WorkerEntrypoint<RelayEnv> {
 }
 
 export class GrokControls extends WorkerEntrypoint<RelayEnv> {
+  async importLegacy(
+    dataset: string,
+    files: JsonObject,
+    head: number,
+  ): Promise<LegacyImportResult> {
+    const env = this.env;
+    if (await relay(env).canWrite()) throw new Error("Grok must be fenced before import");
+    const approvals = files["slack22grokbot/state/approvals.json"];
+    const box = files["slack22grokbot/state/grok-box.json"];
+    if (files["slack22grokbot/state/repair-request.json"]) return "held";
+    if (approvals) {
+      const state = env.APPROVAL_STATE?.getByName("approvals");
+      if (!state || (await state.importLegacy(dataset, approvals)) === "held") return "held";
+    }
+    if (box) {
+      const state = env.GROK_BOX_STATE?.getByName("repair");
+      if (!state || (await state.importLegacy(dataset, box)) === "held") return "held";
+    }
+    return relay(env).importLegacy(dataset, files, head);
+  }
+  async exportLegacy(): Promise<JsonObject> {
+    const env = this.env;
+    const files = await relay(env).exportLegacy();
+    if (env.APPROVAL_STATE && env.SLACK22GROKBOT_SLACK_BOT_TOKEN) {
+      files["slack22grokbot/state/approvals.json"] =
+        await env.APPROVAL_STATE.getByName("approvals").exportLegacy();
+    }
+    const box = await env.GROK_BOX_STATE?.getByName("repair").exportLegacy();
+    if (box) files["slack22grokbot/state/grok-box.json"] = box;
+    return files;
+  }
   async status() {
     return { ...(await relay(this.env).status()), approvals: await this.approvals() };
   }

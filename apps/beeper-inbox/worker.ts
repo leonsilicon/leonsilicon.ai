@@ -6,6 +6,7 @@ import {
   feedNames,
   inboxMediaHttp,
   InvalidBody,
+  isDeadline,
   isJsonObject,
   isRecord,
   readBoundedJson,
@@ -168,8 +169,10 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
   if (!isJsonObject(value)) return refused();
   const promote = /^\/admin\/import\/([a-zA-Z0-9_.-]{1,140})\/promote$/.exec(url.pathname);
   if (request.method === "POST" && promote) {
-    if (!integer(value.expectedGeneration)) return refused();
-    return reply(await account.promoteImport(promote[1], value.expectedGeneration));
+    const { expectedGeneration, shadowFenceAt } = value;
+    if (!integer(expectedGeneration) || (shadowFenceAt !== undefined && !isDeadline(shadowFenceAt)))
+      return refused();
+    return reply(await account.promoteImport(promote[1], expectedGeneration, shadowFenceAt));
   }
   switch (key) {
     case "POST /admin/import":

@@ -1,6 +1,7 @@
 import type { DurableObjectStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
 import {
   feedNames,
+  isDeadline,
   type ExportKind,
   type ImportManifest,
   type ImportStatus,
@@ -21,6 +22,7 @@ import {
   ordering,
   rowKey,
   sha256,
+  splitFile,
   type StateRecord,
 } from "@-/ai.leonsilicon.services.beeper-migration/wire";
 import { redactBoxEnrollment } from "@-/ai.leonsilicon.services.grok-box-repair";
@@ -32,6 +34,20 @@ type LocalTable = (typeof localTables)[number];
 const streamBatch = 128;
 const manifestId = (record: ImportManifest) => record.datasetId + "." + record.kind;
 const noStore = { "cache-control": "no-store", "content-type": "application/x-ndjson" };
+const journalFields = columns.journal.map(([name]) => name);
+const canonicalFields = [
+  "room_id",
+  "sender",
+  "is_me",
+  "type",
+  "text",
+  "html",
+  "edited",
+  "redacted",
+  "pending",
+  "reply_to",
+  "attachments",
+];
 
 function redact(record: StateRecord): StateRecord {
   // Rebuild from JSON so both legacy and Worker journal copies use the same grant redaction.
@@ -76,6 +92,11 @@ export class StateMigration {
       );
       CREATE TABLE IF NOT EXISTS migration_frozen (
         kind TEXT NOT NULL, record TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS migration_base (event_id TEXT PRIMARY KEY, row TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS migration_tail (
+        rev INTEGER PRIMARY KEY, row TEXT NOT NULL, baseline TEXT, changed INTEGER NOT NULL,
+        source_at INTEGER, source_id TEXT, edit_at INTEGER, edit_id TEXT
       );
     `);
   }
@@ -190,6 +211,31 @@ export class StateMigration {
   private insertRow(table: LocalTable, row: JsonObject) {
     const names = columns[table].map(([name]) => name);
     const args = names.map((name) => row[name] as SqlStorageValue);
+    if (table === "rooms") {
+      const search = [row.name, row.heroes, row.bridge]
+        .filter((value) => typeof value === "string")
+        .join(" ")
+        .toLowerCase();
+      this.storage.sql.exec(
+        `INSERT OR IGNORE INTO rooms (${names.join(",")},explicit_name,has_name,search_key)
+         SELECT ${names.map(() => "?").join(",")},?,?,?
+         WHERE NOT EXISTS (SELECT 1 FROM room_departure WHERE room_id=?)`,
+        ...args,
+        row.name as SqlStorageValue,
+        Number(row.name !== null),
+        search,
+        row.room_id as string,
+      );
+      return;
+    }
+    if (table === "directory_meta") {
+      this.storage.sql.exec(
+        `INSERT INTO directory_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value
+         WHERE directory_meta.key='revision' AND CAST(excluded.value AS INTEGER)>CAST(directory_meta.value AS INTEGER)`,
+        ...args,
+      );
+      return;
+    }
     this.storage.sql.exec(
       `INSERT INTO ${table} (${names.join(",")}) VALUES (${names.map(() => "?").join(",")})`,
       ...args,
@@ -204,37 +250,119 @@ export class StateMigration {
     }
   }
 
-  private applyLocal(dataset: string, journalHead: number) {
+  private collectShadow(dataset: string) {
+    const sql = this.storage.sql;
+    const row = journalFields.map((name) => `'${name}', j.${name}`).join(",");
+    const differs = canonicalFields
+      .map((name) => `j.${name} IS NOT json_extract(b.row, '$.${name}')`)
+      .join(" OR ");
+    sql.exec("DELETE FROM migration_base; DELETE FROM migration_tail;");
+    sql.exec(
+      `INSERT INTO migration_base SELECT json_extract(record, '$.row.event_id'), json_extract(record, '$.row')
+       FROM migration_record WHERE id=? AND json_extract(record, '$.table')='journal'`,
+      dataset + ".journal",
+    );
+    sql.exec(`INSERT INTO migration_tail
+      SELECT j.rev, json_object(${row}), b.row, (b.row IS NULL OR ${differs}),
+        CASE WHEN j.redacted=1 THEN r.origin_ts WHEN j.edited=1 THEN j.edit_ts ELSE j.ts END,
+        CASE WHEN j.redacted=1 THEN r.source_id WHEN j.edited=1 THEN j.edit_id ELSE j.event_id END,
+        j.edit_ts, j.edit_id
+      FROM journal j LEFT JOIN migration_base b ON b.event_id=j.event_id
+      LEFT JOIN journal_redaction_source r ON r.room_id=j.room_id AND r.event_id=j.event_id
+      WHERE b.row IS NULL OR ${differs} OR j.edit_id IS NOT NULL`);
+    // A tombstone targeting an event the Worker never journaled has no ordered revision.
+    requireState(
+      !sql
+        .exec(`SELECT 1 FROM journal_redaction_source AS r
+      JOIN migration_base b ON b.event_id=r.event_id
+      AND json_extract(b.row,'$.room_id')=r.room_id AND json_extract(b.row,'$.redacted')=0
+      LEFT JOIN journal j ON j.event_id=r.event_id WHERE j.event_id IS NULL LIMIT 1`)
+        .toArray()[0],
+    );
+  }
+
+  private applyShadow(head: number, fenceAt: number | undefined) {
+    const sql = this.storage.sql;
+    const now = Date.now();
+    const sources = new Set<string>();
+    const rows = sql.exec<{
+      row: string;
+      baseline: string | null;
+      changed: number;
+      source_at: number | null;
+      source_id: string | null;
+      edit_at: number | null;
+      edit_id: string | null;
+    }>(
+      "SELECT row,baseline,changed,source_at,source_id,edit_at,edit_id FROM migration_tail ORDER BY rev",
+    );
+    for (const tail of rows) {
+      const current = JSON.parse(tail.row) as JsonObject;
+      const old = tail.baseline === null ? undefined : (JSON.parse(tail.baseline) as JsonObject);
+      const id = current.event_id as string;
+      if (tail.changed) {
+        requireState(
+          fenceAt !== undefined &&
+            isDeadline(fenceAt) &&
+            isDeadline(tail.source_at) &&
+            tail.source_at > fenceAt &&
+            tail.source_at <= now &&
+            tail.source_id !== null &&
+            tail.source_id.startsWith("$") &&
+            !sources.has(tail.source_id) &&
+            current.pending === 0 &&
+            (old
+              ? old.room_id === current.room_id &&
+                old.sender === current.sender &&
+                old.redacted === 0 &&
+                (current.redacted === 1 || current.edited === 1 || old.pending === 1)
+              : current.redacted === 0 && current.edited === 0),
+        );
+        sources.add(tail.source_id);
+        head++;
+        requireState(Number.isSafeInteger(head));
+        const canonical =
+          old && current.redacted === 1
+            ? { ...old, redacted: 1, pending: 0, text: "", html: null }
+            : current;
+        const row = {
+          ...canonical,
+          rev: head,
+          seq: old?.seq ?? head,
+          ts: old?.pending === 0 ? old.ts : canonical.ts,
+          received_at: old?.received_at ?? canonical.received_at,
+          attempts: Math.max((old?.attempts as number) ?? 0, canonical.attempts as number),
+        } as JsonObject;
+        if (old) sql.exec("DELETE FROM journal WHERE event_id=?", id);
+        this.insertRow("journal", row);
+      }
+      if (tail.edit_id && current.redacted === 0)
+        sql.exec(
+          "UPDATE journal SET edit_ts=?,edit_id=? WHERE event_id=?",
+          tail.edit_at,
+          tail.edit_id,
+          id,
+        );
+    }
+    sql.exec("DELETE FROM migration_tail; DELETE FROM migration_base;");
+    sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('head',?)", head);
+    sql.exec(
+      "DELETE FROM pending_key WHERE event_id IN (SELECT event_id FROM journal WHERE pending=0)",
+    );
+    return head;
+  }
+
+  private applyLocal(dataset: string, journalHead: number, shadowFenceAt: number | undefined) {
     const sql = this.storage.sql;
     const pendingWrites = sql
       .exec("SELECT 1 FROM sends WHERE status IN ('pending','unknown') LIMIT 1")
       .toArray();
     requireState(pendingWrites.length === 0);
-    // Compare the receive-only overlap before replacing positions. A discrepancy needs an
-    // explicit journal overlay with verified edit/redaction identities and old delivery evidence.
-    const stagedJournal = dataset + ".journal";
-    const conflict = sql
-      .exec(
-        `
-      WITH imported AS (
-        SELECT json_extract(record,'$.row') AS row FROM migration_record WHERE id=?
-          AND json_extract(record,'$.table')='journal'
-      )
-      SELECT 1 FROM journal AS current LEFT JOIN imported ON current.event_id=json_extract(row,'$.event_id')
-      WHERE row IS NULL OR current.room_id!=json_extract(row,'$.room_id')
-         OR current.sender!=json_extract(row,'$.sender') OR current.text!=json_extract(row,'$.text')
-         OR current.html IS NOT json_extract(row,'$.html')
-         OR current.edited!=json_extract(row,'$.edited') OR current.redacted!=json_extract(row,'$.redacted')
-         OR current.pending!=json_extract(row,'$.pending') LIMIT 1
-    `,
-        stagedJournal,
-      )
-      .toArray()[0];
-    requireState(!conflict);
     requireState(!sql.exec("SELECT 1 FROM sync_round LIMIT 1").toArray()[0]);
     // A second dataset must be reconciled with the currently imported/account-ledger progress.
     requireState(!sql.exec("SELECT 1 FROM sends LIMIT 1").toArray()[0]);
-    for (const table of localTables) sql.exec("DELETE FROM " + table);
+    this.collectShadow(dataset);
+    sql.exec("DELETE FROM journal; DELETE FROM journal_meta; DELETE FROM sends;");
     const seen = new Set<string>();
     for (const kind of ["journal", "directory", "sends"] as const) {
       for (const record of this.records(dataset + "." + kind)) {
@@ -254,19 +382,22 @@ export class StateMigration {
     `)
       .one();
     requireState(head.head === journalHead && head.largest <= journalHead);
-    sql.exec(`UPDATE rooms SET explicit_name=name,has_name=(name IS NOT NULL),
-      search_key=lower(COALESCE(name,'')||' '||heroes||' '||COALESCE(bridge,''));
-      INSERT OR IGNORE INTO event_seen(room_id,event_id,ts,disposition)
+    const finalHead = this.applyShadow(journalHead, shadowFenceAt);
+    sql.exec(`INSERT OR IGNORE INTO event_seen(room_id,event_id,ts,disposition)
         SELECT room_id,event_id,ts,'imported' FROM journal WHERE pending=0;
       INSERT OR IGNORE INTO pending_key(event_id,room_id,session_id,due_at,attempts,sender,ts)
         SELECT event_id,room_id,'',0,attempts,sender,ts FROM journal WHERE pending=1;
       UPDATE account SET coverage_anchor=(SELECT value FROM journal_meta WHERE key='covered_since') WHERE id=1;
       UPDATE journal_wake SET directory_revision=CAST(COALESCE((SELECT value FROM directory_meta WHERE key='revision'),0) AS INTEGER),
         sent_head=-1,sent_directory_revision=-1 WHERE id=1;`);
-    sql.exec("UPDATE journal_wake SET head=? WHERE id=1", journalHead);
+    sql.exec("UPDATE journal_wake SET head=? WHERE id=1", finalHead);
   }
 
-  async promote(id: string, expectedGeneration: number): Promise<ImportStatus> {
+  async promote(
+    id: string,
+    expectedGeneration: number,
+    shadowFenceAt?: number,
+  ): Promise<ImportStatus> {
     const { manifest, promoted } = this.load(id);
     requireState(manifest.kind === "journal" && manifest.generation === expectedGeneration);
     if (promoted) return this.receipt(id, manifest.chunks.length, true);
@@ -295,7 +426,7 @@ export class StateMigration {
     if (!active)
       this.storage.transactionSync(() => {
         if (kv.get<string>("migration-active") === dataset) return;
-        this.applyLocal(dataset, manifest.journalHead);
+        this.applyLocal(dataset, manifest.journalHead, shadowFenceAt);
         kv.put("migration-active", dataset);
       });
     for (const name of feedNames) {
@@ -314,8 +445,19 @@ export class StateMigration {
     }
     if (routes.length || replies.length)
       await codexObject(this.env).importLegacy(dataset, routes, replies);
-    // Keep unfinished legacy Grok state in a recoverable, fenced dataset until operator
-    // reconciliation establishes its pinned roster, approval and send receipts.
+    let grokHeld = false;
+    const legacyGrok = new Map<string, JsonValue>();
+    for (const record of this.records(dataset + ".grok")) {
+      if (record.type === "hold") grokHeld = true;
+      if (record.type === "file") applyFileRecord(legacyGrok, record);
+    }
+    if (legacyGrok.size && !grokHeld) {
+      const files = Object.fromEntries(legacyGrok);
+      requireState(encodeLine(files).length <= 4 * 1024 * 1024);
+      grokHeld =
+        (await this.env.GROK_CONTROLS?.importLegacy(dataset, files, manifest.journalHead)) !==
+        "imported";
+    }
     return this.storage.transactionSync(() => {
       if (this.load(id).promoted) return this.receipt(id, manifest.chunks.length, true);
       requireState(kv.get<string>("migration-active") === dataset);
@@ -325,6 +467,8 @@ export class StateMigration {
         expectedGeneration,
       );
       kv.put("migration-imported", dataset);
+      if (grokHeld) kv.put("migration-grok-held", true);
+      else if (legacyGrok.size) kv.put("grok-native-state", true);
       kv.delete("migration-active");
       return this.receipt(id, manifest.chunks.length, true);
     });
@@ -347,24 +491,36 @@ export class StateMigration {
     );
   }
 
+  private freezeFile(kind: "feed" | "grok", name: string, value: JsonValue) {
+    for (const record of splitFile(name, value))
+      this.storage.sql.exec(
+        "INSERT INTO migration_frozen VALUES (?,?)",
+        kind,
+        JSON.stringify(record),
+      );
+  }
+
   private async freeze() {
     const status = await this.status();
     requireState(
       status.mode !== "live" &&
         status.device.state !== "empty" &&
-        !this.storage.kv.get("migration-active") &&
-        !this.storage.kv.get("grok-native-state"),
+        !this.storage.kv.get("migration-active"),
     );
     const dataset = crypto.randomUUID();
     const sourceDeviceId = status.device.identity.deviceId;
     const { generation } = status;
     const imported = this.storage.kv.get<string>("migration-imported");
     const codex = await codexObject(this.env).exportLegacy();
-    const feeds = new Map<string, unknown>();
+    const grok = this.storage.kv.get("grok-native-state")
+      ? await this.env.GROK_CONTROLS?.exportLegacy()
+      : {};
+    requireState(grok !== undefined);
+    const feeds = new Map<string, JsonValue>();
     if (this.env.FEED_CONTROLS)
       for (const name of feedNames) {
         const state = await this.env.FEED_CONTROLS.exportLegacy(name);
-        if (state != null) feeds.set(name + "/state.json", state);
+        if (state != null) feeds.set(name + "/state.json", state as JsonValue);
       }
     const current = await this.status();
     requireState(current.mode !== "live" && generation === current.generation);
@@ -379,6 +535,8 @@ export class StateMigration {
         for (const kind of ["grok", "feed"] as const) {
           for (const record of this.records(imported + "." + kind)) {
             if (kind === "feed" && record.type === "file" && feeds.has(record.name)) continue;
+            if (kind === "grok" && record.type === "file" && Object.hasOwn(grok, record.name))
+              continue;
             this.storage.sql.exec(
               "INSERT INTO migration_frozen VALUES (?,?)",
               kind,
@@ -386,12 +544,13 @@ export class StateMigration {
             );
           }
         }
-      for (const [name, value] of feeds) {
+      for (const [name, value] of feeds) this.freezeFile("feed", name, value);
+      for (const [name, value] of Object.entries(grok)) this.freezeFile("grok", name, value);
+      if (this.holdsGrok())
         this.storage.sql.exec(
-          "INSERT INTO migration_frozen VALUES ('feed',?)",
-          JSON.stringify({ type: "file", name, path: [], value }),
+          "INSERT INTO migration_frozen VALUES ('grok',?)",
+          JSON.stringify({ type: "hold", reason: "ambiguous-effect", id: "grok-import" }),
         );
-      }
       for (const table of ["routes", "replies"] as const)
         for (const row of codex[table])
           this.storage.sql.exec(
@@ -497,14 +656,7 @@ export class StateMigration {
     );
   }
 
-  holds(name: "slack22chatgpt" | "slack22grokbot") {
-    const imported = this.storage.kv.get<string>("migration-imported");
-    if (!imported) return false;
-    const kind = name === "slack22chatgpt" ? "codex" : "grok";
-    return (
-      this.storage.sql
-        .exec("SELECT 1 FROM migration_record WHERE id=? LIMIT 1", imported + "." + kind)
-        .toArray().length > 0
-    );
+  holdsGrok() {
+    return this.storage.kv.get<boolean>("migration-grok-held") === true;
   }
 }

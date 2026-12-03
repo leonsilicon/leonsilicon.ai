@@ -90,6 +90,10 @@ export const schema = `
     room_id TEXT NOT NULL, event_id TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY(room_id, event_id)
   );
+  CREATE TABLE IF NOT EXISTS journal_redaction_source (
+    room_id TEXT NOT NULL, event_id TEXT NOT NULL, source_id TEXT NOT NULL, origin_ts INTEGER NOT NULL,
+    PRIMARY KEY(room_id, event_id)
+  );
   CREATE TABLE IF NOT EXISTS rooms (
     room_id TEXT PRIMARY KEY, name TEXT, network TEXT NOT NULL, bridge TEXT,
     is_direct INTEGER NOT NULL, member_count INTEGER, encrypted INTEGER NOT NULL,

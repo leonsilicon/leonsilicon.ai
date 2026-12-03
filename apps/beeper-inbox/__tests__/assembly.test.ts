@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync, sign } from "node:crypto";
-import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,7 @@ import {
   stageImport,
 } from "@-/ai.leonsilicon.services.beeper-migration";
 import { columns } from "@-/ai.leonsilicon.services.beeper-migration/wire";
+import { createMatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
 
 const adminToken = "offline-admin";
 const agentToken = "offline-agent";
@@ -401,8 +402,11 @@ function migrationAdmin(
       assert.ok(response.ok, "Import chunk returned " + response.status);
       return response.json() as ReturnType<InboxAdmin["importChunk"]>;
     },
-    promoteImport: (id, expectedGeneration) =>
-      json(runtime(), "/admin/import/" + id + "/promote", "POST", { expectedGeneration }),
+    promoteImport: (id, expectedGeneration, shadowFenceAt) =>
+      json(runtime(), "/admin/import/" + id + "/promote", "POST", {
+        expectedGeneration,
+        shadowFenceAt,
+      }),
     async export(kind, datasetId) {
       const response = await http(
         runtime(),
@@ -453,10 +457,40 @@ void test(
         origin_server_ts: timestamp,
         content: { msgtype: "m.text", body: "Same canonical message" },
       });
-      await waitFor(state, ({ journalHead }) => journalHead === 1);
+      matrix.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$to-redact",
+        sender: peer,
+        origin_server_ts: timestamp,
+        content: { msgtype: "m.text", body: "Old content" },
+      });
+      await waitFor(state, ({ journalHead }) => journalHead === 2);
       const shadowManifest = await exportWorker(control, shadow);
-      assert.equal(shadowManifest.journalHead, 1);
+      assert.equal(shadowManifest.journalHead, 2);
       assert.equal(matrix.sends.length, 0);
+      const fenceAt = Date.now() - 10;
+      matrix.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$tail-edit",
+        sender: peer,
+        origin_server_ts: fenceAt + 1,
+        content: {
+          msgtype: "m.text",
+          body: "Edited after the fence",
+          "m.relates_to": { rel_type: "m.replace", event_id: "$covered" },
+          "m.new_content": { msgtype: "m.text", body: "Edited after the fence" },
+        },
+      });
+      const fakeClient = createMatrixClient(matrix.session, { fetch: matrix.fetch });
+      await fakeClient.redact(room, "$to-redact", "fixture-tail-redaction");
+      matrix.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$tail-new",
+        sender: peer,
+        origin_server_ts: fenceAt + 3,
+        content: { msgtype: "m.text", body: "Arrived after the fence" },
+      });
+      await waitFor(state, ({ journalHead }) => journalHead === 5);
       generation = (await mode("off", generation)).generation;
 
       await mkdir(join(go, "state"), { recursive: true });
@@ -479,17 +513,22 @@ void test(
             ")",
         );
       }
-      fixture
-        .prepare("INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(
-          1,
-          1,
+      const insert = fixture.prepare(
+        "INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const [seq, id, body] of [
+        [1, "$covered", "Same canonical message"],
+        [2, "$to-redact", "Old content"],
+      ] as const)
+        insert.run(
+          seq,
+          seq,
           room,
-          "$covered",
+          id,
           peer,
           0,
           "m.text",
-          "Same canonical message",
+          body,
           null,
           timestamp,
           timestamp,
@@ -500,7 +539,7 @@ void test(
           null,
           0,
         );
-      fixture.prepare("INSERT INTO journal_meta VALUES (?, ?)").run("head", 1);
+      fixture.prepare("INSERT INTO journal_meta VALUES (?, ?)").run("head", 2);
       fixture.prepare("INSERT INTO journal_meta VALUES (?, ?)").run("covered_since", timestamp);
       const codex = join(dir, "legacy-codex.db");
       using legacyCodex = new DatabaseSync(codex);
@@ -519,20 +558,79 @@ void test(
       legacyCodex
         .prepare("INSERT INTO replies VALUES (?, ?, ?, ?, ?, ?)")
         .run(ws, "C00000077", "1800000000.000077", "1800000001.000077", null, 0);
+      for (const name of feedNames) {
+        await mkdir(join(go, name));
+        await writeFile(
+          join(go, name, "state.json"),
+          JSON.stringify({
+            since: timestamp,
+            cursor: 1,
+            posted: 1,
+            expired: 0,
+            pending: {},
+            threads: {},
+          }),
+        );
+      }
+      const grok = join(go, "slack22grokbot");
+      await mkdir(join(grok, "state"), { recursive: true });
+      const legacyGrok = {
+        started: timestamp,
+        journalStart: 1,
+        retired: [],
+        routes: {
+          pinned: {
+            name: "Task slack:C00000078/1800000000.000078",
+            chatID: room,
+            thread: { channel: "C00000078", threadTs: "1800000000.000078" },
+            fromMs: timestamp,
+            beeperCursor: 1,
+            slackCursor: "1800000000.000078",
+            mirrors: {
+              $covered: {
+                started: "1800000000.000078",
+                ts: "1800000000.000079",
+                digest: "a".repeat(64),
+              },
+            },
+          },
+        },
+      };
+      await writeFile(join(grok, "slack22grokbot.json"), JSON.stringify(legacyGrok));
+      await writeFile(
+        join(grok, "state", "approvals.json"),
+        JSON.stringify({
+          cards: {
+            "pinned/old-card": {
+              channel: "C00000078",
+              ts: "1800000000.000080",
+              state: "done",
+              digest: "b".repeat(64),
+              at: timestamp,
+              doneAt: timestamp,
+              expiresAt: 0,
+              card: null,
+            },
+          },
+        }),
+      );
       const before = await exportGo({ source: go, output: old, generation, codex: [codex] });
-      assert.equal(before.journalHead, 1);
+      assert.equal(before.journalHead, 2);
       const comparison = await auditBundle({ candidate: shadow, baseline: old });
       assert.deepEqual(comparison.canonicalJournal, { added: 0, removed: 0, changed: 0 });
       await stageImport(control, old);
       await runtime.stop();
       runtime = await harness.start(options);
-      const promoted = await promoteBundle(control, old, generation);
+      await assert.rejects(promoteBundle(control, old, generation));
+      assert.equal((await state()).journalHead, 5);
+      const promoted = await promoteBundle(control, old, generation, fenceAt);
       assert.equal(promoted.state, "promoted");
-      assert.deepEqual(await promoteBundle(control, old, generation), promoted);
+      assert.deepEqual(await promoteBundle(control, old, generation, fenceAt), promoted);
 
       const afterPromote = await state();
       assert.equal(afterPromote.generation, generation + 1);
       assert.equal(afterPromote.mode, "off");
+      assert.equal(afterPromote.journalHead, 5);
       generation = (await mode("live", afterPromote.generation)).generation;
       const sent = await json<{ result: { structuredContent?: { event_id: string } } }>(
         runtime,
@@ -555,7 +653,7 @@ void test(
       );
       assert.ok(sent.result.structuredContent?.event_id);
       assert.equal(matrix.sends.length, 1);
-      await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 1);
+      await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 5);
       assert.equal((await mode("off", generation)).fenced, true);
       const exported = await exportWorker(control, reverse);
       assert.ok(exported.journalHead > before.journalHead);
@@ -568,6 +666,19 @@ void test(
       const dry = await prepareRollback({ ...plan, dryRun: true });
       assert.deepEqual(await prepareRollback(plan), dry);
       using restored = new DatabaseSync(join(rollback, "state", "inbox.db"), { readOnly: true });
+      const journalRows = restored
+        .prepare("SELECT event_id,seq,rev,text,redacted FROM journal WHERE rev<=5 ORDER BY rev")
+        .all()
+        .map((row) => ({ ...row }));
+      assert.deepEqual(journalRows, [
+        { event_id: "$covered", seq: 1, rev: 3, text: "Edited after the fence", redacted: 0 },
+        { event_id: "$to-redact", seq: 2, rev: 4, text: "", redacted: 1 },
+        { event_id: "$tail-new", seq: 5, rev: 5, text: "Arrived after the fence", redacted: 0 },
+      ]);
+      assert.equal(
+        restored.prepare("SELECT name FROM rooms WHERE room_id=?").get(room)?.name,
+        "Migration fixture",
+      );
       assert.equal(
         restored.prepare("SELECT event_id FROM sends WHERE status='sent'").get()?.event_id,
         sent.result.structuredContent?.event_id,
@@ -579,6 +690,17 @@ void test(
       });
       assert.equal(restoredCodex.prepare("SELECT ready FROM routes").get()?.ready, 1);
       assert.equal(restoredCodex.prepare("SELECT text FROM replies").get()?.text, null);
+      const restoredGrok = JSON.parse(
+        await readFile(join(rollback, "slack22grokbot", "slack22grokbot.json"), "utf8"),
+      ) as typeof legacyGrok;
+      assert.deepEqual(restoredGrok.routes.pinned.mirrors, legacyGrok.routes.pinned.mirrors);
+      assert.equal(restoredGrok.routes.pinned.beeperCursor, 1);
+      for (const name of feedNames) {
+        const state = JSON.parse(await readFile(join(rollback, name, "state.json"), "utf8")) as {
+          cursor: number;
+        };
+        assert.equal(state.cursor, 1);
+      }
     } finally {
       await harness.close();
       await local.close();

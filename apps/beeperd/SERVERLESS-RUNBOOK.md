@@ -18,7 +18,7 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
 ## Before an authorized release
 
 1. Confirm which daemon, Paperclip and Hermes instances own the seven feeds, the Grok relay and the Codex routes. Collect their state and inspect their destination workspace, consumer cursors and pending receipts. Confirm the intended rooms and approved recipients with Leon. Establish the rollback operator and receipt quarantine scope before an enablement change.
-2. Confirm each acceptance item in §7 of [SERVERLESS.md](SERVERLESS.md). The assembled migration carries over Codex routes and delivered reply keys and parks any pending legacy reply whose send is unconfirmed. Legacy Grok records stay fenced in the promoted dataset. Activation with imported Grok state and reverse export after Grok has run require the missing Grok state promotion and reverse translation. Resolve shadow journal discrepancies before promotion. The assembled importer requires a canonical common prefix with no outstanding staged sync. The offline overlay library can audit and remap a tail with source-operation IDs.
+2. Confirm each acceptance item in §7 of [SERVERLESS.md](SERVERLESS.md). The migration carries over ready Codex routes, delivered reply keys and confirmed Grok journal cursors, routes, mirror receipts and approvals. It parks pending Codex replies and ambiguous Grok effects. Keep Grok disabled while its status has a migration hold. Resolve any discrepancies before the writer switch. The importer accepts a canonical common prefix and an ordered, proven shadow tail whose Matrix origin times strictly follow the confirmed old writer fence.
 3. Provision the bucket and queues only in the authorized release environment. The named commands below are release steps.
 
    ```sh
@@ -76,12 +76,7 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
 
 ## Transfer the writer
 
-1. **Leon in person** authorizes the cutover. Put the Worker off and record its new generation. On the old host quiesce every extension and both client producers. Stop old Socket Mode and drain approved actions and unknown receipts. Keep the old credentials and device intact. Arrange a receive-only daemon with `BEEPERD_SERVICES=none`. Verify the old client's watchdog cannot resume any writes by opening its old tools.
-
-   ```sh
-   vpx _beeper-inbox mode off --generation "$GEN"
-   vpx _beeper-inbox status
-   ```
+1. **Leon in person** authorizes the cutover. Keep the Worker in shadow while quiescing every old extension and both old client producers. Stop old Socket Mode and drain approved actions and unknown receipts. Keep the old credentials and device intact. Arrange a receive-only daemon with `BEEPERD_SERVICES=none`. Verify the old client's watchdog cannot resume any writes by opening its old tools.
 
    Once the old clients have been quiesced, run these commands on the old writer host. Set `BEEPERD_BIN` to its current binary and `GO_HOME` to its existing device state directory.
 
@@ -91,17 +86,21 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" status
    ```
 
-2. Export the final Go SQLite and consumer state while the old delivery writers remain fenced. Pass explicit Codex and repair paths if present. On the old host or a secure snapshot copy, use the authorized bundle transfer. Store the target generation `IMPORT_GEN` from Worker status.
+2. Confirm the old writers are fenced and record that boundary using a synchronized clock. Carry the resulting `FENCE_AT` value into the Worker session. Leave the Worker in shadow long enough to complete the last sync. Turn it off and record the target generation `IMPORT_GEN` from its status. Export the final Go SQLite and consumer state from the old host or a secure snapshot copy while the old delivery writers remain fenced. Pass explicit Codex and repair paths if present and use the authorized bundle transfer.
 
    ```sh
+   FENCE_AT=$(node -p 'Date.now()')
+   vpx _beeper-inbox status
+   vpx _beeper-inbox mode off --generation "$GEN"
+   vpx _beeper-inbox status
    vpx _beeper-inbox migration export-go --source "$GO_HOME" --output "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN"
    vpx _beeper-inbox migration audit --source "$PRIVATE_RUN/final-go" --baseline "$PRIVATE_RUN/shadow" --device "$WORKER_DEVICE"
    vpx _beeper-inbox migration stage --source "$PRIVATE_RUN/final-go"
-   vpx _beeper-inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN"
+   vpx _beeper-inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN" --shadow-fence-at "$FENCE_AT"
    vpx _beeper-inbox status
    ```
 
-   Resolve any quarantined Matrix or Slack effects from the same old device or exact provider readback. Read back each existing destination and root, including private channels. A successful promotion advances the generation. Verify the imported journal head and consumer cursors before opening writes.
+   Resolve any quarantined Matrix or Slack effects from the same old device or exact provider readback. A tail operation at or before the recorded fence requires reconciliation in the old snapshot. Read back each existing destination and root, including private channels. A successful promotion advances the generation. Verify the imported journal head and consumer cursors before opening writes.
 
 3. **Leon in person** switches the Grok Slack app from Socket Mode to HTTP interactivity at `https://slack22grokbot.leonsilicon.ai/slack/interactivity`. Confirm delivery to the separate signed Slack Events API on `linear-slack.leonsilicon.ai`. Preserve the former configuration. Configure both agent gateways with the documented remote MCP settings and separate scoped route and repair credentials. Set `BEEPER_REMOTE_MCP=1` in both gateways and the two Hermes MCP subprocesses. Keep the existing MCP server names and use these commands with the installed adapter path.
 

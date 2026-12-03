@@ -4,6 +4,7 @@
   "type": "module",
   "imports": {
     "#backend": "./backend.ts",
+    "#legacy": "./legacy.ts",
     "#mcp": "./mcp.ts",
     "#policy": "./policy.ts",
     "#ports": "./ports.ts",

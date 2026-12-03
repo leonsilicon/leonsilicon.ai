@@ -3,6 +3,8 @@ import type {
   FeedName,
   JournalWake,
   JournalWakeSink,
+  JsonObject,
+  LegacyImportResult,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { BeeperAccount, CodexRelay, LinearMetadata } from "#objects";
 
@@ -21,6 +23,8 @@ export interface Settings {
       generation: number,
     ): Promise<{ unresolved: number; inFlight: number; processing: boolean }>;
     status(): Promise<unknown>;
+    importLegacy(dataset: string, files: JsonObject, head: number): Promise<LegacyImportResult>;
+    exportLegacy(): Promise<JsonObject>;
   };
   FEED_CONTROLS?: {
     setEnabled(name: FeedName, enabled: boolean): Promise<{ unresolved: unknown[] }>;

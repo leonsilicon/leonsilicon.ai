@@ -675,7 +675,7 @@ export class BeeperAccount extends DurableObject<Settings> {
     if (
       name === "slack22grokbot" &&
       this.ctx.storage.kv.get("migration-imported") &&
-      this.migration().holds(name)
+      this.migration().holdsGrok()
     )
       return false;
     if (name === "slack22chatgpt")
@@ -801,11 +801,11 @@ export class BeeperAccount extends DurableObject<Settings> {
   async importChunk(id: string, index: number, bytes: ArrayBuffer) {
     return this.migration().chunk(id, index, bytes);
   }
-  async promoteImport(id: string, generation: number) {
+  async promoteImport(id: string, generation: number, shadowFenceAt?: number) {
     if (this.#changing || this.#exporting || this.#mutations) throw new Error("Account is busy");
     this.#changing = true;
     try {
-      return await this.migration().promote(id, generation);
+      return await this.migration().promote(id, generation, shadowFenceAt);
     } finally {
       this.#changing = false;
     }
