@@ -1,0 +1,180 @@
+import {
+  isRecord,
+  type JsonObject,
+  type JsonValue,
+  type MatrixTransport,
+  type MetadataPublisher,
+  type MetadataWrite,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import { InboxToolError, roomIdOf } from "#args";
+import { payloadHash } from "#ledger";
+import { httpStatus, matrixPath } from "#matrix";
+import type { InboxAccount, InboxDatabase, InboxWriter } from "#ports";
+
+export type MetadataTarget =
+  | { type: "ai.leonsilicon.linear.issue" | "ai.leonsilicon.linear.project"; roomId: string }
+  | { type: "ai.leonsilicon.linear.project_visibility"; roomId?: never };
+export interface MetadataFence {
+  expectedGeneration: number;
+  expectedDirectoryRevision: number;
+}
+export type MetadataRead =
+  | { state: "found"; record: JsonObject }
+  | { state: "missing" }
+  | { state: "unavailable" };
+export type MetadataWriteOutcome = "verified" | "not_attempted" | "unknown";
+
+function canonical(value: JsonValue): string {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  return (
+    "{" +
+    Object.keys(value)
+      .sort()
+      .map((key) => JSON.stringify(key) + ":" + canonical(value[key]))
+      .join(",") +
+    "}"
+  );
+}
+
+function pathFor(userId: string, input: MetadataTarget) {
+  const root = matrixPath + "/user/" + encodeURIComponent(userId);
+  if (input.type === "ai.leonsilicon.linear.project_visibility" && input.roomId === undefined) {
+    return root + "/account_data/" + input.type;
+  }
+  if (
+    input.type === "ai.leonsilicon.linear.issue" ||
+    input.type === "ai.leonsilicon.linear.project"
+  ) {
+    const room = roomIdOf(input.roomId);
+    if (room !== input.roomId) throw new InboxToolError("bad_argument", "invalid metadata room ID");
+    return root + "/rooms/" + encodeURIComponent(room) + "/account_data/" + input.type;
+  }
+  throw new InboxToolError("bad_argument", "unsupported metadata scope");
+}
+
+/** Account-side PUT/GET and durable ambiguity resolution, shared by both publisher ports. */
+export class CheckedMetadataWriter implements MetadataPublisher {
+  private readonly active = new Set<string>();
+  private readonly db: InboxDatabase;
+  private readonly matrix: MatrixTransport;
+  private readonly account: Pick<InboxAccount, "writer">;
+
+  constructor(db: InboxDatabase, matrix: MatrixTransport, account: Pick<InboxAccount, "writer">) {
+    this.db = db;
+    this.matrix = matrix;
+    this.account = account;
+    db.sql.exec(
+      "CREATE TABLE IF NOT EXISTS inbox_metadata_attempt (path TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+    );
+  }
+
+  private async read(path: string): Promise<MetadataRead> {
+    try {
+      const record = await this.matrix.request("GET", path);
+      return isRecord(record) && JSON.stringify(record).length <= 64 * 1024
+        ? { state: "found", record: record as JsonObject }
+        : { state: "unavailable" };
+    } catch (error) {
+      return httpStatus(error) === 404 ? { state: "missing" } : { state: "unavailable" };
+    }
+  }
+
+  async readMetadata(
+    input: MetadataTarget & { expectedGeneration: number },
+  ): Promise<MetadataRead> {
+    const writer = this.account.writer("linear");
+    if (!writer.userId || writer.generation !== input.expectedGeneration || !writer.verified)
+      return { state: "unavailable" };
+    return this.read(pathFor(writer.userId, input));
+  }
+
+  async publishMetadata(input: MetadataWrite) {
+    const writer = this.account.writer("linear");
+    const result = await this.publishMetadataChecked({
+      ...input,
+      expectedGeneration: writer.generation,
+      expectedDirectoryRevision: writer.directoryRevision,
+    });
+    if (result !== "verified") {
+      throw new InboxToolError(
+        "unavailable",
+        result === "unknown"
+          ? "Matrix account data readback failed"
+          : "Matrix account data write refused",
+      );
+    }
+  }
+
+  async publishMetadataChecked(
+    input: MetadataWrite & MetadataFence,
+  ): Promise<MetadataWriteOutcome> {
+    const writer = this.account.writer("linear");
+    const path = pathFor(writer.userId, input);
+    const wire = canonical(input.record);
+    if (new TextEncoder().encode(wire).byteLength > 64 * 1024) return "not_attempted";
+    if (this.active.has(path)) return "unknown";
+    const digest = payloadHash(wire);
+    this.active.add(path);
+    try {
+      const [pending] = this.db.sql.exec<{ digest: string }>(
+        "SELECT digest FROM inbox_metadata_attempt WHERE path = ?",
+        path,
+      );
+      if (pending) {
+        const back = await this.read(path);
+        if (!this.matches(back, pending.digest)) return "unknown";
+        this.clear(path);
+        if (pending.digest === digest) return "verified";
+      }
+      if (!this.mayWrite(writer, input)) return "not_attempted";
+      this.db.sql.exec(
+        "INSERT INTO inbox_metadata_attempt (path, digest) VALUES (?, ?)",
+        path,
+        digest,
+      );
+      let refused = false;
+      try {
+        // The DO output gate makes the reservation durable before this fetch leaves.
+        await this.matrix.request("PUT", path, input.record);
+      } catch (error) {
+        const status = httpStatus(error);
+        refused = status >= 400 && status < 500 && status !== 429;
+      }
+      const seen = await this.read(path);
+      if (this.matches(seen, digest)) {
+        this.clear(path);
+        return "verified";
+      }
+      if (refused) {
+        this.clear(path);
+        return "not_attempted";
+      }
+      return "unknown";
+    } finally {
+      this.active.delete(path);
+    }
+  }
+
+  private mayWrite(expected: InboxWriter, input: MetadataFence) {
+    const current = this.account.writer("linear");
+    return (
+      current.enabled &&
+      current.mode === "live" &&
+      current.verified &&
+      Boolean(current.userId) &&
+      current.userId === expected.userId &&
+      current.deviceId === expected.deviceId &&
+      current.generation === input.expectedGeneration &&
+      current.directoryRevision === input.expectedDirectoryRevision
+    );
+  }
+
+  private matches(read: MetadataRead, digest: string) {
+    return read.state === "found" && payloadHash(canonical(read.record)) === digest;
+  }
+
+  private clear(path: string) {
+    this.db.sql.exec("DELETE FROM inbox_metadata_attempt WHERE path = ?", path);
+  }
+}
