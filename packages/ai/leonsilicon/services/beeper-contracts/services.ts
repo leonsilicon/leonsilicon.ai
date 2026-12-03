@@ -116,6 +116,8 @@ export interface GrokSendIntent {
   expectedGeneration: number;
 }
 export interface GrokSender {
+  /** Read the exact ledger receipt without reserving or dispatching a Matrix write. */
+  grokSendReceipt?(input: GrokSendIntent): Promise<SendReceipt | null>;
   sendGrok(input: GrokSendIntent): Promise<SendReceipt>;
 }
 
@@ -152,6 +154,10 @@ export type MetadataWriteOutcome = "verified" | "not_attempted" | "unknown";
 /** Private, purpose-scoped account writer. Calls have finite deadlines. */
 export interface MetadataAccount {
   readMetadata(input: MetadataTarget & { expectedGeneration: number }): Promise<MetadataRead>;
+  /** Drop only the exact matching reservation if no PUT has started and both fences still match. */
+  abandonUnsentMetadata?(input: MetadataWrite & MetadataFence): Promise<boolean>;
+  /** Resolve only the exact account reservation while fenced, after authoritative absence. */
+  resolveAbsentMetadata?(input: MetadataWrite & { expectedGeneration: number }): Promise<boolean>;
   /** Check the live consumer gate, generation and directory revision at the account's PUT boundary. */
   publishMetadataChecked(input: MetadataWrite & MetadataFence): Promise<MetadataWriteOutcome>;
 }
@@ -162,6 +168,24 @@ export interface MetadataPublisher {
 
 export interface JournalWakeSink {
   journalChanged(wake: JournalWake): Promise<"accepted" | "disabled" | "superseded">;
+}
+
+/** Atomically observed at the named feed's dispatch boundary. Null covers any ineligible or unproven event. */
+export type FeedDeliverySnapshot = {
+  generation: number;
+  room: RoomInfo;
+  entry: JournalEntry;
+} | null;
+
+export interface FeedDeliveryRequest {
+  roomId: string;
+  eventId: string;
+  revision: number;
+}
+
+export interface FeedDeliveryReader {
+  /** Read the live named consumer gate, exact revision, room and coverage in one account turn. */
+  feedDeliverySnapshot(feed: FeedName, input: FeedDeliveryRequest): Promise<FeedDeliverySnapshot>;
 }
 
 export interface SlackThread {
@@ -216,6 +240,11 @@ export interface CodexInbox {
   policy(roomId: string): Promise<{ allowed: boolean; generation: number }>;
   /** Resolve an initial intent from the durable inbox ledger, with trusted route provenance. */
   initialReceipt(input: CodexRouteRequest): Promise<CodexSendReceipt | null>;
+  /** Read the exact follow-up ledger without starting or repeating a Matrix PUT.
+   * Return absent only when there is no outstanding attempt or binding to the old payload. */
+  followUpReceipt?(
+    input: CodexFollowUpRequest,
+  ): Promise<{ state: "absent" | "unresolved" } | { state: "sent"; receipt: CodexSendReceipt }>;
   /** Send the exact formatted text through the durable inbox ledger with the supplied key. */
   sendFollowUp(input: CodexFollowUpRequest): Promise<ToolResult<CodexSendReceipt>>;
 }

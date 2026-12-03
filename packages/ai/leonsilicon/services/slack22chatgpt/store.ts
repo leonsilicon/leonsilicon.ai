@@ -242,7 +242,7 @@ export class CodexStore {
   #replyOrder = `NOT EXISTS (SELECT 1 FROM replies e WHERE e.team=p.team AND e.channel=p.channel
     AND e.root=p.root AND e.text IS NOT NULL AND (length(e.ts), e.ts)<(length(p.ts), p.ts))`;
 
-  #dueRoutes = `SELECT team, channel, root, read_due AS at FROM routes WHERE archived=0
+  #dueRoutes = `SELECT team, channel, root, read_due AS at FROM routes
     UNION ALL
     SELECT p.team, p.channel, p.root, p.due AS at
     FROM replies p JOIN routes r USING(team, channel, root)
@@ -304,6 +304,17 @@ export class CodexStore {
       due,
       ...coords(route),
       reply.ts,
+    );
+  }
+
+  replaceUnsent(route: Route, reply: Reply, text: string, due: number): void {
+    this.#sql.exec(
+      "UPDATE replies SET text=?, due=?, started=NULL, generation=NULL WHERE team=? AND channel=? AND root=? AND ts=? AND text=?",
+      text,
+      due,
+      ...coords(route),
+      reply.ts,
+      reply.text,
     );
   }
 

@@ -83,11 +83,17 @@ test(
       }
     };
     const puppet = createHandler(
-      { token: "offline-slack", publicOrigin: "https://slack.invalid" },
+      {
+        token: "offline-legacy-slack",
+        grokRelayToken: "offline-slack",
+        grokMarkerToken: "offline-marker",
+        publicOrigin: "https://slack.invalid",
+      },
       new SlackAsLeon(
         { maxPerHour: 30, maxWaitSeconds: 150, blockedUsers: [] },
         slack,
         memoryRateStore(),
+        { relayTeam: "T00000001" },
       ),
     );
     const listener = await listenLocal(async (request) => {

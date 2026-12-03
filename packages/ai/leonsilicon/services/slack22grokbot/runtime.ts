@@ -234,8 +234,54 @@ export class RelayRuntime {
       throw new Error("Grok room has a send or retirement in progress");
     this.running.add(id);
     this.running.add(roomLock);
+    const send = {
+      roomId: input.room,
+      text: input.text,
+      idempotencyKey: input.key,
+      expectedGeneration: input.generation,
+    };
+    const recordReceipt = (eventId: string) => {
+      const now = this.now();
+      this.store.atomic(() => {
+        this.store.put(
+          "operation",
+          id,
+          {
+            state: "sent",
+            generation: input.generation,
+            room: input.room,
+            digest,
+            eventId,
+            at: now,
+            attempts: 0,
+          } satisfies MatrixIntent,
+          "matrix-sent",
+          now,
+        );
+        const budget = this.store.get("budget_send", id);
+        if (budget) this.store.put("budget_send", id, budget, "sent", now);
+        if (input.budgeted) {
+          this.store.put(
+            "hermes_sent",
+            JSON.stringify([input.room, eventId]),
+            true,
+            input.room,
+            now,
+          );
+          this.store.trimHermes();
+        }
+        input.onReceipt?.(eventId);
+      });
+      return eventId;
+    };
     try {
-      await input.fresh(Boolean(existing));
+      try {
+        await input.fresh(Boolean(existing));
+      } catch (error) {
+        const receipt = existing ? await this.ports.sender.grokSendReceipt?.(send) : null;
+        if (receipt) return recordReceipt(matchReceipt(receipt, input.room));
+        throw error;
+      }
       await this.checkLive(input.generation);
       const now = this.now();
       this.store.atomic(() => {
@@ -262,45 +308,9 @@ export class RelayRuntime {
         );
       });
       try {
-        const send = {
-          roomId: input.room,
-          text: input.text,
-          idempotencyKey: input.key,
-          expectedGeneration: input.generation,
-        };
         await this.ports.reserveSend?.(send);
         const eventId = matchReceipt(await this.ports.sender.sendGrok(send), input.room);
-        this.store.atomic(() => {
-          this.store.put(
-            "operation",
-            id,
-            {
-              state: "sent",
-              generation: input.generation,
-              room: input.room,
-              digest,
-              eventId,
-              at: now,
-              attempts: 0,
-            } satisfies MatrixIntent,
-            "matrix-sent",
-            now,
-          );
-          const budget = this.store.get("budget_send", id);
-          if (budget) this.store.put("budget_send", id, budget, "sent", now);
-          if (input.budgeted) {
-            this.store.put(
-              "hermes_sent",
-              JSON.stringify([input.room, eventId]),
-              true,
-              input.room,
-              now,
-            );
-            this.store.trimHermes();
-          }
-          input.onReceipt?.(eventId);
-        });
-        return eventId;
+        return recordReceipt(eventId);
       } catch (error) {
         if (error instanceof BridgeFailure) {
           this.store.atomic(() => {

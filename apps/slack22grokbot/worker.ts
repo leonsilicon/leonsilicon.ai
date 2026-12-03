@@ -25,6 +25,7 @@ import {
 import {
   authorized,
   GrokRelayCore,
+  Refusal,
   grokAdmin,
   linearIssues,
   retirementIssue,
@@ -32,6 +33,7 @@ import {
   slackPuppet,
   type ApprovalRelay,
   type RelayBox,
+  type RelayResolution,
 } from "@-/ai.leonsilicon.services.slack22grokbot";
 import {
   GrokSlackApprovals,
@@ -245,6 +247,12 @@ export class GrokRelay extends DurableObject<RelayEnv> {
     if (!this.#core) throw new Error("Grok relay is unavailable");
     return this.#core.snapshot(key);
   }
+  inspectEffects() {
+    return this.#core?.inspectEffects();
+  }
+  resolveEffect(input: RelayResolution, generation: number) {
+    return this.#core?.resolveEffect(input, generation) ?? false;
+  }
   async canWrite() {
     return (await this.#core?.runtime.live()) ?? false;
   }
@@ -412,7 +420,9 @@ export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements Approva
       !signingSecret ||
       !slackToken ||
       !rosterToken ||
-      !env.GROK_ROSTER
+      !env.GROK_ROSTER ||
+      !env.SLACK_PUPPET ||
+      !env.SLACK_PUPPET_GROK_RELAY_TOKEN
     )
       return;
     return new GrokSlackApprovals({
@@ -423,6 +433,23 @@ export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements Approva
         upstream(env.GROK_ROSTER, env.GROK_BOT_ROSTER_PUBLIC_ORIGIN, rosterToken),
       ),
       slack: approvalSlack(upstream(env.APPROVAL_SLACK, "https://slack.com", slackToken)),
+      requireActionVersion: true,
+      taskDestination: async (channel, root) => {
+        const puppet = slackPuppet(
+          upstream(
+            env.SLACK_PUPPET,
+            env.SLACK_AS_LEON_PUBLIC_ORIGIN,
+            env.SLACK_PUPPET_GROK_RELAY_TOKEN,
+          ),
+        );
+        try {
+          const page = await puppet.thread({ team, channel, root });
+          return page.channel === channel && page.cursor === root && page.archived !== true;
+        } catch (error) {
+          if (error instanceof Refusal) return false;
+          throw error;
+        }
+      },
       markers: { findMarker: (marker) => readMarker(env, marker) },
       canWrite: () => relay(env).canWrite(),
       waitUntil: (work) => this.ctx.waitUntil(work),
@@ -530,6 +557,90 @@ export default {
           return json({ error: "invalid_mode" }, 400);
         }
         return json(await relay(env).enable(body.enabled, body.expectedGeneration));
+      }
+      if (path === "/admin/effects" && (request.method === "GET" || request.method === "POST")) {
+        if (!(await authorized(request, env.SLACK22GROKBOT_ADMIN_TOKEN))) return unauthorized();
+        const state = env.APPROVAL_STATE?.getByName("approvals");
+        const host = relay(env);
+        if (request.method === "GET")
+          return json({
+            relay: await host.inspectEffects(),
+            approvals: await state?.inspectEffects(),
+          });
+        const input = await readBoundedJson(request, 2048);
+        if (
+          !isRecord(input) ||
+          typeof input.id !== "string" ||
+          !input.id ||
+          typeof input.expectedGeneration !== "number" ||
+          !Number.isSafeInteger(input.expectedGeneration)
+        )
+          return json({ error: "invalid_effect" }, 400);
+        const status = await host.status();
+        if (
+          (await env.BEEPER_INBOX?.mode())?.mode !== "off" ||
+          status.generation !== input.expectedGeneration ||
+          status.running ||
+          status.processing ||
+          status.inFlight ||
+          (await state?.status())?.inFlight
+        )
+          return json({ error: "effects_not_fenced" }, 409);
+        let resolved: boolean | undefined;
+        if (
+          (input.kind === "approval-post" || input.kind === "approval-answer") &&
+          typeof input.revision === "number" &&
+          Number.isSafeInteger(input.revision)
+        ) {
+          if (
+            input.kind === "approval-post" &&
+            typeof input.startedAt === "number" &&
+            (input.ts === null || typeof input.ts === "string")
+          )
+            resolved = await state?.resolveEffect(
+              {
+                kind: "post",
+                key: input.id,
+                revision: input.revision,
+                startedAt: input.startedAt,
+                ts: input.ts,
+              },
+              Date.now(),
+            );
+          if (
+            input.kind === "approval-answer" &&
+            typeof input.interaction === "string" &&
+            typeof input.applied === "boolean"
+          )
+            resolved = await state?.resolveEffect(
+              {
+                kind: "answer",
+                key: input.id,
+                revision: input.revision,
+                id: input.interaction,
+                applied: input.applied,
+              },
+              Date.now(),
+            );
+        } else if (typeof input.proof === "string") {
+          if (
+            input.kind === "mirror" &&
+            (input.ts === null ||
+              (typeof input.ts === "string" && /^\d{1,16}\.\d{1,9}$/.test(input.ts)))
+          )
+            resolved = await host.resolveEffect(
+              { kind: input.kind, id: input.id, proof: input.proof, ts: input.ts },
+              input.expectedGeneration,
+            );
+          if (input.kind === "retire" || input.kind === "launch")
+            resolved = await host.resolveEffect(
+              { kind: input.kind, id: input.id, proof: input.proof },
+              input.expectedGeneration,
+            );
+        }
+        return resolved
+          ? json({ resolved })
+          : json({ error: "effect_changed_or_unavailable" }, 409);
       }
       if (path === "/repair/status" && request.method === "GET") {
         if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();

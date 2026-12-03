@@ -63,6 +63,10 @@ test(
     assert.equal((await post("/repair/request", input, "test-heartbeat")).status, 401);
     assert.equal((await post("/repair/request", input)).status, 200);
     await until(() => fakes.grok.sandbox.wakes === 1);
+    await until(
+      async () =>
+        (await (await worker.fetch(worker.origin + "/test/wake-confirmed")).json()) === true,
+    );
     assert.equal((await leap(30_000)).status, 204);
     await until(async () => (await status()).result === "sent");
     const saved = await state();

@@ -34,6 +34,7 @@ import type {
 
 const retryMs = 30_000;
 const sweepMs = 15_000;
+const archivedSweepMs = 5 * 60_000;
 const drainMs = 2000;
 const sameDeviceRetryMs = Math.min(30 * 60_000, beeperDataRetention.sendLedgerMs);
 const later = (a: string, b: string) => BigInt(a.replace(".", "")) > BigInt(b.replace(".", ""));
@@ -368,25 +369,56 @@ export class CodexRelay implements CodexRouter {
       throw new Error("Slack cursor did not advance");
     const now = this.#clock.now();
     this.#store.checkpoint(route, page.cursor, page.archived, replyRows(route, page), now);
-    this.#store.finishRead(route, leasedUntil, this.#deadline(page.more ? drainMs : sweepMs));
+    this.#store.finishRead(
+      route,
+      leasedUntil,
+      this.#deadline(page.archived ? archivedSweepMs : page.more ? drainMs : sweepMs),
+    );
     return page.archived ? "deferred" : "ready";
   }
 
   async #runRoute(route: Route): Promise<void> {
+    let readBlocked = route.archived;
     if (route.readDue <= this.#clock.now()) {
       try {
-        if ((await this.#read(route)) === "deferred") return;
+        readBlocked = (await this.#read(route)) === "deferred";
       } catch {
+        readBlocked = true;
         const reply = this.#store.earliest(route);
         const at = this.#deadline(retryMs);
-        if (reply && reply.due < at) this.#store.deferReply(route, reply, at);
+        if (reply && reply.started === null && reply.due < at)
+          this.#store.deferReply(route, reply, at);
         this.#settings.log?.("codex_read_retry", { routeId: route.routeId });
-        return;
       }
     }
     const reply = this.#store.earliest(route);
-    if (!reply || reply.parked || reply.due > this.#clock.now()) return;
+    if (!reply || reply.due > this.#clock.now() || !this.#settings.enabled()) return;
+    const coordinates = {
+      team: route.team,
+      channel: route.channel,
+      root: route.root,
+      roomId: route.roomId,
+      idempotencyKey: codexReplyKey(route, reply.ts),
+      text: reply.text,
+    };
     try {
+      const prior =
+        reply.generation === null
+          ? undefined
+          : await this.#settings.inbox.followUpReceipt?.({
+              ...coordinates,
+              generation: reply.generation,
+            });
+      if (prior?.state === "sent") {
+        if (!receiptMatches(prior.receipt, route)) throw new Error("Conflicting follow-up receipt");
+        this.#store.finish(route, reply);
+        return;
+      }
+      if (reply.parked) return;
+      if (readBlocked) {
+        this.#store.deferReply(route, reply, this.#deadline(retryMs));
+        return;
+      }
       const policy = await this.#settings.inbox.policy(route.roomId);
       if (!Number.isSafeInteger(policy.generation) || policy.generation < 0)
         throw new Error("Invalid inbox generation");
@@ -404,28 +436,30 @@ export class CodexRelay implements CodexRouter {
         return;
       }
       if (this.#settings.enabled() && policy.allowed) {
-        if (reply.started === null) {
-          const current = await this.#settings.slack.thread(route, route.root, reply.ts);
-          if (current.channel !== route.channel || !current.dedicated || current.archived)
-            throw new Error("Slack route authorization changed");
-          const verified = replyRows({ ...route, cursor: route.root }, current).find(
-            (candidate) => candidate.ts === reply.ts,
-          );
-          if (verified?.text !== reply.text) {
-            this.#store.finish(route, reply);
+        const current = await this.#settings.slack.thread(route, route.root, reply.ts);
+        if (
+          current.channel !== route.channel ||
+          !current.dedicated ||
+          current.archived ||
+          current.more
+        )
+          throw new Error("Slack route authorization or exact reply coverage changed");
+        const verified = replyRows({ ...route, cursor: route.root }, current).find(
+          (candidate) => candidate.ts === reply.ts,
+        );
+        if (verified?.text !== reply.text) {
+          if (reply.started === null || prior?.state === "absent") {
+            if (verified) this.#store.replaceUnsent(route, reply, verified.text, this.#clock.now());
+            else this.#store.finish(route, reply);
             this.#settings.log?.("codex_reply_changed", { routeId: route.routeId, ts: reply.ts });
             return;
           }
+          throw new Error("The original reply still needs an exact Matrix receipt");
         }
         if (!this.#settings.enabled()) return;
         this.#store.start(route, reply, this.#clock.now(), policy.generation);
         const result = await this.#settings.inbox.sendFollowUp({
-          team: route.team,
-          channel: route.channel,
-          root: route.root,
-          roomId: route.roomId,
-          idempotencyKey: codexReplyKey(route, reply.ts),
-          text: reply.text,
+          ...coordinates,
           generation: policy.generation,
         });
         if (result.ok && receiptMatches(result.value, route)) {

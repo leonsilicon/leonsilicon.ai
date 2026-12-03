@@ -6,6 +6,8 @@ import {
   systemClock,
   type Alarm,
   type Clock,
+  type FeedDeliveryRequest,
+  type FeedDeliverySnapshot,
   type InboxService,
   type JournalEntry,
   type JournalPage,
@@ -44,7 +46,10 @@ const pageSize = 100;
 export type FeedInbox = Pick<
   InboxService,
   "journalHead" | "changes" | "rooms" | "senderNames" | "mode" | "callInbox"
-> & { journalRetentionFloor?(): Promise<number> };
+> & {
+  journalRetentionFloor?(): Promise<number>;
+  deliverySnapshot(input: FeedDeliveryRequest): Promise<FeedDeliverySnapshot>;
+};
 interface EngineOptions {
   config: NetworkFeed;
   settings: FeedSettings | null;
@@ -543,17 +548,22 @@ export class FeedEngine implements JournalWakeSink {
     if (!settings || !slack || !this.#channel) return;
     const fresh = () => this.#fresh(message, generation, epoch);
     if (!item.verdict) {
-      const input: ScreenInput = {
+      const screeningInput = (currentRoom: RoomInfo): ScreenInput => ({
         chat: {
-          title: room.name ?? "Beeper conversation",
+          title: currentRoom.name ?? "Beeper conversation",
           network: config.network,
-          type: room.isDirect ? "direct" : "room",
+          type: currentRoom.isDirect ? "direct" : "room",
         },
         // Go screens the single author message as contact content even when Leon wrote it.
         messages: [{ from, owner: false, text: message.text, type: message.type }],
-      };
+      });
+      let input = screeningInput(room);
       const local = ruleVerdict(input);
-      if (!local && !(await fresh())) return;
+      if (!local) {
+        const currentRoom = await fresh();
+        if (!currentRoom) return;
+        input = screeningInput(currentRoom);
+      }
       if (epoch !== this.#epoch || !this.#active() || this.#now() >= deadline) return;
       if (!(await this.#screen(item, input, local, epoch, deadline))) return;
     }
@@ -593,12 +603,16 @@ export class FeedEngine implements JournalWakeSink {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (pin && parent) {
         const writer = await this.#channel.verify(pin);
-        if (!(await slack.verifyRoot(channel, parent, writer)))
+        const rootState = await slack.verifyRoot(channel, parent, writer);
+        if (rootState === "unavailable")
           throw new Error("Slack feed root is unavailable or belongs to another writer");
+        if (rootState === "missing") {
+          this.#store.clearRoot(message.roomId, channel, parent);
+          parent = null;
+        }
       }
-      const currentRoom = await fresh();
       if (pin) await this.#channel.verify(pin);
-      if (pin && !(await fresh())) return;
+      const currentRoom = await fresh();
       if (epoch !== this.#epoch || !this.#active() || this.#now() >= deadline) return;
       if (!currentRoom || text !== mirrorText(message, currentRoom, from, item.verdict)) {
         this.#retry(item);
@@ -652,30 +666,26 @@ export class FeedEngine implements JournalWakeSink {
   async #fresh(message: JournalEntry, generation: number, epoch: number): Promise<RoomInfo | null> {
     if (epoch !== this.#epoch || !this.#active() || !this.#allowed(message.roomId)) return null;
     const { inbox, config } = this.#options;
-    const room = (await this.#rooms([message.roomId])).get(message.roomId);
-    if (!room || room.network !== config.network) return null;
-    const after = message.rev - 1;
-    const page = await inbox.changes({ after, roomId: message.roomId, limit: 1 });
-    validatePage(page, after, 1, message.roomId);
-    const current = page.entries[0];
-    const mode = await inbox.mode();
-    if (
-      mode.mode !== "live" ||
-      mode.generation !== generation ||
-      generation !== this.#store.feed().generation ||
-      epoch !== this.#epoch ||
-      !this.#active()
-    )
+    const current = await inbox.deliverySnapshot({
+      roomId: message.roomId,
+      eventId: message.eventId,
+      revision: message.rev,
+    });
+    if (epoch !== this.#epoch || !this.#active() || generation !== this.#store.feed().generation)
       return null;
     if (
-      current?.eventId === message.eventId &&
-      current.rev === message.rev &&
-      !current.redacted &&
-      current.isMe === message.isMe &&
-      current.sender === message.sender
+      current?.generation === generation &&
+      current.room.roomId === message.roomId &&
+      current.room.network === config.network &&
+      current.entry.roomId === message.roomId &&
+      current.entry.eventId === message.eventId &&
+      current.entry.rev === message.rev &&
+      !current.entry.redacted &&
+      current.entry.sender === message.sender &&
+      current.entry.isMe === message.isMe
     )
-      return room;
-    if (page.head > this.#store.feed().cursor)
+      return current.room;
+    if ((await inbox.journalHead()).head > this.#store.feed().cursor)
       this.#store.exec("UPDATE feed SET wake_at = ?", this.#now());
     return null;
   }

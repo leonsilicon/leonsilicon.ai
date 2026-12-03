@@ -9,6 +9,7 @@
     "SLACK22GROKBOT_ADMIN_TOKEN": "offline-admin",
     "SLACK_AS_LEON_PUBLIC_ORIGIN": "https://slack.invalid",
     "SLACK_PUPPET_GROK_RELAY_TOKEN": "offline-slack",
+    "SLACK_PUPPET_GROK_MARKER_TOKEN": "offline-marker",
     "GROK_BOT_ROSTER_PUBLIC_ORIGIN": "https://grok.invalid",
     "GROK_ROSTER_RELAY_TOKEN": "offline-roster",
   },

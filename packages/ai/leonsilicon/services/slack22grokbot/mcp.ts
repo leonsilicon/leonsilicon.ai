@@ -138,9 +138,9 @@ export async function serveMcp(request: Request, options: McpOptions): Promise<R
                 text: JSON.stringify({
                   ok: false,
                   error: {
-                    code: "slack22grokbot_error",
-                    message:
-                      "Grok operation is still pending. Reconnect with the same Idempotency-Key.",
+                    code: "pending",
+                    message: `Grok operation is still pending. Reconnect with Idempotency-Key ${key}.`,
+                    idempotency_key: key,
                   },
                 }),
               },
@@ -148,7 +148,11 @@ export async function serveMcp(request: Request, options: McpOptions): Promise<R
             isError: true,
           });
         }
-        const value = result.ok ? result.value : result;
+        const value = result.ok
+          ? result.value
+          : result.error.code === "unknown" && key
+            ? { ...result, error: { ...result.error, idempotency_key: key } }
+            : result;
         return answer({
           content: [{ type: "text", text: JSON.stringify(value) }],
           isError: !result.ok,
@@ -156,7 +160,9 @@ export async function serveMcp(request: Request, options: McpOptions): Promise<R
       } catch {
         return fail(
           -32603,
-          "Grok relay is temporarily unavailable. Retry with the same Idempotency-Key.",
+          key
+            ? `Grok relay is temporarily unavailable. Retry with Idempotency-Key ${key}.`
+            : "Grok relay is temporarily unavailable.",
         );
       }
     }

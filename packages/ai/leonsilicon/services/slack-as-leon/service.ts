@@ -418,7 +418,7 @@ export class SlackAsLeon {
    */
   async grokThread(args: { channel: string; threadTs: string; after?: string; team?: string }) {
     const { channel } = await this.#grokTarget(args.channel, args.threadTs);
-    const scope = args.team || this.#relayTeam ? await this.#grokScope(channel, args) : null;
+    const scope = args.team ? await this.#grokScope(channel, args) : null;
     if (args.after !== undefined && !TS.test(args.after))
       throw new Refused("after must be a Slack timestamp");
     if (scope) {
@@ -513,7 +513,7 @@ export class SlackAsLeon {
     team?: string;
   }) {
     const { channel } = await this.#grokTarget(args.channel, args.threadTs);
-    const scoped = Boolean(args.team || this.#relayTeam);
+    const scoped = Boolean(args.team);
     const scope = scoped ? await this.#grokScope(channel, args) : null;
     if (scope?.archived) throw new Refused("The task channel is archived");
     const bot = args.bot;

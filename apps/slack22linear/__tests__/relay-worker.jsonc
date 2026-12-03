@@ -11,6 +11,7 @@
     "SLACK_LEON_USER_ID": "UOWNER",
     "SLACK_HERMES_USER_ID": "UHERMES",
     "LINEAR_SYNC_SLACK_SIGNING_SECRET": "signed-slack-fixture",
+    "LINEAR_WEBHOOK_SECRET": "signed-linear-fixture",
     "LINEAR_SYNC_ADMIN_TOKEN": "admin-fixture",
   },
 }

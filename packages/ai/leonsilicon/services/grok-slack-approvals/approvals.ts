@@ -83,10 +83,13 @@ export class GrokSlackApprovals {
     const result = await this.sweep.tick(input);
     if (!(await freshWrite(this.options))) return result;
     const jobs = await this.options.state.readyAnswers(this.options.clock.now());
-    if (jobs.length) {
-      const { id, option, reserved } = jobs[0];
-      await this.tellAfter(this.answer(id, reserved, option, undefined, 5_000), reserved.channel);
-    }
+    await Promise.allSettled(
+      jobs
+        .slice(0, 4)
+        .map(({ id, option, reserved }) =>
+          this.tellAfter(this.answer(id, reserved, option, undefined, 5_000), reserved.channel),
+        ),
+    );
     return { hot: result.hot || jobs.length > 0 };
   }
 
@@ -276,11 +279,19 @@ export class GrokSlackApprovals {
     const startedAt = performance.now();
     const options = this.options;
     const cancel = { result: { kind: "canceled" }, note: openAgain } as const;
-    if (!(await state.mayAct(id, clock.now())) || !(await freshWrite(options))) {
-      return cancel;
-    }
+    const retry = async (provenNotAttempted = false): Promise<Outcome> => {
+      const now = clock.now();
+      if (option === "submit") {
+        await state.finish(id, cancel.result, now);
+        return cancel;
+      }
+      await state.retryAnswer(id, now, now + 4_000, provenNotAttempted);
+      return { result: { kind: "uncertain" } };
+    };
+    if (!(await state.mayAct(id, clock.now()))) return cancel;
+    if (!(await freshWrite(options))) return retry();
     const list = await within(Math.min(1_000, budgetMs), (signal) =>
-      roster.cards([key], signal),
+      roster.cards([key], signal, options.requireActionVersion ? key : undefined),
     ).catch(() => undefined);
     const matches =
       list?.ok === true && Array.isArray(list.cards)
@@ -288,54 +299,61 @@ export class GrokSlackApprovals {
         : [];
     const current = matches.length === 1 ? matches[0] : undefined;
     const expectedAction = current ? await shownDigest(current) : undefined;
+    const unavailable = Array.isArray(list?.unavailable) && list.unavailable.includes(key);
+    if (
+      unavailable ||
+      list?.ok !== true ||
+      (options.requireActionVersion && list.exact !== key) ||
+      (options.requireActionVersion && current?.state === "pending" && !current.actionVersion)
+    )
+      return retry();
     if (!expectedAction || current?.state !== "pending" || expectedAction !== reserved.digest) {
-      if (option === "submit" || list?.ok === true) {
-        await state.finish(id, cancel.result, clock.now());
-        return cancel;
-      }
-      return { result: { kind: "uncertain" } };
+      await state.finish(id, cancel.result, clock.now());
+      return cancel;
     }
+    if (!(await freshWrite(options)) || performance.now() - startedAt >= budgetMs) return retry();
     if (!(await state.beginAnswer(id, clock.now()))) return { result: { kind: "uncertain" } };
-    if (!(await freshWrite(options)) || !(await state.mayAct(id, clock.now()))) {
-      outcome = cancel;
-    } else {
-      try {
-        const result = await within(budgetMs - (performance.now() - startedAt), (signal) =>
-          roster.answer(
-            {
-              key,
-              option,
-              expectedAction,
-              interactionId: id,
-              ...(values && Object.keys(values).length ? { values } : {}),
-            },
-            signal,
-          ),
-        );
-        const safeDetail = option !== "submit" && !reserved.formPreviouslySubmitted;
-        if (result?.ok === false) {
-          const error = typeof result.error === "string" ? result.error : "";
-          const refusal =
-            error && (safeDetail || safeRefusals.has(error))
-              ? clip("Grok Bot didn't take that: " + error, 150)
-              : openAgain;
-          outcome = { result: { kind: "denied", refusal }, note: refusal };
-        } else if (result?.ok === true && (result.done === true || result.done === undefined)) {
-          const label = reserved.card.options?.find(({ id: choice }) => choice === option)?.label;
-          const reason =
-            option === "submit"
-              ? "Sent from Slack"
-              : (safeDetail && typeof result.outcome === "string" && clip(result.outcome, 400)) ||
-                (label ? label + " (from Slack)" : "Answered from Slack");
-          outcome = { result: { kind: "closed", outcome: reason } };
-        } else if (result?.ok === true && result.done === false && result.note === partial) {
-          outcome = { result: { kind: "partial" }, note: partial };
-        } else {
-          outcome = { result: { kind: "uncertain" }, note: unconfirmed };
-        }
-      } catch {
+    const remaining = budgetMs - (performance.now() - startedAt);
+    if (remaining <= 0) return retry(true);
+    try {
+      const result = await within(remaining, (signal) =>
+        roster.answer(
+          {
+            key,
+            option,
+            expectedAction,
+            ...(current.actionVersion ? { expectedVersion: current.actionVersion } : {}),
+            interactionId: id,
+            ...(values && Object.keys(values).length ? { values } : {}),
+          },
+          signal,
+        ),
+      );
+      const safeDetail = option !== "submit" && !reserved.formPreviouslySubmitted;
+      if (result?.ok === false && result.notAttempted === true) {
+        return retry(true);
+      } else if (result?.ok === false) {
+        const error = typeof result.error === "string" ? result.error : "";
+        const refusal =
+          error && (safeDetail || safeRefusals.has(error))
+            ? clip("Grok Bot didn't take that: " + error, 150)
+            : openAgain;
+        outcome = { result: { kind: "denied", refusal }, note: refusal };
+      } else if (result?.ok === true && (result.done === true || result.done === undefined)) {
+        const label = reserved.card.options?.find(({ id: choice }) => choice === option)?.label;
+        const reason =
+          option === "submit"
+            ? "Sent from Slack"
+            : (safeDetail && typeof result.outcome === "string" && clip(result.outcome, 400)) ||
+              (label ? label + " (from Slack)" : "Answered from Slack");
+        outcome = { result: { kind: "closed", outcome: reason } };
+      } else if (result?.ok === true && result.done === false && result.note === partial) {
+        outcome = { result: { kind: "partial" }, note: partial };
+      } else {
         outcome = { result: { kind: "uncertain" }, note: unconfirmed };
       }
+    } catch {
+      outcome = { result: { kind: "uncertain" }, note: unconfirmed };
     }
     values = undefined;
     if (outcome.result.kind === "uncertain") report?.("card_answer_unconfirmed", { key });

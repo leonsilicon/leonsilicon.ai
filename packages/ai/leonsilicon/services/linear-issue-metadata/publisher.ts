@@ -147,6 +147,41 @@ export class LinearMetadata {
     return this.status();
   }
 
+  inspectAttempts() {
+    return this.#store.unresolved().map((row) => ({ ...target(row), signature: row.signature }));
+  }
+
+  async resolveAbsent(
+    input: MetadataTarget & { signature: string; expectedGeneration: number },
+  ): Promise<boolean> {
+    const state = this.#store.state();
+    if (state.enabled || this.#active || !/^[a-f0-9]{64}$/.test(input.signature)) return false;
+    const pending = this.#store
+      .unresolved()
+      .find(
+        (row) =>
+          row.type === input.type &&
+          row.room_id === (input.roomId ?? "") &&
+          row.signature === input.signature,
+      );
+    const record = pending && this.#store.attemptPayload(pending);
+    if (!record) return false;
+    const mode = await this.#options.directory.mode();
+    if (
+      mode.mode !== "off" ||
+      mode.generation !== input.expectedGeneration ||
+      this.#store.state().epoch !== state.epoch
+    )
+      return false;
+    const cleared = await this.#options.account.resolveAbsentMetadata?.({
+      ...write(record),
+      expectedGeneration: mode.generation,
+    });
+    if (!cleared || this.#store.state().epoch !== state.epoch) return false;
+    this.#store.removeAttempt(record);
+    return true;
+  }
+
   async journalChanged(wake: JournalWake): Promise<"accepted" | "disabled" | "superseded"> {
     const state = this.#store.state();
     if (!state.enabled || !this.#options.source) return "disabled";
@@ -465,9 +500,22 @@ export class LinearMetadata {
         (await this.#plan(source, rooms, version, epoch))
       ) {
         const desired = this.#store.desiredAttempt(record);
-        if (!desired && reservation === "missing") {
-          this.#store.removeAttempt(record);
-          return true;
+        if (!desired && this.#current(version, epoch)) {
+          const payload = this.#store.attemptPayload(record);
+          if (
+            reservation === "missing" ||
+            (payload &&
+              (await this.#options.account
+                .abandonUnsentMetadata?.({
+                  ...write(payload),
+                  expectedGeneration: version.generation,
+                  expectedDirectoryRevision: version.revision,
+                })
+                .catch(() => false)))
+          ) {
+            this.#store.removeAttempt(record);
+            return true;
+          }
         }
         if (desired && this.#current(version, epoch)) {
           const result = await this.#options.account

@@ -178,7 +178,8 @@ class Mcp:
                     continue
                 if session and not read and (exc.status is None or exc.status >= 500 or exc.status == 429):
                     raise RemoteError(
-                        "The remote tool outcome is unknown. Check its receipt before retrying.", "unknown",
+                        f"The remote tool outcome is unknown. Retry with idempotency key {key} to check its receipt."
+                        if key else "The remote tool outcome is unknown. Check its receipt before retrying.", "unknown",
                     ) from None
                 raise
 

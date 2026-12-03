@@ -89,9 +89,9 @@ const completionNote =
   "The task bot stays until its issue is Done and the issue's Slack channel is archived, then it is deleted without another call. Until then, follow-ups in this Slack thread still reach it.";
 const cursorPattern = /^\d{13,}:[^\n\r\u2028\u2029]+$/;
 
-export const toolError = (message: string): ToolResult<never> => ({
+export const toolError = (message: string, code = "slack22grokbot_error"): ToolResult<never> => ({
   ok: false,
-  error: { code: "slack22grokbot_error", message },
+  error: { code, message },
 });
 const ok = <T>(value: T): ToolResult<T> => ({ ok: true, value });
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
@@ -188,6 +188,8 @@ export class RelayTools {
 
   async start(name: GrokTool, args: Record<string, unknown>, key?: string): Promise<ToolSnapshot> {
     try {
+      if (name === "grok_bots" || name === "grok_bot_read")
+        await this.runtime.checkLive(this.runtime.generation);
       if (name === "grok_bots") return await this.bots();
       if (name === "grok_bot_read") return await this.read(args);
       if (name !== "grok_bot_send" && name !== "grok_task_complete")
@@ -422,7 +424,22 @@ export class RelayTools {
   releaseClaim(item: QueueItem, id: string) {
     if (item.followUp) return;
     const slot = "launch:" + identifier(item.thread);
-    if (this.store.get<string>("relay_meta", slot) === id) this.store.delete("relay_meta", slot);
+    if (this.store.get<string>("relay_meta", slot) === id) {
+      this.store.delete("relay_meta", slot);
+      this.store.delete("relay_meta", "launch-receipt:" + identifier(item.thread));
+    }
+  }
+
+  private markLaunchReceipt(item: QueueItem, id: string, eventId: string) {
+    if (item.followUp) return;
+    const key = identifier(item.thread);
+    if (this.store.get<string>("relay_meta", "launch:" + key) === id)
+      this.store.put("relay_meta", "launch-receipt:" + key, {
+        id,
+        eventId,
+        thread: item.thread,
+        at: this.now(),
+      });
   }
 
   async fresh(
@@ -473,6 +490,7 @@ export class RelayTools {
       fresh: (reconciling) =>
         this.fresh(plan.item, plan.target, plan.routeId, generation, reconciling),
       onReceipt: (eventId) => {
+        this.markLaunchReceipt(plan.item, id, eventId);
         const reply: ReplyWindow = {
           target: plan.target,
           thread: plan.item.thread,
@@ -502,7 +520,7 @@ export class RelayTools {
     });
   }
 
-  finishReply(id: string, op: ToolIntent, wait: ReplyWindow) {
+  finishReply(id: string, op: ToolIntent, wait: ReplyWindow, readError?: string) {
     const replies = this.shape(ordered(wait.messages), wait.target);
     const budget = this.runtime.budget();
     this.finish(
@@ -520,9 +538,11 @@ export class RelayTools {
         budget: { used: budget.used, limit: budget.limit },
         replies,
         cursor: replies.at(-1)?.sortKey ?? wait.baseline,
-        note: replies.length
-          ? "The bot may still send more. Call grok_bot_read with this cursor to check later."
-          : `No reply within ${wait.seconds}s. Grok bots often take minutes; call grok_bot_read with this cursor later. Do not resend.`,
+        note:
+          readError ??
+          (replies.length
+            ? "The bot may still send more. Call grok_bot_read with this cursor to check later."
+            : `No reply within ${wait.seconds}s. Grok bots often take minutes; call grok_bot_read with this cursor later. Do not resend.`),
       }),
     );
   }
@@ -541,22 +561,20 @@ export class RelayTools {
       });
     } catch (error) {
       if (this.now() < end) throw error;
-      this.finish(
+      this.finishReply(
         id,
         op,
-        toolError(
-          "Grok reply history was unavailable at the end of the wait. Read the bot directly before sending again.",
-        ),
+        wait,
+        "Grok reply history was unavailable at the end of the wait. Read the bot directly before sending again.",
       );
       return;
     }
-    if (page.floor > wait.cursor + 1) {
-      this.finish(
+    if ((page.roomFloor ?? Math.max(0, page.floor - 1)) > wait.cursor) {
+      this.finishReply(
         id,
         op,
-        toolError(
-          "Grok reply journal coverage was lost. Read the bot directly before sending again.",
-        ),
+        wait,
+        "Grok reply journal coverage was lost. Read the bot directly before sending again.",
       );
       return;
     }
@@ -576,7 +594,11 @@ export class RelayTools {
     const updated = {
       ...wait,
       messages,
-      cursor: Math.max(wait.cursor, page.cursor, page.entries.at(-1)?.rev ?? 0),
+      cursor: Math.max(
+        wait.cursor,
+        page.scannedThrough ?? page.cursor,
+        page.entries.at(-1)?.rev ?? 0,
+      ),
       quietUntil,
     };
     if (this.now() >= next && !page.more) {
@@ -645,13 +667,21 @@ export class RelayTools {
         this.releaseClaim(saved.plan.item, id);
       }
       if (error instanceof Refusal || attempt.attempts >= 8) {
+        const matrix =
+          saved.plan && this.store.get<{ state: string }>("operation", "matrix:" + saved.plan.key);
+        const unknown =
+          !(error instanceof BridgeFailure) &&
+          (matrix?.state === "pending" ||
+            matrix?.state === "parked" ||
+            !(error instanceof Refusal));
         this.finish(
           id,
           saved,
           toolError(
-            error instanceof Refusal
+            !unknown && error instanceof Refusal
               ? error.message
               : "Grok tool result is unresolved. Reconcile it before sending again.",
+            unknown ? "unknown" : undefined,
           ),
         );
         return;
@@ -662,15 +692,19 @@ export class RelayTools {
 
   async flush(room: string, generation: number, deadline: number) {
     const queue = this.store.rows<PendingItem>("outbox", { scope: room, limit: 100 });
-    const first = queue.find(
-      ({ id, value }) =>
-        value.generation === generation &&
+    const threads = new Set<string>();
+    const first = queue.find(({ id, value }) => {
+      const thread = identifier(value.thread);
+      if (value.generation !== generation || threads.has(thread)) return false;
+      threads.add(thread);
+      return (
         (value.holdUntil ?? 0) <= this.now() &&
         (value.followUp ||
           this.store.get("operation", "batch:" + id) ||
-          !this.store.get("relay_meta", "launch:" + identifier(value.thread)) ||
-          this.routes.find(value.thread)),
-    );
+          !this.store.get("relay_meta", "launch:" + thread) ||
+          this.routes.find(value.thread))
+      );
+    });
     if (!first && queue.length) this.runtime.schedule("flush", room, this.runtime.defer(10_000));
     if (!first || first.value.generation !== generation) return;
     if (this.store.get("retired", room)) {
@@ -815,8 +849,12 @@ export class RelayTools {
             if (this.now() >= deadline) throw new Error("Grok flush budget elapsed");
           }
         },
-        onReceipt: () => {
-          for (const item of batch.ids) this.store.delete("outbox", item);
+        onReceipt: (eventId) => {
+          for (const id of batch.ids) {
+            const item = this.store.get<PendingItem>("outbox", id);
+            if (item) this.markLaunchReceipt(item, batchId, eventId);
+            this.store.delete("outbox", id);
+          }
           this.store.delete("operation", batchId);
           if (this.ports.approvals) this.runtime.schedule("cards", "", this.now());
           if (this.store.count("outbox", room))
@@ -829,7 +867,19 @@ export class RelayTools {
         error instanceof BridgeFailure ||
         intent?.state === "failed" ||
         (error instanceof Refusal && !intent);
-      if (!definite && intent?.state !== "parked") throw error;
+      if (!definite && intent?.state !== "parked") {
+        this.store.atomic(() => {
+          this.store.put(
+            "outbox",
+            first.id,
+            { ...first.value, holdUntil: this.runtime.defer(15_000) },
+            room,
+            first.at,
+          );
+          this.runtime.schedule("flush", room, this.runtime.defer(100));
+        });
+        return;
+      }
       this.store.atomic(() => {
         for (const itemId of batch.ids) {
           const item = this.store.get<PendingItem>("outbox", itemId);

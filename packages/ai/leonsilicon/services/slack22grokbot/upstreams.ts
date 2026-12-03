@@ -21,11 +21,15 @@ export interface Upstream {
 
 class UpstreamStatus extends Error {
   readonly status: number;
-  constructor(status: number) {
+  readonly notAttempted: boolean;
+  constructor(status: number, notAttempted = false) {
     super("Grok relay upstream HTTP " + status);
     this.status = status;
+    this.notAttempted = notAttempted;
   }
 }
+
+export class GrokEffectNotAttempted extends Error {}
 
 async function request<T>(upstream: Upstream, path: string, body?: object): Promise<T> {
   if (!upstream.token) throw new Error("Grok relay upstream is not configured");
@@ -46,8 +50,14 @@ async function request<T>(upstream: Upstream, path: string, body?: object): Prom
     }),
   );
   if (!upstreamResponse.ok) {
-    await upstreamResponse.body?.cancel();
-    throw new UpstreamStatus(upstreamResponse.status);
+    const result: unknown =
+      path === "/slack22grokbot/message" && upstreamResponse.status === 400
+        ? await readBoundedJson(upstreamResponse, 4096).catch(() => null)
+        : (await upstreamResponse.body?.cancel(), null);
+    throw new UpstreamStatus(
+      upstreamResponse.status,
+      isRecord(result) && result.notAttempted === true,
+    );
   }
   if (!upstreamResponse.body) throw new Error("Missing Grok relay upstream response");
   const init = {
@@ -79,8 +89,18 @@ export function slackPuppet(upstream: Upstream): SlackPuppet {
           throw new Refusal("Slack no longer authorizes the task thread");
         throw error;
       }),
-    mirror: (thread, post) =>
-      request(upstream, "/slack22grokbot/message", { ...threadWire(thread), ...post }),
+    mirror: async (thread, post) => {
+      try {
+        return await request(upstream, "/slack22grokbot/message", {
+          ...threadWire(thread),
+          ...post,
+        });
+      } catch (error) {
+        if (error instanceof UpstreamStatus && error.notAttempted)
+          throw new GrokEffectNotAttempted("Slack refused the mirror before writing");
+        throw error;
+      }
+    },
     async findMarker(marker) {
       const response = await request<Record<string, unknown>>(
         { ...upstream, token: upstream.markerToken ?? upstream.token },
@@ -113,14 +133,16 @@ async function rosterCall(
     !isRecord(wire) ||
     wire.id !== 1 ||
     !isRecord(wire.result) ||
-    wire.result.isError === true ||
     !Array.isArray(wire.result.content) ||
     typeof wire.result.content[0]?.text !== "string"
   ) {
     throw new Error("Grok roster returned no matching tool result");
   }
   const decoded: unknown = JSON.parse(wire.result.content[0].text);
-  if (!isRecord(decoded) || decoded.ok !== true) throw new Error("Grok roster refused the request");
+  if (isRecord(decoded) && decoded.ok === false && decoded.notAttempted === true)
+    throw new GrokEffectNotAttempted("Grok roster refused the effect before dispatch");
+  if (wire.result.isError === true || !isRecord(decoded) || decoded.ok !== true)
+    throw new Error("Grok roster refused the request");
   return decoded;
 }
 

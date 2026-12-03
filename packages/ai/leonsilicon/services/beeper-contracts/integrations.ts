@@ -90,6 +90,8 @@ export interface GrokCardField {
 }
 
 export interface GrokCard {
+  /** Opaque identity of the full provider target and option mapping on the scoped API. */
+  actionVersion?: string;
   key: string;
   bot: string;
   type: string;
@@ -107,6 +109,33 @@ export interface GrokCard {
   expires_at?: number;
   slack?: { channel: string; thread_ts: string };
   onepassword?: JsonObject;
+}
+
+export interface ScopedGrokCardRead {
+  track: string[];
+  /** When present, read only this card's bot transcript. */
+  exact?: string;
+}
+
+export interface ScopedGrokCardList {
+  ok: true;
+  cards: GrokCard[];
+  gone: string[];
+  /** Echo the exact key only when the scoped request was isolated to that bot. */
+  exact?: string;
+  /** Tracked keys for which the scoped read could not establish the current card. */
+  unavailable?: string[];
+  hot: boolean;
+}
+
+export interface ScopedGrokAnswer {
+  key: string;
+  option: string;
+  expectedAction: string;
+  /** Exact provider version displayed to the actor. */
+  expectedVersion: string;
+  interactionId: string;
+  values?: Record<string, string>;
 }
 
 export interface GrokAdmin {

@@ -21,8 +21,9 @@ import {
   validSlackTs,
 } from "#policy";
 import { type Route, RelayRuntime } from "#runtime";
+import { GrokEffectNotAttempted } from "#upstreams";
 
-interface Mirror {
+export interface Mirror {
   started: string;
   slackTs?: string;
   digest?: string;
@@ -141,6 +142,7 @@ export class RelayRoutes {
     this.store.atomic(() => {
       this.runtime.saveRoute(route);
       this.store.delete("relay_meta", "launch:" + identifier(thread));
+      this.store.delete("relay_meta", "launch-receipt:" + identifier(thread));
       this.runtime.schedule("mirror", bot.id, this.runtime.now());
       this.runtime.schedule("forward", bot.id, this.runtime.now());
     });
@@ -309,12 +311,20 @@ export class RelayRoutes {
     }
     await this.runtime.checkLive(generation);
     this.store.put("mirror", id, { ...pending, attemptDigest: digest }, route.rosterId);
-    const result = await this.ports.slack.mirror(route.thread, {
-      eventId: event.eventId,
-      bot: route.name,
-      text,
-      ...(pending.slackTs ? { slackTs: pending.slackTs } : {}),
-    });
+    const result = await this.ports.slack
+      .mirror(route.thread, {
+        eventId: event.eventId,
+        bot: route.name,
+        text,
+        ...(pending.slackTs ? { slackTs: pending.slackTs } : {}),
+      })
+      .catch((error: unknown) => {
+        if (error instanceof GrokEffectNotAttempted) {
+          if (pending.slackTs) this.store.put("mirror", id, pending, route.rosterId);
+          else this.store.delete("mirror", id);
+        }
+        throw error;
+      });
     if (
       !validSlackTs(result.ts) ||
       result.ts === route.thread.root ||
@@ -541,7 +551,11 @@ export class RelayRoutes {
     this.store.put("operation", id, { generation }, "roster-pending", this.runtime.now());
     try {
       await this.ports.roster.remove(route.rosterId, route.name);
-    } catch {
+    } catch (error) {
+      if (error instanceof GrokEffectNotAttempted) {
+        this.store.delete("operation", id);
+        return "the roster refused deletion before dispatch";
+      }
       if ((await this.ports.roster.list()).some((item) => item.id === route.rosterId))
         return "its deletion receipt is unresolved";
     }

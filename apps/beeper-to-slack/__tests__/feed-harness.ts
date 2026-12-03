@@ -160,6 +160,23 @@ export class TestInbox implements FeedInbox {
     return { ...this.state };
   }
 
+  async deliverySnapshot(input: { roomId: string; eventId: string; revision: number }) {
+    await this.changes({ after: input.revision - 1, roomId: input.roomId, limit: 1 });
+    await this.mode();
+    const room = this.directory.get(input.roomId);
+    const entry = this.entries.get(input.eventId);
+    return this.state.mode === "live" &&
+      room &&
+      entry &&
+      entry.rev === input.revision &&
+      !entry.redacted &&
+      !this.roomFailure &&
+      !this.stuck &&
+      this.floor < input.revision
+      ? { generation: this.state.generation, room: { ...room }, entry: { ...entry } }
+      : null;
+  }
+
   async callInbox<N extends Parameters<FeedInbox["callInbox"]>[0]>(): Promise<
     ToolResult<import("@-/ai.leonsilicon.services.beeper-contracts").ToolOutput[N]>
   > {

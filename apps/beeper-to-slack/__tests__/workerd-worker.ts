@@ -25,6 +25,7 @@ export class TestSlackFeed extends DurableObject<Env> {
       journalHead: () => peer.journalHead(origin.origin),
       mode: () => peer.mode(origin.origin),
       changes: (input) => peer.changes(origin.origin, input),
+      feedDeliverySnapshot: (_, input) => peer.deliverySnapshot(origin.origin, input),
       rooms: (ids) => peer.rooms(origin.origin, ids),
       senderNames: () => peer.senderNames(origin.origin),
       callInbox: (name) => peer.callInbox<typeof name>(origin.origin),

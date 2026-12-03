@@ -3,6 +3,7 @@ import {
   isRecord,
   readBoundedJson,
   type AccountMode,
+  type FeedDeliveryReader,
   type FeedName,
   type SlackPuppet,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
@@ -17,13 +18,14 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-to-slack";
 
 export interface FeedRuntime extends FeedVariables {
-  BEEPER_INBOX: FeedInbox & {
-    consumerMode?(feed: FeedName): Promise<AccountMode>;
-    feedChanges?(
-      feed: FeedName,
-      input: Parameters<FeedInbox["changes"]>[0],
-    ): ReturnType<FeedInbox["changes"]>;
-  };
+  BEEPER_INBOX: Omit<FeedInbox, "deliverySnapshot"> &
+    Partial<FeedDeliveryReader> & {
+      consumerMode?(feed: FeedName): Promise<AccountMode>;
+      feedChanges?(
+        feed: FeedName,
+        input: Parameters<FeedInbox["changes"]>[0],
+      ): ReturnType<FeedInbox["changes"]>;
+    };
   SLACK_MARKERS?: Pick<SlackPuppet, "findMarker">;
   SLACK_MARKER_READER?: { fetch(request: Request): Promise<Response> };
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
@@ -78,6 +80,10 @@ export function feedEngine(
       mode: () => inbox.consumerMode?.(config.name) ?? inbox.mode(),
       journalHead: () => inbox.journalHead(),
       changes: (input) => inbox.feedChanges?.(config.name, input) ?? inbox.changes(input),
+      deliverySnapshot: async (input) => {
+        if (!inbox.feedDeliverySnapshot) throw new Error("Feed dispatch snapshot unavailable");
+        return inbox.feedDeliverySnapshot(config.name, input);
+      },
       journalRetentionFloor: inbox.journalRetentionFloor
         ? () => inbox.journalRetentionFloor!()
         : undefined,

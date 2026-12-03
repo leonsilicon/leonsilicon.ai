@@ -24,7 +24,13 @@ import {
   readGoFixture,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { GrokRelayCore } from "#relay";
-import { grokAdmin, linearIssues, slackPuppet, type Upstream } from "#upstreams";
+import {
+  GrokEffectNotAttempted,
+  grokAdmin,
+  linearIssues,
+  slackPuppet,
+  type Upstream,
+} from "#upstreams";
 import { grokCatalog, serveMcp } from "#mcp";
 import {
   busy,
@@ -773,6 +779,7 @@ test("tool names, schemas, instructions and authenticated MCP text envelope foll
   assert.equal((await rpc("tools/list", {}, "offline", "https://other.test")).status, 403);
   const listed = (await (await rpc("tools/list")).json()) as { result: { tools: unknown } };
   assert.deepEqual(listed.result.tools, golden.tools);
+  await f.relay.enable(true, 1);
   const out = (await (await rpc("tools/call", { name: "grok_bots" })).json()) as {
     result: { isError: boolean; content: { text: string }[] };
   };
@@ -781,6 +788,161 @@ test("tool names, schemas, instructions and authenticated MCP text envelope foll
     ok: true,
     bots: [{ name: "Grok Bot", chatID: parent, lastActivity: null }],
   });
+});
+
+test("the named Grok reader remains inert across restart in shadow", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  f.setMode("shadow", 2);
+  f.restart();
+  f.relay.ports.inbox.rooms = async () => {
+    throw new Error("shadow contacted directory");
+  };
+  f.relay.ports.inbox.callInbox = async () => {
+    throw new Error("shadow contacted history");
+  };
+  for (const name of ["grok_bots", "grok_bot_read"] as const) {
+    const result = await f.relay.start(name, { bot: "Grok Bot" });
+    assert.ok("ok" in result && !result.ok);
+  }
+});
+
+test("a saved archived batch reconciles independently of a second launch on the same parent", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const second = f.up.slack.addChannel("next");
+  const secondRoot = f.up.slack.post(second.id, "second root");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.message(parent, "$busy", "still working");
+  await f.relay.start("grok_bot_send", f.args("first assignment"), "first-queued");
+  await f.drain();
+  await f.relay.start(
+    "grok_bot_send",
+    { ...f.args("second assignment"), slack_channel: second.id, slack_thread_ts: secondRoot.ts },
+    "second-queued",
+  );
+  await f.drain();
+  f.relay.ports.reserveSend = async () => {
+    throw new Error("first account reservation was lost");
+  };
+  await f.drain(61_000);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.relay.store.count("operation", "matrix-pending"), 1);
+  f.channel.is_archived = true;
+  f.restart();
+  await f.drain(15_000);
+  await f.drain(100);
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, /second assignment/);
+});
+
+test("an archived Grok intent settles its exact receipt without another Matrix write", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  f.loseNextSend();
+  const input = {
+    key: "exact-matrix-key",
+    room: parent,
+    text: "original bytes",
+    generation: 1,
+    budgeted: false,
+  };
+  await assert.rejects(f.relay.runtime.matrix({ ...input, async fresh() {} }));
+  assert.equal(f.sends.length, 1);
+  f.restart();
+  f.relay.ports.sender.grokSendReceipt = async (attempt) => {
+    assert.deepEqual(attempt, {
+      roomId: input.room,
+      idempotencyKey: input.key,
+      text: input.text,
+      expectedGeneration: 1,
+    });
+    return {
+      status: "sent",
+      room_id: input.room,
+      event_id: f.sends[0].id,
+      txn_id: "prior-txn",
+      deduplicated: true,
+      bridge_status: { status: "pending" },
+    };
+  };
+  const confirmed = await f.relay.runtime.matrix({
+    ...input,
+    async fresh() {
+      throw new Error("The Slack root is archived");
+    },
+  });
+  assert.equal(confirmed, f.sends[0].id);
+  assert.equal(f.attempts.length, 1);
+});
+
+test("a proven pre-dispatch mirror refusal recovers the journal cursor after restart", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.relay.ports.slack.mirror = async () => {
+    throw new GrokEffectNotAttempted("late archive check");
+  };
+  f.message(task, "$refused", "task result");
+  await f.relay.journalChanged(f.notice());
+  await f.drain(1_500);
+  assert.equal(f.mirrorPosts, 0);
+  f.restart();
+  await f.drain(15_000);
+  assert.equal(f.mirrorPosts, 1);
+  assert.equal(f.relay.status().routes[0].beeperCursor, 1);
+});
+
+test("a parent receipt without a task bot remains inspectable and requires a fenced exact release", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  await f.drain();
+  await f.relay.start(
+    "grok_bot_send",
+    { ...f.args("parent only"), wait_seconds: 0 },
+    "parent-only",
+  );
+  await f.drain();
+  f.restart();
+  const launch = f.relay.inspectEffects().launches[0];
+  assert.equal(launch.proof, f.sends[0].id);
+  assert.equal(launch.overdue, false);
+  const input = { kind: "launch", id: launch.id, proof: launch.proof } as const;
+  assert.equal(await f.relay.resolveEffect(input, 1), false);
+  await f.relay.enable(false, 1);
+  f.clock.advance(10 * 60_000);
+  assert.equal(f.relay.inspectEffects().launches[0].overdue, true);
+  assert.equal(await f.relay.resolveEffect({ ...input, proof: "$other" }, 1), false);
+  assert.equal(await f.relay.resolveEffect(input, 1), true);
+  assert.deepEqual(f.relay.inspectEffects().launches, []);
+});
+
+test("reply wait uses its room floor and preserves the Matrix receipt after genuine loss", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  const original = f.relay.ports.inbox.changes.bind(f.relay.ports.inbox);
+  let lost = false;
+  f.relay.ports.inbox.changes = async (request) => {
+    const page = await original(request);
+    return { ...page, floor: 10_000, roomFloor: lost ? 8_000 : 0, scannedThrough: page.head };
+  };
+  await f.relay.start("grok_bot_send", { ...f.args(), wait_seconds: 120 }, "scoped-wait");
+  await f.drain();
+  assert.deepEqual(await f.relay.snapshot("scoped-wait"), { pending: true });
+  lost = true;
+  await f.drain(3_001);
+  const result = toolSend(await f.relay.snapshot("scoped-wait"));
+  assert.equal(result.sent.messageID, f.sends[0].id);
+  assert.match(result.note, /coverage was lost/);
 });
 
 test("ambiguous names and receipts never redirect a send or falsely count a budget debit", async (t) => {
@@ -913,6 +1075,31 @@ test("an authoritative retirement check cannot delete after the Slack channel re
   await f.relay.start("grok_task_complete", f.args(), "closing-reopened");
   await f.drain();
   assert.deepEqual(f.up.grok.removed, []);
+});
+
+test("a proved pre-dispatch retirement refusal retries only after fresh checks on reopen", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.channel.is_archived = true;
+  f.up.linear.snapshot.records.push({
+    channelId: f.channel.id,
+    identifier: "TEST-9",
+    statusName: "Done",
+    statusType: "completed",
+  });
+  f.relay.ports.roster.remove = async () => {
+    throw new GrokEffectNotAttempted("roster failed before deletion");
+  };
+  await f.relay.start("grok_task_complete", f.args(), "closing-refused");
+  await f.drain();
+  assert.ok(f.up.grok.bots.has("task-id"));
+  assert.deepEqual(f.relay.inspectEffects().retirements, []);
+  f.restart();
+  await f.drain(120_000);
+  assert.equal(f.up.grok.bots.has("task-id"), false);
 });
 
 test("an explicit browser approval is bound to the exact assignment and Slack root", async (t) => {

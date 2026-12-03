@@ -4,15 +4,29 @@ import {
   type GrokToolInput,
   type JournalWake,
   type JsonObject,
+  type SlackThread,
   type SlackThreadWake,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { importLegacy, exportLegacy, resumeLegacyQueue } from "#legacy";
-import { validChannel, validSlackTs } from "#policy";
+import { taskName, validChannel, validSlackTs } from "#policy";
 import type { RelayPorts } from "#ports";
-import { RelayRoutes } from "#routes";
+import { RelayRoutes, type Mirror } from "#routes";
 import { type Job, RelayRuntime } from "#runtime";
 import type { RelayStorage } from "#store";
 import { RelayTools, type ToolSnapshot } from "#tools";
+
+export type RelayResolution =
+  | { kind: "mirror"; id: string; proof: string; ts: string | null }
+  | { kind: "retire" | "launch"; id: string; proof: string };
+
+interface LaunchReceipt {
+  id: string;
+  thread: SlackThread;
+  eventId: string;
+  at: number;
+}
+
+const launchWait = 10 * 60_000;
 
 export class GrokRelayCore {
   readonly runtime: RelayRuntime;
@@ -226,6 +240,84 @@ export class GrokRelayCore {
 
   snapshot(key: string) {
     return this.tools.snapshot(key);
+  }
+
+  inspectEffects() {
+    return {
+      mirrors: this.store
+        .rows<Mirror>("mirror", { limit: 100 })
+        .flatMap(({ id, value }) =>
+          !value.slackTs ? [{ id, proof: value.attemptDigest, since: value.started }] : [],
+        ),
+      retirements: this.store
+        .rows("operation", { scope: "roster-pending", limit: 100 })
+        .map(({ id, at }) => ({ id, proof: String(at) })),
+      launches: this.store.storage
+        .exec("SELECT id, value FROM relay_meta WHERE id LIKE 'launch-receipt:%' LIMIT 100")
+        .toArray()
+        .map((entry) => {
+          const value = JSON.parse(String(entry.value)) as LaunchReceipt;
+          return {
+            id: String(entry.id),
+            proof: value.eventId,
+            thread: value.thread,
+            overdue: this.now() - value.at >= launchWait,
+          };
+        }),
+    };
+  }
+
+  async resolveEffect(input: RelayResolution, generation: number): Promise<boolean> {
+    const fenced = () =>
+      !this.runtime.enabled &&
+      !this.processing &&
+      !this.runtime.running.size &&
+      this.runtime.generation === generation;
+    if (!fenced()) return false;
+    if (input.kind === "mirror") {
+      const pending = this.store.get<Mirror>("mirror", input.id);
+      if (!pending || pending.slackTs || pending.attemptDigest !== input.proof) return false;
+      const [rosterId] = JSON.parse(input.id) as string[];
+      const route = this.runtime.route(rosterId);
+      if (!route || input.ts === route.thread.root) return false;
+      if (input.ts)
+        this.store.put(
+          "mirror",
+          input.id,
+          { ...pending, slackTs: input.ts, digest: pending.attemptDigest, parked: false },
+          rosterId,
+        );
+      else this.store.delete("mirror", input.id);
+      return true;
+    }
+    if (input.kind === "retire") {
+      const pending = this.store
+        .rows("operation", { scope: "roster-pending", limit: 100 })
+        .find(({ id, at }) => id === input.id && String(at) === input.proof);
+      if (!pending) return false;
+      this.store.delete("operation", input.id);
+      return true;
+    }
+    if (!input.id.startsWith("launch-receipt:")) return false;
+    const launch = this.store.get<LaunchReceipt>("relay_meta", input.id);
+    if (!launch || launch.eventId !== input.proof || this.now() - launch.at < launchWait)
+      return false;
+    const found = (await this.ports.roster.list()).some(
+      (bot) => bot.name === taskName(launch.thread),
+    );
+    const claim = "launch:" + input.id.slice("launch-receipt:".length);
+    if (
+      found ||
+      this.routes.find(launch.thread) ||
+      !fenced() ||
+      this.store.get("relay_meta", claim) !== launch.id
+    )
+      return false;
+    this.store.atomic(() => {
+      this.store.delete("relay_meta", claim);
+      this.store.delete("relay_meta", input.id);
+    });
+    return true;
   }
 
   async repairRequest(input: Parameters<NonNullable<RelayPorts["box"]>["request"]>[0]) {

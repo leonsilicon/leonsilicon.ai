@@ -474,3 +474,70 @@ test("replays the desired payload when the publisher reserved it before reaching
   assert.equal(f.matrix.accounts.get(issue)?.state, "Executing");
   assert.equal(restarted.status().ambiguous, 0);
 });
+
+test("a superseded reserved digest can be abandoned before the first Matrix PUT after restart", async (t) => {
+  const f = fixture("synthetic-token");
+  t.after(f.close);
+  const publish = f.account.publishMetadataChecked.bind(f.account);
+  const read = f.account.readMetadata.bind(f.account);
+  let reserved: JsonObject | undefined;
+  let abandoned = false;
+  f.account.publishMetadataChecked = (input) => {
+    if (!abandoned && input.type === "ai.leonsilicon.linear.issue") {
+      reserved = input.record;
+      throw new Error("account restarted after reservation and before PUT");
+    }
+    return publish(input);
+  };
+  f.account.readMetadata = async (input) => ({
+    ...(await read(input)),
+    reservation: reserved ? "present" : "missing",
+  });
+  f.account.abandonUnsentMetadata = async (input) => {
+    assert.deepEqual(input.record, reserved);
+    assert.equal(input.expectedGeneration, 1);
+    assert.equal(f.matrix.accounts.has(issue), false);
+    reserved = undefined;
+    abandoned = true;
+    return true;
+  };
+  await f.publisher.setEnabled(true);
+  await f.fire();
+  assert.equal(f.publisher.status().ambiguous, 1);
+  Object.assign(f.snapshot.records[0], { state: "Done" });
+  const restarted = f.open();
+  await f.fire(restarted);
+  await f.fire(restarted);
+  assert.equal(f.matrix.accounts.get(issue)?.state, "Done");
+  assert.equal(restarted.status().ambiguous, 0);
+});
+
+test("fenced operator absence clears only the inspected Linear digest", async (t) => {
+  const f = fixture("synthetic-token");
+  t.after(f.close);
+  const publish = f.account.publishMetadataChecked.bind(f.account);
+  f.account.publishMetadataChecked = (input) =>
+    input.type === "ai.leonsilicon.linear.issue" ? Promise.resolve("unknown") : publish(input);
+  await f.publisher.setEnabled(true);
+  await f.fire();
+  const inspected = f.open();
+  const [attempt] = inspected.inspectAttempts();
+  let resolutions = 0;
+  f.account.resolveAbsentMetadata = async (input) => {
+    assert.equal(input.expectedGeneration, 2);
+    assert.equal(input.record.state, "Executing");
+    resolutions++;
+    return true;
+  };
+  assert.equal(await inspected.resolveAbsent({ ...attempt, expectedGeneration: 2 }), false);
+  await inspected.setEnabled(false);
+  f.directory.policy.mode = "off";
+  f.directory.policy.generation = 2;
+  assert.equal(
+    await inspected.resolveAbsent({ ...attempt, signature: "a".repeat(64), expectedGeneration: 2 }),
+    false,
+  );
+  assert.equal(await inspected.resolveAbsent({ ...attempt, expectedGeneration: 2 }), true);
+  assert.equal(resolutions, 1);
+  assert.deepEqual(inspected.inspectAttempts(), []);
+});
