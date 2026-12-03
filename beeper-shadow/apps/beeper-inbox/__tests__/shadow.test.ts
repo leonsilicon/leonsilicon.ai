@@ -298,7 +298,7 @@ async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver, recoverU
 void test(
   "shadow receives direct bridge keys, preserves the old pusher and retires the exact device",
   { timeout: 100_000 },
-  async () => {
+  async (t) => {
     let matrix: FakeHomeserver;
     const calls: string[] = [];
     const local = await listenLocal((request) => {
@@ -404,6 +404,29 @@ void test(
       );
       assert.equal(calls.length, beforeBlocked);
       await mode("off", shadow.generation);
+      await t.test(
+        "a pinned export shares its rows' seven-day deadline",
+        { todo: "Review 6" },
+        async () => {
+          const expiresAt = Date.now() + 5_000;
+          await json(
+            runtime,
+            "/fixture/shadow-retention?receivedAt=" + (expiresAt - 7 * 86_400_000),
+          );
+          const frozen = await http(runtime, "/admin/export/journal");
+          assert.equal(frozen.status, 200);
+          const [manifest, ...rows] = (await frozen.text()).trimEnd().split("\n");
+          assert.match(rows.join("\n"), /\$shadow-member/);
+          const { datasetId } = JSON.parse(manifest) as { datasetId: string };
+
+          await setTimeout(Math.max(0, expiresAt - Date.now() + 10));
+          const visible = await json<{ visible: string[] }>(runtime, "/fixture/shadow-retention");
+          assert.deepEqual(visible.visible, ["$shadow-owner"]);
+          const reread = await http(runtime, "/admin/export/journal?datasetId=" + datasetId);
+          if (reread.ok) assert.doesNotMatch(await reread.text(), /\$shadow-member/);
+          else assert.equal(reread.status, 503);
+        },
+      );
       const age = () =>
         json<{ keys: number; journal: string[]; visible: string[] }>(
           runtime,
