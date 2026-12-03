@@ -117,3 +117,54 @@ test("serverless Grok thread reads keep a forged marker attributed and reject Sl
     /outside the local Grok relay/,
   );
 });
+
+test("review: adding the Codex workspace value changes a legacy Grok thread request", async () => {
+  const channel = "C12345678";
+  const threadTs = "1800000000.000001";
+  const team = "T12345678";
+  const token = "fixture-only";
+  const publicOrigin = "https://slack-puppet.invalid";
+  const calls: string[] = [];
+  const slack: SlackCall = async (method) => {
+    calls.push(method);
+    switch (method) {
+      case "auth.test":
+        return { ok: true, team_id: team, user_id: "U12345678" };
+      case "conversations.info":
+        return { ok: true, channel: { id: channel, is_shared: true } };
+      case "conversations.replies":
+        return { ok: true, messages: [{ ts: threadTs }] };
+      default:
+        throw new Error("Unexpected fake Slack method");
+    }
+  };
+  const request = async (relayTeam?: string) => {
+    const service = new SlackAsLeon(
+      { maxPerHour: 30, blockedUsers: [], maxWaitSeconds: 150 },
+      slack,
+      memoryRateStore(),
+      { relayTeam },
+    );
+    return createHandler(
+      { token, publicOrigin },
+      service,
+    )(
+      new Request(publicOrigin + "/slack22grokbot/thread", {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ channel, threadTs }),
+      }),
+    );
+  };
+
+  assert.equal((await request()).status, 200);
+  assert.ok(!calls.includes("auth.test"));
+  calls.length = 0;
+  // The current app passes the Codex workspace alias as relayTeam even for the legacy bearer.
+  const duringShadow = await request(team);
+  assert.ok(calls.includes("auth.test"));
+  assert.equal(duringShadow.status, 400);
+  assert.deepEqual(await duringShadow.json(), {
+    error: "Slack channel or thread is outside the local Grok relay",
+  });
+});
