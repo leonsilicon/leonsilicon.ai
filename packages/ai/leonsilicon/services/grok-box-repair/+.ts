@@ -1,1 +1,4 @@
-// oxlint-disable unicorn/no-empty-file -- Reserved for this package's public exports.
+export { enrollmentPath, redactBoxEnrollment } from "#bootstrap";
+export { boxRepairHttp, boxEnrollmentHttp } from "#http";
+export { GrokBoxRepairCore, type BoxRepairOptions, type RepairHost } from "#repair";
+export type { BoxStorage } from "#store";
