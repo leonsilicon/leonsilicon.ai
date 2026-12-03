@@ -537,19 +537,21 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 		setup := setupCommand(release{commit: boxCommit, up: sha("up.sh"), broker: sha("broker.mjs")}, "tok", "")
 		mustEqual(t, h.sends()[0]["text"], any(upkeepBlock(setup)+"\n\nexport the report\n\n"+taskBlock))
 
-		// The plugin asks for a repair in Hermes's shared folder; within a minute the parent bot gets
-		// the setup as a message of its own, and the plugin can read how it went.
+		// Older Paperclip workers write requestedAt. The relay still sends the setup to the parent
+		// bot within a minute and publishes the status the plugin reads.
 		shared := filepath.Join(hermesHome, "grok-box-browser")
 		if err := os.MkdirAll(shared, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		request, _ := json.Marshal(map[string]any{"at": time.Now().UnixMilli()})
+		request, _ := json.Marshal(map[string]any{"requestedAt": time.Now().UnixMilli(), "detail": "HTTP 502"})
 		if err := os.WriteFile(filepath.Join(shared, "repair-request.json"), request, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(boxEvery + time.Second)
 		sends := h.sends()
-		mustEqual(t, len(sends), 2)
+		if len(sends) != 2 {
+			t.Fatalf("got %d sends, want the task send and the standalone repair send", len(sends))
+		}
 		mustEqual(t, sends[1]["room_id"], any("!parent:beeper.local"))
 		mustEqual(t, sends[1]["text"], any(repairMessage(setup)))
 		mustMatch(t, sends[1]["idempotency_key"].(string), `^direct-`)
