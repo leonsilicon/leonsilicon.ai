@@ -98,9 +98,11 @@ export function clampCount(limit: number | undefined, fallback: number, max: num
 }
 
 export class Journal {
+  private readonly redactText: (text: string) => string;
   private readonly storage: AccountStorage;
 
-  constructor(storage: AccountStorage) {
+  constructor(storage: AccountStorage, redactText: (text: string) => string = (text) => text) {
+    this.redactText = redactText;
     this.storage = storage;
   }
 
@@ -167,13 +169,15 @@ export class Journal {
       sender,
       sourceId,
       replaces,
-      text,
+      text: originalText,
       type,
       ts,
-      html,
+      html: originalHtml,
       replyTo,
       attachments,
     } = message;
+    const text = this.redactText(originalText);
+    const html = originalHtml === null ? null : this.redactText(originalHtml);
     const old = this.#find(eventId);
     if (
       old &&

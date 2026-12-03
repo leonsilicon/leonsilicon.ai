@@ -358,6 +358,21 @@ export class Receive {
       });
     });
     this.storage.transactionSync(() => {
+      const changed = [...new Set([...input.deviceLists.changed, ...input.deviceLists.left])];
+      if (changed.length) {
+        const revision =
+          selectOne(
+            this.storage.sql.exec<{ revision: number }>(
+              "SELECT COALESCE(MAX(revision),0)+1 AS revision FROM crypto_device_change",
+            ),
+          )?.revision ?? 1;
+        for (const userId of changed)
+          this.storage.sql.exec(
+            "INSERT OR REPLACE INTO crypto_device_change VALUES (?,?)",
+            userId,
+            revision,
+          );
+      }
       for (const row of messages) this.#removeRow(round, sections.device, row.ordinal);
       if (first)
         this.storage.sql.exec(

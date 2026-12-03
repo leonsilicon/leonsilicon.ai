@@ -4,12 +4,11 @@ The Worker serves authenticated Grok MCP over Streamable HTTP and exports the SQ
 Durable Object under the fixed name `relay`. Its private `GrokService` receives journal and Slack
 thread wake hints. Its private `GrokRepairHost` provides the box module's budgeted parent send.
 
-The checked `wrangler.bootstrap.jsonc` is the inert bootstrap. Assembly promotes it to `wrangler.jsonc`
-with the deploy task and discovery tests, then adds the service bindings and route.
-No credentials are in this package. The persisted relay switch starts off and requires both complete
-settings and a matching live account generation before any outbound work. A minute Cron rearms
-enabled work after a lost alarm. See the [relay ports](../../packages/ai/leonsilicon/services/slack22grokbot/README.md)
-for binding and readback contracts.
+The checked `wrangler.jsonc` describes the connected topology, including approval and repair state.
+The persisted relay switch starts off and requires complete settings and a matching live account
+generation before outbound work. A minute Cron rearms enabled work after a lost alarm. See the
+[relay ports](../../packages/ai/leonsilicon/services/slack22grokbot/README.md) for binding and readback
+contracts and the [runbook](../beeperd/SERVERLESS-RUNBOOK.md) for bootstrap order.
 
 | HTTP                                         | Capability                                                                                                                                                                                                                           |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -18,6 +17,7 @@ for binding and readback contracts.
 | `POST /slack/interactivity`                  | Approval module validates the raw Slack signature and payload. Requires a live relay and the approvals binding.                                                                                                                      |
 | `POST /repair/request`, `GET /repair/status` | `SLACK22GROKBOT_REPAIR_TOKEN`                                                                                                                                                                                                        |
 | `POST /box/health`                           | `SLACK22GROKBOT_HEARTBEAT_TOKEN`                                                                                                                                                                                                     |
+| `POST /box/enroll`                           | Single-use grant bound to the approved release and origin.                                                                                                                                                                           |
 | `PUT /admin/mode`                            | `SLACK22GROKBOT_ADMIN_TOKEN`, body `{enabled,expectedGeneration}`. The response includes active route/cursor and in-flight/unresolved counts. Fence and wait for in-flight work to settle or quarantine it before switching writers. |
 
 The test configuration binds the real Worker and Durable Object to named test entrypoints. All

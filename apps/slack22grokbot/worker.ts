@@ -1,7 +1,7 @@
 import { setTimeout } from "node:timers/promises";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import type { DurableObjectState, ScheduledController } from "@cloudflare/workers-types/index.ts";
-import type { Slack22GrokbotBindings } from "#bindings";
+import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
   isRecord,
   readBoundedJson,
@@ -15,6 +15,7 @@ import {
   type InboxService,
   type JournalWake,
   type JsonObject,
+  type SlackMarker,
   type SlackThreadWake,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
@@ -27,11 +28,23 @@ import {
   type ApprovalRelay,
   type RelayBox,
 } from "@-/ai.leonsilicon.services.slack22grokbot";
+import {
+  GrokSlackApprovals,
+  approvalRoster,
+  approvalSlack,
+  type ApprovalStatePort,
+} from "@-/ai.leonsilicon.services.grok-slack-approvals";
+import { GrokApprovalStateObject } from "@-/ai.leonsilicon.services.grok-slack-approvals/worker";
+import { boxEnrollmentHttp } from "@-/ai.leonsilicon.services.grok-box-repair";
+import { GrokBoxRepair } from "@-/ai.leonsilicon.services.grok-box-repair/worker";
+
+export { GrokApprovalStateObject, GrokBoxRepair };
 
 interface ServiceFetcher {
   fetch(request: Request): Promise<Response>;
 }
-interface RelayEnv extends Slack22GrokbotBindings {
+interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
+  ASSETS?: Assets;
   BEEPER_INBOX?: InboxService;
   BEEPER_GROK_SENDER?: GrokSender;
   SLACK_PUPPET?: ServiceFetcher;
@@ -39,7 +52,16 @@ interface RelayEnv extends Slack22GrokbotBindings {
   LINEAR_METADATA?: ServiceFetcher;
   GROK_APPROVALS?: ApprovalRelay;
   GROK_BOX?: RelayBox;
+  GROK_BOX_STATE?: DurableObjectNamespace<GrokBoxRepair>;
+  APPROVAL_STATE?: { getByName(name: string): ApprovalStatePort };
+  APPROVAL_SLACK?: ServiceFetcher;
+  GROK_REPAIR_GATE?: { canWrite(): Promise<boolean> };
   SLACK22GROKBOT_TEAM_ID?: string;
+  SLACK22GROKBOT_APP_ID?: string;
+  SLACK22GROKBOT_SLACK_SIGNING_SECRET?: string;
+  SLACK22GROKBOT_SLACK_BOT_TOKEN?: string;
+  SLACK_LEON_USER_ID?: string;
+  SLACK_PUPPET_MARKER_READ_TOKEN?: string;
   SLACK22GROKBOT_MCP_TOKEN?: string;
   SLACK22GROKBOT_ADMIN_TOKEN?: string;
   SLACK22GROKBOT_REPAIR_TOKEN?: string;
@@ -113,7 +135,7 @@ export class GrokRelay extends DurableObject<RelayEnv> {
         roster: grokAdmin(roster),
         issues: env.LINEAR_ISSUE_METADATA_TOKEN ? () => linearIssues(linear) : undefined,
         approvals: env.GROK_APPROVALS,
-        box: env.GROK_BOX,
+        box: env.GROK_BOX ?? env.GROK_BOX_STATE?.getByName("repair"),
         hermesUserId: env.SLACK_HERMES_USER_ID,
         team: env.SLACK22GROKBOT_TEAM_ID ?? "",
         enabled: Boolean(
@@ -215,6 +237,93 @@ export class GrokRepairHost extends WorkerEntrypoint<RelayEnv> {
   }
 }
 
+export class GrokControls extends WorkerEntrypoint<RelayEnv> {
+  async status() {
+    return { ...(await relay(this.env).status()), approvals: await this.approvals() };
+  }
+  private approvals() {
+    return this.env.SLACK22GROKBOT_SLACK_BOT_TOKEN
+      ? this.env.APPROVAL_STATE?.getByName("approvals").status()
+      : null;
+  }
+  async setEnabled(enabled: boolean, generation: number) {
+    const status = await relay(this.env).enable(enabled, generation);
+    const cards = await this.approvals();
+    return {
+      ...status,
+      approvals: cards,
+      unresolved: status.unresolved + (cards?.unresolved ?? 0),
+    };
+  }
+}
+
+async function readMarker(env: RelayEnv, marker: SlackMarker) {
+  if (!env.SLACK_PUPPET || !env.SLACK_PUPPET_MARKER_READ_TOKEN) return { uncertain: true as const };
+  const response = await env.SLACK_PUPPET.fetch(
+    new Request("https://slack-puppet.internal/internal/beeper/slack-marker", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + env.SLACK_PUPPET_MARKER_READ_TOKEN,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(marker),
+      signal: AbortSignal.timeout(5_000),
+    }),
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    return { uncertain: true as const };
+  }
+  const data = await readBoundedJson(response, 4096);
+  if (isRecord(data) && typeof data.ts === "string") return { ts: data.ts };
+  if (isRecord(data) && data.missing === true) return { missing: true as const };
+  return { uncertain: true as const };
+}
+
+export class GrokApprovals extends WorkerEntrypoint<RelayEnv> implements ApprovalRelay {
+  private controller() {
+    const env = this.env;
+    const {
+      APPROVAL_STATE,
+      SLACK22GROKBOT_TEAM_ID: team,
+      SLACK22GROKBOT_APP_ID: app,
+      SLACK_LEON_USER_ID: owner,
+      SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
+      SLACK22GROKBOT_SLACK_BOT_TOKEN: slackToken,
+      GROK_BOT_ROSTER_MCP_TOKEN: rosterToken,
+    } = env;
+    if (
+      !APPROVAL_STATE ||
+      !team ||
+      !app ||
+      !owner ||
+      !signingSecret ||
+      !slackToken ||
+      !rosterToken ||
+      !env.GROK_ROSTER
+    )
+      return;
+    return new GrokSlackApprovals({
+      settings: { team, app, owner, signingSecret },
+      clock: systemClock,
+      state: APPROVAL_STATE.getByName("approvals"),
+      roster: approvalRoster(
+        upstream(env.GROK_ROSTER, env.GROK_BOT_ROSTER_PUBLIC_ORIGIN, rosterToken),
+      ),
+      slack: approvalSlack(upstream(env.APPROVAL_SLACK, "https://slack.com", slackToken)),
+      markers: { findMarker: (marker) => readMarker(env, marker) },
+      canWrite: () => relay(env).canWrite(),
+      waitUntil: (work) => this.ctx.waitUntil(work),
+    });
+  }
+  async tick(input: { activeUntil: number }) {
+    return (await this.controller()?.tick(input)) ?? { hot: false };
+  }
+  async interactivity(request: Request) {
+    return this.controller()?.interactivity(request) ?? off();
+  }
+}
+
 function repairRequest(body: unknown): BoxRepairRequest | undefined {
   if (
     !isRecord(body) ||
@@ -280,8 +389,12 @@ export default {
       });
     try {
       if (path === "/slack/interactivity" && request.method === "POST") {
-        if (!env.GROK_APPROVALS || !(await relay(env).canWrite())) return off();
+        if (!env.GROK_APPROVALS) return off();
         return env.GROK_APPROVALS.interactivity(request);
+      }
+      if (path === "/box/enroll" && request.method === "POST") {
+        const box = env.GROK_BOX_STATE?.getByName("repair");
+        return box ? boxEnrollmentHttp(request, box) : off();
       }
       if (path === "/admin/mode" && request.method === "PUT") {
         if (!(await authorized(request, env.SLACK22GROKBOT_ADMIN_TOKEN))) return unauthorized();
@@ -303,6 +416,7 @@ export default {
       }
       if (path === "/repair/request" && request.method === "POST") {
         if (!(await authorized(request, env.SLACK22GROKBOT_REPAIR_TOKEN))) return unauthorized();
+        if (!(await relay(env).canWrite())) return off();
         const input = repairRequest(await readBoundedJson(request, 4096));
         return input
           ? Response.json(await relay(env).repairRequest(input))
@@ -310,6 +424,7 @@ export default {
       }
       if (path === "/box/health" && request.method === "POST") {
         if (!(await authorized(request, env.SLACK22GROKBOT_HEARTBEAT_TOKEN))) return unauthorized();
+        if (!(await relay(env).canWrite())) return off();
         const input = heartbeat(await readBoundedJson(request, 4096));
         if (!input) return Response.json({ error: "invalid_heartbeat" }, { status: 400 });
         await relay(env).heartbeat(input);
@@ -318,9 +433,13 @@ export default {
     } catch {
       return off();
     }
-    return Response.json({ error: "not_found" }, { status: 404 });
+    return (
+      (env.ASSETS && (await serveSite(request, env.ASSETS))) ??
+      Response.json({ error: "not_found" }, { status: 404 })
+    );
   },
   async scheduled(_controller: ScheduledController, env: RelayEnv) {
+    if (!env.BEEPER_INBOX || (await env.BEEPER_INBOX.mode()).mode !== "live") return;
     await relay(env).watchdog();
   },
 };

@@ -69,10 +69,25 @@ export default defineConfig({
   },
   run: {
     tasks: {
+      "deploy:beeper-inbox": {
+        cache: false,
+        command:
+          "tsc --noEmit && vp build && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:beeper-to-slack": {
+        cache: false,
+        command:
+          "tsc --noEmit && cd apps/beeper-to-slack && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:slack22grokbot": {
+        cache: false,
+        command:
+          "tsc --noEmit && vp build && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
+      },
       test: {
         cache: false,
         command: [
-          "node --test",
+          "node --test --test-concurrency=4",
           `${ai}/configs/cloudflare/__tests__/*.test.ts`,
           `${ai}/configs/deploy-targets/__tests__/*.test.ts`,
           `${ai}/configs/env-file/__tests__/*.test.ts`,

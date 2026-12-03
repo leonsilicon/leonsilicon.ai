@@ -26,6 +26,9 @@ export const schema = `
     lease_until INTEGER, payload TEXT, PRIMARY KEY (kind, scope)
   );
   CREATE INDEX IF NOT EXISTS jobs_due ON jobs (due_at);
+  CREATE TABLE IF NOT EXISTS crypto_device_change (
+    user_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS sync_round (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL UNIQUE,
     from_token TEXT, next_token TEXT, phase TEXT NOT NULL, captured_at INTEGER NOT NULL,
@@ -133,11 +136,12 @@ export function migrate(storage: AccountStorage): void {
   const version = selectOne(
     storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
   )?.version;
-  if (version === 1) return;
-  if (version !== undefined) throw new Error("Unsupported Beeper account schema");
+  if (version === 2) return;
+  if (version !== undefined && version !== 1) throw new Error("Unsupported Beeper account schema");
   storage.transactionSync(() => {
     storage.sql.exec(schema);
-    storage.sql.exec("INSERT INTO beeper_account_schema VALUES (1)");
+    if (version === 1) storage.sql.exec("UPDATE beeper_account_schema SET version=2");
+    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (2)");
   });
 }
 

@@ -1,4 +1,11 @@
-import type { SlackPuppet } from "@-/ai.leonsilicon.services.beeper-contracts";
+import type { DurableObjectState } from "@cloudflare/workers-types/index.ts";
+import {
+  isRecord,
+  readBoundedJson,
+  type AccountMode,
+  type FeedName,
+  type SlackPuppet,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   FeedEngine,
   FeedSlack,
@@ -10,8 +17,37 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-to-slack";
 
 export interface FeedRuntime extends FeedVariables {
-  BEEPER_INBOX: FeedInbox;
+  BEEPER_INBOX: FeedInbox & { consumerMode?(feed: FeedName): Promise<AccountMode> };
   SLACK_MARKERS?: Pick<SlackPuppet, "findMarker">;
+  SLACK_MARKER_READER?: { fetch(request: Request): Promise<Response> };
+  SLACK_PUPPET_MARKER_READ_TOKEN?: string;
+  FEED_UPSTREAM?: { fetch(request: Request): Promise<Response> };
+}
+
+function markerReader(env: FeedRuntime): FeedRuntime["SLACK_MARKERS"] {
+  const binding = env.SLACK_MARKER_READER;
+  const token = env.SLACK_PUPPET_MARKER_READ_TOKEN;
+  if (!binding || !token) return env.SLACK_MARKERS;
+  return {
+    async findMarker(marker) {
+      const response = await binding.fetch(
+        new Request("https://slack-puppet.internal/internal/beeper/slack-marker", {
+          method: "POST",
+          signal: AbortSignal.timeout(5_000),
+          headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+          body: JSON.stringify(marker),
+        }),
+      );
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { uncertain: true };
+      }
+      const data = await readBoundedJson(response, 4096);
+      if (isRecord(data) && typeof data.ts === "string") return { ts: data.ts };
+      if (isRecord(data) && data.missing === true) return { missing: true };
+      return { uncertain: true };
+    },
+  };
 }
 
 export function feedEngine(
@@ -25,10 +61,18 @@ export function feedEngine(
   },
 ): FeedEngine {
   const settings = settingsFor(config.name, env);
+  const inbox = env.BEEPER_INBOX;
   return new FeedEngine({
     config,
     settings,
-    inbox: env.BEEPER_INBOX,
+    inbox: {
+      mode: () => inbox.consumerMode?.(config.name) ?? inbox.mode(),
+      journalHead: () => inbox.journalHead(),
+      changes: (input) => inbox.changes(input),
+      rooms: (ids) => inbox.rooms(ids),
+      senderNames: (ids) => inbox.senderNames(ids),
+      callInbox: (name, input) => inbox.callInbox(name, input),
+    },
     database: state.storage,
     alarm: state.storage,
     slack:
@@ -37,7 +81,7 @@ export function feedEngine(
         fetch: transport.fetch,
         baseURL: transport.slackURL,
         token: settings.slackToken,
-        markerReader: env.SLACK_MARKERS,
+        markerReader: markerReader(env),
       }),
     decisionsURL: transport.decisionsURL,
     fetch: transport.fetch,

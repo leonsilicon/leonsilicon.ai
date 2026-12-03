@@ -55,6 +55,8 @@ export interface AccountOptions {
   enqueue?: (wake: JournalWake) => Promise<void>;
   clock?: Clock;
   cadence?: Partial<SweepCadence>;
+  redactText?: (text: string) => string;
+  maintain?: () => Promise<void>;
   log?: (record: { job: JobKind; reason: string; attempts: number }) => void;
 }
 
@@ -135,7 +137,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     migrate(storage);
     this.#clock = options.clock ?? systemClock;
     this.#cadence = checkedSweepCadence(options.cadence);
-    this.#journal = new Journal(storage);
+    this.#journal = new Journal(storage, options.redactText);
     this.#directory = new Directory(storage);
     this.#events = new Events(storage, this.#journal, this.#directory);
     this.#receive = new Receive(storage, this.#directory, this.#events);
@@ -351,6 +353,14 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     await this.rearm();
   }
 
+  async requestBackup(): Promise<void> {
+    const state = this.#state();
+    if (state.mode !== "live" || state.signed_out) return;
+    const job = this.#job("keys");
+    if (!job?.lease_until && !job?.attempts) this.#setJob("keys", this.#clock.now(), 0);
+    await this.rearm();
+  }
+
   async directoryPage(input: { after?: string; limit?: number } = {}) {
     return this.#directory.page(input.after ?? null, input.limit ?? 100);
   }
@@ -370,6 +380,17 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       mutedAt: this.#state().muted_at,
       rebuilding: Boolean(this.#receive.round("directory")),
     };
+  }
+
+  deviceRevision(joined: readonly string[]) {
+    return (
+      selectOne(
+        this.storage.sql.exec<{ revision: number }>(
+          "SELECT COALESCE(MAX(revision),0) AS revision FROM crypto_device_change JOIN json_each(?) ON user_id=value",
+          JSON.stringify(joined),
+        ),
+      )?.revision ?? 0
+    );
   }
 
   async rooms(roomIds: string[]) {
@@ -648,6 +669,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
         this.#setJob("maintenance", now + (more ? continuation : minute), 0);
       });
+      if (state.mode === "live") await this.options.maintain?.();
       return;
     }
     if (!ctx) throw new Error("Account device was not loaded");

@@ -182,8 +182,17 @@ export async function auditBundle(input: {
 }) {
   const next = await inspectBundle(input.candidate, input.targetDeviceId);
   const differences: Record<string, { added: number; changed: number; removed: number }> = {};
+  const canonicalJournal = { added: 0, changed: 0, removed: 0 };
   if (input.baseline) {
     const previous = await inspectBundle(input.baseline);
+    for (const [id, digest] of next.journalPayloads) {
+      const old = previous.journalPayloads.get(id);
+      if (old === undefined) canonicalJournal.added++;
+      else if (old !== digest) canonicalJournal.changed++;
+    }
+    for (const id of previous.journalPayloads.keys()) {
+      if (!next.journalPayloads.has(id)) canonicalJournal.removed++;
+    }
     function forKind(kind: string) {
       return (differences[kind] ??= { added: 0, changed: 0, removed: 0 });
     }
@@ -196,5 +205,5 @@ export async function auditBundle(input: {
       if (!next.hashes.has(key)) forKind(row.kind).removed++;
     }
   }
-  return { ...next.summary, differences };
+  return { ...next.summary, differences, ...(input.baseline ? { canonicalJournal } : {}) };
 }

@@ -2,7 +2,7 @@
 
 The private Worker runs one SQLite `SlackFeed` Durable Object under each of the seven exact service names. Its default HTTP handler returns 404 and Wrangler disables public routing. The Worker has no tools.
 
-The checked Worker config is `wrangler.worker.jsonc` until assembly adds this app and its deploy task to the workspace registry. At assembly, move it to `wrangler.jsonc` and regenerate the binding types with the canonical path.
+`wrangler.jsonc` registers the private Worker and the seven named feed objects. The account binding supplies each feed's additional writer gate. `FeedControls` is available only to authorized Worker bindings. The optional Slack Puppet binding looks up exact feed-delivery metadata when the configured bot cannot read it.
 
 ## Assembly contracts
 

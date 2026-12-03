@@ -1,3 +1,4 @@
+import type { DurableObjectState } from "@cloudflare/workers-types/index.ts";
 import { DurableObject } from "cloudflare:workers";
 import { feedNames, type JournalWake } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { FeedEngine, Transport } from "@-/ai.leonsilicon.services.beeper-to-slack";

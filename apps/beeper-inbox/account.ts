@@ -1,0 +1,894 @@
+import { setTimeout } from "node:timers/promises";
+import { DurableObject } from "cloudflare:workers";
+import {
+  BeeperAccount as AccountController,
+  normalizeNetwork,
+  type DirectoryRoom,
+} from "@-/ai.leonsilicon.services.beeper-account";
+import {
+  feedNames,
+  isJsonObject,
+  type AccountMode,
+  type BackupKeyInstall,
+  type CodexFollowUpRequest,
+  type CodexRouteRequest,
+  type ConsumerName,
+  type Conversation,
+  type DeviceStatus,
+  type InboxAdminStatus,
+  type InboxCallOptions,
+  type InboxJournal,
+  type InboxStatus,
+  type InboxTool,
+  type JournalWake,
+  type ExportKind,
+  type JsonObject,
+  type MatrixIdentity,
+  type MatrixWakeHint,
+  type MetadataAccount,
+  type ModeChange,
+  type SessionHandover,
+  type ToolInput,
+  type ToolResult,
+  type ToolOutput,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import { openCryptoDevice } from "@-/ai.leonsilicon.services.beeper-crypto-device";
+import {
+  BeeperInbox,
+  CheckedMetadataWriter,
+  SendLedger,
+  createInboxMatrix,
+  type InboxAccount,
+  type InboxWriter,
+} from "@-/ai.leonsilicon.services.beeper-inbox";
+import { createMatrixClient, type MatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
+import {
+  BeeperMedia,
+  createMediaHandler,
+  createMatrixMediaTransport,
+  maxDownloadBytes,
+  maxUploadBytes,
+} from "@-/ai.leonsilicon.services.beeper-media";
+import { redactBoxEnrollment } from "@-/ai.leonsilicon.services.grok-box-repair";
+import { isDotNetwork } from "@-/ai.leonsilicon.services.slack22chatgpt";
+import {
+  codexObject,
+  defaultAppId,
+  defaultMatrixOrigin,
+  inboxPrincipal,
+  linearObject,
+  modeOff,
+  type Settings,
+} from "#config";
+import {
+  deviceKeys,
+  openSession,
+  sealSession,
+  sessionInput,
+  uploadDeviceSignature,
+  type SealedSession,
+} from "#device";
+import { StateMigration } from "#migration";
+
+type Gates = Partial<Record<ConsumerName, boolean>>;
+
+interface Setup {
+  sealed: SealedSession;
+  identity: MatrixIdentity;
+  keysUploaded: boolean;
+  signatureUploaded: boolean;
+  backupVersion?: string;
+  verifiedAt?: number;
+}
+
+const setupKey = "worker-session-v1";
+export const consumerNames: readonly ConsumerName[] = [
+  ...feedNames,
+  "slack22chatgpt",
+  "slack22grokbot",
+  "linear-issue-metadata",
+];
+const iso = (at: number | null) => (at == null ? null : new Date(at).toISOString());
+const offline = () => ({
+  ok: false as const,
+  error: { code: "unavailable", message: "the inbox is unavailable" },
+});
+
+function conversationFrom(room: DirectoryRoom): Conversation {
+  return {
+    room_id: room.roomId,
+    name: room.name,
+    network: room.network,
+    network_display_name: room.networkName,
+    bridge: room.bridge
+      ? {
+          protocol_id: room.protocolId,
+          bridge_bot: room.bridgeBot,
+          channel_name: room.bridge.channelName,
+          channel_id: room.channelId,
+          network_id: room.networkId,
+          account: room.bridge.receiver,
+          room_type: room.roomType,
+        }
+      : null,
+    is_direct: room.isDirect,
+    member_count: room.memberCount,
+    encrypted: room.encrypted,
+    last_activity: iso(room.lastEventTs),
+    is_muted: room.isMuted,
+    tags: room.tags,
+    participants: room.heroes,
+  };
+}
+
+export class BeeperAccount extends DurableObject<Settings> {
+  #account?: AccountController;
+  #runtime?: ReturnType<BeeperAccount["openDevice"]>;
+  #components?: ReturnType<BeeperAccount["openComponents"]>;
+  #ledger?: SendLedger;
+  #migration?: StateMigration;
+  #exporting = false;
+  #mutations = 0;
+  #changing = false;
+  readonly #started = Date.now();
+
+  #setup() {
+    return this.ctx.storage.kv.get<Setup>(setupKey);
+  }
+  #gates() {
+    return this.ctx.storage.kv.get<Gates>("consumer-gates") ?? {};
+  }
+
+  private controller() {
+    return (this.#account ??= new AccountController(this.ctx.storage, {
+      enqueue: this.env.BEEPER_JOURNAL_WAKE
+        ? (wake) => this.env.BEEPER_JOURNAL_WAKE!.send(wake)
+        : undefined,
+      loadDevice: (identity) => this.loadDevice(identity),
+      redactText: redactBoxEnrollment,
+      maintain: () => this.prune(),
+      cadence: {
+        ...(this.env.BEEPER_SWEEP_MS ? { ordinaryMs: Number(this.env.BEEPER_SWEEP_MS) } : {}),
+        ...(this.env.BEEPER_ACTIVE_SWEEP_MS
+          ? { activeGrokMs: Number(this.env.BEEPER_ACTIVE_SWEEP_MS) }
+          : {}),
+        ...(this.env.BEEPER_POST_SEND_SWEEP_MS
+          ? { afterSendMs: Number(this.env.BEEPER_POST_SEND_SWEEP_MS) }
+          : {}),
+      },
+      log: (entry) => console.warn({ service: "beeper-inbox", ...entry }),
+    }));
+  }
+
+  private modeState() {
+    if (!this.#setup()) return { ...modeOff, signed_out: 0 };
+    this.controller();
+    const row = this.ctx.storage.sql
+      .exec<{ mode: AccountMode["mode"]; generation: number; signed_out: number }>(
+        "SELECT mode,generation,signed_out FROM account WHERE id=1",
+      )
+      .one();
+    return row;
+  }
+
+  async mode(): Promise<AccountMode> {
+    const { mode, generation, signed_out } = this.modeState();
+    return { mode: signed_out ? "off" : mode, generation };
+  }
+
+  async consumerMode(consumer: ConsumerName): Promise<AccountMode> {
+    const { mode, generation } = await this.mode();
+    return {
+      mode: mode === "live" && this.#gates()[consumer] === true ? "live" : "off",
+      generation,
+    };
+  }
+
+  private async openDevice(setup: Setup) {
+    const session = await openSession(setup.sealed, this.env.BEEPER_INBOX_SESSION_WRAP_KEY);
+    const client = createMatrixClient(session, { requestTimeoutMs: 20_000 });
+    const crypto = await openCryptoDevice(this.ctx, setup.identity);
+    return { ...setup.identity, session, client, crypto };
+  }
+
+  private async loadDevice(identity?: MatrixIdentity) {
+    const setup = this.#setup();
+    if (
+      !setup ||
+      (identity &&
+        (identity.userId !== setup.identity.userId ||
+          identity.deviceId !== setup.identity.deviceId))
+    )
+      throw new Error("Matrix device unavailable");
+    this.#runtime ??= this.openDevice(setup);
+    try {
+      return await this.#runtime;
+    } catch (error) {
+      this.#runtime = undefined;
+      throw error;
+    }
+  }
+
+  private writer(purpose: Parameters<InboxAccount["writer"]>[0]): InboxWriter {
+    const setup = this.#setup();
+    const { mode, generation, signed_out } = this.modeState();
+    const gates = this.#gates();
+    return {
+      mode,
+      generation,
+      userId: setup?.identity.userId ?? "",
+      deviceId: setup?.identity.deviceId ?? "",
+      verified: Boolean(setup?.verifiedAt && !signed_out),
+      enabled:
+        mode === "live" &&
+        !signed_out &&
+        (purpose === "inbox" ||
+          gates[
+            { grok: "slack22grokbot", codex: "slack22chatgpt", linear: "linear-issue-metadata" }[
+              purpose
+            ] as ConsumerName
+          ] === true),
+      directoryRevision: setup ? this.controller().directoryStatus().revision : 0,
+    };
+  }
+
+  private async freshRoom(client: MatrixClient, owner: string, roomId: string) {
+    const joined = Object.keys(await client.joinedMembers(roomId));
+    if (!joined.includes(owner)) return null;
+    const bridges: { type: string; stateKey: string; content: JsonObject }[] = [];
+    let encrypted = false;
+    let name: string | null = null;
+    await client.roomState(roomId, (event) => {
+      if (event.outerType === "m.room.encryption") encrypted = true;
+      if (event.outerType === "m.room.name" && typeof event.content.name === "string")
+        name = event.content.name;
+      if (
+        ["m.bridge", "uk.half-shot.bridge"].includes(event.outerType) &&
+        bridges.length < 16 &&
+        event.stateKey !== undefined
+      )
+        bridges.push({ type: event.outerType, stateKey: event.stateKey, content: event.content });
+    });
+    const preferred = bridges.filter(({ type }) => type === "m.bridge");
+    const candidates = preferred.length ? preferred : bridges;
+    if (candidates.length > 1) return null;
+    const bridge = candidates[0]?.content;
+    const protocol = isJsonObject(bridge?.protocol) ? bridge.protocol : {};
+    const network = normalizeNetwork(typeof protocol.id === "string" ? protocol.id : undefined);
+    const bridgeSender =
+      typeof bridge?.bridgebot === "string" && bridge.bridgebot.startsWith("@")
+        ? bridge.bridgebot
+        : null;
+    const roomType = bridge?.["com.beeper.room_type"] ?? bridge?.["com.beeper.room_type.v2"];
+    const isDirect = roomType === "dm" || (joined.length === 2 && !name);
+    return { roomId, name, network, bridgeSender, isDirect, encrypted, joined };
+  }
+
+  private async openComponents() {
+    const { client, crypto, userId, deviceId } = await this.loadDevice();
+    const controller = this.controller();
+    const bucket = this.env.BEEPER_ATTACHMENTS;
+    if (!bucket) throw new Error("Private attachment storage unavailable");
+    const media = new BeeperMedia(
+      {
+        async get(key) {
+          const found = await bucket.get(key);
+          // Workers and Node declare separate types for the same web stream at this boundary.
+          return (
+            found && {
+              body: found.body as unknown as ReadableStream<Uint8Array>,
+              json: () => found.json(),
+            }
+          );
+        },
+        put: (key, body) => bucket.put(key, body),
+        delete: (keys) => bucket.delete(keys),
+        createMultipartUpload: (key) => bucket.createMultipartUpload(key),
+        list: (options) => bucket.list(options),
+      },
+      createMatrixMediaTransport(client),
+    );
+    const account: InboxAccount = {
+      status: () => this.inboxStatus(),
+      searchConversations: async (input) => {
+        if (input.refresh) await controller.requestDirectoryRefresh();
+        const found = controller.searchRooms({
+          offset: input.offset,
+          limit: input.limit,
+          query: input.query,
+          network: input.network,
+          isDirect: input.direct_only ? true : undefined,
+        });
+        return {
+          conversations: found.rooms.map(conversationFrom),
+          total: found.total,
+          refreshedAt: controller.directoryStatus().refreshedAt,
+        };
+      },
+      conversation: async (roomId) => {
+        const cached = controller.roomRecord(roomId);
+        if (cached) return conversationFrom(cached);
+        const room = await this.freshRoom(client, userId, roomId);
+        return room
+          ? {
+              room_id: roomId,
+              name: room.name,
+              network: room.network,
+              network_display_name: null,
+              bridge: null,
+              is_direct: room.isDirect,
+              member_count: room.joined.length,
+              encrypted: room.encrypted,
+              last_activity: null,
+              ...(room.isDirect && room.joined.length === 2
+                ? {
+                    direct_user_id: room.joined.find((member) => member !== userId),
+                  }
+                : {}),
+            }
+          : null;
+      },
+      senderNames: (ids) => controller.senderNames(ids),
+      sendRoom: (roomId) => this.freshRoom(client, userId, roomId),
+      writer: (purpose) => this.writer(purpose),
+      deviceRevision: (_roomId, joined) => controller.deviceRevision(joined),
+      watchBridge: (input) => controller.afterSend(input),
+      bridgeStatus: async ({ roomId, eventId, until }) => {
+        while (true) {
+          const receipt = controller.bridgeStatus(roomId, eventId);
+          if (receipt || !until || Date.now() >= until || (await this.mode()).mode !== "live")
+            return receipt;
+          await setTimeout(Math.min(200, Math.max(1, until - Date.now())));
+        }
+      },
+      backupOutbound: () => controller.requestBackup(),
+    };
+    const inbox = new BeeperInbox({
+      account,
+      database: this.ctx.storage,
+      matrix: createInboxMatrix(client, { unbundledEdits: true }),
+      crypto,
+      identity: { userId, deviceId },
+      media,
+      withCrypto: (run) => controller.withCrypto(run),
+      redactText: redactBoxEnrollment,
+      authorizeCodex: (input) => codexObject(this.env).authorize(input),
+      // The Codex alarm reconciles from the ledger. Awaiting a callback here could cycle
+      // through the same account as the initial receipt is checked.
+    });
+    this.#ledger = inbox.ledger;
+    return { inbox, media, metadata: new CheckedMetadataWriter(this.ctx.storage, client, account) };
+  }
+
+  private async components() {
+    try {
+      return await (this.#components ??= this.openComponents());
+    } catch (error) {
+      this.#components = undefined;
+      throw error;
+    }
+  }
+
+  private async prune() {
+    const kv = this.ctx.storage.kv;
+    const now = Date.now();
+    const retention = kv.get<{ next: number; index: number; cursor?: string }>("media-retention");
+    if (retention && retention.next > now) return;
+    (this.#ledger ??= new SendLedger(this.ctx.storage)).prune(now);
+    if (!this.env.BEEPER_ATTACHMENTS) return;
+    const kinds = ["uploads", "temporary", "downloads"] as const;
+    const index = retention?.index ?? 0;
+    const { media } = await this.components();
+    if (!this.writer("inbox").enabled) return;
+    const cursor = await media.prune(kinds[index], retention?.cursor);
+    if (cursor) kv.put("media-retention", { next: now, index, cursor });
+    else if (index + 1 < kinds.length) kv.put("media-retention", { next: now, index: index + 1 });
+    else kv.put("media-retention", { next: now + 86_400_000, index: 0 });
+  }
+
+  async status(): Promise<InboxAdminStatus> {
+    const setup = this.#setup();
+    if (!setup) return { ...modeOff, device: { state: "empty" }, pusherEnabled: false };
+    const { mode, generation, signed_out } = this.modeState();
+    const device: DeviceStatus = signed_out
+      ? { state: "signed_out", identity: setup.identity }
+      : setup.verifiedAt && setup.backupVersion
+        ? {
+            state: "verified",
+            identity: setup.identity,
+            verifiedAt: setup.verifiedAt,
+            backupVersion: setup.backupVersion,
+          }
+        : {
+            state: "pending",
+            identity: setup.identity,
+            stage: setup.keysUploaded ? "verification" : "keys",
+          };
+    const coverage = this.controller().coverage();
+    const head = await this.controller().journalHead();
+    return {
+      mode: signed_out ? "off" : mode,
+      generation,
+      device,
+      pusherEnabled: this.ctx.storage.kv.get<boolean>("pusher-enabled") === true,
+      journalHead: head.head,
+      directoryRevision: head.directoryRevision,
+      coveredSince: coverage.coveredSince,
+      pendingKeys: coverage.waitingForKeys,
+      ...(coverage.lastSuccessfulSync === null ? {} : { lastSyncOk: coverage.lastSuccessfulSync }),
+    };
+  }
+
+  private async inboxStatus(): Promise<InboxStatus> {
+    const admin = await this.status();
+    const coverage = this.#account?.coverage();
+    const stats = this.#account?.cryptoStats();
+    return {
+      service: "beeper-inbox",
+      version: "1",
+      healthy: coverage?.state === "covered",
+      state:
+        admin.device.state === "empty"
+          ? "needs_login"
+          : admin.mode !== "live"
+            ? admin.mode
+            : coverage?.state === "covered"
+              ? "ready"
+              : "starting",
+      started_at: new Date(this.#started).toISOString(),
+      booted_at: null,
+      account: admin.device.state === "empty" ? null : { ...admin.device.identity },
+      crypto: stats
+        ? {
+            records: stats.records,
+            record_bytes: stats.recordBytes,
+            wasm_bytes: stats.wasmMemoryBytes,
+            sqlite_bytes: stats.sqliteBytes,
+            growth_guard_reached: stats.growthGuardReached,
+          }
+        : null,
+      sync: coverage ? { ...coverage } : {},
+      journal: { head: admin.journalHead ?? 0 },
+      directory: this.#account?.directoryStatus() ?? null,
+      recent_sends: [],
+      decryption_errors_seen: coverage?.exhaustedKeys ?? 0,
+      limits: {
+        max_download_bytes: maxDownloadBytes,
+        max_upload_bytes: maxUploadBytes,
+        max_page: 100,
+      },
+      not_supported: [
+        "new conversations",
+        "deleting or editing messages",
+        "bridged thread history",
+      ],
+    };
+  }
+
+  async handover(input: SessionHandover): Promise<DeviceStatus> {
+    const { setupId } = input;
+    const trusted = this.env.BEEPER_MATRIX_ORIGIN ?? defaultMatrixOrigin;
+    const proposed = sessionInput(input.session, trusted);
+    if (
+      !proposed ||
+      typeof setupId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(setupId) ||
+      (new URL(trusted).protocol !== "https:" && !/^http:\/\/127\.0\.0\.1:\d+$/.test(trusted))
+    )
+      throw new Error("Invalid setup");
+    let saved = this.#setup();
+    if (!saved) {
+      const { userId, deviceId } = proposed;
+      const matrix = createMatrixClient(proposed);
+      const who = await matrix.request("GET", "/_matrix/client/v3/account/whoami");
+      if (!isJsonObject(who) || who.user_id !== userId || who.device_id !== deviceId)
+        throw new Error("Matrix session identity mismatch");
+      const sealed = await sealSession(proposed, this.env.BEEPER_INBOX_SESSION_WRAP_KEY, setupId);
+      await this.ctx.storage.sync();
+      saved = this.#setup();
+      if (!saved) {
+        saved = {
+          sealed,
+          identity: { userId, deviceId },
+          signatureUploaded: false,
+          keysUploaded: false,
+        };
+        this.ctx.storage.kv.put(setupKey, saved);
+      }
+    }
+    const { identity } = saved;
+    const previous = await openSession(saved.sealed, this.env.BEEPER_INBOX_SESSION_WRAP_KEY);
+    if (saved.sealed.setupId !== setupId || JSON.stringify(previous) !== JSON.stringify(proposed))
+      throw new Error("This account already has a different setup");
+    if (!saved.keysUploaded) {
+      await this.controller().recordDevice(identity, null);
+      await this.controller().withCrypto(async (device) => {
+        const latest = this.#setup()!;
+        if (latest.keysUploaded) return;
+        await device.crypto.flush(device.client.request);
+        this.ctx.storage.kv.put(setupKey, { ...latest, keysUploaded: true });
+      });
+    }
+    return (await this.status()).device;
+  }
+
+  async device() {
+    const { client, session } = await this.loadDevice();
+    return deviceKeys(client, session);
+  }
+
+  async accountData(type: string) {
+    const { client, userId } = await this.loadDevice();
+    const value = await client.request(
+      "GET",
+      "/_matrix/client/v3/user/" +
+        encodeURIComponent(userId) +
+        "/account_data/" +
+        encodeURIComponent(type),
+    );
+    if (!isJsonObject(value)) throw new Error("Missing Matrix verification data");
+    return value;
+  }
+
+  async backupVersion() {
+    const { client } = await this.loadDevice();
+    const version = await client.backupVersion();
+    const publicKey = version.auth_data.public_key;
+    if (
+      version.algorithm !== "m.megolm_backup.v1.curve25519-aes-sha2" ||
+      typeof publicKey !== "string"
+    )
+      throw new Error("Unsupported Matrix backup version");
+    return { version: version.version, algorithm: version.algorithm, publicKey };
+  }
+
+  async uploadSignatures(signed: JsonObject) {
+    const setup = this.#setup();
+    if (!setup?.keysUploaded || (await this.mode()).mode === "live")
+      throw new Error("Device setup unavailable");
+    const { client, crypto, session } = await this.loadDevice();
+    await uploadDeviceSignature(client, session, signed, crypto.identity());
+    this.ctx.storage.kv.put(setupKey, { ...this.#setup()!, signatureUploaded: true });
+  }
+
+  async installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus> {
+    const setup = this.#setup();
+    if (!setup?.signatureUploaded || (await this.mode()).mode === "live")
+      throw new Error("Device setup unavailable");
+    const version = await this.backupVersion();
+    if (version.version !== input.version) throw new Error("Matrix backup version changed");
+    const { crypto } = await this.loadDevice();
+    await this.controller().withCrypto(async () => {
+      if (!(await crypto.setBackupKey(input.base64, version.version, version.publicKey)))
+        throw new Error("Backup key does not match Matrix");
+      const verifiedAt = Date.now();
+      this.ctx.storage.kv.put(setupKey, {
+        ...this.#setup()!,
+        verifiedAt,
+        backupVersion: version.version,
+      });
+      await this.controller().recordDevice(setup.identity, verifiedAt);
+    });
+    return (await this.status()).device;
+  }
+
+  async pusher(enabled: boolean) {
+    const { mode } = await this.mode();
+    if (mode === "off") throw new Error("Enter shadow before changing the pusher");
+    const config = this.env;
+    if (!config.BEEPER_INBOX_PUSH_KEY || !config.BEEPER_INBOX_PUBLIC_ORIGIN)
+      throw new Error("Matrix pusher unconfigured");
+    const url = new URL("/_matrix/push/v1/notify", config.BEEPER_INBOX_PUBLIC_ORIGIN).href;
+    const appId = config.BEEPER_PUSH_APP_ID ?? defaultAppId;
+    const { client } = await this.loadDevice();
+    if (enabled)
+      await client.setPusher({
+        app_id: appId,
+        pushkey: config.BEEPER_INBOX_PUSH_KEY,
+        app_display_name: "Beeper Inbox",
+        device_display_name: "Cloudflare Worker",
+        lang: "en",
+        data: { url },
+      });
+    else {
+      await client.deletePusher(appId, config.BEEPER_INBOX_PUSH_KEY);
+      if (config.BEEPER_INBOX_PUSH_KEY_PREVIOUS)
+        await client.deletePusher(appId, config.BEEPER_INBOX_PUSH_KEY_PREVIOUS);
+    }
+    this.ctx.storage.kv.put("pusher-enabled", enabled);
+    return { enabled };
+  }
+
+  async wakeForPush(hint: MatrixWakeHint) {
+    if (!this.#setup() || this.ctx.storage.kv.get<boolean>("pusher-enabled") !== true) return;
+    await this.controller().wakeForPush(hint);
+  }
+
+  async changeMode(input: ModeChange) {
+    if (this.#changing) throw new Error("Mode change already running");
+    this.#changing = true;
+    try {
+      const previous = await this.mode();
+      if (input.expectedGeneration !== previous.generation)
+        throw new Error("Stale account generation");
+      if (!this.#setup()) {
+        if (input.mode !== "off") throw new Error("No account device");
+        return { ...modeOff, fenced: true, ambiguousOperations: [] };
+      }
+      if (this.ctx.storage.kv.get("migration-active"))
+        throw new Error("Finish the staged migration first");
+      const requested = input.consumers ?? {};
+      const previousGates = this.#gates();
+      const gates: Gates =
+        input.mode === "live" && previous.mode === "live" ? { ...previousGates } : {};
+      for (const name of consumerNames)
+        if (Object.hasOwn(requested, name)) {
+          if (requested[name] && (input.mode !== "live" || !this.configured(name)))
+            throw new Error("Consumer unavailable");
+          gates[name] = requested[name];
+        }
+      const controller = this.controller();
+      // Close local effects before doing RPC. The downstream gate reads this durable state.
+      this.ctx.storage.kv.put("consumer-gates", input.mode === "live" ? gates : {});
+      const actual = await controller.setMode(input.mode, previous.generation);
+      const ambiguous = (this.#ledger ??= new SendLedger(this.ctx.storage)).ambiguousOperations();
+      if (this.#mutations) ambiguous.push("account-in-flight");
+      const targets =
+        previous.mode !== actual.mode && actual.mode !== "live"
+          ? (Object.keys(previousGates) as ConsumerName[])
+          : (Object.keys(requested) as ConsumerName[]);
+      try {
+        for (const name of targets) {
+          const enabled = actual.mode === "live" && gates[name] === true;
+          if (name === "slack22chatgpt") {
+            const status = await codexObject(this.env).setEnabled(enabled);
+            if (!enabled && status?.parkedReplies) ambiguous.push("codex-parked");
+          } else if (name === "linear-issue-metadata") {
+            const status = await linearObject(this.env).setEnabled(enabled);
+            if (!enabled && status?.ambiguous) ambiguous.push("linear-metadata");
+          } else if (name === "slack22grokbot") {
+            if (enabled) this.ctx.storage.kv.put("grok-native-state", true);
+            const status = await this.env.GROK_CONTROLS?.setEnabled(enabled, actual.generation);
+            if (!enabled && status && (status.unresolved || status.inFlight || status.processing))
+              ambiguous.push("grok-relay");
+          } else {
+            const status = await this.env.FEED_CONTROLS?.setEnabled(name, enabled);
+            if (!enabled && status?.unresolved.length) ambiguous.push(name);
+          }
+        }
+      } catch {
+        this.ctx.storage.kv.put("consumer-gates", {});
+        if (actual.mode === "live") await controller.setMode("shadow", actual.generation);
+        throw new Error("Consumer transition failed");
+      }
+      return {
+        ...actual,
+        fenced: actual.mode !== "live" && ambiguous.length === 0,
+        ambiguousOperations: ambiguous,
+      };
+    } finally {
+      this.#changing = false;
+    }
+  }
+
+  private configured(name: ConsumerName) {
+    if (
+      name === "slack22grokbot" &&
+      this.ctx.storage.kv.get("migration-imported") &&
+      this.migration().holds(name)
+    )
+      return false;
+    if (name === "slack22chatgpt")
+      return Boolean(
+        this.env.SLACK_PUPPET &&
+        this.env.SLACK_RELAY_TEAM_ID &&
+        this.env.SLACK_PUPPET_CODEX_READ_TOKEN,
+      );
+    if (name === "linear-issue-metadata")
+      return Boolean(this.env.LINEAR_SNAPSHOT && this.env.LINEAR_ISSUE_METADATA_TOKEN);
+    if (name === "slack22grokbot") return Boolean(this.env.GROK_CONTROLS);
+    return Boolean(this.env.FEED_CONTROLS);
+  }
+
+  async callInbox(
+    name: InboxTool,
+    args: ToolInput[InboxTool],
+    options?: InboxCallOptions,
+    internal = false,
+  ): Promise<ToolResult<ToolOutput[InboxTool]>> {
+    if (name === "inbox_status") return { ok: true, value: await this.inboxStatus() };
+    const { mode } = await this.mode();
+    if (mode === "off" || (mode !== "live" && name === "download_attachment")) return offline();
+    return this.track(async () => {
+      const { inbox } = await this.components();
+      if (
+        internal &&
+        name === "list_conversations" &&
+        (args as ToolInput["list_conversations"]).refresh
+      ) {
+        await this.controller().requestDirectoryRefresh(86_400_000);
+        args = { ...args, refresh: false };
+      }
+      return inbox.callInbox(name, args, options);
+    });
+  }
+
+  async listConversations(input: ToolInput["list_conversations"]) {
+    if ((await this.mode()).mode === "off") return offline();
+    if (input.refresh) await this.controller().requestDirectoryRefresh(86_400_000);
+    const { inbox } = await this.components();
+    return inbox.callInbox("list_conversations", { ...input, refresh: false });
+  }
+
+  async media(request: Request) {
+    if (!this.writer("inbox").enabled) return new Response(null, { status: 503 });
+    return this.track(async () => {
+      const { media } = await this.components();
+      return createMediaHandler(media, async () =>
+        this.writer("inbox").enabled ? inboxPrincipal : null,
+      )(request);
+    });
+  }
+
+  private async track<T>(run: () => Promise<T>) {
+    this.#mutations++;
+    try {
+      return await run();
+    } finally {
+      this.#mutations--;
+    }
+  }
+
+  async sendGrok(input: Parameters<BeeperInbox["sendGrok"]>[0]) {
+    if (!this.writer("grok").enabled) throw new Error("Grok writes fenced");
+    return this.track(async () => (await this.components()).inbox.sendGrok(input));
+  }
+
+  async codexPolicy(roomId: string) {
+    const gate = this.writer("codex");
+    if (!gate.enabled || !gate.verified) return { allowed: false, generation: gate.generation };
+    const { client, userId } = await this.loadDevice();
+    const room = await this.freshRoom(client, userId, roomId);
+    const current = this.writer("codex");
+    return {
+      allowed: Boolean(
+        room &&
+        isDotNetwork(room.network) &&
+        current.enabled &&
+        gate.generation === current.generation,
+      ),
+      generation: current.generation,
+    };
+  }
+
+  async initialReceipt(input: CodexRouteRequest) {
+    if ((await this.mode()).mode === "off") return null;
+    return (await this.components()).inbox.initialCodexReceipt(input);
+  }
+
+  async sendFollowUp(input: CodexFollowUpRequest) {
+    if (!this.writer("codex").enabled) return offline();
+    return this.track(async () => (await this.components()).inbox.sendCodexFollowUp(input));
+  }
+
+  async readMetadata(input: Parameters<MetadataAccount["readMetadata"]>[0]) {
+    if (!this.writer("linear").enabled) return { state: "unavailable" } as const;
+    return (await this.components()).metadata.readMetadata(input);
+  }
+
+  async publishMetadataChecked(input: Parameters<MetadataAccount["publishMetadataChecked"]>[0]) {
+    if (!this.writer("linear").enabled) return "not_attempted" as const;
+    return this.track(async () => (await this.components()).metadata.publishMetadataChecked(input));
+  }
+
+  async requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
+    if (!this.#setup() || (input.reason === "grok" && !this.writer("grok").enabled)) return;
+    await this.controller().requestSync(input);
+  }
+
+  private migration() {
+    if (!this.#setup()) throw new Error("Provision a device before migration");
+    this.controller();
+    this.#ledger ??= new SendLedger(this.ctx.storage);
+    return (this.#migration ??= new StateMigration(this.ctx.storage, this.env, () =>
+      this.status(),
+    ));
+  }
+
+  async beginImport(manifest: unknown) {
+    return this.migration().begin(manifest);
+  }
+  async importChunk(id: string, index: number, bytes: ArrayBuffer) {
+    return this.migration().chunk(id, index, bytes);
+  }
+  async promoteImport(id: string, generation: number) {
+    if (this.#changing || this.#exporting || this.#mutations) throw new Error("Account is busy");
+    this.#changing = true;
+    try {
+      return await this.migration().promote(id, generation);
+    } finally {
+      this.#changing = false;
+    }
+  }
+  async exportState(kind: ExportKind, dataset?: string) {
+    if (dataset !== undefined) return this.migration().export(kind, dataset);
+    if (this.#changing || this.#exporting || this.#mutations) throw new Error("Account is busy");
+    this.#exporting = true;
+    try {
+      return await this.migration().export(kind, dataset);
+    } finally {
+      this.#exporting = false;
+    }
+  }
+
+  async refreshDirectory() {
+    if ((await this.mode()).mode === "off") throw new Error("Account receive disabled");
+    const dueAt = Date.now();
+    await this.controller().requestDirectoryRefresh();
+    return { jobId: "directory", dueAt };
+  }
+
+  async journalHead() {
+    return this.#setup()
+      ? this.controller().journalHead()
+      : { version: 1 as const, generation: 0, head: 0, directoryRevision: 0 };
+  }
+
+  async recordDeadLetter(wake: JournalWake, count: number) {
+    const { mode, generation } = this.modeState();
+    if (mode !== "live" || generation !== wake.generation) return;
+    const kv = this.ctx.storage.kv;
+    const prior = kv.get<{ wake: JournalWake; count: number }>("journal-dead-letter");
+    kv.put("journal-dead-letter", {
+      wake:
+        prior?.wake.generation === generation
+          ? {
+              ...wake,
+              head: Math.max(prior.wake.head, wake.head),
+              directoryRevision: Math.max(prior.wake.directoryRevision, wake.directoryRevision),
+            }
+          : wake,
+      count: (prior?.wake.generation === generation ? prior.count : 0) + count,
+    });
+  }
+
+  async deadLetterStatus() {
+    return (
+      this.ctx.storage.kv.get<{ wake: JournalWake; count: number }>("journal-dead-letter") ?? null
+    );
+  }
+
+  async redrive() {
+    const { mode } = await this.mode();
+    const queue = this.env.BEEPER_JOURNAL_WAKE;
+    if (!queue || mode !== "live") throw new Error("Journal redrive unavailable");
+    const pending = await this.deadLetterStatus();
+    await queue.send(await this.journalHead());
+    if (JSON.stringify(await this.deadLetterStatus()) === JSON.stringify(pending))
+      this.ctx.storage.kv.delete("journal-dead-letter");
+  }
+  async changes(input: Parameters<InboxJournal["changes"]>[0]) {
+    if (!this.#setup())
+      return { entries: [], head: 0, floor: 0, cursor: input.after, coveredSince: 0, more: false };
+    return this.controller().changes(input);
+  }
+  async latest(input: Parameters<InboxJournal["latest"]>[0]) {
+    return this.#setup() ? this.controller().latest(input) : [];
+  }
+  async rooms(ids: string[]) {
+    return this.#setup() ? this.controller().rooms(ids) : [];
+  }
+  async connections() {
+    return this.#setup() ? this.controller().connections() : [];
+  }
+  async senderNames(ids: string[]) {
+    return this.#setup() ? this.controller().senderNames(ids) : {};
+  }
+
+  async rearm() {
+    if ((await this.mode()).mode !== "off") await this.controller().rearm();
+  }
+  async alarm() {
+    if ((await this.mode()).mode !== "off") await this.controller().alarm();
+  }
+}

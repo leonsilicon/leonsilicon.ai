@@ -1,9 +1,16 @@
 import type { CodexRouteRequest, SlackThread } from "@-/ai.leonsilicon.services.beeper-contracts";
-import type { CodexSendReceipt, CodexSql, SqlValue } from "#types";
+import type {
+  CodexSendReceipt,
+  CodexSql,
+  LegacyCodexReply,
+  LegacyCodexRoute,
+  SqlValue,
+} from "#types";
 
 export interface Route extends CodexRouteRequest {
   routeId: string;
   receipt: CodexSendReceipt | null;
+  legacyReady: boolean;
   cursor: string;
   readDue: number;
   archived: boolean;
@@ -28,13 +35,19 @@ export class CodexStore {
     sql.transaction(() => {
       sql.exec("CREATE TABLE IF NOT EXISTS codex_schema (version INTEGER NOT NULL)");
       const version = sql.exec("SELECT version FROM codex_schema")[0]?.version;
-      if (version === 1) return;
+      if (version === 2) return;
+      if (version === 1) {
+        sql.exec("ALTER TABLE routes ADD COLUMN legacy_ready INTEGER NOT NULL DEFAULT 0");
+        sql.exec("UPDATE codex_schema SET version=2");
+        return;
+      }
       if (version !== undefined) throw new Error("Unsupported Codex schema");
       sql.exec(`
         CREATE TABLE routes (
           team TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL,
           room TEXT NOT NULL, initial_key TEXT NOT NULL, route_id TEXT NOT NULL,
           receipt TEXT, cursor TEXT NOT NULL, read_due INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+          legacy_ready INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (team, channel, root), UNIQUE (room, initial_key)
         );
         CREATE TABLE replies (
@@ -47,7 +60,7 @@ export class CodexStore {
         CREATE INDEX codex_reply_order ON replies(team, channel, root, length(ts), ts) WHERE text IS NOT NULL;
         CREATE INDEX codex_reply_due ON replies(due) WHERE text IS NOT NULL AND parked=0;
       `);
-      sql.exec("INSERT INTO codex_schema VALUES (1)");
+      sql.exec("INSERT INTO codex_schema VALUES (2)");
     });
   }
 
@@ -60,6 +73,7 @@ export class CodexStore {
       idempotencyKey: String(row.initial_key),
       routeId: String(row.route_id),
       receipt: row.receipt === null ? null : (JSON.parse(String(row.receipt)) as CodexSendReceipt),
+      legacyReady: row.legacy_ready === 1,
       cursor: String(row.cursor),
       readDue: Number(row.read_due),
       archived: row.archived === 1,
@@ -94,6 +108,60 @@ export class CodexStore {
       now,
       ...coords(route),
     );
+  }
+
+  importLegacy(
+    dataset: string,
+    routes: (LegacyCodexRoute & { routeId: string })[],
+    replies: LegacyCodexReply[],
+    now: number,
+  ) {
+    this.#sql.transaction(() => {
+      this.#sql.exec("CREATE TABLE IF NOT EXISTS codex_migration (id TEXT PRIMARY KEY)");
+      if (this.#sql.exec("SELECT 1 FROM codex_migration WHERE id=?", dataset).length) return;
+      if (this.#sql.exec("SELECT 1 FROM routes LIMIT 1").length)
+        throw new Error("Existing Codex routes need reconciliation");
+      for (const route of routes)
+        this.#sql.exec(
+          "INSERT INTO routes(team,channel,root,room,initial_key,route_id,cursor,read_due,legacy_ready,archived) VALUES (?,?,?,?,?,?,?,?,?,?)",
+          ...coords(route),
+          route.room,
+          "legacy:" + route.routeId,
+          route.routeId,
+          route.root,
+          now,
+          route.ready,
+          Number(!route.ready),
+        );
+      for (const reply of replies)
+        this.#sql.exec(
+          "INSERT INTO replies(team,channel,root,ts,text,due,parked,park_reason) VALUES (?,?,?,?,?,?,?,?)",
+          ...coords(reply),
+          reply.ts,
+          reply.text,
+          reply.due,
+          Number(reply.text !== null),
+          reply.text === null ? null : "legacy_effect",
+        );
+      this.#sql.exec("INSERT INTO codex_migration VALUES (?)", dataset);
+    });
+  }
+
+  exportLegacy() {
+    if (
+      this.#sql.exec(
+        "SELECT 1 FROM replies WHERE text IS NOT NULL AND (started IS NOT NULL OR parked=1) LIMIT 1",
+      ).length
+    )
+      throw new Error("Reconcile ambiguous Codex replies before rollback");
+    return {
+      routes: this.#sql.exec(
+        "SELECT team,channel,root,room,(receipt IS NOT NULL OR legacy_ready=1) AS ready FROM routes ORDER BY team,channel,root LIMIT 5001",
+      ),
+      replies: this.#sql.exec(
+        "SELECT team,channel,root,ts,text,due FROM replies ORDER BY team,channel,root,ts LIMIT 10001",
+      ),
+    };
   }
 
   wake(route: Route, now: number): void {
@@ -154,7 +222,7 @@ export class CodexStore {
     UNION ALL
     SELECT p.team, p.channel, p.root, p.due AS at
     FROM replies p JOIN routes r USING(team, channel, root)
-    WHERE r.archived=0 AND r.receipt IS NOT NULL AND p.text IS NOT NULL AND p.parked=0 AND ${this.#replyOrder}`;
+    WHERE r.archived=0 AND (r.receipt IS NOT NULL OR r.legacy_ready=1) AND p.text IS NOT NULL AND p.parked=0 AND ${this.#replyOrder}`;
 
   nextDue(): number | null {
     const at = this.#sql.exec(`SELECT min(at) as at FROM (${this.#dueRoutes})`)[0]?.at;
@@ -235,11 +303,13 @@ export class CodexStore {
   status() {
     return {
       pendingRoutes: Number(
-        this.#sql.exec("SELECT count(*) AS count FROM routes WHERE receipt IS NULL")[0]?.count,
+        this.#sql.exec(
+          "SELECT count(*) AS count FROM routes WHERE receipt IS NULL AND legacy_ready=0",
+        )[0]?.count,
       ),
       activeRoutes: Number(
         this.#sql.exec(
-          "SELECT count(*) AS count FROM routes WHERE receipt IS NOT NULL AND archived=0",
+          "SELECT count(*) AS count FROM routes WHERE (receipt IS NOT NULL OR legacy_ready=1) AND archived=0",
         )[0]?.count,
       ),
       pendingReplies: Number(

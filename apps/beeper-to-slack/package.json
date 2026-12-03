@@ -24,7 +24,8 @@
   },
   "devDependencies": {
     "@-/ai.leonsilicon.services.waker": "workspace:*",
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
   },
   "varlock": {
     "loadPath": "../../",

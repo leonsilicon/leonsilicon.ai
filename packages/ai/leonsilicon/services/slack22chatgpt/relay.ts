@@ -28,6 +28,8 @@ import type {
   CodexSlackPage,
   CodexSlackReader,
   CodexSql,
+  LegacyCodexReply,
+  LegacyCodexRoute,
 } from "#types";
 
 const retryMs = 30_000;
@@ -171,6 +173,67 @@ export class CodexRelay implements CodexRouter {
     return this.#store.status();
   }
 
+  authorize(input: Omit<CodexRouteRequest, "team"> & { followUp: boolean; team?: string }) {
+    const team = this.#settings.team;
+    if (!this.#settings.enabled() || (input.team !== undefined && input.team !== team)) return null;
+    const request = { ...input, team };
+    if (!this.#validRequest(request)) return null;
+    const route = this.#store.route(request);
+    if (!route || route.roomId !== input.roomId || route.archived) return null;
+    if (
+      input.followUp
+        ? !(route.receipt || route.legacyReady)
+        : route.idempotencyKey !== input.idempotencyKey
+    )
+      return null;
+    return { team };
+  }
+
+  importLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
+    if (
+      this.#settings.enabled() ||
+      this.#running ||
+      routes.length > 5_000 ||
+      replies.length > 10_000
+    )
+      throw new Error("Codex must be fenced before import");
+    const coords = (thread: SlackThread) =>
+      JSON.stringify([thread.team, thread.channel, thread.root]);
+    const imported = new Set<string>();
+    const rows = routes.map((route) => {
+      const key = coords(route);
+      if (
+        !this.#validThread(route) ||
+        !/^![^\s]{1,511}$/.test(route.room) ||
+        (route.ready !== 0 && route.ready !== 1) ||
+        imported.has(key)
+      )
+        throw new Error("Invalid Codex route import");
+      imported.add(key);
+      return { ...route, routeId: createHash("sha256").update(key).digest("hex") };
+    });
+    if (
+      replies.some(
+        (reply) =>
+          !imported.has(coords(reply)) ||
+          !isSlackTimestamp(reply.ts) ||
+          !later(reply.ts, reply.root) ||
+          (reply.text !== null && typeof reply.text !== "string"),
+      )
+    )
+      throw new Error("Invalid Codex reply import");
+    this.#store.importLegacy(dataset, rows, replies, this.#clock.now());
+  }
+
+  exportLegacy() {
+    if (this.#settings.enabled() || this.#running)
+      throw new Error("Codex must be fenced before export");
+    const rows = this.#store.exportLegacy();
+    if (rows.routes.length > 5_000 || rows.replies.length > 10_000)
+      throw new Error("Codex export requires a smaller dataset");
+    return rows;
+  }
+
   async #routeResult(route: Route): Promise<ToolResult<CodexRoute>> {
     await this.#arm();
     return {
@@ -271,7 +334,7 @@ export class CodexRelay implements CodexRouter {
   async #read(route: Route): Promise<"ready" | "deferred"> {
     const leasedUntil = this.#deadline(retryMs);
     this.#store.deferRead(route, leasedUntil);
-    if (!route.receipt) {
+    if (!route.receipt && !route.legacyReady) {
       const receipt = await this.#settings.inbox.initialReceipt(route).catch(() => null);
       if (receiptMatches(receipt, route)) this.#store.activate(route, receipt, this.#clock.now());
       return "deferred";

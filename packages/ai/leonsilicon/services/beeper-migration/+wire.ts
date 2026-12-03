@@ -13,3 +13,4 @@ export {
 } from "#format";
 export { ambiguousSend, applyFileRecord, checkRow, rowKey, sendDisposition } from "#state";
 export { overlayJournal, type JournalOverlay, type ShadowChange } from "#overlay";
+export { columns, ordering } from "#schema";

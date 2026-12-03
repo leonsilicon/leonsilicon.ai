@@ -75,17 +75,16 @@ class Config:
         self.tailscale = _env("GROK_BOX_TAILSCALE", f"{home}/orca-device/tailscale/bin/tailscale")
         self.socket = _env("GROK_BOX_TAILSCALE_SOCKET", f"{home}/orca-device/tailscale/tailscaled.sock")
         self.linear_key = _env("LINEAR_API_KEY")
-        repair_url = _env("SLACK22GROKBOT_REPAIR_URL")
+        self.remote_repair = _env("BEEPER_REMOTE_MCP").strip().lower() in ("1", "true", "yes", "on")
+        repair_url = _env("SLACK22GROKBOT_REPAIR_URL") if self.remote_repair else ""
         self.repair_origin = _repair_origin(repair_url)
-        self.repair_token = _env("SLACK22GROKBOT_REPAIR_TOKEN")
-        self.remote_repair = bool(repair_url or self.repair_token)
-        # A configured remote repair origin fences the old shared-directory path during cutover.
-        self.shared = "" if repair_url or self.repair_token else _env("GROK_BOX_SHARED_DIR")
+        self.repair_token = _env("SLACK22GROKBOT_REPAIR_TOKEN") if self.remote_repair else ""
+        self.shared = "" if self.remote_repair else _env("GROK_BOX_SHARED_DIR", f"{home}/grok-box-browser")
         # grokbot-admin's /sandbox/ensure: wakes the Grok Bot cloud computer when Grok Bot paused it.
         self.wake_url = _env("GROK_BOX_WAKE_URL", "https://grokbot-admin.leonsilicon.ai/sandbox/ensure")
         # grokbot-admin's own bearer token, which slack22grokbot (in beeperd) already holds on this host.
-        self.wake_token = _env("GROK_BOX_WAKE_TOKEN")
-        if not self.wake_token and not (repair_url or self.repair_token):
+        self.wake_token = "" if self.remote_repair else _env("GROK_BOX_WAKE_TOKEN")
+        if not self.wake_token and not self.remote_repair:
             self.wake_token = _env_file_value(
                 _env("GROK_BOX_WAKE_TOKEN_FILE", f"{home}/beeperd/slack22grokbot/slack22grokbot.env"),
                 "GROK_BOT_ROSTER_MCP_TOKEN")

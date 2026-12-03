@@ -18,5 +18,7 @@ export type {
   CodexSlackReader,
   CodexSlackReply,
   CodexSql,
+  LegacyCodexReply,
+  LegacyCodexRoute,
   SqlValue,
 } from "#types";

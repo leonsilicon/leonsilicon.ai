@@ -1,3 +1,4 @@
+import type { DurableObjectState, DurableObjectStub } from "@cloudflare/workers-types/index.ts";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   feedNames,
@@ -9,7 +10,7 @@ import type { FeedEngine } from "@-/ai.leonsilicon.services.beeper-to-slack";
 import { networks } from "#networks";
 import { feedEngine, type FeedRuntime } from "#runtime";
 
-type Env = Omit<BeeperFeedBindings, "BEEPER_INBOX"> & FeedRuntime;
+type Env = Pick<BeeperFeedBindings, "SLACK_FEEDS"> & FeedRuntime;
 
 function feedName(name: unknown): FeedName {
   const found = feedNames.find((candidate) => name === candidate);
@@ -22,7 +23,17 @@ export class SlackFeed extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.#feed = feedEngine(ctx, env, networks[feedName(ctx.id.name)]);
+    const upstream = env.FEED_UPSTREAM;
+    this.#feed = feedEngine(
+      ctx,
+      env,
+      networks[feedName(ctx.id.name)],
+      upstream && {
+        slackURL: "https://slack.com/api",
+        decisionsURL: "https://api.openai.com/v1",
+        fetch: (input, init) => upstream.fetch(new Request(input, init)),
+      },
+    );
   }
 
   journalChanged(wake: JournalWake) {
@@ -79,6 +90,8 @@ async function fanout<T>(
 
 export class FeedWakes extends WorkerEntrypoint<Env> implements JournalWakeSink {
   async journalChanged(wake: JournalWake): ReturnType<JournalWakeSink["journalChanged"]> {
+    if (!this.env.BEEPER_INBOX || (await this.env.BEEPER_INBOX.mode()).mode !== "live")
+      return "disabled";
     const results = await fanout(this.env, (feed) => feed.journalChanged(wake));
     if (results.includes("accepted")) return "accepted";
     return results.includes("superseded") ? "superseded" : "disabled";
@@ -116,6 +129,7 @@ export default {
     return new Response(null, { status: 404 });
   },
   async scheduled(_event: unknown, env: Env): Promise<void> {
+    if (!env.BEEPER_INBOX || (await env.BEEPER_INBOX.mode()).mode !== "live") return;
     await fanout(env, (feed) => feed.watchdog());
   },
 };
