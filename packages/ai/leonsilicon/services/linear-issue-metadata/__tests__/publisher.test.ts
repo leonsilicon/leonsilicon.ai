@@ -511,3 +511,33 @@ test("a superseded reserved digest can be abandoned before the first Matrix PUT 
   assert.equal(f.matrix.accounts.get(issue)?.state, "Done");
   assert.equal(restarted.status().ambiguous, 0);
 });
+
+test("fenced operator absence clears only the inspected Linear digest", async (t) => {
+  const f = fixture("synthetic-token");
+  t.after(f.close);
+  const publish = f.account.publishMetadataChecked.bind(f.account);
+  f.account.publishMetadataChecked = (input) =>
+    input.type === "ai.leonsilicon.linear.issue" ? Promise.resolve("unknown") : publish(input);
+  await f.publisher.setEnabled(true);
+  await f.fire();
+  const inspected = f.open();
+  const [attempt] = inspected.inspectAttempts();
+  let resolutions = 0;
+  f.account.resolveAbsentMetadata = async (input) => {
+    assert.equal(input.expectedGeneration, 2);
+    assert.equal(input.record.state, "Executing");
+    resolutions++;
+    return true;
+  };
+  assert.equal(await inspected.resolveAbsent({ ...attempt, expectedGeneration: 2 }), false);
+  await inspected.setEnabled(false);
+  f.directory.policy.mode = "off";
+  f.directory.policy.generation = 2;
+  assert.equal(
+    await inspected.resolveAbsent({ ...attempt, signature: "a".repeat(64), expectedGeneration: 2 }),
+    false,
+  );
+  assert.equal(await inspected.resolveAbsent({ ...attempt, expectedGeneration: 2 }), true);
+  assert.equal(resolutions, 1);
+  assert.deepEqual(inspected.inspectAttempts(), []);
+});

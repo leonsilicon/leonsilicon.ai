@@ -838,6 +838,47 @@ test("a saved archived batch reconciles independently of a second launch on the 
   assert.match(f.sends[0].text, /second assignment/);
 });
 
+test("an archived Grok intent settles its exact receipt without another Matrix write", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  f.loseNextSend();
+  const input = {
+    key: "exact-matrix-key",
+    room: parent,
+    text: "original bytes",
+    generation: 1,
+    budgeted: false,
+  };
+  await assert.rejects(f.relay.runtime.matrix({ ...input, async fresh() {} }));
+  assert.equal(f.sends.length, 1);
+  f.restart();
+  f.relay.ports.sender.grokSendReceipt = async (attempt) => {
+    assert.deepEqual(attempt, {
+      roomId: input.room,
+      idempotencyKey: input.key,
+      text: input.text,
+      expectedGeneration: 1,
+    });
+    return {
+      status: "sent",
+      room_id: input.room,
+      event_id: f.sends[0].id,
+      txn_id: "prior-txn",
+      deduplicated: true,
+      bridge_status: { status: "pending" },
+    };
+  };
+  const confirmed = await f.relay.runtime.matrix({
+    ...input,
+    async fresh() {
+      throw new Error("The Slack root is archived");
+    },
+  });
+  assert.equal(confirmed, f.sends[0].id);
+  assert.equal(f.attempts.length, 1);
+});
+
 test("a proven pre-dispatch mirror refusal recovers the journal cursor after restart", async (t) => {
   const f = fixture();
   t.after(() => f.db.close());
@@ -1034,6 +1075,31 @@ test("an authoritative retirement check cannot delete after the Slack channel re
   await f.relay.start("grok_task_complete", f.args(), "closing-reopened");
   await f.drain();
   assert.deepEqual(f.up.grok.removed, []);
+});
+
+test("a proved pre-dispatch retirement refusal retries only after fresh checks on reopen", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.channel.is_archived = true;
+  f.up.linear.snapshot.records.push({
+    channelId: f.channel.id,
+    identifier: "TEST-9",
+    statusName: "Done",
+    statusType: "completed",
+  });
+  f.relay.ports.roster.remove = async () => {
+    throw new GrokEffectNotAttempted("roster failed before deletion");
+  };
+  await f.relay.start("grok_task_complete", f.args(), "closing-refused");
+  await f.drain();
+  assert.ok(f.up.grok.bots.has("task-id"));
+  assert.deepEqual(f.relay.inspectEffects().retirements, []);
+  f.restart();
+  await f.drain(120_000);
+  assert.equal(f.up.grok.bots.has("task-id"), false);
 });
 
 test("an explicit browser approval is bound to the exact assignment and Slack root", async (t) => {
