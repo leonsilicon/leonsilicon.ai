@@ -38,7 +38,7 @@ type Share = {
     origin_server_ts: number;
     content: JsonObject;
   };
-  backup?: { decryptionKey: string; publicKey: string; session: KeyBackupSession };
+  backup?: { decryptionKey: string | null; publicKey: string; session: KeyBackupSession };
 };
 
 async function call<T>(worker: WorkerdInstance, path: string, payload?: unknown): Promise<T> {
@@ -101,7 +101,7 @@ async function fixture() {
 void test(
   "real workerd alarm replays a truncated cursor, delivers keys first and restores encrypted news and queue hints across restart",
   { timeout: 130_000 },
-  async () => {
+  async (t) => {
     const { server, wakes, cursors, http } = await fixture();
     const member = "@bridged-member:example.test";
     const bridged = {
@@ -112,6 +112,14 @@ void test(
     };
     server.addRoom(secure, bridged);
     server.addRoom(recovery, bridged);
+    const unrelated = "!unrelated-backup:test";
+    const otherBridge = "@other-bridge:test";
+    server.addRoom(unrelated, {
+      encrypted: true,
+      creator: otherBridge,
+      members: [member, bridge.userId],
+      bridge: { bridgebot: otherBridge, protocol: { id: "signal" } },
+    });
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
     const options = {
@@ -217,6 +225,40 @@ void test(
           "head",
           "version",
         ]);
+      await t.test(
+        "backup does not make an unrelated Megolm owner acceptable",
+        { todo: "backup restores currently bypass sender ownership" },
+        async () => {
+          const [thirdParty] = await call<Share[]>(peer, "/bridge/share", {
+            rooms: [unrelated],
+            message: "placeholder",
+            makeBackup: true,
+            backupPublicKey: backup.publicKey,
+            sender: member,
+          });
+          const thirdPartyBackup = thirdParty.backup;
+          assert.ok(thirdPartyBackup);
+          assert.equal(thirdPartyBackup.publicKey, backup.publicKey);
+          const thirdPartySession = thirdParty.wire.content.session_id;
+          assert.equal(typeof thirdPartySession, "string");
+          server.putBackupSession(
+            unrelated,
+            thirdPartySession as string,
+            thirdPartyBackup.session,
+            version,
+          );
+          server.injectTimelineEvent(unrelated, thirdParty.wire);
+          await call(account, "/tick");
+          const disposition = await waitFor(
+            async () =>
+              (
+                await call<{ event_id: string; disposition: string }[]>(account, "/dispositions")
+              ).find(({ event_id }) => event_id === thirdParty.wire.event_id),
+            (value) => value !== undefined,
+          );
+          assert.equal(disposition?.disposition, "invalid:sender_mismatch");
+        },
+      );
     } finally {
       await Promise.all([accounts.close(), peers.close(), http.close()]);
     }

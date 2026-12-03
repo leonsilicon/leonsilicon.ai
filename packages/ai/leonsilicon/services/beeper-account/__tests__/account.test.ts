@@ -705,6 +705,290 @@ void test("a scoped late key binds an unknown imported session after periodic re
   assert.deepEqual([row?.seq, row?.rev, row?.text], [head, head + 1, "decrypted"]);
 });
 
+void test(
+  "bootstrap can cross an old-timestamp history page before a newer event",
+  { todo: "bootstrap stops at timestamp-only boundaries" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    f.beforeNextSync(() => {
+      const start = f.clock.now();
+      f.clock.advance(1);
+      f.say("$first", "placeholder");
+      for (let i = 0; i < 40; i++) {
+        f.server.injectTimelineEvent(room, {
+          event_id: "$old-" + i,
+          type: "m.room.message",
+          sender,
+          origin_server_ts: start - 1,
+          content: { msgtype: "m.text", body: "placeholder" },
+        });
+      }
+      f.say("$last", "placeholder");
+    });
+    await f.open("shadow");
+    f.restart();
+    assert.equal(f.account.coverage().state, "covered");
+    assert.deepEqual(
+      (await f.account.changes({ after: 0, roomId: room })).entries.map((entry) => entry.eventId),
+      ["$first", "$last"],
+    );
+  },
+);
+
+void test(
+  "a single history 503 is retried after restart without operator action",
+  { todo: "transient pagination currently parks the room" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    f.server.addRoom(other);
+    await f.open("shadow");
+    for (let i = 0; i < 60; i++) f.say("$gap-" + i, "placeholder");
+    f.say("$healthy", "placeholder", other);
+    f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+      kind: "reply",
+      response: () => Response.json({ errcode: "M_UNAVAILABLE" }, { status: 503 }),
+    });
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    for (let i = 0; i < 4; i++) {
+      f.clock.advance(30_000);
+      await f.run();
+    }
+    assert.equal((await f.account.changes({ after: 0, roomId: other })).entries.length, 1);
+    assert.equal(f.account.coverage().state, "covered");
+    assert.equal((await f.account.changes({ after: 0, roomId: room })).entries.length, 60);
+  },
+);
+
+void test(
+  "an exhausted pending row keeps a late-key wake across a scoped event 503",
+  { todo: "transient event reads currently consume the only wake" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room, { encrypted: true });
+    await f.open("shadow");
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.encrypted",
+      event_id: "$exhausted",
+      sender,
+      content: { session_id: "exhausted" },
+      origin_server_ts: f.clock.now(),
+    });
+    await f.account.requestSync({ reason: "tool" });
+    const head = (await f.account.journalHead()).head;
+    f.database.prepare("UPDATE pending_key SET attempts=5").run();
+    f.database.prepare("UPDATE journal SET attempts=5 WHERE pending=1").run();
+    f.server.injectFault(
+      (request) => decodeURIComponent(new URL(request.url).pathname).endsWith("/event/$exhausted"),
+      {
+        kind: "reply",
+        response: () => Response.json({ errcode: "M_UNAVAILABLE" }, { status: 503 }),
+      },
+    );
+    f.server.queueToDevice({ type: "m.room_key", sender, content: { session_id: "exhausted" } });
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    f.clock.advance(60_000);
+    await f.run();
+    const entries = (await f.account.changes({ after: head, roomId: room })).entries;
+    assert.deepEqual(
+      entries.map(({ eventId, seq }) => [eventId, seq]),
+      [["$exhausted", head]],
+    );
+  },
+);
+
+void test(
+  "a deferred edit retains the source bundle when event readback omits it",
+  { todo: "the retry currently loses the bundle locator" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    f.say("$replacement", "placeholder-2", room, sender, {
+      "m.relates_to": { rel_type: "m.replace", event_id: "$bundled" },
+      "m.new_content": { msgtype: "m.text", body: "placeholder-2" },
+    });
+    f.clock.advance(1);
+    f.beforeNextSync(() => {
+      f.server.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$bundled",
+        sender,
+        content: { msgtype: "m.text", body: "placeholder-1" },
+        origin_server_ts: f.clock.now(),
+        unsigned: { "m.relations": { "m.replace": { event_id: "$replacement" } } },
+      });
+    });
+    f.server.injectFault(
+      (request) =>
+        decodeURIComponent(new URL(request.url).pathname).endsWith("/event/$replacement"),
+      {
+        kind: "reply",
+        response: () => Response.json({ errcode: "M_UNAVAILABLE" }, { status: 503 }),
+      },
+    );
+    f.server.injectFault(
+      (request) => decodeURIComponent(new URL(request.url).pathname).endsWith("/event/$bundled"),
+      {
+        kind: "reply",
+        response: () =>
+          Response.json({
+            type: "m.room.message",
+            event_id: "$bundled",
+            sender,
+            origin_server_ts: f.clock.now() - 60_000,
+            content: { msgtype: "m.text", body: "placeholder-1" },
+          }),
+      },
+    );
+    await f.open("shadow");
+    assert.equal(f.account.coverage().oldestGap?.reason, "unresolved_event_verification");
+    f.restart();
+    f.clock.advance(60_000);
+    await f.run();
+    const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
+    assert.deepEqual(
+      entries.map(({ eventId, text, edited }) => [eventId, text, edited]),
+      [["$bundled", "placeholder-2", true]],
+    );
+  },
+);
+
+void test(
+  "a malformed bridge state response is retried before dropping a received event",
+  { todo: "malformed state is treated as missing proof" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room, {
+      encrypted: true,
+      creator: sender,
+      bridge: { bridgebot: sender, protocol: { id: "signal" } },
+    });
+    await f.open("shadow");
+    const decrypt = f.crypto.decrypt.bind(f.crypto);
+    f.crypto.decrypt = (event, bridge) =>
+      bridge === sender
+        ? decrypt(event, bridge)
+        : Promise.resolve({ kind: "invalid", reason: "sender_mismatch" });
+    f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/state"), {
+      kind: "reply",
+      response: () => new Response("[{"),
+    });
+    f.server.queueToDevice({ type: "m.room_key", sender, content: { session_id: "bridge" } });
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.encrypted",
+      event_id: "$bridge",
+      sender: "@member:test",
+      content: { session_id: "bridge" },
+      origin_server_ts: f.clock.now(),
+    });
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    f.clock.advance(60_000);
+    await f.run();
+    const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
+    assert.deepEqual(
+      entries.map(({ eventId, sender }) => [eventId, sender]),
+      [["$bridge", "@member:test"]],
+    );
+  },
+);
+
+void test("reopening after a failed cursor commit preserves the applied journal exactly once", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room, { encrypted: true });
+  await f.open("shadow");
+  const previous = f.cursor();
+  f.server.queueToDevice({ type: "m.room_key", sender, content: { session_id: "commit" } });
+  f.server.injectTimelineEvent(room, {
+    type: "m.room.encrypted",
+    event_id: "$commit",
+    sender,
+    content: { session_id: "commit" },
+    origin_server_ts: f.clock.now(),
+  });
+  f.database.exec(`CREATE TRIGGER fail_cursor BEFORE UPDATE OF next_batch ON account
+    BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;`);
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.cursor(), previous);
+  assert.equal(f.keys.has("commit"), true);
+  assert.equal((await f.account.journalHead()).head, 1);
+  f.database.exec("DROP TRIGGER fail_cursor");
+  f.restart();
+  f.clock.advance(2_000);
+  await f.run();
+  assert.notEqual(f.cursor(), previous);
+  await f.account.requestSync({ reason: "tool" });
+  const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
+  assert.deepEqual(
+    entries.map(({ eventId, seq, rev }) => [eventId, seq, rev]),
+    [["$commit", 1, 1]],
+  );
+});
+
+void test(
+  "a persistent decryption retry in one room does not block ingestion for another",
+  { todo: "room-local retries currently stall staged replay" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room, { encrypted: true });
+    f.server.addRoom(other);
+    await f.open("shadow");
+    f.crypto.decrypt = async () => ({ kind: "retryable", reason: "storage" });
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.encrypted",
+      event_id: "$retryable",
+      sender,
+      content: { session_id: "retryable" },
+      origin_server_ts: f.clock.now(),
+    });
+    f.say("$unblocked", "placeholder", other);
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    f.clock.advance(60_000);
+    await f.run();
+    const entries = await f.account.changes({ after: 0, roomId: other });
+    assert.deepEqual(
+      entries.entries.map(({ eventId }) => eventId),
+      ["$unblocked"],
+    );
+  },
+);
+
+void test(
+  "room-gap staging follows the journal retention window",
+  { todo: "gap payloads currently have no expiry" },
+  async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    await f.open("shadow");
+    for (let i = 0; i < 60; i++) f.say("$staged-" + i, "placeholder");
+    f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+      kind: "reply",
+      response: () => Response.json({ chunk: [] }),
+    });
+    await f.account.requestSync({ reason: "tool" });
+    f.clock.advance(2_000);
+    await f.run();
+    const staged = () => f.database.prepare("SELECT COUNT(*) AS count FROM gap_event").get()?.count;
+    assert.equal(staged(), 50);
+    f.restart();
+    f.clock.advance(8 * 86_400_000);
+    f.account.pruneLocalRetention(f.clock.now());
+    assert.equal(staged(), 0);
+  },
+);
+
 void test("redacting active edits restores the previous verified source at the original sequence", async (t) => {
   const f = setup();
   t.after(() => f.database.close());

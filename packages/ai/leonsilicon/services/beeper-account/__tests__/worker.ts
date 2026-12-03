@@ -133,10 +133,11 @@ export class AccountFixture {
       }
       case "/bridge/share": {
         this.#bridge ??= await createBridgeDevice(bridge);
-        const { rooms, message, makeBackup, sender } = await json<{
+        const { rooms, message, makeBackup, backupPublicKey, sender } = await json<{
           rooms: string[];
           message?: string;
           makeBackup?: boolean;
+          backupPublicKey?: string;
           sender?: string;
         }>(request);
         const send = this.#client(bridge).request;
@@ -155,7 +156,9 @@ export class AccountFixture {
           const wire = await this.#bridge.encryptRoomEvent(id, text(message), { sender });
           const sessionId = (wire.content as JsonObject).session_id;
           if (typeof sessionId !== "string") throw new Error("Fixture session ID missing");
-          const backup = makeBackup ? await this.#bridge.backupSession(id, sessionId) : undefined;
+          const backup = makeBackup
+            ? await this.#bridge.backupSession(id, sessionId, backupPublicKey)
+            : undefined;
           result.push({ keys, wire, backup });
         }
         return result;
