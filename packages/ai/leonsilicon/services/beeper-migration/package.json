@@ -2,9 +2,12 @@
   "name": "@-/ai.leonsilicon.services.beeper-migration",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#*": "./*.ts"
+  },
   "exports": {
-    ".": "./+.ts"
+    ".": "./+.ts",
+    "./wire": "./+wire.ts"
   },
   "dependencies": {
     "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
