@@ -11,7 +11,17 @@ import {
   readFakeObject,
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
-import { channel, click, form, key, now, sampleValue, signed, submit } from "#fixtures";
+import {
+  buttonValue,
+  channel,
+  click,
+  form,
+  key,
+  now,
+  sampleValue,
+  signed,
+  submit,
+} from "#fixtures";
 import { approvalMarkerType } from "#sweep";
 
 const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
@@ -116,12 +126,18 @@ test(
     const second = await harness.start(options);
     await eventually(
       () => inspect(second),
-      (state) => state.approval[0]?.phase === "posted",
+      (state) =>
+        state.approval[0]?.phase === "posted" &&
+        state.approval[0]?.value.includes("renderedDigest"),
       "alarm did not reconcile the original Slack post",
     );
     assert.equal(fake.slack.messages.length, 1);
     assert.ok(inbox.markerReads > 0);
-    const opened = click(fake.slack.messages[0].ts, { name: "open", value: key });
+    const blocks = emitted.findLast((body) => body.ts === fake.slack.messages[0].ts)?.blocks;
+    const opened = click(fake.slack.messages[0].ts, {
+      name: "open",
+      value: buttonValue(blocks, "open"),
+    });
     assert.equal((await send(second, opened)).status, 200);
     await eventually(
       () => inspect(second),

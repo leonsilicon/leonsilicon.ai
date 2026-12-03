@@ -131,3 +131,15 @@ export function signed(
   headers.set("x-slack-request-timestamp", timestamp);
   return new Request(origin + callbackPath, { method: "POST", body, headers });
 }
+
+export function buttonValue(blocks: unknown, name: string): string {
+  if (!Array.isArray(blocks)) throw new Error("Missing approval blocks");
+  for (const block of blocks) {
+    if (!block || !Array.isArray(block.elements)) continue;
+    const button = block.elements.find(
+      (element: { action_id?: string }) => element.action_id === actionPrefix + name,
+    ) as { value?: unknown } | undefined;
+    if (typeof button?.value === "string") return button.value;
+  }
+  throw new Error("Missing rendered approval button");
+}

@@ -71,7 +71,7 @@ export interface QueueItem {
   followUp: boolean;
 }
 
-export function compose(items: QueueItem[]): string {
+export function compose(items: QueueItem[], handoffFirst = false): string {
   const kept = items
     .map((item) => ({ ...item, text: item.text.trim() }))
     .filter((item) => item.text);
@@ -88,14 +88,14 @@ export function compose(items: QueueItem[]): string {
     group.followUp &&= item.followUp;
     groups.set(key, group);
   }
-  return [
-    body,
-    ...Array.from(groups, ([id, group]) =>
-      group.followUp
-        ? `---\nFollow-up for ${id}. Reply in this Grok chat. Beeper copies your replies to Slack and brings Slack replies back here. I handle cleanup after reviewing the result.`
-        : handoffBlock(group.thread, groups.size > 1 ? group.indexes : []),
-    ),
-  ].join("\n\n");
+  const routing = Array.from(groups, ([id, group]) =>
+    group.followUp
+      ? `---\nFollow-up for ${id}. Reply in this Grok chat. Beeper copies your replies to Slack and brings Slack replies back here. I handle cleanup after reviewing the result.`
+      : handoffBlock(group.thread, groups.size > 1 ? group.indexes : []),
+  );
+  return (
+    handoffFirst && kept.some((item) => !item.followUp) ? [...routing, body] : [body, ...routing]
+  ).join("\n\n");
 }
 
 export interface ChatMessage {

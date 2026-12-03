@@ -167,7 +167,7 @@ function button(label: string, id: string, value: string, extra: JsonObject = {}
   };
 }
 
-export function cardMessage(card: GrokCard, owner: string, outcome?: string) {
+export function cardMessage(card: GrokCard, owner: string, outcome?: string, digest?: string) {
   const name = card.bot.startsWith("Task slack:")
     ? "Grok task bot"
     : escape(clip(card.bot || "Grok Bot", 80));
@@ -202,13 +202,20 @@ export function cardMessage(card: GrokCard, owner: string, outcome?: string) {
     button(
       label,
       `option_${index}`,
-      JSON.stringify({ k: card.key, o: id }),
+      JSON.stringify({ k: card.key, o: id, d: digest }),
       style === "primary" || style === "danger" ? { style } : {},
     ),
   );
   const main = links.length === 0 && !options.some((option) => option.style);
   const form = card.fields?.length
-    ? [button(card.input_label || "Fill in", "open", card.key, main ? { style: "primary" } : {})]
+    ? [
+        button(
+          card.input_label || "Fill in",
+          "open",
+          JSON.stringify({ k: card.key, d: digest }),
+          main ? { style: "primary" } : {},
+        ),
+      ]
     : [];
   const elements = main ? [...form, ...options] : [...links, ...options, ...form];
   if (elements.length) blocks.push({ type: "actions", elements });

@@ -8,10 +8,11 @@ import {
   slackTs,
   submittedValues,
   validKey,
+  readCard,
   viewCallback,
 } from "#cards";
 import type { Action, Finish, Reservation } from "#state";
-import { CardSweep, freshWrite, type ApprovalDependencies } from "#sweep";
+import { CardSweep, freshWrite, shownDigest, type ApprovalDependencies } from "#sweep";
 import { digest, signedPayload, within } from "#wire";
 
 export interface ApprovalSettings {
@@ -78,7 +79,15 @@ export class GrokSlackApprovals {
   }
 
   async tick(input: { activeUntil: number }): Promise<{ hot: boolean }> {
-    return this.configured ? this.sweep.tick(input) : { hot: false };
+    if (!this.configured) return { hot: false };
+    const result = await this.sweep.tick(input);
+    if (!(await freshWrite(this.options))) return result;
+    const jobs = await this.options.state.readyAnswers(this.options.clock.now());
+    if (jobs.length) {
+      const { id, option, reserved } = jobs[0];
+      await this.tellAfter(this.answer(id, reserved, option, undefined, 5_000), reserved.channel);
+    }
+    return { hot: result.hot || jobs.length > 0 };
   }
 
   async interactivity(request: Request): Promise<Response> {
@@ -145,10 +154,14 @@ export class GrokSlackApprovals {
       (name === "open" && !validTrigger(trigger))
     )
       return reject(403);
-    const parsed = option ? parseObject(raw.value) : undefined;
-    const key = option ? parsed?.k : raw.value;
+    const parsed = parseObject(raw.value);
+    const key = parsed?.k ?? (!option ? raw.value : undefined);
     if (!validKey(key) || (option && !validKey(parsed?.o))) return reject(400);
-    const coordinates = { channel: container.channel_id, ts: container.message_ts };
+    const coordinates = {
+      channel: container.channel_id,
+      ts: container.message_ts,
+      digest: typeof parsed?.d === "string" ? parsed.d : undefined,
+    };
     const action: Action = option
       ? { kind: "option", option: String(parsed?.o), slot: Number(option[1]), ...coordinates }
       : { kind: "open", ...coordinates };
@@ -255,17 +268,47 @@ export class GrokSlackApprovals {
     reserved: Ready,
     option: string,
     values?: Record<string, string>,
+    budgetMs = 25_000,
   ): Promise<Outcome> {
     const { clock, state, roster, report } = this.options;
     const key = reserved.card.key;
     let outcome: Outcome;
-    if (!(await state.mayAct(id, clock.now())) || !(await freshWrite(this.options))) {
-      outcome = { result: { kind: "canceled" }, note: "Grok Bot's Slack relay is paused." };
+    const startedAt = performance.now();
+    const options = this.options;
+    const cancel = { result: { kind: "canceled" }, note: openAgain } as const;
+    if (!(await state.mayAct(id, clock.now())) || !(await freshWrite(options))) {
+      return cancel;
+    }
+    const list = await within(Math.min(1_000, budgetMs), (signal) =>
+      roster.cards([key], signal),
+    ).catch(() => undefined);
+    const matches =
+      list?.ok === true && Array.isArray(list.cards)
+        ? list.cards.map(readCard).filter((card) => card?.key === key)
+        : [];
+    const current = matches.length === 1 ? matches[0] : undefined;
+    const expectedAction = current ? await shownDigest(current) : undefined;
+    if (!expectedAction || current?.state !== "pending" || expectedAction !== reserved.digest) {
+      if (option === "submit" || list?.ok === true) {
+        await state.finish(id, cancel.result, clock.now());
+        return cancel;
+      }
+      return { result: { kind: "uncertain" } };
+    }
+    if (!(await state.beginAnswer(id, clock.now()))) return { result: { kind: "uncertain" } };
+    if (!(await freshWrite(options)) || !(await state.mayAct(id, clock.now()))) {
+      outcome = cancel;
     } else {
       try {
-        const result = await within(25_000, (signal) =>
+        const result = await within(budgetMs - (performance.now() - startedAt), (signal) =>
           roster.answer(
-            { key, option, ...(values && Object.keys(values).length ? { values } : {}) },
+            {
+              key,
+              option,
+              expectedAction,
+              interactionId: id,
+              ...(values && Object.keys(values).length ? { values } : {}),
+            },
             signal,
           ),
         );

@@ -86,6 +86,7 @@ function fixture(token?: string) {
     snapshot,
     matrix,
     publisher,
+    account,
     open,
     fire,
     puts: () => matrix.transcript.filter(({ method }) => method === "PUT"),
@@ -450,4 +451,26 @@ test("disabling while a preflight read is outstanding fences every new PUT", asy
   assert.deepEqual(disabled, { running: false, reason: "disabled", ambiguous: 0 });
   assert.equal(f.puts().length, 0);
   assert.equal(f.alarm.at, null);
+});
+
+test("replays the desired payload when the publisher reserved it before reaching the account", async (t) => {
+  const f = fixture("synthetic-token");
+  t.after(f.close);
+  const publish = f.account.publishMetadataChecked.bind(f.account);
+  let lostBeforeAccount = false;
+  f.account.publishMetadataChecked = (input) => {
+    if (!lostBeforeAccount && input.type === "ai.leonsilicon.linear.issue") {
+      lostBeforeAccount = true;
+      return Promise.reject(new Error("publisher lost its connection before the RPC"));
+    }
+    return publish(input);
+  };
+  await f.publisher.setEnabled(true);
+  await f.fire();
+  assert.equal(f.publisher.status().ambiguous, 1);
+  assert.equal(f.matrix.accounts.has(issue), false);
+  const restarted = f.open();
+  await f.fire(restarted);
+  assert.equal(f.matrix.accounts.get(issue)?.state, "Executing");
+  assert.equal(restarted.status().ambiguous, 0);
 });

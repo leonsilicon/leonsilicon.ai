@@ -17,6 +17,7 @@ import {
   LinearClient,
   loadConfig,
   readRelayEventBody,
+  readRetirementInput,
   relayWake,
   routineLink,
   Routines,
@@ -300,6 +301,12 @@ export default {
       return json({ queued: kind });
     }
 
+    if (request.method === "POST" && url.pathname === "/matrix/issue-metadata/retirement") {
+      if (!metadataAuthorized(request, env.LINEAR_ISSUE_METADATA_TOKEN))
+        return json({ error: "unauthorized" }, 401);
+      return stub(env).fetch(new Request("https://sync/issue-metadata/retirement", request));
+    }
+
     if (request.method === "GET" && url.pathname === "/matrix/issue-metadata") {
       if (!metadataAuthorized(request, env.LINEAR_ISSUE_METADATA_TOKEN))
         return json({ error: "unauthorized" }, 401);
@@ -444,6 +451,23 @@ export class SyncObject {
       const { issueId } = (await request.json()) as { issueId: string };
       const issue = this.#store.issue(issueId);
       return json({ channel: issue && !issue.archived ? issue.channelId : null });
+    }
+    if (request.method === "POST" && url.pathname === "/issue-metadata/retirement") {
+      const body = await readRetirementInput(request);
+      if (!body) return json({ error: "invalid_channel" }, 400);
+      const { team_id } = await botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN)("auth.test");
+      if (typeof team_id !== "string" || team_id !== body.team)
+        return json({ error: "workspace_mismatch" }, 403);
+      const mapped = this.#store.issueByChannel(body.channel);
+      if (!mapped) return json({ statusType: null });
+      const issue = await new LinearClient(this.#env.LINEAR_API_KEY).issue(mapped.issueId);
+      if (
+        !issue ||
+        issue.id !== mapped.issueId ||
+        this.#store.issueByChannel(body.channel)?.issueId !== mapped.issueId
+      )
+        return json({ statusType: null });
+      return json({ statusType: issue.state.type });
     }
     if (url.pathname === "/issue-metadata") {
       if (!this.#teamId) {

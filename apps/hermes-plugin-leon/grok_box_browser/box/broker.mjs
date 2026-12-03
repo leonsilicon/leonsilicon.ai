@@ -39,7 +39,12 @@ export function heartbeatSettings(home, brokerPath) {
       release.brokerSha256 !== hash(brokerPath)
     )
       return null;
-    return { url: url.href, token: config.token, release };
+    return {
+      url: url.href,
+      token: config.token,
+      release,
+      ...(config.installation ? { installation: config.installation } : {}),
+    };
   } catch {
     return null;
   }
@@ -78,7 +83,12 @@ export async function sendHeartbeat(config, brokerHealthy, tailnet, send = fetch
   const response = await send(config.url, {
     method: "POST",
     headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
-    body: JSON.stringify({ release: config.release, brokerHealthy, tailnet }),
+    body: JSON.stringify({
+      release: config.release,
+      brokerHealthy,
+      tailnet,
+      ...(config.installation ? { installation: config.installation, sampledAt: Date.now() } : {}),
+    }),
     signal: AbortSignal.timeout(5_000),
     redirect: "error",
   });

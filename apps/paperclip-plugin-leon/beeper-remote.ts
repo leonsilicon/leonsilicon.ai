@@ -13,7 +13,12 @@ import {
   localFileResult,
   toolValue,
 } from "@-/ai.leonsilicon.services.beeper-mcp-client";
-import { findAgentThread, openAgentThread, type AgentLabel } from "#agent-threads";
+import {
+  findAgentThread,
+  openAgentThread,
+  recoverAgentThread,
+  type AgentLabel,
+} from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
 import type { SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
@@ -55,6 +60,7 @@ class ThreadOpens {
       db.exec("PRAGMA busy_timeout = 5000");
       db.exec(`
         CREATE TABLE IF NOT EXISTS opens (key TEXT PRIMARY KEY, root TEXT);
+        CREATE TABLE IF NOT EXISTS root_intent (intent TEXT PRIMARY KEY, key TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS codex_intent (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
       `);
       return use(db);
@@ -81,27 +87,32 @@ class ThreadOpens {
     });
   }
 
-  async open(key: string, post: () => Promise<string>): Promise<string> {
-    const reserved = this.withDb((db) => {
-      if (db.prepare("INSERT OR IGNORE INTO opens (key) VALUES (?)").run(key).changes) return null;
-      return db.prepare("SELECT root FROM opens WHERE key = ?").get(key);
+  async open(
+    opening: { logical: string; key: string; operation: string },
+    post: (key: string) => Promise<string>,
+    recover: (key: string) => Promise<string | null>,
+  ): Promise<string> {
+    const { logical, key: proposed, operation } = opening;
+    const { key, reserved } = this.withDb((db) => {
+      db.exec("BEGIN IMMEDIATE");
+      const existing = db.prepare("SELECT key FROM root_intent WHERE intent = ?").get(logical)?.key;
+      const key = typeof existing === "string" ? existing : proposed;
+      db.prepare("INSERT OR IGNORE INTO root_intent VALUES (?, ?)").run(logical, key);
+      const inserted = db.prepare("INSERT OR IGNORE INTO opens (key) VALUES (?)").run(key).changes;
+      const reserved = inserted
+        ? null
+        : db.prepare("SELECT root FROM opens WHERE key = ?").get(key);
+      db.exec("COMMIT");
+      return { key, reserved };
     });
-    if (reserved) {
-      if (typeof reserved.root === "string") return reserved.root;
+    if (typeof reserved?.root === "string") return reserved.root;
+    const read = () => recover(key).catch(() => null);
+    const root = reserved ? await read() : await post(key).catch(read);
+    if (!root)
       throw new RemoteError(
-        "The Slack thread opening is unresolved. Check Slack for the dedicated root.",
+        `Slack thread opening is unresolved. Retry with idempotency key ${operation} to check its receipt (reservation ${key}).`,
         "unknown",
       );
-    }
-    let root: string;
-    try {
-      root = await post();
-    } catch {
-      throw new RemoteError(
-        "The Slack thread opening is unresolved. Check Slack for the dedicated root.",
-        "unknown",
-      );
-    }
     this.withDb((db) => db.prepare("UPDATE opens SET root = ? WHERE key = ?").run(root, key));
     return root;
   }
@@ -164,10 +175,21 @@ export class RemoteBeeperTools {
     });
     if (onlyExisting && !existing) throw new RemoteError(coordinatesError, "bad_argument");
     const openKey = digest([team, channel, source, agent, key]);
+    const logical = digest([
+      team,
+      channel,
+      source,
+      agent,
+      Object.entries(args)
+        .filter(([name]) => name !== "idempotency_key")
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ]);
     const root =
       existing ??
-      (await this.opens.open(openKey, () =>
-        openAgentThread(this.slack, team, channel, source, agent, openKey),
+      (await this.opens.open(
+        { logical, key: openKey, operation: key },
+        (reserved) => openAgentThread(this.slack, team, channel, source, agent, reserved, true),
+        (reserved) => recoverAgentThread(this.slack, team, channel, source, agent, reserved),
       ));
     return {
       team,

@@ -12,6 +12,8 @@ export interface FeedVariables {
   FEED_INVITE?: string;
   BEEPER_FEED_ROOM_IDS_JSON?: string;
   BEEPER_FEED_OVERRIDES_JSON?: string;
+  BEEPER_FEED_SLACK_TEAM?: string;
+  BEEPER_FEED_SLACK_DESTINATIONS_JSON?: string;
 }
 
 export interface FeedSettings {
@@ -19,6 +21,7 @@ export interface FeedSettings {
   openAIKey: string;
   invite: string[];
   roomIds: string[] | null;
+  destination?: { team: string; channel: string; private: boolean };
 }
 
 const roomId = /^![^\s,]+$/;
@@ -79,6 +82,21 @@ export function settingsFor(name: FeedName, bindings: FeedVariables): FeedSettin
       }
     }
     const settings = readSettings(name, values);
+    const team = bindings.BEEPER_FEED_SLACK_TEAM;
+    const pins = bindings.BEEPER_FEED_SLACK_DESTINATIONS_JSON;
+    if (team !== undefined || pins !== undefined) {
+      const pin = feedMap(pins)[name];
+      if (
+        !team ||
+        !/^T[A-Z0-9]+$/.test(team) ||
+        !isRecord(pin) ||
+        typeof pin.channel !== "string" ||
+        !/^[CG][A-Z0-9]{6,}$/.test(pin.channel) ||
+        typeof pin.private !== "boolean"
+      )
+        throw new Error("missing verified feed destination");
+      settings.destination = { team, channel: pin.channel, private: pin.private };
+    }
     if (allowlist !== undefined) {
       if (!Array.isArray(allowlist) || !allowlist.every(validRoomId))
         throw new Error("invalid room allowlist");

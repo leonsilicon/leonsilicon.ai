@@ -1,3 +1,4 @@
+import { hmacHex as slackHmac, verifySlack as signedSlack } from "#verify";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -134,4 +135,12 @@ test("Awaiting Hermes is only available in Linear", () => {
       error: "Awaiting Hermes is only available in Linear",
     });
   assert.doesNotMatch(commandUsage("@Autolinear"), /move hermes/i);
+});
+
+test("Events API rejects a signed nondecimal timestamp", async () => {
+  const body = "{}";
+  const secret = "offline";
+  const signature = "v0=" + (await slackHmac(secret, `v0:invalid:${body}`));
+  if (await signedSlack(secret, "invalid", signature, body, 1_800_000_000_000))
+    throw new Error("Accepted a signed timestamp outside decimal syntax");
 });

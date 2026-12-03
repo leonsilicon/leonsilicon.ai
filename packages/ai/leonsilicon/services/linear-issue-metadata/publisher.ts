@@ -273,7 +273,7 @@ export class LinearMetadata {
 
     const recovered = this.#store.attempts(this.#clock.now(), batchSize);
     const reconciled = await Promise.all(
-      recovered.map((record) => this.#reconcile(record, version.generation)),
+      recovered.map((record) => this.#reconcile(record, version, source, rooms, epoch)),
     );
     if (!this.#current(version, epoch)) return;
     if (reconciled.includes(true))
@@ -435,23 +435,61 @@ export class LinearMetadata {
         ...target(record),
         expectedGeneration: generation,
       });
-      if (read.state !== "found") return read.state;
-      return encodeRecord(read.record).signature === record.signature ? "matches" : "different";
+      if (read.state !== "found") return { status: read.state, reservation: read.reservation };
+      return {
+        status: encodeRecord(read.record).signature === record.signature ? "matches" : "different",
+        reservation: read.reservation,
+      } as const;
     } catch {
-      return "unavailable";
+      return { status: "unavailable" } as const;
     }
   }
 
-  async #reconcile(record: Omit<Pending, "payload">, generation: number): Promise<boolean> {
-    const result = await this.#read(record, generation);
+  async #reconcile(
+    record: Omit<Pending, "payload">,
+    version: DirectoryVersion,
+    source: LinearSnapshotSource,
+    rooms: BridgeRoom[],
+    epoch: number,
+  ): Promise<boolean> {
+    const { status, reservation } = await this.#read(record, version.generation);
     const now = this.#clock.now();
-    if (result === "matches") this.#store.verify(record, generation, now);
-    else this.#store.defer(record, retryAt(now, record.attempts), "write_attempt");
-    return result === "matches";
+    if (status === "matches") {
+      this.#store.verify(record, version.generation, now);
+      return true;
+    }
+    if (status === "missing" || status === "different") {
+      const head = await this.#head(version.generation);
+      if (
+        head.directoryRevision === version.revision &&
+        (await this.#plan(source, rooms, version, epoch))
+      ) {
+        const desired = this.#store.desiredAttempt(record);
+        if (!desired && reservation === "missing") {
+          this.#store.removeAttempt(record);
+          return true;
+        }
+        if (desired && this.#current(version, epoch)) {
+          const result = await this.#options.account
+            .publishMetadataChecked({
+              ...write(desired),
+              expectedGeneration: version.generation,
+              expectedDirectoryRevision: version.revision,
+            })
+            .catch(() => "unknown");
+          if (result === "verified") {
+            this.#store.verify(record, version.generation, this.#clock.now());
+            return true;
+          }
+        }
+      }
+    }
+    this.#store.defer(record, retryAt(now, record.attempts), "write_attempt");
+    return false;
   }
 
   async #inspect(record: Pending, generation: number) {
-    const result = await this.#read(record, generation);
+    const { status: result } = await this.#read(record, generation);
     const now = this.#clock.now();
     if (result === "matches") {
       this.#store.verify(record, generation, now);

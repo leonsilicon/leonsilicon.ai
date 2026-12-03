@@ -460,6 +460,10 @@ export class FeedStore {
     });
   }
 
+  clearAbsent(record: Delivery): void {
+    this.exec("DELETE FROM delivery WHERE key = ? AND phase != 'sent'", record.key);
+  }
+
   receipt(record: Delivery, ts: string): void {
     this.#db.transactionSync(() => {
       if (this.delivery(record.event_id)?.phase === "sent") return;

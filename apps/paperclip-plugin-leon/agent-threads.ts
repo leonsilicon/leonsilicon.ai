@@ -135,11 +135,13 @@ export async function openAgentThread(
   sourceTs: string,
   agent: AgentLabel,
   key: string,
+  recoveryMarker = false,
 ): Promise<string> {
   if (!CHANNEL_RE.test(channel) || !TS_RE.test(sourceTs)) {
     throw new Error("Open agent conversations from a Slack channel or issue channel.");
   }
   const text = `${agent} conversation · ${slackPermalink(channel, sourceTs)}`;
+  const marker = deterministicUuid(`${team}/${channel}/${agent}/${key}`);
   const res = await slack.postMessage({
     channel,
     text,
@@ -149,8 +151,17 @@ export async function openAgentThread(
         block_id: `${THREAD_EVENT}/${THREAD_LABELS[agent]}`,
         text: { type: "mrkdwn", text },
       },
+      ...(recoveryMarker
+        ? [
+            {
+              type: "context",
+              block_id: `${THREAD_EVENT}/${marker}`,
+              elements: [{ type: "mrkdwn", text: "Opened from this Slack task" }],
+            },
+          ]
+        : []),
     ],
-    client_msg_id: deterministicUuid(`${team}/${channel}/${agent}/${key}`),
+    client_msg_id: marker,
     unfurl_links: false,
     unfurl_media: false,
   });
@@ -159,6 +170,68 @@ export async function openAgentThread(
     throw new Error(`Slack returned no agent thread timestamp (${res.error ?? "unknown"})`);
   }
   return root;
+}
+
+export async function recoverAgentThread(
+  slack: SlackWebClient,
+  team: string,
+  channel: string,
+  source: string,
+  agent: AgentLabel,
+  key: string,
+): Promise<string | null> {
+  const identity = await slack.authTest();
+  const info = await slack.call("conversations.info", { channel });
+  const target = info.channel as Record<string, unknown> | undefined;
+  if (
+    identity.teamId !== team ||
+    !identity.userId ||
+    !info.ok ||
+    target?.id !== channel ||
+    target.is_shared ||
+    target.is_org_shared ||
+    target.is_ext_shared ||
+    target.is_pending_ext_shared ||
+    (target.context_team_id !== undefined && target.context_team_id !== team)
+  )
+    return null;
+  const marker = deterministicUuid(`${team}/${channel}/${agent}/${key}`);
+  const type = `${THREAD_EVENT}/${THREAD_LABELS[agent]}`;
+  let cursor = "";
+  let found: string | null = null;
+  const seen = new Set<string>();
+  for (let page = 0; page < 4; page++) {
+    const history = await slack.call("conversations.history", {
+      channel,
+      oldest: source,
+      limit: 50,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!history.ok || !Array.isArray(history.messages)) return null;
+    for (const msg of history.messages as Record<string, unknown>[]) {
+      const blocks = Array.isArray(msg.blocks) ? (msg.blocks as { block_id?: string }[]) : [];
+      if (
+        msg.user !== identity.userId ||
+        typeof msg.ts !== "string" ||
+        !TS_RE.test(msg.ts) ||
+        msg.thread_ts ||
+        (msg.channel !== undefined && msg.channel !== channel) ||
+        !blocks.some((block) => block.block_id === type) ||
+        (msg.client_msg_id !== marker &&
+          !blocks.some((block) => block.block_id === `${THREAD_EVENT}/${marker}`))
+      )
+        continue;
+      if (found) return null;
+      found = msg.ts;
+    }
+    const metadata = history.response_metadata as { next_cursor?: unknown } | undefined;
+    const next = metadata?.next_cursor;
+    if (!next && history.has_more !== true) return found;
+    if (typeof next !== "string" || !next || seen.has(next)) return null;
+    seen.add(next);
+    cursor = next;
+  }
+  return null;
 }
 
 export async function getOrOpenAgentThread(

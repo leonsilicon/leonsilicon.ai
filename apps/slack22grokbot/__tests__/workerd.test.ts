@@ -13,6 +13,14 @@ import {
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
 
+import {
+  createHandler,
+  memoryRateStore,
+  SlackAsLeon,
+  type SlackCall,
+  // oxlint-disable-next-line flatcap/no-workspace-import-bypass -- Use the real Slack Puppet public entrypoint in this cross-Worker fixture without introducing a production dependency.
+} from "../../../packages/ai/leonsilicon/services/slack-as-leon/+server.ts";
+
 const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
 const room = "!parent:matrix.test";
 const taskRoom = "!task:matrix.test";
@@ -40,6 +48,48 @@ test(
     faults.inject((request) => new URL(request.url).pathname.endsWith("/message"), dropReply, {
       phase: "after",
     });
+    const owner = "U12345678";
+    const posts: Record<string, unknown>[] = [{ ...root, user: owner }];
+    const slack: SlackCall = async (method, input = {}) => {
+      assert.ok(input.channel === undefined || input.channel === channel.id);
+      const match = (message: Record<string, unknown>) =>
+        message.ts === input.ts || message.thread_ts === input.ts;
+      switch (method) {
+        case "auth.test":
+          return { ok: true, team_id: "T00000001", user_id: owner };
+        case "conversations.info":
+          return { ok: true, channel };
+        case "conversations.replies":
+          return {
+            ok: true,
+            messages: posts.filter(match),
+            response_metadata: { next_cursor: "" },
+          };
+        case "chat.postMessage": {
+          const ts = (Date.now() / 1000).toFixed(6);
+          createAttempts++;
+          mirror = ts;
+          posts.push({ ...input, ts, user: owner });
+          return { ok: true, ts, channel: channel.id };
+        }
+        case "chat.update": {
+          const post = posts.find(({ ts }) => ts === input.ts);
+          assert.ok(post);
+          post.text = input.text;
+          return { ok: true, ts: input.ts, channel: channel.id };
+        }
+        default:
+          throw new Error("Unexpected Slack API method " + method);
+      }
+    };
+    const puppet = createHandler(
+      { token: "offline-slack", publicOrigin: "https://slack.invalid" },
+      new SlackAsLeon(
+        { maxPerHour: 30, maxWaitSeconds: 150, blockedUsers: [] },
+        slack,
+        memoryRateStore(),
+      ),
+    );
     const listener = await listenLocal(async (request) => {
       const path = new URL(request.url).pathname;
       paths.push(path);
@@ -121,39 +171,12 @@ test(
               bridge_status: { status: "success" },
             });
           });
-        case "/slack/slack22grokbot/thread": {
-          const wire = await readFakeObject(request);
-          const response = await fake.slack.handle(
-            new Request("https://slack.invalid/slack22grokbot/thread", {
-              method: "POST",
-              body: JSON.stringify({ ...wire, thread_ts: wire.threadTs }),
-            }),
-          );
-          const body = (await response.json()) as object;
-          return Response.json({ ...body, cursor: root.ts });
-        }
+        case "/slack/slack22grokbot/thread":
+        case "/slack/slack22grokbot/marker":
         case "/slack/slack22grokbot/message":
-          return faults.dispatch(request, async (incoming) => {
-            const wire = await readFakeObject(incoming);
-            const response = await fake.slack.handle(
-              new Request("https://slack.invalid/slack22grokbot/message", {
-                method: "POST",
-                body: JSON.stringify({ ...wire, thread_ts: wire.threadTs }),
-              }),
-            );
-            const result = (await response.json()) as { ts: string };
-            if (!wire.slackTs) createAttempts++;
-            if (wire.slackTs) assert.equal(wire.slackTs, mirror);
-            mirror = result.ts;
-            return Response.json(result, { status: response.status });
-          });
-        case "/slack/slack22grokbot/marker": {
-          const wire = await readFakeObject(request);
-          assert.equal(wire.eventId, "$task-result");
-          assert.equal(wire.channel, channel.id);
-          assert.equal(wire.threadTs, root.ts);
-          return Response.json(mirror ? { ts: mirror } : { uncertain: true });
-        }
+          return faults.dispatch(request, async (incoming) =>
+            puppet(new Request("https://slack.invalid" + path.slice("/slack".length), incoming)),
+          );
         case "/grok/mcp": {
           const wire = await readFakeObject(request);
           const params = wire.params as { name: string };
@@ -283,14 +306,17 @@ test(
     const third = await harness.start(options);
     revision = { ...revision, rev: 2, text: "edited", edited: true, receivedAt: Date.now() };
     assert.equal((await wake(third, 2, 2)).status, 200);
-    for (let i = 0; i < 200 && !fake.slack.messages.some((item) => item.text === "edited"); i++)
+    for (
+      let i = 0;
+      i < 200 &&
+      !posts.some((item) => typeof item.text === "string" && item.text.endsWith(": edited"));
+      i++
+    )
       await setTimeout(40);
     assert.equal(createAttempts, 1);
     assert.deepEqual(
-      fake.slack.messages
-        .filter((item) => item.thread_ts === root.ts)
-        .map(({ ts, text }) => ({ ts, text })),
-      [{ ts: mirror, text: "edited" }],
+      posts.filter((item) => item.thread_ts === root.ts).map(({ ts, text }) => ({ ts, text })),
+      [{ ts: mirror, text: `🤖 *${taskName}*: edited` }],
     );
   },
 );

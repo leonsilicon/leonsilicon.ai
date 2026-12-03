@@ -359,8 +359,15 @@ test("fresh policy rejects a concurrent edit and pause fences a post awaiting sc
   const first = world.fire();
   await inDecision;
   inbox.revision("fresh", { edited: true, text: "Current content" });
-  await world.feed.setEnabled(false);
+  let stopped = false;
+  const stopping = world.feed.setEnabled(false).then(() => {
+    stopped = true;
+  });
+  assert.equal(world.feed.status().enabled, false);
+  await Promise.resolve();
+  assert.equal(stopped, false);
   release();
+  await stopping;
   await first;
   assert.equal(upstreams.slack.messages.length, 0);
   assert.equal(world.alarm.at, null);

@@ -518,6 +518,9 @@ test("Go relay route starts a separate task, waits on journal edits, reads attri
     initial.replies.map((reply) => reply.text),
     ["edited"],
   );
+  assert.equal(initial.launch_accepted, true);
+  assert.equal(initial.task_bot_verified, true);
+  assert.ok(f.sends[0].text.startsWith("---\n"));
   assert.deepEqual(initial.sent, { messageID: "$send0", sentAs: "Leon", label: null });
   assert.equal(f.up.slack.messages.filter((item) => item.text === "browser ready").length, 1);
   assert.equal(f.cardPasses > 0, true);
@@ -816,4 +819,129 @@ test("ambiguous names and receipts never redirect a send or falsely count a budg
   );
   assert.ok("ok" in conflict && !conflict.ok);
   assert.match(conflict.error.message, /different Grok tool call/);
+});
+
+test("a unique nonprimary bot cannot receive a first task launch", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot("!secondary:matrix.test", "University Bot", "other");
+  await f.relay.enable(true, 1);
+  await f.relay.start(
+    "grok_bot_send",
+    { ...f.args(), bot: "University Bot", wait_seconds: 0 },
+    "wrong-parent",
+  );
+  await f.drain();
+  const response = await f.relay.snapshot("wrong-parent");
+  assert.ok("ok" in response && !response.ok);
+  assert.match(response.error.message, /primary Grok Bot/);
+  assert.equal(f.sends.length, 0);
+});
+
+test("a quiet task checkpoints through unrelated traffic and accepts a new revision after global pruning", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  await f.relay.enable(true, 1);
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.drain();
+  const original = f.relay.ports.inbox.changes.bind(f.relay.ports.inbox);
+  let floor = 0;
+  f.relay.ports.inbox.changes = async (request) => ({
+    ...(await original(request)),
+    floor,
+    ...(request.roomId === task ? { roomFloor: 0 } : {}),
+  });
+  f.message(parent, "$other", "different room");
+  await f.relay.journalChanged(f.notice());
+  await f.drain(1_500);
+  assert.equal(f.relay.status().routes[0]?.beeperCursor, 1);
+  floor = 2;
+  f.message(task, "$new", "new result");
+  await f.relay.journalChanged(f.notice());
+  await f.drain(1_500);
+  assert.equal(
+    f.up.slack.messages.find((item) => item.thread_ts === f.root.ts)?.text,
+    "new result",
+  );
+});
+
+test("an archived task at the parent queue head cannot stall a separate launch", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const second = f.up.slack.addChannel("next");
+  const secondRoot = f.up.slack.post(second.id, "second root");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.message(parent, "$busy", "still working");
+  await f.relay.start("grok_bot_send", f.args("first task"), "first-queued");
+  await f.drain();
+  await f.relay.start(
+    "grok_bot_send",
+    {
+      ...f.args("second task"),
+      slack_channel: second.id,
+      slack_thread_ts: secondRoot.ts,
+    },
+    "second-queued",
+  );
+  await f.drain();
+  f.channel.is_archived = true;
+  await f.drain(61_000);
+  await f.drain(100);
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, /second task/);
+  assert.equal(f.relay.status().unresolved, 1);
+});
+
+test("an authoritative retirement check cannot delete after the Slack channel reopens", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  f.addBot(task, taskName(f.thread), "task-id");
+  await f.relay.enable(true, 1);
+  await f.drain();
+  f.channel.is_archived = true;
+  f.up.linear.snapshot.records.push({
+    channelId: f.channel.id,
+    identifier: "TEST-9",
+    statusName: "Done",
+    statusType: "completed",
+  });
+  f.relay.ports.retirementIssue = async () => {
+    f.channel.is_archived = false;
+    return { statusType: "completed" };
+  };
+  await f.relay.start("grok_task_complete", f.args(), "closing-reopened");
+  await f.drain();
+  assert.deepEqual(f.up.grok.removed, []);
+});
+
+test("an explicit browser approval is bound to the exact assignment and Slack root", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const assignment = "check the site's checkout flow in a browser";
+  const approvals = new Set([
+    await hash(JSON.stringify([f.thread.team, f.thread.channel, f.thread.root, assignment])),
+  ]);
+  f.relay.ports.browserApprovals = approvals;
+  await f.relay.enable(true, 1);
+  await f.relay.start(
+    "grok_bot_send",
+    { ...f.args(assignment + " and make a purchase"), wait_seconds: 0 },
+    "unapproved-variant",
+  );
+  await f.drain();
+  const refused = await f.relay.snapshot("unapproved-variant");
+  assert.ok("ok" in refused && !refused.ok);
+  assert.match(refused.error.message, /explicit approval/);
+  assert.equal(f.sends.length, 0);
+  await f.relay.start(
+    "grok_bot_send",
+    { ...f.args(assignment), wait_seconds: 0 },
+    "approved-variant",
+  );
+  await f.drain();
+  assert.equal(f.sends.length, 1);
+  const sent = toolSend(await f.relay.snapshot("approved-variant"));
+  assert.equal(sent.launch_accepted, true);
+  assert.equal(sent.task_bot_verified, false);
 });

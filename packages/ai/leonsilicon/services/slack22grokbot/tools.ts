@@ -80,6 +80,7 @@ interface ReplyWindow {
 interface PendingItem extends QueueItem {
   generation: number;
   bot: Bot;
+  holdUntil?: number;
 }
 
 const queuedNote =
@@ -307,14 +308,13 @@ export class RelayTools {
     );
   }
 
-  async upkeep(id: string, body: string) {
-    try {
-      const before = await this.ports.box?.beforeSend(id);
-      return before ? before + "\n\n" + body : body;
-    } catch {
-      this.runtime.report("grok-box-upkeep-failed");
-      return body;
-    }
+  async checkBrowserApproval(thread: SlackThread, text: string) {
+    const policy = this.ports.browserApprovals;
+    if (
+      policy &&
+      !policy.has(await hash(JSON.stringify([thread.team, thread.channel, thread.root, text])))
+    )
+      throw new Refusal("This browser assignment needs Leon's explicit approval before launch");
   }
 
   async plan(id: string, op: ToolIntent, args: SendArgs): Promise<Plan | undefined> {
@@ -329,6 +329,9 @@ export class RelayTools {
     ) {
       throw new Refusal("This Grok task bot belongs to a different Slack thread");
     }
+    if (!route) await this.checkBrowserApproval(thread, args.text);
+    if (!route && asked.name !== "Grok Bot")
+      throw new Refusal("New browser assignments must launch through the primary Grok Bot");
     const target = route ? { name: route.name, chatID: route.roomId, lastActivity: null } : asked;
     await this.runtime.lease(this.runtime.defer(hotLease), false, op.generation);
     const { messages, windowed } = await this.runtime.backend.recent(target.chatID, this.now());
@@ -380,7 +383,7 @@ export class RelayTools {
       return undefined;
     }
     const key = "send-" + id.slice(5, 45);
-    const text = await this.upkeep(key, compose([item]));
+    const text = compose([item], true);
     const plan = {
       target,
       asked: asked.name,
@@ -416,6 +419,12 @@ export class RelayTools {
     this.store.put("relay_meta", slot, id, "", this.now());
   }
 
+  releaseClaim(item: QueueItem, id: string) {
+    if (item.followUp) return;
+    const slot = "launch:" + identifier(item.thread);
+    if (this.store.get<string>("relay_meta", slot) === id) this.store.delete("relay_meta", slot);
+  }
+
   async fresh(
     item: QueueItem,
     room: Bot,
@@ -432,12 +441,13 @@ export class RelayTools {
       await this.routes.fresh(route, generation);
       return;
     }
+    if (!reconciling) await this.checkBrowserApproval(thread, item.text);
     const existing = reconciling ? undefined : await this.routes.match(thread, page, generation);
     if (existing)
       throw new Refusal("The task bot appeared before the initial send. Use its existing route.");
     const rooms = await this.ports.inbox.rooms([room.chatID]);
     if (
-      room.name.startsWith("Task slack:") ||
+      room.name !== "Grok Bot" ||
       !rooms.some(
         (row) =>
           row.roomId === room.chatID &&
@@ -501,6 +511,12 @@ export class RelayTools {
       ok({
         ...this.answer(wait.target, wait.asked, wait.thread),
         sent: { messageID: wait.eventId, sentAs: "Leon", label: null },
+        ...(wait.target.name === "Grok Bot"
+          ? {
+              launch_accepted: true,
+              task_bot_verified: Boolean(this.routes.find(wait.thread)),
+            }
+          : {}),
         budget: { used: budget.used, limit: budget.limit },
         replies,
         cursor: replies.at(-1)?.sortKey ?? wait.baseline,
@@ -621,8 +637,12 @@ export class RelayTools {
       else await this.complete(id, attempt, op.args);
     } catch (error) {
       const saved = this.store.get<ToolIntent>("operation", id) ?? attempt;
-      if (error instanceof BridgeFailure && saved.plan && !saved.plan.item.followUp) {
-        this.store.delete("relay_meta", "launch:" + identifier(saved.plan.item.thread));
+      if (
+        saved.plan &&
+        (error instanceof BridgeFailure ||
+          (error instanceof Refusal && !this.store.get("operation", "matrix:" + saved.plan.key)))
+      ) {
+        this.releaseClaim(saved.plan.item, id);
       }
       if (error instanceof Refusal || attempt.attempts >= 8) {
         this.finish(
@@ -640,8 +660,18 @@ export class RelayTools {
     }
   }
 
-  async flush(room: string, generation: number) {
-    const first = this.store.rows<PendingItem>("outbox", { scope: room, limit: 1 })[0];
+  async flush(room: string, generation: number, deadline: number) {
+    const queue = this.store.rows<PendingItem>("outbox", { scope: room, limit: 100 });
+    const first = queue.find(
+      ({ id, value }) =>
+        value.generation === generation &&
+        (value.holdUntil ?? 0) <= this.now() &&
+        (value.followUp ||
+          this.store.get("operation", "batch:" + id) ||
+          !this.store.get("relay_meta", "launch:" + identifier(value.thread)) ||
+          this.routes.find(value.thread)),
+    );
+    if (!first && queue.length) this.runtime.schedule("flush", room, this.runtime.defer(10_000));
     if (!first || first.value.generation !== generation) return;
     if (this.store.get("retired", room)) {
       this.store.delete("outbox", first.id);
@@ -649,7 +679,7 @@ export class RelayTools {
       return;
     }
     const { bot } = first.value;
-    const queue = this.store.rows<PendingItem>("outbox", { scope: room, limit: 25 });
+
     if (!this.runtime.budget().remaining && !this.store.get("operation", "batch:" + first.id)) {
       this.runtime.schedule("flush", room, this.runtime.defer(10_000));
       return;
@@ -663,16 +693,46 @@ export class RelayTools {
       routeId?: string;
     }>("operation", batchId);
     if (!saved) {
-      const items: Stored<PendingItem>[] = [];
-      let routeId: string | undefined;
-      for (const row of queue) {
-        if (row.value.generation !== generation) break;
-        const root = await this.routes.root(row.value.thread);
-        if (root.page.archived) throw new Refusal("The task's Slack channel is archived");
-        const route = await this.routes.match(root.thread, root.page, generation);
-        if (route && route.roomId !== room && !row.value.followUp) {
-          if (items.length) break;
-          this.store.atomic(() => {
+      const threadId = identifier(first.value.thread);
+      let root: Awaited<ReturnType<RelayRoutes["root"]>>;
+      try {
+        root = await this.routes.root(first.value.thread);
+      } catch (error) {
+        if (error instanceof Refusal) this.quarantine(room, [first.id], error.message);
+        else {
+          this.store.put(
+            "outbox",
+            first.id,
+            {
+              ...first.value,
+              holdUntil: this.runtime.defer(15_000),
+            },
+            room,
+            first.at,
+          );
+          this.runtime.schedule("flush", room, this.runtime.defer(100));
+        }
+        return;
+      }
+      if (root.page.archived) {
+        this.quarantine(
+          room,
+          queue.filter(({ value }) => identifier(value.thread) === threadId).map(({ id }) => id),
+          "the Slack channel is archived",
+        );
+        return;
+      }
+      if (this.now() >= deadline)
+        return this.runtime.schedule("flush", room, this.runtime.defer(100));
+      const route = await this.routes.match(root.thread, root.page, generation);
+      const candidates = queue
+        .filter(
+          ({ value }) => value.generation === generation && identifier(value.thread) === threadId,
+        )
+        .slice(0, 25);
+      if (route && route.roomId !== room && !first.value.followUp) {
+        this.store.atomic(() => {
+          for (const row of candidates) {
             this.store.put(
               "outbox",
               row.id,
@@ -684,25 +744,27 @@ export class RelayTools {
               route.roomId,
               row.at,
             );
-            this.runtime.schedule("flush", route.roomId, this.runtime.defer(100));
-            this.runtime.schedule("flush", room, this.runtime.defer(100));
-          });
-          return;
-        }
-        if (!route && this.store.get("relay_meta", "launch:" + identifier(root.thread))) break;
-        if (
-          compose([...items.map(({ value }) => value), row.value]).length > maxText &&
-          items.length
-        )
-          break;
-        routeId = route?.rosterId;
-        items.push(row);
-      }
-      if (!items.length) {
-        this.runtime.schedule("flush", room, this.runtime.defer(10_000));
+          }
+          this.runtime.schedule("flush", route.roomId, this.runtime.defer(100));
+          this.runtime.schedule("flush", room, this.runtime.defer(100));
+        });
         return;
       }
+      const items: Stored<PendingItem>[] = [];
+      for (const row of candidates) {
+        if (
+          items.length &&
+          compose([...items.map(({ value }) => value), row.value]).length > maxText
+        )
+          break;
+        items.push(row);
+      }
+      const routeId = route?.rosterId;
+      if (this.now() >= deadline)
+        return this.runtime.schedule("flush", room, this.runtime.defer(100));
       await this.ports.inbox.requestSync({ reason: "grok" });
+      if (this.now() >= deadline)
+        return this.runtime.schedule("flush", room, this.runtime.defer(100));
       const { messages, windowed } = await this.runtime.backend.recent(room, this.now());
       if (busy(messages, this.now(), windowed).busy && this.now() - first.at < maxQueueAge) {
         this.runtime.schedule("flush", room, this.runtime.defer(10_000));
@@ -711,7 +773,10 @@ export class RelayTools {
       const key =
         "flush-" +
         (await hash([room, ...items.map(({ value }) => value.at)].join("\n"))).slice(0, 40);
-      const text = await this.upkeep(key, compose(items.map(({ value }) => value)));
+      const text = compose(
+        items.map(({ value }) => value),
+        true,
+      );
       await this.runtime.lease(this.runtime.defer(hotLease), true, generation);
       await this.runtime.checkLive(generation);
       saved = { ids: items.map(({ id }) => id), key, text, generation, routeId };
@@ -722,27 +787,83 @@ export class RelayTools {
     }
     const batch = saved;
     if (batch.generation !== generation) return;
-    await this.runtime.matrix({
-      key: batch.key,
-      room,
-      text: batch.text,
-      generation,
-      budgeted: true,
-      fresh: async (reconciling) => {
+    if (this.now() >= deadline) {
+      this.runtime.schedule("flush", room, this.runtime.defer(100));
+      return;
+    }
+    try {
+      await this.runtime.matrix({
+        key: batch.key,
+        room,
+        text: batch.text,
+        generation,
+        budgeted: true,
+        fresh: async (reconciling) => {
+          const checked = new Set<string>();
+          for (const itemId of batch.ids) {
+            if (this.now() >= deadline) throw new Error("Grok flush budget elapsed");
+            const item = this.store.get<PendingItem>("outbox", itemId);
+            if (!item) throw new Refusal("Grok queue batch changed");
+            const threadId = identifier(item.thread);
+            if (checked.has(threadId)) {
+              if (!batch.routeId && !reconciling)
+                await this.checkBrowserApproval(item.thread, item.text);
+              continue;
+            }
+            checked.add(threadId);
+            await this.fresh(item, bot, batch.routeId, generation, reconciling);
+            if (this.now() >= deadline) throw new Error("Grok flush budget elapsed");
+          }
+        },
+        onReceipt: () => {
+          for (const item of batch.ids) this.store.delete("outbox", item);
+          this.store.delete("operation", batchId);
+          if (this.ports.approvals) this.runtime.schedule("cards", "", this.now());
+          if (this.store.count("outbox", room))
+            this.runtime.schedule("flush", room, this.runtime.defer(10_000));
+        },
+      });
+    } catch (error) {
+      const intent = this.store.get<{ state: string }>("operation", "matrix:" + batch.key);
+      const definite =
+        error instanceof BridgeFailure ||
+        intent?.state === "failed" ||
+        (error instanceof Refusal && !intent);
+      if (!definite && intent?.state !== "parked") throw error;
+      this.store.atomic(() => {
         for (const itemId of batch.ids) {
           const item = this.store.get<PendingItem>("outbox", itemId);
-          if (!item) throw new Refusal("Grok queue batch changed");
-          await this.fresh(item, bot, batch.routeId, generation, reconciling);
+          if (item && definite) this.releaseClaim(item, batchId);
         }
-      },
-      onReceipt: () => {
-        for (const item of batch.ids) this.store.delete("outbox", item);
         this.store.delete("operation", batchId);
-        if (this.ports.approvals) this.runtime.schedule("cards", "", this.now());
-        if (this.store.count("outbox", room))
-          this.runtime.schedule("flush", room, this.runtime.defer(10_000));
-      },
-    });
+        this.quarantine(
+          room,
+          batch.ids,
+          definite ? "delivery refused" : "delivery receipt unresolved",
+        );
+      });
+    }
+  }
+
+  quarantine(room: string, ids: string[], reason: string) {
+    for (const id of ids) {
+      const item = this.store.get<PendingItem>("outbox", id);
+      if (!item) continue;
+      this.store.put(
+        "operation",
+        "quarantine:" + id,
+        {
+          thread: item.thread,
+          reason,
+        },
+        "queue-quarantine",
+        this.now(),
+      );
+      this.store.delete("outbox", id);
+    }
+    this.runtime.report("grok-queue-quarantined", { reason, count: ids.length });
+    if (this.store.count("outbox", room))
+      this.runtime.schedule("flush", room, this.runtime.defer(100));
   }
 
   async repair(input: { idempotencyKey: string; text: string }) {

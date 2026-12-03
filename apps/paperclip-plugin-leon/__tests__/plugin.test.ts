@@ -19,6 +19,8 @@ import {
   extractBeeperReceipt,
   extractThreadReply,
   isCodexPost,
+  openAgentThread,
+  recoverAgentThread,
 } from "#agent-threads";
 import { AutodeployService } from "#autodeploy";
 import { parseDisabledFeatures, parseEnvFile, type LeonPluginConfig } from "#config";
@@ -792,6 +794,10 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
     JSON.stringify(await build().callInboxTool("send_message", later, "same-run")),
     /opening is unresolved/,
   );
+  assert.match(
+    JSON.stringify(await build().callInboxTool("send_message", later, "different-run")),
+    /opening is unresolved/,
+  );
   assert.equal(slackPostCount, 2);
   assert.equal((await readdir(path.join(dataDir, "agent-threads"))).includes("codex.db"), false);
 
@@ -902,4 +908,32 @@ test("Streamable HTTP preserves both catalogs and refuses unsupported negotiatio
   }
   const client = new McpClient(new RemoteEndpoint(server.origin + "/bad", "bad"));
   await assert.rejects(client.listTools(), /unsupported protocol version/);
+});
+
+test("remote Paperclip recovers a committed top-level Slack root after a lost acknowledgement", async () => {
+  const team = "TLOCAL";
+  const channel = "CLOCAL";
+  const source = "1794500000.000001";
+  const root = "1794500001.000001";
+  let posted: Record<string, unknown> | undefined;
+  class Slack extends SlackWebClient {
+    async authTest() {
+      return { teamId: team, userId: "UAPP", botId: "BAPP" };
+    }
+    async call(method: string) {
+      if (method === "conversations.info") return { ok: true, channel: { id: channel } };
+      return {
+        ok: true,
+        messages: [{ ...posted, user: "UOTHER", ts: "1794500002.000001" }, posted],
+      };
+    }
+    async postMessage(input: Record<string, unknown>): Promise<never> {
+      posted = { ...input, user: "UAPP", ts: root };
+      delete posted.client_msg_id;
+      throw new Error("dropped acknowledgement");
+    }
+  }
+  const slack = new Slack("offline");
+  await assert.rejects(openAgentThread(slack, team, channel, source, "Grok Bot", "stable", true));
+  assert.equal(await recoverAgentThread(slack, team, channel, source, "Grok Bot", "stable"), root);
 });

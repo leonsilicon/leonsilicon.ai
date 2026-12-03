@@ -81,16 +81,19 @@ def slack_client(adapter, team, channel):
     return adapter._get_client(channel, team_id=team)
 
 
-async def open_thread(adapter, team, channel, source, agent, key):
+async def open_thread(adapter, team, channel, source, agent, key, *, recovery_marker=False):
     if not CHANNEL.fullmatch(channel) or not TS.fullmatch(source):
         raise ValueError("Open agent conversations from a Slack channel or issue channel.")
     client = slack_client(adapter, team, channel)
     text = f"{agent} conversation · {permalink(channel, source)}"
+    marker = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{team}/{channel}/{agent}/{key}"))
+    blocks = [{"type": "section", "block_id": f"{THREAD_EVENT}/{THREAD_LABELS[agent]}",
+               "text": {"type": "mrkdwn", "text": text}}]
+    if recovery_marker:
+        blocks.append({"type": "context", "block_id": f"{THREAD_EVENT}/{marker}",
+                       "elements": [{"type": "mrkdwn", "text": "Opened from this Slack task"}]})
     response = await asyncio.wait_for(client.chat_postMessage(
-        channel=channel, text=text, blocks=[{"type": "section",
-            "block_id": f"{THREAD_EVENT}/{THREAD_LABELS[agent]}",
-            "text": {"type": "mrkdwn", "text": text}}],
-        client_msg_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{team}/{channel}/{agent}/{key}")),
+        channel=channel, text=text, blocks=blocks, client_msg_id=marker,
         unfurl_links=False, unfurl_media=False,
     ), 10)
     root = response.get("ts") or ""
@@ -100,6 +103,44 @@ async def open_thread(adapter, team, channel, source, agent, key):
     if callable(register_thread):
         register_thread(root, team)
     return root
+
+
+async def recover_thread(adapter, team, channel, source, agent, key):
+    client = slack_client(adapter, team, channel)
+    own_user = getattr(adapter, "_team_bot_user_ids", {}).get(team)
+    info = await asyncio.wait_for(client.conversations_info(channel=channel), 3)
+    target = info.get("channel") or {}
+    if (not info.get("ok") or not own_user or target.get("id") != channel
+            or target.get("context_team_id", team) != team
+            or any(target.get(field) for field in
+                   ("is_shared", "is_org_shared", "is_ext_shared", "is_pending_ext_shared"))):
+        return None
+    marker = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{team}/{channel}/{agent}/{key}"))
+    required = f"{THREAD_EVENT}/{THREAD_LABELS[agent]}"
+    cursor, found, seen = None, None, set()
+    for _ in range(4):
+        page = await asyncio.wait_for(client.conversations_history(
+            channel=channel, oldest=source, limit=50, **({"cursor": cursor} if cursor else {}),
+        ), 3)
+        if not page.get("ok") or not isinstance(page.get("messages"), list):
+            return None
+        for message in page["messages"]:
+            root = message.get("ts") or ""
+            blocks = {block.get("block_id") for block in message.get("blocks") or []}
+            if (message.get("user") != own_user or not TS.fullmatch(root) or message.get("thread_ts")
+                    or message.get("channel", channel) != channel or required not in blocks
+                    or (message.get("client_msg_id") != marker and f"{THREAD_EVENT}/{marker}" not in blocks)):
+                continue
+            if found:
+                return None
+            found = root
+        cursor = (page.get("response_metadata") or {}).get("next_cursor")
+        if not cursor and not page.get("has_more"):
+            return found
+        if not cursor or cursor in seen:
+            return None
+        seen.add(cursor)
+    return None
 
 
 async def get_or_open(adapter, team, channel, source, agent, key):
@@ -222,15 +263,23 @@ def register(ctx):
                 except RemoteError as exc:
                     return refuse(str(exc))
 
+            logical = operation_id(name, [team, channel, source, {
+                name: value for name, value in args.items() if name != "idempotency_key"
+            }])
+
             async def verified_root():
                 existing = await find_thread(adapter, team, channel, source, agent, strict=True)
                 if existing:
                     return existing
                 if name == "grok_task_complete":
                     raise RemoteError("Use the exact root of the dedicated Grok Slack thread.", "refused")
-                return await codex.open(operation, lambda: open_thread(
-                    adapter, team, channel, source, agent, operation,
-                ))
+                return await codex.open(
+                    operation,
+                    lambda reserved: open_thread(adapter, team, channel, source, agent, reserved,
+                                                 recovery_marker=True),
+                    lambda reserved: recover_thread(adapter, team, channel, source, agent, reserved),
+                    logical,
+                )
 
             pending = verified_root()
         else:

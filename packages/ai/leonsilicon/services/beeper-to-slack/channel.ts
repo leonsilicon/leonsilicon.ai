@@ -1,5 +1,5 @@
 import { isRecord } from "@-/ai.leonsilicon.services.beeper-contracts";
-import type { NetworkFeed } from "#settings";
+import type { FeedSettings, NetworkFeed } from "#settings";
 import type { FeedStore, Provisioning } from "#state";
 import { SlackFailure, type FeedSlack } from "#transport";
 
@@ -21,6 +21,32 @@ export class FeedChannel {
     this.#state = state;
     this.#slack = slack;
     this.#config = config;
+  }
+
+  async verify(pin: NonNullable<FeedSettings["destination"]>) {
+    const [identity, response] = await Promise.all([
+      this.#slack.call("auth.test", {}),
+      this.#slack.call("conversations.info", { channel: pin.channel }),
+    ]);
+    const current = response.channel;
+    if (
+      identity.team_id !== pin.team ||
+      !isRecord(current) ||
+      current.id !== pin.channel ||
+      current.name !== this.#config.destination ||
+      current.is_private !== pin.private ||
+      current.is_archived !== false ||
+      current.is_shared ||
+      current.is_ext_shared ||
+      current.is_pending_ext_shared ||
+      current.is_org_shared ||
+      (current.context_team_id !== undefined && current.context_team_id !== pin.team) ||
+      typeof identity.bot_id !== "string" ||
+      !/^B[A-Z0-9]+$/.test(identity.bot_id)
+    ) {
+      throw new Error("Slack destination changed or is outside the workspace");
+    }
+    return identity.bot_id;
   }
 
   invalidate(): void {

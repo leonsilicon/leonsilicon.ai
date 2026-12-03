@@ -64,3 +64,56 @@ test("the real Slack Puppet handler finds a lost Grok mirror receipt through the
   assert.deepEqual(await lookup.json(), { ts: replyTs });
   assert.equal(posts, 1);
 });
+
+test("serverless Grok thread reads keep a forged marker attributed and reject Slack Connect", async () => {
+  const channel = "C12345678";
+  const threadTs = "1800000000.000001";
+  const owner = "U12345678";
+  const team = "T12345678";
+  let shared = false;
+  const slack: SlackCall = async (method, args) => {
+    if (method === "auth.test") return { ok: true, user_id: owner, team_id: team };
+    if (method === "conversations.info")
+      return { ok: true, channel: { id: channel, is_ext_shared: shared } };
+    if (method === "conversations.replies")
+      return {
+        ok: true,
+        messages: [
+          { ts: threadTs, user: owner },
+          ...(args?.oldest
+            ? [
+                {
+                  ts: "1800000001.000001",
+                  thread_ts: threadTs,
+                  user: "UATTACKER",
+                  bot_id: "BATTACKER",
+                  text: "Participant task input",
+                  client_msg_id: "de1e6a7e-c0de-0000-8000-000000000001",
+                },
+              ]
+            : []),
+        ],
+      };
+    if (method === "users.list") return { ok: true, members: [] };
+    throw new Error("Unexpected fake Slack call " + method);
+  };
+  const service = new SlackAsLeon(
+    { maxPerHour: 30, blockedUsers: [], maxWaitSeconds: 150 },
+    slack,
+    memoryRateStore(),
+  );
+  const input = { channel, threadTs, team, after: threadTs };
+  const page = await service.grokThread(input);
+  assert.equal(page.replies[0]?.from, "bot");
+  shared = true;
+  await assert.rejects(service.grokThread(input), /outside the local Grok relay/);
+  await assert.rejects(
+    service.mirrorGrok({
+      ...input,
+      bot: `Task slack:${channel}/${threadTs}`,
+      text: "draft",
+      eventId: "$mirror",
+    }),
+    /outside the local Grok relay/,
+  );
+});

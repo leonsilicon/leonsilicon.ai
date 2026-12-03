@@ -203,9 +203,12 @@ export class FeedEngine implements JournalWakeSink {
   status() {
     const feed = this.#store.feed();
     const unresolved = this.#store.rows<
-      Pick<Delivery, "event_id" | "room_id" | "channel" | "parent_ts" | "phase">
+      Pick<
+        Delivery,
+        "event_id" | "room_id" | "channel" | "parent_ts" | "phase" | "key" | "started_at"
+      >
     >(
-      "SELECT event_id, room_id, channel, parent_ts, phase FROM delivery WHERE phase != 'sent' ORDER BY started_at LIMIT 100",
+      "SELECT event_id, room_id, channel, parent_ts, phase, key, started_at FROM delivery WHERE phase != 'sent' ORDER BY started_at LIMIT 100",
     );
     const provisioning = this.#store.rows<Pick<Provisioning, "operation" | "channel" | "phase">>(
       "SELECT operation, channel, phase FROM channel_provision WHERE phase != 'sent' ORDER BY started_at",
@@ -262,14 +265,15 @@ export class FeedEngine implements JournalWakeSink {
     return this.#store.snapshot();
   }
 
-  resolve(eventId: string, ts: string): void {
-    if (this.#store.feed().enabled || this.#effect)
+  async resolve(eventId: string, ts: string | null): Promise<void> {
+    if (this.#store.feed().enabled || this.#effect || this.#running)
       throw new Error("feed must be fenced before resolution");
-    if (typeof ts !== "string" || !slackTimestamp.test(ts))
-      throw new Error("invalid Slack receipt");
+    if (ts !== null && !slackTimestamp.test(ts)) throw new Error("invalid Slack receipt");
     const record = this.#store.delivery(eventId);
     if (!record || record.phase === "sent") throw new Error("no unresolved Slack delivery");
-    this.#store.receipt(record, ts);
+    if (ts === null) this.#store.clearAbsent(record);
+    else this.#store.receipt(record, ts);
+    await this.#scheduled();
   }
 
   alarm(): Promise<void> {
@@ -447,7 +451,7 @@ export class FeedEngine implements JournalWakeSink {
         )
         .map(({ message }) => message.sender),
     );
-    const names = senders.length ? await this.#options.inbox.senderNames(senders) : {};
+    const names = senders.length ? await this.#senderNames(senders, deadline) : {};
     for (const item of items) {
       if (this.#now() >= deadline || epoch !== this.#epoch || !this.#active()) break;
       const { message } = item;
@@ -470,11 +474,27 @@ export class FeedEngine implements JournalWakeSink {
           : Object.hasOwn(names, message.sender) && names[message.sender]
             ? names[message.sender]
             : message.sender;
-        await this.#deliverOne(item, room, from, generation, epoch);
+        await this.#deliverOne(item, room, from, generation, epoch, deadline);
       } catch {
         this.#retry(item);
         this.#log("delivery_retry", message.eventId);
       }
+    }
+  }
+
+  async #senderNames(senders: string[], deadline: number): Promise<Record<string, string>> {
+    const budget = Math.min(1_000, deadline - this.#now());
+    if (budget <= 0) return {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.#options.inbox.senderNames(senders).catch(() => ({})),
+        new Promise<Record<string, string>>((resolve) => {
+          timer = setTimeout(() => resolve({}), budget);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -484,10 +504,12 @@ export class FeedEngine implements JournalWakeSink {
     from: string,
     generation: number,
     epoch: number,
+    deadline: number,
   ): Promise<void> {
     const { settings, slack, config } = this.#options;
     const { message } = item;
     if (!settings || !slack || !this.#channel) return;
+    const fresh = () => this.#fresh(message, generation, epoch);
     if (!item.verdict) {
       const input: ScreenInput = {
         chat: {
@@ -498,21 +520,26 @@ export class FeedEngine implements JournalWakeSink {
         // Go screens the single author message as contact content even when Leon wrote it.
         messages: [{ from, owner: false, text: message.text, type: message.type }],
       };
-      if (!(await this.#screen(item, input))) return;
+      const local = ruleVerdict(input);
+      if (!local && !(await fresh())) return;
+      if (epoch !== this.#epoch || !this.#active() || this.#now() >= deadline) return;
+      if (!(await this.#screen(item, input, local, epoch, deadline))) return;
     }
-    const fresh = () => this.#fresh(message, generation, epoch);
-    const channel = await this.#channel
-      .get({
-        now: this.#now,
-        invite: settings.invite,
-        fresh: async () => !!(await fresh()),
-        track: this.#track,
-      })
-      .catch((error: unknown) => {
-        this.#retry(item, error);
-        this.#log("destination_retry", message.eventId);
-        return null;
-      });
+    const pin = settings.destination;
+    const channel = await (
+      pin
+        ? this.#channel.verify(pin).then(() => pin.channel)
+        : this.#channel.get({
+            now: this.#now,
+            invite: settings.invite,
+            fresh: async () => !!(await fresh()),
+            track: this.#track,
+          })
+    ).catch((error: unknown) => {
+      this.#retry(item, error);
+      this.#log("destination_retry", message.eventId);
+      return null;
+    });
     if (channel === false) {
       this.#store.put({ ...item, retryAt: this.#now() });
       return;
@@ -528,9 +555,19 @@ export class FeedEngine implements JournalWakeSink {
     const text = mirrorText(message, room, from, item.verdict);
     const hash = await digest(text);
     const root = this.#store.root(message.roomId);
+    if (pin && root && root.channel !== channel)
+      throw new Error("Migrated feed root belongs to another destination");
     let parent = root?.channel === channel ? root.ts : null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (pin && parent) {
+        const writer = await this.#channel.verify(pin);
+        if (!(await slack.verifyRoot(channel, parent, writer)))
+          throw new Error("Slack feed root is unavailable or belongs to another writer");
+      }
       const currentRoom = await fresh();
+      if (pin) await this.#channel.verify(pin);
+      if (pin && !(await fresh())) return;
+      if (epoch !== this.#epoch || !this.#active() || this.#now() >= deadline) return;
       if (!currentRoom || text !== mirrorText(message, currentRoom, from, item.verdict)) {
         this.#retry(item);
         return;
@@ -611,22 +648,32 @@ export class FeedEngine implements JournalWakeSink {
     return null;
   }
 
-  async #screen(item: Pending, input: ScreenInput): Promise<boolean> {
+  async #screen(
+    item: Pending,
+    input: ScreenInput,
+    local: ReturnType<typeof ruleVerdict>,
+    epoch: number,
+    deadline: number,
+  ): Promise<boolean> {
     const { settings, decisionsURL, fetch: fetcher } = this.#options;
     if (!settings) return false;
     try {
       item.verdict =
-        ruleVerdict(input) ??
+        local ??
         verdictFrom(
-          await decide(input, {
-            fetch: fetcher,
-            baseURL: decisionsURL,
-            key: settings.openAIKey,
-            now: this.#now,
-            attempt: item.screenAttempts,
-          }),
+          await this.#track(() =>
+            decide(input, {
+              fetch: fetcher,
+              baseURL: decisionsURL,
+              key: settings.openAIKey,
+              now: this.#now,
+              attempt: item.screenAttempts,
+              timeoutMs: Math.min(10_000, deadline - this.#now()),
+            }),
+          ),
         );
     } catch (error) {
+      if (epoch !== this.#epoch || !this.#active()) return false;
       if (this.#now() - item.queuedAt < screenMs) {
         if (error instanceof DecisionFailure && error.retryable && item.screenAttempts < 2) {
           item.screenAttempts++;
@@ -638,6 +685,7 @@ export class FeedEngine implements JournalWakeSink {
       }
       item.verdict = FAIL_CLOSED;
     }
+    if (epoch !== this.#epoch || !this.#active()) return false;
     item.attempts = 0;
     item.screenAttempts = 0;
     item.retryAt = 0;
@@ -672,16 +720,23 @@ export class FeedEngine implements JournalWakeSink {
   async #reconcile(record: Delivery): Promise<void> {
     const { slack } = this.#options;
     if (!slack) return;
+    const pin = this.#options.settings?.destination;
+    if (pin && (record.channel !== pin.channel || !this.#channel)) return;
+
     const sinceMs = Math.max(0, record.started_at - 1000);
     const since = (sinceMs / 1000).toFixed(6);
     let ts: string | null;
     try {
-      ts = await slack.findMarker({
-        channel: record.channel,
-        threadTs: record.parent_ts ?? undefined,
-        key: record.key,
-        since,
-      });
+      const writer = pin && (await this.#channel?.verify(pin));
+      ts = await slack.findMarker(
+        {
+          channel: record.channel,
+          threadTs: record.parent_ts ?? undefined,
+          key: record.key,
+          since,
+        },
+        writer,
+      );
     } catch {
       ts = null;
     }

@@ -29,8 +29,8 @@ export async function verifySlack(
   body: string,
   now: number,
 ): Promise<boolean> {
-  if (!timestamp || !signature) return false;
-  if (Math.abs(now - Number(timestamp) * 1000) > MAX_SKEW_MS) return false;
+  if (!timestamp || !signature || !/^\d{1,12}$/.test(timestamp)) return false;
+  if (!(Math.abs(now - Number(timestamp) * 1000) <= MAX_SKEW_MS)) return false;
   return equal(signature, `v0=${await hmacHex(secret, `v0:${timestamp}:${body}`)}`);
 }
 

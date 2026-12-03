@@ -54,6 +54,10 @@ export interface JournalPage {
   cursor: JournalPosition;
   head: JournalPosition;
   floor: JournalPosition;
+  /** Highest pruned revision in the requested room, or zero if its history is intact. */
+  roomFloor?: JournalPosition;
+  /** All eligible entries through this revision were included by this page. */
+  scannedThrough?: JournalPosition;
   coveredSince: number;
   more: boolean;
 }
@@ -131,10 +135,11 @@ export interface MetadataFence {
   expectedDirectoryRevision: number;
 }
 
-export type MetadataRead =
+export type MetadataRead = (
   | { state: "found"; record: JsonObject }
   | { state: "missing" }
-  | { state: "unavailable" };
+  | { state: "unavailable" }
+) & { reservation?: "missing" | "present" };
 
 export type MetadataWriteOutcome = "verified" | "not_attempted" | "unknown";
 

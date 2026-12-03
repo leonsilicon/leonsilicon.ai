@@ -40,6 +40,7 @@ test("a click from the displayed approval cannot authorize a different card revi
     revision: 0,
     card,
     digest: "shown",
+    renderedDigest: "shown",
     phase: "posted",
     dueAt: now,
     startedAt: now,
@@ -58,7 +59,7 @@ test("a click from the displayed approval cannot authorize a different card revi
   const clicked = state.reserve(
     "click-from-old-card",
     card.key,
-    { ...address, kind: "option", option: "approve", slot: 0 },
+    { ...address, kind: "option", option: "approve", slot: 0, digest: "shown" },
     now + 1,
   );
   assert.notEqual(clicked.state, "ready");

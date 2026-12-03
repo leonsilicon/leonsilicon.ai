@@ -132,6 +132,36 @@ async def check(home, origin):
         await adapter.disconnect()
 
 
+async def check_root_recovery(home):
+    from test_leon.agent_threads.reconcile_open import reconcile
+    from test_leon.agent_threads.remote_routes import Handoffs, RemoteError
+
+    root = "1794500001.000001"
+    visible = False
+
+    async def post(key):
+        assert key == "stable-op"
+        raise RuntimeError("committed, then disconnected")
+
+    async def recover(key):
+        assert key == "stable-op"
+        return root if visible else None
+
+    try:
+        await Handoffs(home).open("stable-op", post, recover, "logical-task")
+    except RemoteError as exc:
+        assert "stable-op" in str(exc)
+    else:
+        raise AssertionError("ambiguous opening did not raise")
+
+    assert reconcile(Handoffs(home).file, "stable-op")["state"] == "unresolved"
+    visible = True
+    assert await Handoffs(home).open("new-op", post, recover, "logical-task") == root
+    with Handoffs(home).connect() as db:
+        db.execute("INSERT INTO opens(key) VALUES ('confirmed-absent')")
+    assert reconcile(Handoffs(home).file, "confirmed-absent", absent=True)["state"] == "absent"
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="hermes-beeper-") as directory:
         home = Path(directory).resolve()
@@ -144,4 +174,5 @@ if __name__ == "__main__":
             assert subprocess.run(argv, env=env, capture_output=True, text=True, timeout=5, check=True).stdout == expected
         stub.write_text("#!/bin/sh\nexit 92\n")
         asyncio.run(check(home, origin))
+        asyncio.run(check_root_recovery(home))
         print("Hermes remote and rollback paths passed")

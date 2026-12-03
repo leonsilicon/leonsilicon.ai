@@ -506,3 +506,31 @@ test("Tailscale's separate device reader only proves unregistered state with a c
   assert.equal(await adapter.unregistered(), false);
   assert.ok(!paths.some((path) => path.endsWith("/keys")));
 });
+
+test("a rotated installation rejects copied and replayed heartbeats", async (t) => {
+  const f = world(t, { scopedHeartbeat: true });
+  const command = await f.box.beforeSend("first");
+  const bearer = /gbb-enroll-v1\.[a-f0-9-]+\.[a-f0-9]{64}/.exec(command)?.[0];
+  assert.ok(bearer);
+  const credentials = await f.box.redeem(bearer, release);
+  const config = credentials?.heartbeat;
+  assert.ok(config?.installation);
+  assert.notEqual(config.token, auth.heartbeatToken);
+  const input = {
+    release,
+    brokerHealthy: true,
+    tailnet: "online" as const,
+    installation: config.installation,
+    sampledAt: f.clock.now(),
+  };
+  assert.equal(await f.box.installationHeartbeat(config.token, input), true);
+  f.reopen();
+  assert.equal(await f.box.installationHeartbeat(config.token, input), false);
+  assert.equal(
+    await f.box.installationHeartbeat(auth.heartbeatToken, {
+      ...input,
+      sampledAt: input.sampledAt + 1,
+    }),
+    false,
+  );
+});

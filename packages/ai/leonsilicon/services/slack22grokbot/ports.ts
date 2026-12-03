@@ -7,6 +7,7 @@ import type {
   JsonObject,
   LinearMetadataSnapshot,
   SlackPuppet,
+  SlackThread,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 
 export interface ApprovalRelay {
@@ -33,6 +34,8 @@ export interface RelayPorts {
   slack: SlackPuppet;
   roster: GrokAdmin;
   issues?: () => Promise<LinearMetadataSnapshot>;
+  browserApprovals?: ReadonlySet<string>;
+  retirementIssue?: (thread: SlackThread) => Promise<{ statusType: string } | null>;
   approvals?: ApprovalRelay;
   box?: RelayBox;
   clock: Clock;

@@ -28,6 +28,7 @@ import { cardMessage, cardModal, readCard, submittedValues } from "#cards";
 import {
   channel,
   click,
+  buttonValue,
   dm,
   form,
   key,
@@ -146,6 +147,19 @@ function setup(t: TestContext, ...cards: GrokCard[]) {
     },
     markerVisible: (value: boolean) => (markerVisible = value),
     gate: (value: () => boolean) => (gate = value),
+    click(ts: string, extra: Parameters<typeof click>[1] = {}) {
+      const post =
+        calls.findLast(
+          (call) =>
+            call.path === "/api/chat.update" &&
+            call.body.ts === ts &&
+            Array.isArray(call.body.blocks),
+        ) ?? calls.find((call) => call.path === "/api/chat.postMessage");
+      return click(ts, {
+        ...extra,
+        value: extra.value ?? buttonValue(post?.body.blocks, extra.name ?? "option_0"),
+      });
+    },
     tick: (activeUntil = 0) => service.tick({ activeUntil }),
     interact: (event: object, at = clock.now()) => service.interactivity(signed(event, at)),
     http: (request: Request) => service.interactivity(request),
@@ -236,7 +250,7 @@ test("signed HTTP refuses forged, stale, oversized, wrong actor, channel, app, w
   const f = setup(t, question());
   await f.tick();
   const ts = f.fake.slack.messages[0].ts;
-  const event = click(ts);
+  const event = f.click(ts);
   assert.equal(
     (await f.http(signed(event, now, undefined, { "x-slack-signature": "v0=" + "0".repeat(64) })))
       .status,
@@ -259,13 +273,13 @@ test("signed HTTP refuses forged, stale, oversized, wrong actor, channel, app, w
   assert.equal((await f.interact({ ...event, user: { id: "U0SOMEONE01" } })).status, 403);
   assert.equal((await f.interact({ ...event, team: { id: "T0OTHER01" } })).status, 403);
   assert.equal((await f.interact({ ...event, api_app_id: "A0OTHER01" })).status, 403);
-  assert.equal((await f.interact(click("1796020000.000101"))).status, 403);
-  assert.equal((await f.interact(click(ts, { channel: dm }))).status, 403);
+  assert.equal((await f.interact(f.click("1796020000.000101"))).status, 403);
+  assert.equal((await f.interact(f.click(ts, { channel: dm }))).status, 403);
   assert.equal(
-    (await f.interact(click(ts, { value: JSON.stringify({ k: key, o: "dismiss" }) }))).status,
+    (await f.interact(f.click(ts, { value: JSON.stringify({ k: key, o: "dismiss" }) }))).status,
     403,
   );
-  assert.equal((await f.interact(click(ts, { name: "link_0", value: key }))).status, 200);
+  assert.equal((await f.interact(f.click(ts, { name: "link_0", value: key }))).status, 200);
   await f.drain();
   assert.deepEqual(f.history("/cards/answer"), []);
   assert.equal(f.state.status().waiting, 1);
@@ -368,7 +382,7 @@ test("Go option ACK does not wait for the roster, concurrent and restarted retri
     },
     { phase: "after" },
   );
-  const event = click(message.ts);
+  const event = f.click(message.ts);
   const started = performance.now();
   try {
     const responses = await Promise.all([f.interact(event), f.interact(event)]);
@@ -401,7 +415,7 @@ test("Go refusal is ephemeral in the card channel and a fresh fence suppresses t
     (request) => request.url.endsWith("/answer"),
     () => Response.json({ ok: false, error: "That question is closed." }),
   );
-  assert.equal((await f.interact(click(ts))).status, 200);
+  assert.equal((await f.interact(f.click(ts))).status, 200);
   await f.drain();
   const notes = f.history("/api/chat.postEphemeral");
   assert.deepEqual(notes, [
@@ -410,7 +424,7 @@ test("Go refusal is ephemeral in the card channel and a fresh fence suppresses t
   assert.equal(f.state.status().waiting, 1);
   let checked = 0;
   f.gate(() => checked++ === 0);
-  await f.interact(click(ts, { actionTs: "1796050002.000100" }));
+  await f.interact(f.click(ts, { actionTs: "1796050002.000100" }));
   await f.drain();
   assert.equal(f.history("/cards/answer").length, 1);
   assert.equal(f.history("/api/chat.postEphemeral").length, 1);
@@ -419,7 +433,7 @@ test("Go refusal is ephemeral in the card channel and a fresh fence suppresses t
 test("Go fast views.open and typed refusal, exact view receipt, fresh retry and no echoed submission", async (t) => {
   const f = setup(t, form());
   await f.tick();
-  const opened = click(f.fake.slack.messages[0].ts, { name: "open", value: key });
+  const opened = f.click(f.fake.slack.messages[0].ts, { name: "open" });
   const start = performance.now();
   assert.equal((await f.interact(opened)).status, 200);
   await f.drain();
@@ -455,7 +469,11 @@ test("Go fast views.open and typed refusal, exact view receipt, fresh retry and 
   assert.equal(await (await f.interact(accepted)).text(), "");
   await f.drain();
   await f.tick();
-  assert.deepEqual(f.history("/cards/answer").at(-1), {
+  const write = f.history("/cards/answer").at(-1);
+  assert.match(String(write?.expectedAction), /^[a-f0-9]{64}$/);
+  assert.match(String(write?.interactionId), /^[a-f0-9]{64}$/);
+  const { expectedAction: _digest, interactionId: _id, ...action } = write ?? {};
+  assert.deepEqual(action, {
     key,
     option: "submit",
     values: { value: sampleValue },
@@ -470,7 +488,7 @@ test("Go fast views.open and typed refusal, exact view receipt, fresh retry and 
 test("Go slow form acknowledges at 2.3 seconds, then only Leon sees a safe delayed note", async (t) => {
   const f = setup(t, form());
   await f.tick();
-  await f.interact(click(f.fake.slack.messages[0].ts, { name: "open", value: key }));
+  await f.interact(f.click(f.fake.slack.messages[0].ts, { name: "open" }));
   await f.drain();
   f.fake.grok.faults.inject(
     (request) => request.url.endsWith("/answer"),
@@ -538,11 +556,11 @@ test("only confirmed rate-limit rejection can retry a post; an unrelated card st
   assert.equal(f.fake.slack.messages.length, 2);
 });
 
-test("unknown answer stays reserved until a fresh pending read and requires a new manual action", async (t) => {
+test("unknown answer stays quarantined even after a fresh pending read", async (t) => {
   const f = setup(t, form());
   await f.tick();
   const { ts } = f.fake.slack.messages[0];
-  await f.interact(click(ts, { name: "open", value: key }));
+  await f.interact(f.click(ts, { name: "open" }));
   await f.drain();
   const lost = submit(f.metadata());
   f.fake.grok.faults.inject((request) => request.url.endsWith("/answer"), dropReply);
@@ -554,15 +572,15 @@ test("unknown answer stays reserved until a fresh pending read and requires a ne
   assert.equal(f.state.status().unresolved, 1);
   f.clock.advance(180_000);
   await f.tick();
-  assert.equal(f.state.status().unresolved, 0);
+  assert.equal(f.state.status().unresolved, 1);
   await f.interact(lost);
   assert.equal(f.history("/cards/answer").length, 1);
-  await f.interact(click(ts, { name: "open", value: key, actionTs: "1796050181.000010" }));
+  await f.interact(f.click(ts, { name: "open", actionTs: "1796050181.000010" }));
   await f.drain();
-  // The fake always uses one view ID. Supply a new Slack trigger to model a fresh submission.
+  assert.equal(f.history("/api/views.open").length, 1);
   await f.interact(submit(f.metadata(), { trigger: "submit.after.readback" }));
   await f.drain();
-  assert.equal(f.history("/cards/answer").length, 2);
+  assert.equal(f.history("/cards/answer").length, 1);
 });
 
 test("1Password fixture reaches the existing fake-backed Zami/OpenID flow and is absent from Slack", async (t) => {
@@ -628,4 +646,53 @@ test("1Password fixture reaches the existing fake-backed Zami/OpenID flow and is
       },
     ],
   );
+});
+
+test("an option reserved before ACK survives a restart and is claimed once", async (t) => {
+  const f = setup(t, question());
+  await f.tick();
+  const { ts } = f.fake.slack.messages[0];
+  const row = f.state.snapshot(now)[0];
+  assert.equal(
+    f.state.reserve(
+      "durable-option",
+      key,
+      {
+        kind: "option",
+        channel,
+        ts,
+        slot: 0,
+        option: "o0",
+        digest: row.digest,
+      },
+      now,
+    ).state,
+    "ready",
+  );
+  f.restart();
+  await f.tick();
+  await f.tick();
+  assert.equal(f.history("/cards/answer").length, 1);
+  assert.equal(f.history("/cards/answer")[0].interactionId, "durable-option");
+});
+
+test("a post-submission title change cannot authorize another answer from the sanitized display", async (t) => {
+  const f = setup(t, form());
+  await f.tick();
+  await f.interact(f.click(f.fake.slack.messages[0].ts, { name: "open" }));
+  await f.drain();
+  f.fake.grok.faults.inject(
+    (request) => request.url.endsWith("/answer"),
+    () => Response.json({ ok: false, error: "Type the value first." }),
+  );
+  const metadata = f.metadata();
+  await f.interact(submit(metadata, { trigger: "first-typed" }));
+  await f.drain();
+  assert.equal(f.history("/cards/answer").length, 1);
+  f.fake.grok.cards.set(key, form({ title: "A different approval under the same key" }));
+  await f.tick();
+  const response = await f.interact(submit(metadata, { trigger: "stale-typed" }));
+  assert.equal((await response.json()).response_action, "errors");
+  await f.drain();
+  assert.equal(f.history("/cards/answer").length, 1);
 });

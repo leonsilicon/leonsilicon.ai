@@ -36,7 +36,8 @@ export interface CodexSlackPage {
 }
 
 export interface CodexSlackReader {
-  thread(thread: SlackThread, after?: string): Promise<CodexSlackPage>;
+  /** With exactTs, verify just that reply and the current route root and channel. */
+  thread(thread: SlackThread, after?: string, exactTs?: string): Promise<CodexSlackPage>;
 }
 
 export interface SlackMirrorPost {
@@ -53,6 +54,7 @@ export interface SlackMarker {
   key: string;
   since: string;
   appId?: string;
+  writerId?: string;
   eventType?: "beeper_feed_delivery" | "grok_card_approval";
 }
 

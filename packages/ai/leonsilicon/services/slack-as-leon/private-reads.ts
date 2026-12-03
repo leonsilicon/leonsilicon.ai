@@ -100,11 +100,13 @@ export function createPrivateSlackReads(
     const channel = text(thread.channel);
     const root = text(thread.root);
     const after = input.after === undefined ? undefined : text(input.after);
+    const exactTs = input.exactTs === undefined ? undefined : text(input.exactTs);
     if (
       thread.team !== team ||
       !channelId.test(channel) ||
       !timestamp.test(root) ||
-      (after !== undefined && (!timestamp.test(after) || later(root, after)))
+      (after !== undefined && (!timestamp.test(after) || later(root, after))) ||
+      (exactTs !== undefined && (!after || !timestamp.test(exactTs) || !later(exactTs, after)))
     )
       throw refused();
     const { owner, archived } = await localChannel(slack, channel);
@@ -127,7 +129,13 @@ export function createPrivateSlackReads(
         more: false,
       };
     const page = slackPage(
-      await slack("conversations.replies", { channel, ts: root, oldest: after, limit: 40 }),
+      await slack("conversations.replies", {
+        channel,
+        ts: root,
+        ...(exactTs
+          ? { oldest: exactTs, latest: exactTs, inclusive: true, limit: 2 }
+          : { oldest: after, limit: 40 }),
+      }),
     );
     let cursor = after;
     const replies = [];
@@ -135,7 +143,7 @@ export function createPrivateSlackReads(
     for (const message of page.messages) {
       const ts = text(message.ts);
       if (!timestamp.test(ts)) throw new Error("Slack returned an invalid reply timestamp");
-      if (!later(ts, after)) continue;
+      if (exactTs ? ts !== exactTs : !later(ts, after)) continue;
       if (message.thread_ts !== root || seen.has(ts))
         throw new Error("Slack returned inconsistent thread history");
       seen.add(ts);
@@ -172,12 +180,14 @@ export function createPrivateSlackReads(
       if (raw.text.trim() || attachments.length)
         replies.push({ ts, actor, principal, text: raw.text, files: attachments });
     }
+    if (exactTs && page.more) throw new Error("Slack exact reply read was incomplete");
     return { channel, cursor, replies, dedicated: true, archived, more: page.more };
   }
 
   async function findMarker(slack: SlackCall, input: Record<string, unknown>) {
-    const { appId, eventType } = input;
+    const { appId, eventType, writerId } = input;
     if (
+      (writerId !== undefined && (typeof writerId !== "string" || !markerWriters.has(writerId))) ||
       (appId !== undefined && (typeof appId !== "string" || !/^A[A-Z0-9]{1,63}$/.test(appId))) ||
       (eventType !== undefined &&
         eventType !== "beeper_feed_delivery" &&
@@ -191,6 +201,7 @@ export function createPrivateSlackReads(
       key: text(input.key),
       since: text(input.since),
       appId,
+      writerId,
       eventType,
     };
     const { channel, threadTs, key, since } = marker;
@@ -225,9 +236,10 @@ export function createPrivateSlackReads(
           if (
             (threadTs
               ? message.thread_ts !== threadTs || ts === threadTs
-              : Boolean(message.thread_ts)) ||
+              : Boolean(message.thread_ts && message.thread_ts !== ts)) ||
             later(since, ts) ||
             !markerWriters.has(text(message.bot_id ?? message.user)) ||
+            (writerId && text(message.bot_id ?? message.user) !== writerId) ||
             !matchesMarker(message, marker)
           )
             continue;

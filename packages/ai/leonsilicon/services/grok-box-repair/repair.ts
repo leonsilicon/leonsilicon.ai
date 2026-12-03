@@ -58,6 +58,7 @@ export interface BoxRepairOptions {
   brokerToken: string;
   heartbeatToken: string;
   enrollmentKey: string;
+  scopedHeartbeat?: boolean;
   roster: Pick<GrokAdmin, "wakeSandbox">;
   host: RepairHost;
   canWrite(): Promise<boolean>;
@@ -269,23 +270,74 @@ export class GrokBoxRepairCore implements RelayBox {
     return this.#status();
   }
 
+  async installationHeartbeat(
+    token: string,
+    input: BrokerHeartbeat & { installation: string; sampledAt: number },
+  ): Promise<boolean> {
+    const active = this.#store.get<{ id: string; installedAt: number; lastSampleAt: number }>(
+      "installation",
+    );
+    const { installation, sampledAt } = input;
+    if (
+      !active ||
+      active.id !== installation ||
+      !isDeadline(sampledAt) ||
+      sampledAt < active.installedAt ||
+      sampledAt <= active.lastSampleAt ||
+      sampledAt > this.#now() ||
+      this.#now() - sampledAt >= healthMs ||
+      !(await equalSecret(token, await this.#installationToken(installation))) ||
+      !(await this.#canWrite())
+    )
+      return false;
+    const current = this.#store.get<typeof active>("installation");
+    if (!current || current.id !== active.id || sampledAt <= current.lastSampleAt) return false;
+    this.#validateHeartbeat(input);
+    this.#store.storage.transactionSync(() => {
+      this.#store.put("installation", { ...current, lastSampleAt: sampledAt });
+      this.#recordHeartbeat(input, sampledAt);
+    });
+    await this.#arm();
+    return true;
+  }
+
+  async #installationToken(id: string): Promise<string> {
+    const { release, origin } = this.#options;
+    return (
+      await enrollmentBearer(
+        { id, release, origin, expiresAt: 0, used: true },
+        this.#options.heartbeatToken,
+      )
+    ).replace("gbb-enroll-v1.", "gbb-heartbeat-v1.");
+  }
+
   async heartbeat(input: BrokerHeartbeat) {
+    if (this.#options.scopedHeartbeat)
+      throw new TypeError("Grok box heartbeat requires an installation");
+    this.#validateHeartbeat(input);
+    this.#recordHeartbeat(input, this.#now());
+    await this.#arm();
+  }
+
+  #validateHeartbeat(input: BrokerHeartbeat) {
     if (
       !sameRelease(input.release, this.#options.release) ||
       typeof input.brokerHealthy !== "boolean" ||
       !["online", "offline", "unknown"].includes(input.tailnet)
     )
       throw new TypeError("Invalid Grok box heartbeat proof");
+  }
+
+  #recordHeartbeat(input: BrokerHeartbeat, sampledAt: number) {
     this.#store.put("heartbeat", {
       release: this.#options.release,
       brokerHealthy: input.brokerHealthy,
       tailnet: input.tailnet,
-      at: this.#now(),
+      at: sampledAt,
     });
     const episode = this.#episode();
-    if (episode?.wakeAt !== undefined && healthy(input)) {
+    if (episode?.wakeAt !== undefined && sampledAt >= episode.wakeAt && healthy(input)) {
       this.#store.put("episode", { ...episode, dueAt: this.#now() });
-      await this.#arm();
     }
   }
 
@@ -489,7 +541,13 @@ export class GrokBoxRepairCore implements RelayBox {
       this.#now() - episode.requestedAt < healthMs;
     if (
       localHealthy ||
-      healthy(episode.wakeAt === undefined ? proof : this.#proof(episode.wakeAt))
+      healthy(
+        episode.wakeAt === undefined
+          ? this.#options.scopedHeartbeat
+            ? this.#proof(episode.requestedAt)
+            : proof
+          : this.#proof(episode.wakeAt),
+      )
     ) {
       this.#success(episode);
       return;
@@ -580,11 +638,29 @@ export class GrokBoxRepairCore implements RelayBox {
       }
     }
     if (!(await this.#canWrite()) || grant.expiresAt <= this.#now()) return null;
+    const installation = this.#options.scopedHeartbeat ? grant.id : undefined;
+    const token = installation
+      ? await this.#installationToken(installation)
+      : this.#options.heartbeatToken;
+    if (installation) {
+      const active = this.#store.get<{ issuedAt: number }>("installation");
+      if (active && active.issuedAt >= grant.expiresAt) return null;
+      this.#store.storage.transactionSync(() => {
+        this.#store.put("installation", {
+          id: installation,
+          issuedAt: grant.expiresAt,
+          installedAt: this.#now(),
+          lastSampleAt: 0,
+        });
+        this.#store.remove("heartbeat");
+      });
+    }
     return {
       brokerToken: this.#options.brokerToken,
       heartbeat: {
         release: this.#options.release,
-        token: this.#options.heartbeatToken,
+        token,
+        ...(installation ? { installation } : {}),
         url: this.#options.origin + "/box/health",
       },
       ...(joinKey ? { joinKey } : {}),

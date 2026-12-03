@@ -21,6 +21,7 @@ export interface FeedRuntime extends FeedVariables {
   SLACK_MARKERS?: Pick<SlackPuppet, "findMarker">;
   SLACK_MARKER_READER?: { fetch(request: Request): Promise<Response> };
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
+  BEEPER_FEED_ADMIN_TOKEN?: string;
   FEED_UPSTREAM?: { fetch(request: Request): Promise<Response> };
 }
 
@@ -54,13 +55,15 @@ export function feedEngine(
   state: DurableObjectState,
   env: FeedRuntime,
   config: NetworkFeed,
-  transport: { slackURL: string; decisionsURL: string; fetch: Transport } = {
+  transportOverride?: { slackURL: string; decisionsURL: string; fetch: Transport },
+): FeedEngine {
+  const configured = settingsFor(config.name, env);
+  const settings = transportOverride || configured?.destination ? configured : null;
+  const transport = transportOverride ?? {
     slackURL: "https://slack.com/api",
     decisionsURL: "https://api.openai.com/v1",
     fetch: globalThis.fetch.bind(globalThis),
-  },
-): FeedEngine {
-  const settings = settingsFor(config.name, env);
+  };
   const inbox = env.BEEPER_INBOX;
   return new FeedEngine({
     config,
