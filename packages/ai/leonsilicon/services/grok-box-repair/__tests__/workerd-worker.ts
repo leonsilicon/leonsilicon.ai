@@ -124,6 +124,14 @@ export class TestBox extends DurableObject<Env> {
         .map((row) => row.text),
     };
   }
+
+  wakeConfirmed() {
+    return (
+      this.sql
+        .exec("SELECT json_extract(value, '$.awake') AS awake FROM box_repair WHERE id='episode'")
+        .toArray()[0]?.awake === 1
+    );
+  }
 }
 
 export default {
@@ -137,6 +145,7 @@ export default {
       return new Response(null, { status: 204 });
     }
     if (pathname === "/test/state") return Response.json(await box.state());
+    if (pathname === "/test/wake-confirmed") return Response.json(await box.wakeConfirmed());
     return boxRepairHttp(request, box, auth);
   },
 };

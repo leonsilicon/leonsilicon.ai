@@ -220,7 +220,9 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/slack/events") {
       const team = relayWorkspace(env);
-      const body = await readRelayEventBody(request).catch(() => undefined);
+      const body = await (team ? readRelayEventBody(request) : request.text()).catch(
+        () => undefined,
+      );
       if (body === undefined) return json({ error: "invalid event body" }, 400);
       if (body === null) return json({ error: "invalid event size" }, 413);
       const secret = env.LINEAR_SYNC_SLACK_SIGNING_SECRET;
@@ -271,13 +273,21 @@ export default {
             relays
               .filter((relay) => relay !== hint.skip)
               .map(async (relay) => {
-                if (await relaySink(env, relay)?.canReceiveSlack?.())
-                  await enqueue(
-                    env,
-                    `relay:${relay}:${hint.wake.eventId}`,
-                    `relay-${relay}`,
-                    hint.wake,
-                  );
+                try {
+                  if (await relaySink(env, relay)?.canReceiveSlack?.())
+                    await enqueue(
+                      env,
+                      `relay:${relay}:${hint.wake.eventId}`,
+                      `relay-${relay}`,
+                      hint.wake,
+                    );
+                } catch (error) {
+                  console.warn("Beeper Slack relay wake unavailable", {
+                    relay,
+                    eventId: hint.wake.eventId,
+                  });
+                  throw error;
+                }
               }),
           );
           if (ctx) ctx.waitUntil(optional);
@@ -289,9 +299,8 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/linear/webhook") {
-      const body = await readRelayEventBody(request, 1024 * 1024).catch(() => undefined);
+      const body = await request.text().catch(() => undefined);
       if (body === undefined) return json({ error: "invalid event body" }, 400);
-      if (body === null) return json({ error: "invalid event size" }, 413);
       if (
         !(await verifyLinear(
           env.LINEAR_WEBHOOK_SECRET,

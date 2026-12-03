@@ -119,6 +119,8 @@ export function normalizeGrokCard(value: unknown): GrokCard | undefined {
         ? { channel: route.channel, thread_ts: route.thread_ts }
         : undefined,
   };
+  if (typeof value.actionVersion === "string" && /^[a-f0-9]{64}$/.test(value.actionVersion))
+    card.actionVersion = value.actionVersion;
   if (new TextEncoder().encode(JSON.stringify(card)).byteLength > 64 * 1024) {
     card.fields = [];
     card.unsupported = "This form is too large for Slack. Open it in Grok Bot.";

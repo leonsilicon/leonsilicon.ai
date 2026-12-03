@@ -1,6 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type {
   AccountMode,
+  FeedDeliverySnapshot,
   InboxTool,
   ToolOutput,
   ToolResult,
@@ -45,6 +46,13 @@ export class FixtureInbox extends WorkerEntrypoint<unknown> {
 
   senderNames(origin: string): Promise<Record<string, string>> {
     return this.#read(origin, "names");
+  }
+
+  deliverySnapshot(
+    origin: string,
+    input: { roomId: string; eventId: string; revision: number },
+  ): Promise<FeedDeliverySnapshot> {
+    return this.#read(origin, "snapshot", input);
   }
 
   callInbox<N extends InboxTool>(origin: string): Promise<ToolResult<ToolOutput[N]>> {

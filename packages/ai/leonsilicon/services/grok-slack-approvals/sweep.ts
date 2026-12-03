@@ -32,6 +32,9 @@ export interface ApprovalDependencies {
   markers: ApprovalMarkerReader;
   /** Take the current relay and account fence immediately before each external effect. */
   canWrite(): Promise<boolean>;
+  /** Read the exact task root using a workspace-scoped Slack identity. */
+  taskDestination?(channel: string, root: string): Promise<boolean>;
+  requireActionVersion?: boolean;
   report?: (reason: string, fields?: { key?: string; count?: number }) => void;
 }
 
@@ -41,6 +44,20 @@ const permanentEdit = new Set([
   "cant_update_message",
   "channel_not_found",
   "is_archived",
+]);
+const definiteNoPost = new Set([
+  ...dmRejected,
+  "invalid_auth",
+  "token_revoked",
+  "account_inactive",
+  "missing_scope",
+  "restricted_action",
+  "invalid_arguments",
+  "invalid_blocks",
+  "invalid_metadata",
+  "msg_too_long",
+  "no_text",
+  "ratelimited",
 ]);
 
 export const freshWrite = async (deps: ApprovalDependencies) => {
@@ -122,6 +139,9 @@ export class CardSweep {
       }
       const source: readonly unknown[] = list.cards;
       const gone = new Set(list.gone.filter(validKey));
+      const unavailable = new Set(
+        Array.isArray(list.unavailable) ? list.unavailable.filter(validKey) : [],
+      );
       const found = new Map<string, GrokCard>();
       const delegated = new Set<string>();
       for (const value of source.slice(0, 512)) {
@@ -129,7 +149,11 @@ export class CardSweep {
           delegated.add(value.key);
         else {
           const card = readCard(value);
-          if (card && !found.has(card.key)) found.set(card.key, card);
+          if (card && !found.has(card.key)) {
+            if (card.state === "pending" && this.deps.requireActionVersion && !card.actionVersion)
+              unavailable.add(card.key);
+            else found.set(card.key, card);
+          }
         }
       }
       const ready: CardRecord[] = [];
@@ -137,6 +161,7 @@ export class CardSweep {
       for (const row of rows) {
         if (performance.now() >= until) break;
         seen.add(row.key);
+        if (unavailable.has(row.key)) continue;
         const latest = found.get(row.key);
         const adjusted = await this.observe(
           row,
@@ -239,7 +264,8 @@ export class CardSweep {
         if (row.phase === "posting" || row.phase === "parked") await this.reconcilePost(row);
         else if (row.phase === "ready") await this.sendPost(row, until);
         else await this.update(row, until);
-      } catch {
+      } catch (error) {
+        await this.deps.state.replace({ ...row, dueAt: retryAt(this.deps.clock.now(), error) });
         this.deps.report?.("card_delivery_failed", { key: row.key });
       }
     }
@@ -252,7 +278,7 @@ export class CardSweep {
   private async dm(until: number): Promise<string> {
     const { state, slack } = this.deps;
     const cached = await state.getDm();
-    if (cached) return cached;
+    if (cached && !this.deps.taskDestination) return cached;
     // conversations.open is get-or-create for this exact app/user conversation.
     if (!(await freshWrite(this.deps))) return "";
     const opened = await within(this.remaining(until), (signal) =>
@@ -273,7 +299,16 @@ export class CardSweep {
     if (!row.card || row.closedAt !== undefined) return;
     const { clock, state, slack, report } = this.deps;
     let channel = row.channel;
+    let threadTs = row.card.slack?.channel === channel ? row.card.slack.thread_ts : undefined;
     try {
+      if (
+        channel &&
+        this.deps.taskDestination &&
+        (!threadTs || !(await this.taskDestination(channel, threadTs, until)))
+      ) {
+        channel = "";
+        threadTs = undefined;
+      }
       if (!channel) channel = await this.dm(until);
     } catch (error) {
       await state.replace({ ...row, dueAt: retryAt(clock.now(), error) });
@@ -290,6 +325,7 @@ export class CardSweep {
     const attempt = await state.replace({
       ...row,
       channel,
+      threadTs,
       phase: "posting",
       startedAt: now,
       dueAt: retryAt(now),
@@ -338,6 +374,19 @@ export class CardSweep {
         if (fallback && this.remaining(until) > 0) await this.sendPost(fallback, until);
         return;
       }
+      if (
+        posted?.ok === false &&
+        typeof posted.error === "string" &&
+        definiteNoPost.has(posted.error)
+      ) {
+        await state.replace({
+          ...attempt,
+          channel: row.channel,
+          phase: "ready",
+          dueAt: retryAt(clock.now()),
+        });
+        return;
+      }
     } catch (error) {
       if (error instanceof HttpStatus && error.status === 429) {
         await state.replace({ ...attempt, phase: "ready", dueAt: retryAt(clock.now(), error) });
@@ -346,6 +395,14 @@ export class CardSweep {
     }
     await state.replace({ ...attempt, phase: "parked" });
     report?.("card_post_unconfirmed", { key: row.key });
+  }
+
+  private async taskDestination(channel: string, root: string, until: number): Promise<boolean> {
+    const result = await within(this.remaining(until), () =>
+      this.deps.taskDestination!(channel, root),
+    );
+    if (result === undefined) throw new Error("Approval destination verification timed out");
+    return result;
   }
 
   private async reconcilePost(row: CardRecord): Promise<void> {
@@ -382,7 +439,33 @@ export class CardSweep {
 
   private async update(row: CardRecord, until: number): Promise<void> {
     const { clock, state, slack, report } = this.deps;
-    if (!row.card || !row.ts || !row.dirty) return;
+    if (!row.card || !row.ts || !row.dirty || row.lock) return;
+    if (this.deps.taskDestination) {
+      const dm = row.channel.startsWith("D");
+      const root =
+        row.threadTs ??
+        (row.card.slack?.channel === row.channel ? row.card.slack.thread_ts : undefined);
+      const trusted = dm
+        ? (await this.dm(until)) === row.channel
+        : Boolean(root && (await this.taskDestination(row.channel, root, until)));
+      if (!trusted) {
+        await state.replace(
+          row.phase === "closed"
+            ? { ...row, card: null, dirty: false, renderedDigest: undefined }
+            : {
+                ...row,
+                channel: "",
+                ts: "",
+                threadTs: undefined,
+                phase: "ready",
+                dirty: false,
+                renderedDigest: undefined,
+                dueAt: clock.now(),
+              },
+        );
+        return;
+      }
+    }
     const message = cardMessage(row.card, "", row.outcome, row.digest);
     const attempt = await state.replace({ ...row, dueAt: retryAt(clock.now()) });
     if (!attempt || !(await freshWrite(this.deps))) return;

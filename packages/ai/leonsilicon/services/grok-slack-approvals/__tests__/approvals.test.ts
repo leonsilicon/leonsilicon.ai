@@ -86,13 +86,30 @@ function setup(t: TestContext, ...cards: GrokCard[]) {
   const markerCalls: SlackMarker[] = [];
   let markerVisible = true;
   let gate = () => true;
+  let requireActionVersion = false;
+  const unavailableCards = new Set<string>();
+  let taskDestination: ((channel: string, root: string) => Promise<boolean>) | undefined;
   let state = new ApprovalState(sql);
   const fetch = async (request: Request) => {
     await version(request);
+    const body = await readFakeObject(request.clone());
     calls.push({
       path: new URL(request.url).pathname,
-      body: await readFakeObject(request.clone()),
+      body,
     });
+    if (request.url.endsWith("/cards") && typeof body.exact === "string") {
+      const exact = body.exact;
+      if (unavailableCards.has(exact))
+        return Response.json({ ok: true, cards: [], gone: [], exact, unavailable: [exact] });
+      const response = await fake.fetch(request);
+      if (!response.ok) return response;
+      const result = (await response.json()) as { cards: GrokCard[] };
+      return Response.json({
+        ...result,
+        cards: result.cards.filter(({ key }) => key === exact),
+        exact,
+      });
+    }
     return fake.fetch(request);
   };
   const roster = approvalRoster({ origin: fakeOrigins.grok, token: "offline", fetch });
@@ -121,6 +138,8 @@ function setup(t: TestContext, ...cards: GrokCard[]) {
         },
       },
       canWrite: async () => gate(),
+      taskDestination,
+      requireActionVersion,
       waitUntil: (work) => pending.push(work),
       report: (reason, fields) => logs.push({ reason, fields }),
     });
@@ -147,6 +166,15 @@ function setup(t: TestContext, ...cards: GrokCard[]) {
     },
     markerVisible: (value: boolean) => (markerVisible = value),
     gate: (value: () => boolean) => (gate = value),
+    taskDestination: (verify: typeof taskDestination) => {
+      taskDestination = verify;
+      service = create();
+    },
+    requireVersion: () => {
+      requireActionVersion = true;
+      service = create();
+    },
+    unavailableCards,
     click(ts: string, extra: Parameters<typeof click>[1] = {}) {
       const post =
         calls.findLast(
@@ -173,6 +201,144 @@ function setup(t: TestContext, ...cards: GrokCard[]) {
     },
   };
 }
+
+test("a card on a newly shared task root moves to the verified owner DM across restart", async (t) => {
+  const f = setup(t, question());
+  let shared = false;
+  f.taskDestination(async (destination, timestamp) => {
+    assert.equal(destination, channel);
+    assert.equal(timestamp, root);
+    return !shared;
+  });
+  await f.tick();
+  assert.equal(f.fake.slack.messages[0]?.channel, channel);
+  shared = true;
+  f.fake.grok.cards.set(key, question({ title: "New private content" }));
+  f.restart();
+  await f.tick();
+  await f.tick();
+  assert.equal(f.history("/api/chat.update").length, 0);
+  assert.equal(f.fake.slack.messages[1]?.channel.startsWith("D"), true);
+});
+
+test("a typed Slack rejection retries the card after reopening", async (t) => {
+  const f = setup(t, question());
+  f.fake.slack.faults.inject(
+    (request) => request.url.endsWith("/chat.postMessage"),
+    () => Response.json({ ok: false, error: "missing_scope" }),
+  );
+  await f.tick();
+  assert.equal(f.fake.slack.messages.length, 0);
+  f.restart();
+  f.clock.advance(60_000);
+  await f.tick();
+  assert.equal(f.fake.slack.messages.length, 1);
+  assert.equal(f.markerCalls.length, 0);
+});
+
+test("manual absence resolution is pinned to the exact parked approval post", async (t) => {
+  const f = setup(t, question());
+  f.fake.slack.faults.inject((request) => request.url.endsWith("/chat.postMessage"), dropReply);
+  await f.tick();
+  f.restart();
+  const [parked] = f.state.inspectEffects();
+  assert.equal(parked.phase, "parked");
+  const input = {
+    kind: "post",
+    key,
+    revision: parked.revision,
+    startedAt: parked.startedAt,
+    ts: null,
+  } as const;
+  assert.equal(f.state.resolveEffect({ ...input, revision: parked.revision - 1 }, now), false);
+  assert.equal(f.state.resolveEffect(input, now), true);
+  await f.tick();
+  assert.equal(f.fake.slack.messages.length, 1);
+  assert.equal(f.state.resolveEffect(input, now), false);
+});
+
+test("a lost final approval gate and a proven pre-provider failure keep an acknowledged click ready", async (t) => {
+  const f = setup(t, question());
+  await f.tick();
+  let reads = 0;
+  f.gate(() => {
+    if (++reads === 3) throw new Error("gate RPC lost");
+    return true;
+  });
+  assert.equal((await f.interact(f.click(f.fake.slack.messages[0].ts))).status, 200);
+  await f.drain();
+  assert.equal(f.history("/cards/answer").length, 0);
+  f.fake.grok.faults.inject(
+    (request) => request.url.endsWith("/cards/answer"),
+    () => Response.json({ ok: false, notAttempted: true }),
+  );
+  f.clock.advance(4_100);
+  f.restart();
+  await f.tick();
+  assert.equal(f.history("/cards/answer").length, 1);
+  f.clock.advance(4_100);
+  f.restart();
+  await f.tick();
+  await f.tick();
+  assert.equal(f.history("/cards/answer").length, 2);
+  assert.equal(
+    f.history("/cards/answer")[0].interactionId,
+    f.history("/cards/answer")[1].interactionId,
+  );
+});
+
+test("an unchanged presentation cannot authorize a changed provider action version", async (t) => {
+  const previous = question({ actionVersion: "a".repeat(64) });
+  const f = setup(t, previous);
+  f.requireVersion();
+  await f.tick();
+  const click = f.click(f.fake.slack.messages[0].ts);
+  f.fake.grok.cards.set(key, { ...previous, actionVersion: "b".repeat(64) });
+  f.restart();
+  assert.equal((await f.interact(click)).status, 200);
+  await f.drain();
+  assert.equal(f.history("/cards/answer").length, 0);
+});
+
+test("an unavailable exact card answer backs off independently of another acknowledged answer", async (t) => {
+  const first = question({ actionVersion: "a".repeat(64) });
+  const second = question({ key: "healthy-bot/2", actionVersion: "b".repeat(64) });
+  const f = setup(t, first, second);
+  f.requireVersion();
+  await f.tick();
+  for (const row of f.state.snapshot(now)) {
+    assert.equal(
+      f.state.reserve(
+        row.key,
+        row.key,
+        {
+          kind: "option",
+          option: "o0",
+          slot: 0,
+          channel: row.channel,
+          ts: row.ts,
+          digest: row.digest,
+        },
+        now,
+      ).state,
+      "ready",
+    );
+  }
+  f.unavailableCards.add(first.key);
+  f.restart();
+  await f.tick();
+  assert.deepEqual(
+    f.history("/cards/answer").map(({ key }) => key),
+    [second.key],
+  );
+  f.unavailableCards.clear();
+  f.clock.advance(4_100);
+  await f.tick();
+  assert.deepEqual(
+    f.history("/cards/answer").map(({ key }) => key),
+    [second.key, first.key],
+  );
+});
 
 test("Go card text, choices, Toronto expiry, escaping and form field mapping", async () => {
   // The text fixture has no approval section. Use its decimal Slack timestamp golden too.

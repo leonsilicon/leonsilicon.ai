@@ -807,7 +807,7 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
     /outcome is unknown/,
   );
   assert.equal(grokKeys.length, 1);
-  assert.deepEqual(await build().callGrokTool("grok_bot_send", grok, "grok-run"), {
+  assert.deepEqual(await build().callGrokTool("grok_bot_send", grok, "another-grok-run"), {
     ok: true,
     sent: { messageID: "$grok" },
   });

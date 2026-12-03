@@ -31,7 +31,7 @@ const verifyMs = 5 * 60_000;
 const retryMs = 5 * 60_000;
 const upkeepMs = 30 * 60_000;
 const repairMs = 60 * 60_000;
-const enrollmentMs = 20 * 60_000;
+const enrollmentMs = 15 * 60_000;
 const requestMs = 24 * 60 * 60_000;
 const ledgerMs = 30 * requestMs;
 const initialStatus: BoxRepairStatus = { repairAt: null, failures: 0, result: null, detail: null };
@@ -45,6 +45,7 @@ interface Episode {
   wakeAt?: number;
   wakeUntil?: number;
   awake?: boolean;
+  wakeAttempts?: number;
   grant?: Enrollment;
   attempts?: number;
 }
@@ -372,6 +373,7 @@ export class GrokBoxRepairCore implements RelayBox {
       expiresAt: this.#at(enrollmentMs),
       used: false,
     };
+    this.#store.put("currentGrant", grant.id);
     this.#store.remember("grant", grant.id, grant.expiresAt, grant);
     return grant;
   }
@@ -384,7 +386,7 @@ export class GrokBoxRepairCore implements RelayBox {
     if (!operationId || operationId.length > 512) throw new TypeError("Invalid relay operation ID");
     const grant = this.#store.lookup<Enrollment | null>("upkeep", operationId);
     if (grant !== undefined)
-      return grant && grant.expiresAt > this.#now() ? upkeepBlock(await this.#command(grant)) : "";
+      return grant && this.#grantCurrent(grant) ? upkeepBlock(await this.#command(grant)) : "";
     if (!(await this.#canWrite())) return "";
     const selected = this.#store.storage.transactionSync(() => {
       const raced = this.#store.lookup<Enrollment | null>("upkeep", operationId);
@@ -430,14 +432,16 @@ export class GrokBoxRepairCore implements RelayBox {
 
   async #wake(episode: Episode, verifying: boolean) {
     const wakeAt = this.#now();
-    const wakeUntil = this.#at(wakeMs);
+    const attempts = (episode.wakeAttempts ?? 0) + 1;
+    const next = this.#at(Math.min(5_000 * 2 ** Math.min(attempts - 1, 6), retryMs));
     this.#store.put("episode", {
       ...episode,
       phase: verifying ? "wake-verify" : "wake-repair",
       wakeAt,
-      wakeUntil,
+      wakeUntil: undefined,
       awake: false,
-      dueAt: wakeUntil,
+      wakeAttempts: attempts,
+      dueAt: next,
     });
     await this.#arm();
     if (!(await this.#canWrite())) {
@@ -448,7 +452,15 @@ export class GrokBoxRepairCore implements RelayBox {
       const { runState } = await this.#options.roster.wakeSandbox();
       if (runState === "RUNNING" || runState === "SAND_BOX_RUN_STATE_RUNNING") {
         const current = this.#episode();
-        if (current?.id === episode.id) this.#store.put("episode", { ...current, awake: true });
+        const wakeUntil = this.#at(wakeMs);
+        if (current?.id === episode.id)
+          this.#store.put("episode", {
+            ...current,
+            awake: true,
+            wakeAttempts: 0,
+            wakeUntil,
+            dueAt: current.dueAt <= this.#now() ? current.dueAt : wakeUntil,
+          });
       }
     } catch {
       this.#options.report?.("grok-box-wake-unconfirmed", { episode: episode.id });
@@ -580,6 +592,10 @@ export class GrokBoxRepairCore implements RelayBox {
       this.#store.put("episode", { ...episode, dueAt: episode.wakeUntil });
       return;
     }
+    if ((episode.phase === "wake-repair" || episode.phase === "wake-verify") && !episode.awake) {
+      await this.#wake(episode, episode.phase === "wake-verify");
+      return;
+    }
     switch (episode.phase) {
       case "probe":
       case "verify":
@@ -624,7 +640,7 @@ export class GrokBoxRepairCore implements RelayBox {
     if (
       !grant ||
       grant.used ||
-      grant.expiresAt <= this.#now() ||
+      !this.#grantCurrent(grant) ||
       !sameRelease(release, grant.release) ||
       grant.origin !== this.#options.origin ||
       !(await equalSecret(bearer, await enrollmentBearer(grant, this.#options.enrollmentKey))) ||
@@ -633,7 +649,7 @@ export class GrokBoxRepairCore implements RelayBox {
       return null;
     const consumed = this.#store.storage.transactionSync(() => {
       const current = this.#store.lookup<Enrollment>("grant", id);
-      if (!current || current.used || current.expiresAt <= this.#now()) return false;
+      if (!current || current.used || !this.#grantCurrent(current)) return false;
       this.#store.remember("grant", id, current.expiresAt, { ...current, used: true });
       return true;
     });
@@ -646,7 +662,7 @@ export class GrokBoxRepairCore implements RelayBox {
         const offline = proof?.tailnet === "offline" || (!proof && (await tailnet.unregistered()));
         if (offline) {
           joinKey = await tailnet.mintJoinKey(async () => {
-            if (!(await this.#canWrite()) || grant.expiresAt <= this.#now()) return false;
+            if (!(await this.#canWrite()) || !this.#grantCurrent(grant)) return false;
             const current = this.#proof();
             if (current && current.tailnet !== "offline") return false;
             // Auth key creation has no idempotent retry/readback. Reserve the one-hour
@@ -661,7 +677,7 @@ export class GrokBoxRepairCore implements RelayBox {
         this.#options.report?.("grok-box-join-key-unavailable", {});
       }
     }
-    if (!(await this.#canWrite()) || grant.expiresAt <= this.#now()) return null;
+    if (!(await this.#canWrite()) || !this.#grantCurrent(grant)) return null;
     const installation = this.#options.scopedHeartbeat ? grant.id : undefined;
     const token = installation
       ? await this.#installationToken(installation)
@@ -689,5 +705,12 @@ export class GrokBoxRepairCore implements RelayBox {
       },
       ...(joinKey ? { joinKey } : {}),
     };
+  }
+
+  #grantCurrent(grant: Enrollment): boolean {
+    return (
+      grant.expiresAt > this.#now() &&
+      (this.#store.get<string>("currentGrant") ?? grant.id) === grant.id
+    );
   }
 }

@@ -69,6 +69,11 @@ test(
         case "/inbox/changes":
           data = await inbox.changes(value as Parameters<TestInbox["changes"]>[0]);
           break;
+        case "/inbox/snapshot":
+          data = await inbox.deliverySnapshot(
+            value as Parameters<TestInbox["deliverySnapshot"]>[0],
+          );
+          break;
         default:
           return new Response(null, { status: 404 });
       }

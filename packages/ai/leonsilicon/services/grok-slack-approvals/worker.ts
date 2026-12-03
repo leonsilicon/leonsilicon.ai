@@ -9,7 +9,13 @@ import {
   type JsonValue,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { readCard, slackChannel, slackTs, validKey } from "#cards";
-import { ApprovalState, type Action, type CardRecord, type Finish } from "#state";
+import {
+  ApprovalState,
+  type Action,
+  type ApprovalResolution,
+  type CardRecord,
+  type Finish,
+} from "#state";
 
 /** Private SQLite binding. Application code passes a named stub as the approval state port. */
 export class GrokApprovalStateObject extends DurableObject<unknown> {
@@ -52,11 +58,21 @@ export class GrokApprovalStateObject extends DurableObject<unknown> {
   beginAnswer(id: string, now: number) {
     return this.#state.beginAnswer(id, now);
   }
+  retryAnswer(id: string, now: number, at: number, provenNotAttempted?: boolean) {
+    this.#state.retryAnswer(id, now, at, provenNotAttempted);
+  }
   mayAct(id: string, now: number) {
     return this.#state.mayAct(id, now);
   }
   status(now?: number) {
     return this.#state.status(now);
+  }
+  inspectEffects() {
+    return this.#state.inspectEffects();
+  }
+  resolveEffect(input: ApprovalResolution, now: number) {
+    if (input.kind === "post" && input.ts !== null && !slackTs(input.ts)) return false;
+    return this.#state.resolveEffect(input, now);
   }
 
   importLegacy(dataset: string, input: JsonValue, validateOnly = false) {

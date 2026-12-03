@@ -7,7 +7,7 @@ import { localFeed, room } from "#test-feed-harness";
 test("a conclusively deleted pinned feed root can be replaced", async (t) => {
   const upstreams = createFakeUpstreams();
   const channel = upstreams.slack.addChannel("feed-wechat");
-  let deleted = false;
+  let rootState: "present" | "incomplete" | "deleted" = "present";
   const transport: typeof fetch = (input, init) => {
     const request = new Request(input, init);
     switch (new URL(request.url).pathname) {
@@ -21,10 +21,11 @@ test("a conclusively deleted pinned feed root can be replaced", async (t) => {
         return Promise.resolve(
           Response.json({
             ok: true,
-            has_more: false,
-            messages: deleted
-              ? []
-              : upstreams.slack.messages.map((item) => ({ ...item, bot_id: "BWRITER" })),
+            has_more: rootState === "incomplete",
+            messages:
+              rootState !== "present"
+                ? []
+                : upstreams.slack.messages.map((item) => ({ ...item, bot_id: "BWRITER" })),
           }),
         );
     }
@@ -53,14 +54,39 @@ test("a conclusively deleted pinned feed root can be replaced", async (t) => {
   await fixture.fire();
   assert.equal(upstreams.slack.messages.length, 1);
 
-  deleted = true;
+  rootState = "incomplete";
   inbox.record({ id: "next", room: chat, now: clock.now(), text: "Placeholder" });
   await fixture.wake();
   await fixture.fire();
+  assert.equal(upstreams.slack.messages.length, 1);
   fixture.restart();
+  rootState = "deleted";
   await fixture.advance(60_000);
   assert.equal(upstreams.slack.messages.length, 2);
   assert.equal(upstreams.slack.messages[1].thread_ts, undefined);
+});
+
+test("the final feed snapshot can revoke outdated Slack formatting across restart", async (t) => {
+  const fixture = localFeed(networks.wechat2slack);
+  t.after(() => fixture.sql.close());
+  const { inbox, clock, upstreams } = fixture;
+  const chat = inbox.addRoom(room("wechat", "Original title"));
+  await fixture.feed.setEnabled(true);
+  await fixture.fire();
+  const snapshot = inbox.deliverySnapshot.bind(inbox);
+  let reads = 0;
+  inbox.deliverySnapshot = (input) => {
+    if (++reads === 2) inbox.addRoom({ ...chat, name: "Current title" });
+    return snapshot(input);
+  };
+  inbox.record({ id: "renamed", room: chat, now: clock.now(), text: "Placeholder" });
+  await fixture.wake();
+  await fixture.fire();
+  assert.equal(upstreams.slack.messages.length, 0);
+  fixture.restart();
+  await fixture.advance(60_000);
+  assert.equal(upstreams.slack.messages.length, 1);
+  assert.match(upstreams.slack.messages[0].text, /Current title/);
 });
 
 test("a redaction during the final mode lookup keeps text out of Decisions", async (t) => {

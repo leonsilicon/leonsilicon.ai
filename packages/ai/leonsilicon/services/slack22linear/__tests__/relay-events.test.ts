@@ -101,6 +101,21 @@ test(
         { path: "/waker", body: JSON.parse(JSON.stringify(legacyEvent)) },
       ],
     );
+    const oversized = { ...envelope, event: legacyEvent, padding: "x".repeat(260 * 1024) };
+    const legacyLarge = await signed(first, oversized, "/legacy");
+    assert.equal(((await legacyLarge.json()) as typeof result).status, 200);
+    assert.equal((await signed(first, oversized)).status, 413);
+    const largeHook = JSON.stringify({
+      type: "Untracked",
+      webhookTimestamp: Date.now(),
+      padding: "x".repeat(1025 * 1024),
+    });
+    const linear = await first.fetch(first.origin + "/linear/webhook", {
+      method: "POST",
+      body: largeHook,
+      headers: { "linear-signature": await hmacHex("signed-linear-fixture", largeHook) },
+    });
+    assert.equal(linear.status, 200);
     for (const path of ["/relays-off", "/relay-unavailable"]) {
       const response = await signed(first, { ...envelope, event: legacyEvent }, path);
       const observed = (await response.json()) as typeof result;

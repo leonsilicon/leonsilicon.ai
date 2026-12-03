@@ -2,6 +2,8 @@ import {
   InvalidBody,
   isRecord,
   readBoundedJson,
+  type ScopedGrokAnswer,
+  type ScopedGrokCardRead,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 
 const encoder = new TextEncoder();
@@ -163,16 +165,17 @@ export async function post(
 /** Unlike the relay's generic roster adapter this preserves a definitive HTTP 200 refusal. */
 export function approvalRoster(upstream: ApprovalUpstream) {
   return {
-    cards: (track: string[], signal: AbortSignal) =>
-      post(upstream, "/cards", { track }, signal, 2_000_000),
+    cards: (track: string[], signal: AbortSignal, exact?: string) =>
+      post(
+        upstream,
+        "/cards",
+        { track, ...(exact ? { exact } : {}) } satisfies ScopedGrokCardRead,
+        signal,
+        2_000_000,
+      ),
     answer: (
-      input: {
-        key: string;
-        option: string;
-        expectedAction: string;
-        interactionId: string;
-        values?: Record<string, string>;
-      },
+      input: Omit<ScopedGrokAnswer, "expectedVersion"> &
+        Partial<Pick<ScopedGrokAnswer, "expectedVersion">>,
       signal: AbortSignal,
     ) => post(upstream, "/cards/answer", input, signal, 32_768),
   };

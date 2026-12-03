@@ -46,7 +46,12 @@ export class Store {
       );
       const version = this.#exec("SELECT value FROM publisher_state WHERE key = 'version'")[0]
         ?.value;
-      if (version === "1") return;
+      if (version === "2") return;
+      if (version === "1") {
+        this.#exec("ALTER TABLE write_attempt ADD COLUMN payload TEXT");
+        this.#exec("UPDATE publisher_state SET value='2' WHERE key='version'");
+        return;
+      }
       if (version !== undefined) throw new Error("unknown Linear metadata schema");
       this.#exec(`CREATE TABLE slack_room (
         roomId TEXT PRIMARY KEY, name TEXT, team TEXT NOT NULL, channel TEXT NOT NULL
@@ -63,11 +68,11 @@ export class Store {
       )`);
       this.#exec(`CREATE TABLE write_attempt (
         type TEXT NOT NULL, room_id TEXT NOT NULL, signature TEXT NOT NULL,
-        started_at INTEGER NOT NULL, due_at INTEGER NOT NULL, attempts INTEGER NOT NULL,
+        started_at INTEGER NOT NULL, due_at INTEGER NOT NULL, attempts INTEGER NOT NULL, payload TEXT,
         PRIMARY KEY (type, room_id)
       )`);
       this.#exec("CREATE INDEX write_attempt_due ON write_attempt (due_at)");
-      this.#exec("INSERT INTO publisher_state VALUES ('version', '1')");
+      this.#exec("INSERT INTO publisher_state VALUES ('version', '2')");
       this.save({
         enabled: false,
         mode: null,
@@ -191,12 +196,13 @@ export class Store {
     this.#storage.transactionSync(() => {
       for (const record of records) {
         this.#exec(
-          "INSERT INTO write_attempt VALUES (?, ?, ?, ?, ?, 0)",
+          "INSERT INTO write_attempt (type,room_id,signature,started_at,due_at,attempts,payload) VALUES (?, ?, ?, ?, ?, 0, ?)",
           record.type,
           record.room_id,
           record.signature,
           now,
           now,
+          record.payload,
         );
       }
     });
@@ -220,13 +226,22 @@ export class Store {
     )[0];
   }
 
+  attemptPayload(record: Omit<Pending, "payload">): Pending | undefined {
+    return this.#exec<Pending>(
+      `SELECT type, room_id, signature, due_at, attempts, payload FROM write_attempt WHERE ${key} AND signature = ? AND payload IS NOT NULL`,
+      record.type,
+      record.room_id,
+      record.signature,
+    )[0];
+  }
+
   removeAttempt(record: Pick<Pending, "type" | "room_id">): void {
     this.#exec(`DELETE FROM write_attempt WHERE ${key}`, record.type, record.room_id);
   }
 
-  unresolved(): Pick<Pending, "type" | "room_id">[] {
-    return this.#exec<Pick<Pending, "type" | "room_id">>(
-      "SELECT type, room_id FROM write_attempt ORDER BY started_at, type, room_id LIMIT 100",
+  unresolved(): Omit<Pending, "payload">[] {
+    return this.#exec<Omit<Pending, "payload">>(
+      "SELECT type, room_id, signature, due_at, attempts FROM write_attempt ORDER BY started_at, type, room_id LIMIT 100",
     );
   }
 

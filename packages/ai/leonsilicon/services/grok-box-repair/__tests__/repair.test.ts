@@ -156,6 +156,48 @@ function post(path: string, body: unknown, token: string) {
   });
 }
 
+test("a lost sandbox wake survives restart and cannot count as a health failure", async (t) => {
+  let calls = 0;
+  const w = world(t, {
+    roster: {
+      async wakeSandbox() {
+        if (++calls < 3) throw new Error("fixture lost wake before dispatch");
+        return { runState: "RUNNING" };
+      },
+    },
+  });
+  await w.box.request(w.request("wake-lost"));
+  await w.fire();
+  w.reopen();
+  await w.fire(30_000);
+  assert.equal(calls, 2);
+  assert.equal(w.calls.length, 0);
+  assert.equal((await w.box.status()).failures, 0);
+  await w.fire(30_000);
+  await w.fire(30_000);
+  assert.equal(w.calls.length, 1);
+});
+
+test("a copied grant expires within fifteen minutes across restart", async (t) => {
+  const w = world(t);
+  const token = tokenIn(await w.box.beforeSend("short-grant"));
+  w.reopen();
+  w.clock.advance(15 * 60_000);
+  assert.equal(await w.box.redeem(token, release), null);
+});
+
+test("issuing the repair grant invalidates an older unspent upkeep grant", async (t) => {
+  const w = world(t);
+  const older = tokenIn(await w.box.beforeSend("unused-upkeep"));
+  await w.box.request(w.request("repair"));
+  await w.fire();
+  await w.fire(30_000);
+  const current = tokenIn([...w.sent.values()][0]);
+  w.reopen();
+  assert.equal(await w.box.redeem(older, release), null);
+  assert.ok(await w.box.redeem(current, release));
+});
+
 test("Go repair wakes a sleeping sandbox and distinguishes a failed caller path", async (t) => {
   const w = world(t);
   const stale = w.request("before-pause");
@@ -264,6 +306,9 @@ test("repair request and ambiguous receipt replay use one Matrix intent across r
   await w.fire();
   assert.equal(w.grok.sandbox.wakes, 1);
   w.loseReceipt(true);
+  await w.fire(30_000);
+  assert.equal(w.sent.size, 0);
+  assert.equal(w.grok.sandbox.wakes, 2);
   await w.fire(30_000);
   assert.equal(w.sent.size, 1);
   assert.deepEqual(await w.box.status(), initial);

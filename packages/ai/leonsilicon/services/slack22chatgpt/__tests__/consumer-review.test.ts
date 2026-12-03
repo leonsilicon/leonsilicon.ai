@@ -55,43 +55,45 @@ test("a queued Codex reply is checked against current Slack before its first sen
   };
   const writes: string[] = [];
   let archived = false;
-  const relay = new CodexRelay({
-    team: route.team,
-    enabled: () => true,
-    sql,
-    clock,
-    alarm,
-    slack: {
-      async thread(_, after) {
-        const replies =
-          !archived && after === route.root
-            ? ["1800000001.000001", "1800000002.000001"].map((ts) => ({
-                ts,
-                actor: "UOWNER",
-                principal: "owner" as const,
-                text: "Task input " + ts,
-                files: [],
-              }))
-            : [];
-        return {
-          channel: route.channel,
-          cursor: replies.at(-1)?.ts ?? after ?? route.root,
-          dedicated: true,
-          archived,
-          more: false,
-          replies,
-        };
+  const open = () =>
+    new CodexRelay({
+      team: route.team,
+      enabled: () => true,
+      sql,
+      clock,
+      alarm,
+      slack: {
+        async thread(_, after) {
+          const replies =
+            !archived && after === route.root
+              ? ["1800000001.000001", "1800000002.000001"].map((ts) => ({
+                  ts,
+                  actor: "UOWNER",
+                  principal: "owner" as const,
+                  text: "Task input " + ts,
+                  files: [],
+                }))
+              : [];
+          return {
+            channel: route.channel,
+            cursor: replies.at(-1)?.ts ?? after ?? route.root,
+            dedicated: true,
+            archived,
+            more: false,
+            replies,
+          };
+        },
       },
-    },
-    inbox: {
-      policy: async () => ({ allowed: true, generation: 1 }),
-      initialReceipt: async () => receipt,
-      sendFollowUp: async (input) => {
-        writes.push(input.text);
-        return { ok: true, value: receipt };
+      inbox: {
+        policy: async () => ({ allowed: true, generation: 1 }),
+        initialReceipt: async () => receipt,
+        sendFollowUp: async (input) => {
+          writes.push(input.text);
+          return { ok: true, value: receipt };
+        },
       },
-    },
-  });
+    });
+  const relay = open();
   assert.equal((await relay.reserveRoute(route)).ok, true);
   assert.equal((await relay.recordInitialReceipt(route, receipt)).ok, true);
   await alarm.fireDue(() => relay.alarm());
@@ -101,4 +103,13 @@ test("a queued Codex reply is checked against current Slack before its first sen
   clock.advance(2_000);
   await alarm.fireDue(() => relay.alarm());
   assert.equal(writes.length, 1);
+
+  clock.advance(15_000);
+  await alarm.fireDue(() => relay.alarm());
+  assert.equal(writes.length, 1);
+  archived = false;
+  clock.advance(5 * 60_000);
+  const restarted = open();
+  assert.equal(await alarm.fireDue(() => restarted.alarm()), true);
+  assert.equal(writes.length, 2);
 });

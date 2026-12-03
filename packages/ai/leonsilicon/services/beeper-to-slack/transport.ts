@@ -218,25 +218,36 @@ export class FeedSlack {
     return data.ts;
   }
 
-  async verifyRoot(channel: string, ts: string, writer: string): Promise<boolean> {
+  async verifyRoot(
+    channel: string,
+    ts: string,
+    writer: string,
+  ): Promise<"verified" | "missing" | "unavailable"> {
     const page = await this.call("conversations.history", {
       channel,
       oldest: ts,
       latest: ts,
       inclusive: "true",
       limit: "2",
-    });
-    return (
-      Array.isArray(page.messages) &&
-      page.messages.filter(
-        (message) =>
-          isRecord(message) &&
-          message.ts === ts &&
-          message.bot_id === writer &&
-          (message.channel === undefined || message.channel === channel) &&
-          (message.thread_ts == null || message.thread_ts === ts),
-      ).length === 1
-    );
+    }).catch(() => null);
+    if (!page || !Array.isArray(page.messages)) return "unavailable";
+    const next = isRecord(page.response_metadata) ? page.response_metadata.next_cursor : undefined;
+    if (
+      (page.has_more !== undefined && page.has_more !== false) ||
+      (next !== undefined && next !== "")
+    )
+      return "unavailable";
+    if (!page.messages.length)
+      return page.has_more === false || next === "" ? "missing" : "unavailable";
+    const [message] = page.messages;
+    return page.messages.length === 1 &&
+      isRecord(message) &&
+      message.ts === ts &&
+      message.bot_id === writer &&
+      (message.channel === undefined || message.channel === channel) &&
+      (message.thread_ts == null || message.thread_ts === ts)
+      ? "verified"
+      : "unavailable";
   }
 
   async findMarker(marker: SlackMarker, writer?: string): Promise<string | null> {

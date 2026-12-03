@@ -57,7 +57,7 @@ export default {
       const response = await worker.fetch(
         new Request(new URL("/slack/events", request.url), request),
         path === "/legacy"
-          ? legacyEnv
+          ? { ...legacyEnv, SLACK_RELAY_TEAM_ID: undefined }
           : {
               ...legacyEnv,
               SLACK22GROKBOT: {

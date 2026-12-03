@@ -393,7 +393,7 @@ export function createHandler(
       const target = {
         channel: text(args.channel),
         threadTs: text(args.threadTs),
-        team: optionalText(args.team),
+        team: relayOnly ? optionalText(args.team) : undefined,
       };
       if (relayOnly && !target.team) return reply(403, { error: "workspace_required" });
       try {
@@ -411,6 +411,7 @@ export function createHandler(
       } catch (error) {
         return reply(error instanceof Refused ? 400 : 502, {
           error: error instanceof Error ? error.message : "Slack request failed",
+          ...(relayOnly && bridgeWrite && error instanceof Refused ? { notAttempted: true } : {}),
         });
       }
     }

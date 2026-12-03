@@ -276,7 +276,9 @@ export class McpClient {
           (error.status === undefined || error.status >= 500 || error.status === 429);
         if (method === "tools/call" && !readOnly && session && uncertain) {
           throw new RemoteError(
-            "The remote tool outcome is unknown. Check its receipt before retrying.",
+            options.key
+              ? `The remote tool outcome is unknown. Retry with idempotency key ${options.key} to check its receipt.`
+              : "The remote tool outcome is unknown. Check its receipt before retrying.",
             "unknown",
           );
         }

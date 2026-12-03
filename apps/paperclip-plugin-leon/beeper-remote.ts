@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { CodexRouteRequest } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { isRecord, type CodexRouteRequest } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   BeeperFiles,
   CodexRoutes,
@@ -62,11 +62,25 @@ class ThreadOpens {
         CREATE TABLE IF NOT EXISTS opens (key TEXT PRIMARY KEY, root TEXT);
         CREATE TABLE IF NOT EXISTS root_intent (intent TEXT PRIMARY KEY, key TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS codex_intent (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS grok_pending (intent TEXT PRIMARY KEY, key TEXT NOT NULL);
       `);
       return use(db);
     } finally {
       db.close();
     }
+  }
+
+  pendingGrok(intent: string, proposed: string): string {
+    return this.withDb((db) => {
+      db.prepare("INSERT OR IGNORE INTO grok_pending VALUES (?, ?)").run(intent, proposed);
+      return String(db.prepare("SELECT key FROM grok_pending WHERE intent = ?").get(intent)?.key);
+    });
+  }
+
+  settleGrok(intent: string, key: string): void {
+    this.withDb((db) =>
+      db.prepare("DELETE FROM grok_pending WHERE intent = ? AND key = ?").run(intent, key),
+    );
   }
 
   bindCodex(key: string, args: Record<string, unknown>): void {
@@ -244,7 +258,42 @@ export class RemoteBeeperTools {
                 tool === "grok_task_complete",
               )
             : null;
-        return toolValue(await client.callTool(tool, routed?.args ?? publicArgs, { key }));
+        const args = routed?.args ?? publicArgs;
+        if (!key || !routed) return toolValue(await client.callTool(tool, args, { key }));
+        const intent = digest([
+          this.remote.grokUrl,
+          routed.team,
+          tool,
+          Object.entries(args).sort(([a], [b]) => a.localeCompare(b)),
+          params.idempotency_key ?? null,
+        ]);
+        const operationKey = this.opens.pendingGrok(intent, key);
+        let value: Record<string, unknown>;
+        try {
+          value = toolValue(await client.callTool(tool, args, { key: operationKey }));
+        } catch (error) {
+          if (
+            error instanceof RemoteError &&
+            error.status !== undefined &&
+            error.status < 500 &&
+            error.status !== 429
+          ) {
+            this.opens.settleGrok(intent, operationKey);
+            throw error;
+          }
+          return {
+            error: {
+              code: "unknown",
+              message:
+                "The Grok outcome is unknown. Retry the same operation to check its receipt.",
+              idempotency_key: operationKey,
+            },
+          };
+        }
+        if (isRecord(value.error) && ["pending", "unknown"].includes(String(value.error.code)))
+          return { ...value, error: { ...value.error, idempotency_key: operationKey } };
+        this.opens.settleGrok(intent, operationKey);
+        return value;
       }
 
       const host = endpoint(this.remote.inboxUrl, this.remote.inboxToken);

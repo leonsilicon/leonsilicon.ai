@@ -1,5 +1,5 @@
 import { LegacyMigrationHold, type GrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
-import { keepClosed, viewMetadata } from "#cards";
+import { keepClosed, maxCardAge, viewMetadata } from "#cards";
 
 export interface ApprovalSql {
   exec(
@@ -20,6 +20,7 @@ export interface CardRecord {
   card: GrokCard | null;
   digest: string;
   channel: string;
+  threadTs?: string;
   ts: string;
   phase: "ready" | "posting" | "parked" | "posted" | "closed";
   startedAt: number;
@@ -57,6 +58,10 @@ export type Finish =
   | { kind: "partial" }
   | { kind: "canceled" };
 
+export type ApprovalResolution =
+  | { kind: "post"; key: string; revision: number; startedAt: number; ts: string | null }
+  | { kind: "answer"; key: string; revision: number; id: string; applied: boolean };
+
 interface Interaction {
   cardKey: string;
   kind: Action["kind"];
@@ -64,6 +69,7 @@ interface Interaction {
   at: number;
   option?: string;
   started?: boolean;
+  retryAt?: number;
   result?: Finish;
 }
 
@@ -357,7 +363,9 @@ export class ApprovalState {
        WHERE json_extract(value, '$.kind') IN ('option','submit')
          AND json_extract(value, '$.result') IS NULL
          AND json_extract(value, '$.started') = 0
+         AND coalesce(json_extract(value, '$.retryAt'), 0) <= ?
        ORDER BY seen_at LIMIT 8`,
+        now,
       )
       .toArray();
     for (const { id: value, value: encoded } of rows) {
@@ -393,6 +401,25 @@ export class ApprovalState {
     });
   }
 
+  retryAnswer(id: string, now: number, at: number, provenNotAttempted = false): void {
+    this.sql.transaction(() => {
+      const entry = this.interaction(id);
+      if (
+        !entry ||
+        entry.result ||
+        entry.kind !== "option" ||
+        (entry.started && !provenNotAttempted)
+      )
+        return;
+      const row = this.card(entry.cardKey);
+      if (row?.lock?.id !== id || row.digest !== entry.digest || row.closedAt !== undefined) return;
+      const until = Math.min(now + answerLease, row.expiresAt ?? Infinity, entry.at + maxCardAge);
+      if (until <= at) return;
+      this.writeInteraction(id, { ...entry, started: false, retryAt: at });
+      this.writeCard({ ...row, lock: { id, until } });
+    });
+  }
+
   mayAct(id: string, now: number): boolean {
     const entry = this.interaction(id);
     if (!entry || entry.result) return false;
@@ -425,6 +452,71 @@ export class ApprovalState {
       unresolved: Number(counts.unresolved),
       inFlight: Number(counts.inFlight),
     };
+  }
+
+  inspectEffects() {
+    return this.sql
+      .exec(`SELECT value FROM approval WHERE phase IN ('posting','parked')
+      OR json_extract(value, '$.lock') IS NOT NULL ORDER BY due_at LIMIT 96`)
+      .toArray()
+      .map((entry) => {
+        const row = JSON.parse(String(entry.value)) as CardRecord;
+        return {
+          key: row.key,
+          revision: row.revision,
+          channel: row.channel,
+          digest: row.digest,
+          phase: row.phase,
+          startedAt: row.startedAt,
+          ...(row.lock
+            ? {
+                interaction: row.lock.id,
+                answerStarted: this.interaction(row.lock.id)?.started === true,
+              }
+            : {}),
+        };
+      });
+  }
+
+  resolveEffect(input: ApprovalResolution, now: number): boolean {
+    return this.sql.transaction(() => {
+      const row = this.card(input.key);
+      if (!row || row.revision !== input.revision) return false;
+      if (input.kind === "post") {
+        if (
+          !["posting", "parked"].includes(row.phase) ||
+          row.startedAt !== input.startedAt ||
+          (row.dueAt > now && row.phase === "posting")
+        )
+          return false;
+        this.writeCard({
+          ...row,
+          ts: input.ts ?? "",
+          dueAt: now,
+          phase: row.closedAt !== undefined ? "closed" : input.ts ? "posted" : "ready",
+          card: row.closedAt !== undefined && !input.ts ? null : row.card,
+          dirty: input.ts !== null,
+          renderedDigest: undefined,
+        });
+        return true;
+      }
+      const action = this.interaction(input.id);
+      if (!action?.started || row.lock?.id !== input.id || (!action.result && row.lock.until > now))
+        return false;
+      if (action.result && action.result.kind !== "uncertain") return false;
+      this.writeInteraction(input.id, {
+        ...action,
+        result: input.applied
+          ? { kind: "closed", outcome: "Confirmed by the operator" }
+          : { kind: "canceled" },
+      });
+      this.writeCard(
+        input.applied
+          ? closedCard(row, now, "Confirmed by the operator")
+          : { ...row, lock: undefined },
+      );
+      return true;
+    });
   }
 }
 

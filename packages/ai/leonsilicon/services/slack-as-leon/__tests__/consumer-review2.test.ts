@@ -28,7 +28,7 @@ test("configuring a scoped Slack workspace preserves a missing-receipt retry fro
         throw new Error("Unexpected fake Slack call");
     }
   };
-  const retry = (relayTeam?: string) => {
+  const retry = (relayTeam?: string, bearer = "legacy-offline", payloadTeam?: string) => {
     const service = new SlackAsLeon(settings, slack, memoryRateStore(), { relayTeam });
     const fetch = createHandler(
       { token: "legacy-offline", grokRelayToken: "relay-offline", publicOrigin: origin },
@@ -38,7 +38,7 @@ test("configuring a scoped Slack workspace preserves a missing-receipt retry fro
       new Request(origin + "/slack22grokbot/message", {
         method: "POST",
         headers: {
-          authorization: "Bearer legacy-offline",
+          authorization: "Bearer " + bearer,
           "content-type": "application/json",
         },
         body: JSON.stringify({
@@ -48,6 +48,7 @@ test("configuring a scoped Slack workspace preserves a missing-receipt retry fro
           bot: `Task slack:${channel}/${threadTs}`,
           eventId: "$fixture",
           text: "Placeholder",
+          ...(payloadTeam ? { team: payloadTeam } : {}),
         }),
       }),
     );
@@ -58,4 +59,7 @@ test("configuring a scoped Slack workspace preserves a missing-receipt retry fro
   const scopedSetting = await retry(team);
   assert.equal(scopedSetting.status, 200, await scopedSetting.text());
   assert.equal(posts, 2);
+  assert.equal((await retry(team, "legacy-offline", team)).status, 200);
+  assert.equal((await retry(team, "relay-offline", team)).status, 400);
+  assert.equal(posts, 3);
 });
