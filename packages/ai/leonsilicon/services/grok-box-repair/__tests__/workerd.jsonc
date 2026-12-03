@@ -1,0 +1,9 @@
+{
+  "name": "beeper-box-repair-test",
+  "main": "workerd-worker.ts",
+  "compatibility_date": "2026-11-11",
+  "durable_objects": {
+    "bindings": [{ "name": "BOX", "class_name": "TestBox" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestBox"] }],
+}
