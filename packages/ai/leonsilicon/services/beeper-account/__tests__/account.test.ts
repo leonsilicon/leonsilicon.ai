@@ -833,14 +833,18 @@ void test("a deferred edit retains the source bundle when event readback omits i
   );
   await f.open("shadow");
   assert.equal(f.account.coverage().oldestGap?.reason, "unresolved_event_verification");
+  const captured = f.clock.now();
   f.restart();
-  f.clock.advance(60_000);
+  f.clock.advance(6 * 86_400_000);
   await f.run();
   const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
   assert.deepEqual(
     entries.map(({ eventId, text, edited }) => [eventId, text, edited]),
     [["$bundled", "placeholder-2", true]],
   );
+  assert.equal(entries[0]?.receivedAt, captured);
+  f.clock.advance(86_400_000);
+  assert.deepEqual((await f.account.changes({ after: 0, roomId: room })).entries, []);
 });
 
 void test("a backup 503 cannot consume the last periodic key attempt", async (t) => {
@@ -1202,7 +1206,7 @@ void test("off-mode retention drops abandoned captures and preserves applied sco
   );
 });
 
-void test("review reproduction: applying a delayed shadow capture restarts plaintext retention", async (t) => {
+void test("a delayed shadow capture keeps its original plaintext retention deadline", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
   f.server.addRoom(room);
@@ -1236,16 +1240,157 @@ void test("review reproduction: applying a delayed shadow capture restarts plain
   assert.equal(
     f.database.prepare("SELECT received_at FROM journal WHERE event_id='$delayed-capture'").get()
       ?.received_at,
-    captured + 6 * day,
+    captured,
   );
+  const [visible] = await f.account.latest({ roomId: room, limit: 1 });
+  assert.equal(visible.text, "placeholder");
 
-  f.clock.advance(day + 1);
+  f.clock.advance(day);
+  assert.deepEqual(await f.account.latest({ roomId: room, limit: 1 }), []);
   f.account.pruneLocalRetention(f.clock.now());
-  const [{ text }] = await f.account.latest({ roomId: room, limit: 1 });
-  assert.equal(text, "placeholder");
+  assert.equal(
+    f.database.prepare("SELECT text FROM journal WHERE event_id='$delayed-capture'").get(),
+    undefined,
+  );
+  assert.equal(
+    f.database
+      .prepare("SELECT payload FROM journal_message_source WHERE original_id='$delayed-capture'")
+      .get(),
+    undefined,
+  );
 });
 
-void test("review reproduction: aged sender names survive room departure and off-mode pruning", async (t) => {
+for (const detached of [false, true]) {
+  void test(`${detached ? "detached" : "in-round"} gap replay preserves receipt time and expires lost coverage`, async (t) => {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    f.server.addRoom(other);
+    await f.open("shadow");
+    const day = 86_400_000;
+    const now = f.clock.now();
+    const from = f.cursor();
+    if (!detached)
+      f.database
+        .prepare("INSERT INTO sync_round VALUES (100,'sync',?,?,'gap_replay',?,0,0)")
+        .run(from, from, now - 6 * day);
+    for (const [roomId, eventId, receivedAt] of [
+      [room, "$retained-gap", now - 6 * day],
+      [other, "$expired-gap", now - 7 * day],
+    ] as const) {
+      f.database
+        .prepare(`INSERT INTO room_gap(room_id,from_token,state,round_id,opened_at)
+         VALUES (?,?,'closed',100,?)`)
+        .run(roomId, from, receivedAt);
+      f.database
+        .prepare("INSERT INTO coverage_gap_job(round_id,room_id,detached) VALUES (100,?,?)")
+        .run(roomId, Number(detached));
+      const payload = JSON.stringify({
+        roomId,
+        eventId,
+        sender,
+        outerType: "m.room.message",
+        content: { msgtype: "m.text", body: "staged gap payload" },
+        originServerTs: receivedAt,
+      });
+      f.database
+        .prepare("INSERT INTO gap_event VALUES (100,?,0,?,?,?)")
+        .run(roomId, payload, receivedAt, Buffer.byteLength(payload));
+    }
+    f.restart();
+    await f.account.requestSync({ reason: "tool" });
+    assert.deepEqual(
+      f.database
+        .prepare("SELECT event_id,received_at FROM journal ORDER BY seq")
+        .all()
+        .map(({ event_id, received_at }) => [event_id, received_at]),
+      [["$retained-gap", now - 6 * day]],
+    );
+    assert.deepEqual(f.database.prepare("SELECT payload FROM gap_event").all(), []);
+    assert.equal(f.account.coverage().oldestGap?.reason, "gap_payload_expired");
+  });
+}
+
+void test("timeline staging behind a gap keeps the original capture deadline", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  const day = 86_400_000;
+  const capture = f.clock.now();
+  const from = f.cursor();
+  f.database
+    .prepare("INSERT INTO sync_round VALUES (100,'sync',?,?,'timeline',?,0,0)")
+    .run(from, from, capture);
+  f.database
+    .prepare(`INSERT INTO room_gap(room_id,from_token,state,round_id,opened_at)
+     VALUES (?,?,'blocked',99,?)`)
+    .run(room, from, capture);
+  f.database
+    .prepare("INSERT INTO coverage_gap_job(round_id,room_id,detached) VALUES (99,?,1)")
+    .run(room);
+  const record = JSON.stringify({
+    kind: "timeline",
+    event: {
+      roomId: room,
+      eventId: "$behind-gap",
+      sender,
+      outerType: "m.room.message",
+      content: { msgtype: "m.text", body: "delayed timeline payload" },
+      originServerTs: capture,
+    },
+  });
+  f.database
+    .prepare("INSERT INTO sync_stage VALUES (100,5,1,?,?,?)")
+    .run(room, record, Buffer.byteLength(record));
+  f.clock.advance(6 * day);
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.database.prepare("SELECT received_at FROM gap_event").get()?.received_at, capture);
+  f.clock.advance(day);
+  f.account.pruneLocalRetention(f.clock.now());
+  assert.deepEqual(f.database.prepare("SELECT payload FROM gap_event").all(), []);
+  assert.equal(f.account.coverage().oldestGap?.reason, "gap_payload_expired");
+});
+
+void test("expired captured timelines drop their payloads and retain the affected room boundary", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  const capture = f.clock.now() - 7 * 86_400_000;
+  const from = f.cursor();
+  const record = JSON.stringify({
+    kind: "timeline",
+    event: {
+      roomId: room,
+      eventId: "$expired-round",
+      sender,
+      outerType: "m.room.message",
+      content: { msgtype: "m.text", body: "expired timeline payload" },
+      originServerTs: capture,
+    },
+  });
+  f.database
+    .prepare("INSERT INTO sync_round VALUES (100,'sync',?,?,'timeline',?,0,0)")
+    .run(from, from, capture);
+  f.database
+    .prepare("INSERT INTO sync_stage VALUES (100,5,1,?,?,?)")
+    .run(room, record, Buffer.byteLength(record));
+  await f.account.requestSync({ reason: "tool" });
+  assert.deepEqual(
+    f.database.prepare("SELECT payload FROM sync_stage WHERE round_id=100").all(),
+    [],
+  );
+  assert.deepEqual(
+    f.database.prepare("SELECT text FROM journal WHERE event_id='$expired-round'").all(),
+    [],
+  );
+  const gap = f.account.coverage().oldestGap;
+  assert.equal(gap?.roomId, room);
+  assert.equal(gap?.reason, "sync_payload_expired");
+});
+
+void test("departed room names and expired global sender-cache rows disappear in off mode", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
   f.server.addRoom(room, { members: [sender] });
@@ -1259,6 +1404,7 @@ void test("review reproduction: aged sender names survive room departure and off
     origin_server_ts: f.clock.now(),
   });
   await f.account.requestSync({ reason: "tool" });
+  assert.deepEqual(await f.account.senderNames([sender]), { [sender]: "placeholder" });
   const { userId } = f.server.session;
   f.server.injectTimelineEvent(room, {
     type: "m.room.member",
@@ -1270,9 +1416,52 @@ void test("review reproduction: aged sender names survive room departure and off
   await f.account.requestSync({ reason: "tool" });
   assert.equal(f.account.roomRecord(room), undefined);
   await f.account.setMode("off", 1);
+  // An independently fetched global name also expires if the object stays off.
+  f.database
+    .prepare("INSERT INTO sender_profile VALUES (?,?,?)")
+    .run(sender, "cached", f.clock.now());
+  f.clock.advance(8 * 86_400_000);
+  assert.deepEqual(await f.account.senderNames([sender]), {});
+  f.account.pruneLocalRetention(f.clock.now());
+  assert.deepEqual(f.database.prepare("SELECT * FROM sender_profile").all(), []);
+  assert.deepEqual(
+    f.database.prepare("SELECT * FROM room_profile WHERE user_id=?").all(sender),
+    [],
+  );
+  assert.deepEqual(await f.account.senderNames([sender]), {});
+});
+
+void test("current member names survive aging and clear on display-name removal or departure", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room, { members: [sender] });
+  await f.open("shadow");
+  const member = async (content: JsonObject) => {
+    f.server.injectTimelineEvent(room, {
+      type: "m.room.member",
+      sender,
+      state_key: sender,
+      content,
+      origin_server_ts: f.clock.now(),
+    });
+    await f.account.requestSync({ reason: "tool" });
+  };
+  await member({ membership: "join", displayname: "current" });
   f.clock.advance(8 * 86_400_000);
   f.account.pruneLocalRetention(f.clock.now());
-  assert.deepEqual(await f.account.senderNames([sender]), { [sender]: "placeholder" });
+  assert.deepEqual(await f.account.senderNames([sender]), { [sender]: "current" });
+  await member({ membership: "join" });
+  assert.deepEqual(
+    f.database.prepare("SELECT name FROM room_profile WHERE user_id=?").all(sender),
+    [],
+  );
+  await member({ membership: "join", displayname: "returning" });
+  assert.deepEqual(await f.account.senderNames([sender]), { [sender]: "returning" });
+  await member({ membership: "leave", displayname: "returning" });
+  assert.deepEqual(
+    f.database.prepare("SELECT name FROM room_profile WHERE user_id=?").all(sender),
+    [],
+  );
 });
 
 void test("permanent verifier failures park across restarts and reopen only the exact scope", async (t) => {
@@ -1322,6 +1511,11 @@ void test("permanent verifier failures park across restarts and reopen only the 
       ["$blocked-b", 1],
     ],
   );
+  f.clock.advance(7 * 86_400_000);
+  assert.equal(await f.account.reopenVerification(room, "$blocked-b"), false);
+  await f.run();
+  assert.equal(reads, 11);
+  assert.equal(f.account.coverage().oldestGap?.reason, "event_payload_expired");
 });
 
 void test("shadow pruning continues but only live dispatches backup uploads", async (t) => {

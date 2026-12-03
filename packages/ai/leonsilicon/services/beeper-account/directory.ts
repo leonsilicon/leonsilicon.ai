@@ -1,8 +1,9 @@
-import type {
-  Connection,
-  JsonObject,
-  MatrixEnvelope,
-  RoomInfo,
+import {
+  beeperDataRetention,
+  type Connection,
+  type JsonObject,
+  type MatrixEnvelope,
+  type RoomInfo,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { SyncRecord } from "@-/ai.leonsilicon.services.beeper-matrix";
 import { clampCount, object, string } from "#journal";
@@ -271,6 +272,7 @@ export class Directory {
       return;
     }
     const before = JSON.stringify(row);
+    let profileChanged = false;
     if (record.kind === "state" || record.kind === "timeline") {
       const event = record.event;
       const content = event.content;
@@ -301,18 +303,31 @@ export class Directory {
           }
           break;
         }
-        case "m.room.member":
-          if (event.stateKey && typeof content.displayname === "string") {
-            const name = content.displayname.slice(0, 2048);
-            this.storage.sql.exec(
-              `INSERT OR REPLACE INTO ${profiles} VALUES (?,?,?)`,
-              roomId,
-              event.stateKey,
-              name,
-            );
-            if (!snapshot) this.profile(event.stateKey, name, now);
-          }
+        case "m.room.member": {
+          if (!event.stateKey || typeof content.membership !== "string") break;
+          const name =
+            content.membership === "join" || content.membership === "invite"
+              ? string(content.displayname).slice(0, 2048)
+              : "";
+          profileChanged = Boolean(
+            selectOne(
+              name.trim()
+                ? this.storage.sql.exec(
+                    `INSERT INTO ${profiles} VALUES (?,?,?) ON CONFLICT(room_id,user_id)
+                 DO UPDATE SET name=excluded.name WHERE name IS NOT excluded.name RETURNING user_id`,
+                    roomId,
+                    event.stateKey,
+                    name,
+                  )
+                : this.storage.sql.exec(
+                    `DELETE FROM ${profiles} WHERE room_id=? AND user_id=? RETURNING user_id`,
+                    roomId,
+                    event.stateKey,
+                  ),
+            ),
+          );
           break;
+        }
       }
     }
     if (record.kind === "summary") {
@@ -355,7 +370,7 @@ export class Directory {
       .filter(Boolean)
       .join("\n")
       .toLowerCase();
-    if (JSON.stringify(row) !== before) {
+    if (profileChanged || JSON.stringify(row) !== before) {
       this.storage.sql.exec(
         `UPDATE ${table} SET name=?, network=?, bridge=?, is_direct=?, member_count=?,
         encrypted=?, canonical_alias=?, tags=?, heroes=?, updated_at=?, source_revision=?, summary=?,
@@ -532,12 +547,33 @@ export class Directory {
     );
   }
 
-  sender(id: string): string | undefined {
-    return selectOne(
+  sender(id: string, now: number): string | undefined {
+    const current = selectOne(
       this.storage.sql.exec<{ name: string }>(
-        "SELECT name FROM sender_profile WHERE user_id=?",
+        `SELECT p.name FROM room_profile p JOIN rooms USING(room_id) WHERE p.user_id=? AND p.name IS NOT NULL
+       ORDER BY rooms.source_revision DESC,room_id LIMIT 1`,
         id,
       ),
+    );
+    if (current) return current.name;
+    return selectOne(
+      this.storage.sql.exec<{ name: string }>(
+        "SELECT name FROM sender_profile WHERE user_id=? AND at>?",
+        id,
+        now - beeperDataRetention.journalMs,
+      ),
     )?.name;
+  }
+
+  pruneSenderCache(now: number): boolean {
+    const removed = [
+      ...this.storage.sql.exec(
+        `DELETE FROM sender_profile WHERE user_id IN (
+         SELECT user_id FROM sender_profile WHERE at<=? ORDER BY at LIMIT 500
+       ) RETURNING user_id`,
+        now - beeperDataRetention.journalMs,
+      ),
+    ];
+    return removed.length === 500;
   }
 }

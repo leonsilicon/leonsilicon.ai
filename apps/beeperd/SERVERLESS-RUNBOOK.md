@@ -48,7 +48,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    ```
 
 4. On a separate authorized release, verify all three inert versions are active. Publish the reviewed scoped HTTP endpoints on the existing `slack-as-leon` and `grok-bot-roster` scripts before enabling their new credentials. Verify the narrow RPC and HTTP capabilities, exact secret filters, bucket and queues, domains and trigger ownership. Set `BEEPER_CONNECTED_RELEASE=enabled` in the GitHub repository variables and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot`. This explicit dispatch also picks up changes that were held during successful CI runs. All required peer script names and entrypoints now exist before any connected upload. Inspect the three version IDs and confirm the existing Slack/Linear version still serves normal traffic. Keep `BEEPER_SLACK_INGRESS_RELEASE` absent through shadow so ordinary pushes and manual releases keep the current receiver deployed. Use the repository deployment tasks for ongoing vars and secrets. The tasks use Varlock's `--secrets-file` upload.
-5. Leave `SLACK_RELAY_TEAM_ID` in `/linear-slack-sync` unset through bootstrap and shadow. It enables Beeper callbacks on the existing Slack Events receiver. The inbox and Slack Puppet use `BEEPER_SLACK_TEAM_ID` for Codex reads independently of Grok. Supply only the inbox admin, wrap and pusher credentials for device setup. Defer the agent bearer and all externally usable Slack, Decisions, Grok and box output credentials until their specific trial is authorized. Use separate credentials per capability. The Grok Worker uses `SLACK22GROKBOT_WORKER_BOT_TOKEN` for approvals. The xapp token, legacy Slack bot token and broad daemon bearers stay in the legacy filter. Preserve the old Slack manifest and install.
+5. Leave `SLACK_RELAY_TEAM_ID` in `/linear-slack-sync` unset through bootstrap and shadow. It enables Beeper callbacks on the existing Slack Events receiver. The inbox and Slack Puppet use `BEEPER_SLACK_TEAM_ID` for Codex reads independently of Grok. Provision the inbox admin, wrap and pusher credentials for device setup. The connected release also resolves the existing read-only `LINEAR_ISSUE_METADATA_TOKEN` for the inbox and Grok Workers when it is present in Infisical. The Linear publisher and Grok relay keep that credential idle until their respective consumers are enabled. Defer the agent bearer and all externally usable Slack, Decisions, Grok and box output credentials until their specific trial is authorized. Use separate credentials per capability. The Grok Worker uses `SLACK22GROKBOT_WORKER_BOT_TOKEN` for approvals. The xapp token, legacy Slack bot token and broad daemon bearers stay in the legacy filter. Preserve the old Slack manifest and install.
 6. If connected release fails before a device is created, clear `BEEPER_CONNECTED_RELEASE` first. In Actions cancel any queued or running Deploy jobs for the three new Workers, including reusable Deploy jobs under CI. Wait for them to become terminal and verify no upload is in progress. Until restoration is complete, suspend releases that could redeploy the supporting Workers. Restore `slack-as-leon` and `grok-bot-roster` if they changed during the release, using their recorded source/config and the matching deployment tasks. Read back their approved versions, secret filters and prior attachments. Verify the recorded `linear-slack-sync` version is still active. Redeploy the three inert profiles from step 3. They publish empty cron lists and preserve the registered migration tags. In Workers & Pages → Settings → Domains & Routes, explicitly detach `beeper-inbox.leonsilicon.ai` and `slack22grokbot.leonsilicon.ai` if either is still attached to its new script. In Queues, read the current consumer of each queue and run the corresponding command only if that exact consumer exists.
 
    ```bash
@@ -60,7 +60,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
 ## Sign in, observe shadow and verify retention
 
-1. Before requesting an email, get Leon's explicit choice about the separate SQLite point-in-time recovery window. A strict seven-day limit that includes recoverable plaintext blocks device setup until there is externally enforced expiry for the recovery copies. If Leon authorizes a separate recovery window, record the window, the principals allowed to restore, and the expiry check in the private release record. Run the credential-free CLI help and the authenticated local configuration check. Require an empty Worker device status and record the existing Matrix device inventory privately. The check does not contact Beeper.
+1. Before requesting an email, record the approved 30-day SQLite point-in-time recovery window, the principals allowed to restore, and the expiry check in the private release record. Leon's decision is recorded in the [plan](SERVERLESS.md#leons-decisions-on-2026-12-02-and-2026-12-03). Run the credential-free CLI help and the authenticated local configuration check. Require an empty Worker device status and record the existing Matrix device inventory privately. The check does not contact Beeper.
 
    ```bash
    node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts --help
@@ -259,15 +259,34 @@ Use this procedure when the Go writer was never fenced and the Worker never star
      if (s.inFlight !== 0 || ["sends", "accountData", "downstream"].some(
        key => !Array.isArray(s[key]) || s[key].length)) process.exit(1);
    ' || exit 1
+   ```
+
+   With a usable shadow token, require the following command to list, remove and read back only the configured app ID and its current or previous key.
+
+   ```bash
+   # Checked shadow pusher removal
    inbox pusher off | node -e '
      const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
      if (s.enabled !== false) process.exit(1);
    ' || exit 1
    ```
 
-   The pusher command lists, removes and reads back only that app ID and configured key pair. If the new token was already revoked, verify the same pusher's absence from the provider inventory using Leon's existing session. Verify the old device and its pushers remain present.
+   If the shadow token was already revoked, use this branch instead. Confirm the exact shadow device's revocation and the absence of its pusher using Leon's surviving session. Verify that the old device and its pushers are still present. The command below clears local callbacks and allows a failed provider lookup on the revoked token. Require the inactive flag and the confirmed provider inventory before continuing to retirement.
 
-2. **Leon in person** revokes the exact shadow device and verifies its absence and the old device's continued presence. After reading back the provider state, retire the exact Worker account. The endpoint closes the crypto machine and clears the active object. It refuses a promoted account.
+   ```bash
+   # Check inactive callbacks after verified provider revocation
+   if ! inbox pusher off; then
+     printf '%s\n' 'Checking the inactive Worker flag against the verified provider inventory.' >&2
+   fi
+   inbox status | node -e '
+     const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+     if (s.mode !== "off" || s.pusherEnabled !== false ||
+         s.device?.identity?.deviceId !== process.argv[1] ||
+         s.device?.identity?.userId !== process.argv[2]) process.exit(1);
+   ' "${WORKER_DEVICE:?}" "${WORKER_USER:?}" || exit 1
+   ```
+
+2. **Leon in person** revokes the exact shadow device if it is still registered and verifies its absence and the old device's continued presence. After reading back the provider state, retire the exact Worker account. The endpoint closes the crypto machine and clears the active object. It refuses a promoted account.
 
    ```bash
    RETIRE_BODY=$(node -e 'console.log(JSON.stringify({userId:process.argv[1], deviceId:process.argv[2], confirmedProviderRetired:true}))' "${WORKER_USER:?}" "${WORKER_DEVICE:?}") || exit 1

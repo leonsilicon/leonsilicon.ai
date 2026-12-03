@@ -1475,9 +1475,10 @@ export class BeeperAccount extends DurableObject<Settings> {
       `SELECT journal.sender, MIN(COALESCE(room_profile.name, sender_profile.name)) AS name
          FROM journal JOIN rooms USING (room_id)
          LEFT JOIN room_profile ON room_profile.room_id=journal.room_id AND room_profile.user_id=journal.sender
-         LEFT JOIN sender_profile ON sender_profile.user_id=journal.sender
+         LEFT JOIN sender_profile ON sender_profile.user_id=journal.sender AND sender_profile.at>?
          WHERE rooms.network = ? AND journal.sender IN (${requested.map(() => "?").join(",")})
          GROUP BY journal.sender HAVING MIN(COALESCE(room_profile.name, sender_profile.name)) IS NOT NULL`,
+      Date.now() - beeperDataRetention.journalMs,
       network,
       ...requested,
     );

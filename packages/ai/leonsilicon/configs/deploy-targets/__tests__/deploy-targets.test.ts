@@ -302,6 +302,8 @@ test("Grok's legacy env contains the full daemon configuration and the Worker us
     assert.ok(worker.includes(key), key);
   for (const key of ["SLACK_BOT_TOKEN", "OPENAI_API_KEY", "FEED_INVITE"])
     assert.ok(!tag("beeper-to-slack").includes(key), key);
+  for (const app of ["slack22linear", "beeper-inbox", "slack22grokbot"])
+    assert.ok(tag(app).includes("LINEAR_ISSUE_METADATA_TOKEN"), app);
   assert.ok(tag("slack22linear").includes("SLACK_RELAY_TEAM_ID"));
   for (const name of ["beeper-inbox", "slack-as-leon", "slack22grokbot"])
     assert.ok(!tag(name).includes("SLACK_RELAY_TEAM_ID"), name);

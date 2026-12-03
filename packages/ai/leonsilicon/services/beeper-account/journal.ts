@@ -161,11 +161,15 @@ export class Journal {
     return row?.roomId === roomId ? row.sender : undefined;
   }
 
-  seen(roomId: string, eventId: string): boolean {
+  seen(roomId: string, eventId: string, includeVerification: boolean): boolean {
     return Boolean(
       selectOne(
         this.storage.sql.exec(
-          "SELECT 1 FROM event_seen WHERE room_id = ? AND event_id = ?",
+          `SELECT 1 FROM event_seen WHERE room_id=? AND event_id=?
+           UNION ALL SELECT 1 FROM coverage_verification WHERE ? AND room_id=? AND event_id=? LIMIT 1`,
+          roomId,
+          eventId,
+          Number(includeVerification),
           roomId,
           eventId,
         ),
@@ -234,7 +238,7 @@ export class Journal {
   }
 
   /** Called in the same transaction as source deduplication and the staged-event checkpoint. */
-  record(message: JournalMessage, now: number): void {
+  record(message: JournalMessage, receivedAt: number): void {
     const {
       eventId,
       roomId,
@@ -253,6 +257,12 @@ export class Journal {
     const old = this.#find(eventId);
     if (old && (old.roomId !== roomId || old.sender !== sender || old.redacted)) return;
     if (!this.rememberSource(message)) return;
+    if (old && receivedAt < old.receivedAt)
+      this.storage.sql.exec(
+        "UPDATE journal SET received_at=? WHERE event_id=?",
+        receivedAt,
+        eventId,
+      );
     if (old && !old.pending && !replaces) return;
     if (
       replaces &&
@@ -322,7 +332,7 @@ export class Journal {
         text,
         html,
         ts,
-        now,
+        receivedAt,
         Number(Boolean(replaces)),
         replyTo,
         attachments,

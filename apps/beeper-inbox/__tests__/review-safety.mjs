@@ -263,25 +263,34 @@ test("the runbook shadow abort fences and drains only the Worker", () => {
   const fence = branch?.match(
     /\x60\x60\x60bash\n(\s*# Checked shadow-only fence and drain[\s\S]*?)\x60\x60\x60/,
   )?.[1];
-  assert.ok(fence && branch);
+  const remove = branch?.match(
+    /\x60\x60\x60bash\n(\s*# Checked shadow pusher removal[\s\S]*?)\x60\x60\x60/,
+  )?.[1];
+  const revoked = branch?.match(
+    /\x60\x60\x60bash\n(\s*# Check inactive callbacks after verified provider revocation[\s\S]*?)\x60\x60\x60/,
+  )?.[1];
+  assert.ok(fence && remove && revoked && branch);
   assert.doesNotMatch(branch, /stop_checked|writer-fence|wrangler|deploy:|rollback-fence/);
-  const run = (sends) =>
+  const run = (sends, providerRevoked = false, pusherEnabled = false) =>
     spawnSync(
       "bash",
       [
         "-c",
         `
     set -euo pipefail
+    WORKER_USER='@fixture:test' WORKER_DEVICE=SHADOW
     change_mode() { test "$*" = off && echo 1; }
     inbox() {
       printf '%s\\n' "$*" >&2
       case "$*" in
         drain-account) echo '{"inFlight":0,"sends":${JSON.stringify(sends)},"accountData":[],"downstream":[]}' ;;
-        'pusher off') echo '{"enabled":false}' ;;
+        'pusher off') ${providerRevoked ? "return 1" : `echo '{"enabled":false}'`} ;;
+        status) echo '{"mode":"off","pusherEnabled":${pusherEnabled},"device":{"identity":{"deviceId":"SHADOW","userId":"@fixture:test"}}}' ;;
         *) return 41 ;;
       esac
     }
     ${fence}
+    ${providerRevoked ? revoked : remove}
   `,
       ],
       { encoding: "utf8" },
@@ -292,6 +301,10 @@ test("the runbook shadow abort fences and drains only the Worker", () => {
   const ambiguous = run(["fixture-send"]);
   assert.equal(ambiguous.status, 1);
   assert.equal(ambiguous.stderr, "drain-account\n");
+  const alreadyRevoked = run([], true);
+  assert.equal(alreadyRevoked.status, 0, alreadyRevoked.stderr);
+  assert.match(alreadyRevoked.stderr, /pusher off\n.*\nstatus\n$/);
+  assert.equal(run([], true, true).status, 1);
 });
 
 test("runbook transition script checks the fresh generation and stops an ambiguous rollback", () => {

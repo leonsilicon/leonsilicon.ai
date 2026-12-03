@@ -150,6 +150,8 @@ export const schema = `
   CREATE TABLE IF NOT EXISTS snapshot_profile AS SELECT * FROM room_profile WHERE 0;
   CREATE UNIQUE INDEX IF NOT EXISTS snapshot_profile_id ON snapshot_profile(room_id,user_id);
   CREATE TABLE IF NOT EXISTS sender_profile (user_id TEXT PRIMARY KEY, name TEXT, at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS sender_profile_at ON sender_profile(at);
+  CREATE INDEX IF NOT EXISTS room_profile_user ON room_profile(user_id);
   CREATE TABLE IF NOT EXISTS direct_chat (room_id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS snapshot_direct_chat (room_id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS muted_room (room_id TEXT PRIMARY KEY);
@@ -178,14 +180,15 @@ export function migrate(storage: AccountStorage): void {
   const version = selectOne(
     storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
   )?.version;
-  if (version === 6) return;
+  if (version === 7) return;
   if (
     version !== undefined &&
     version !== 1 &&
     version !== 2 &&
     version !== 3 &&
     version !== 4 &&
-    version !== 5
+    version !== 5 &&
+    version !== 6
   )
     throw new Error("Unsupported Beeper account schema");
   storage.transactionSync(() => {
@@ -203,6 +206,9 @@ export function migrate(storage: AccountStorage): void {
     addColumn("coverage_verification", "parked INTEGER NOT NULL DEFAULT 0");
     addColumn("gap_event", "received_at INTEGER NOT NULL DEFAULT 0");
     addColumn("gap_event", "bytes INTEGER NOT NULL DEFAULT 0");
+    storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS gap_event_expiry ON gap_event(round_id,room_id,received_at)",
+    );
     addColumn("coverage_gap_job", "due_at INTEGER NOT NULL DEFAULT 0");
     addColumn("coverage_gap_job", "staged_bytes INTEGER NOT NULL DEFAULT 0");
     addColumn("event_seen", "bridge_replayed INTEGER NOT NULL DEFAULT 0");
@@ -227,8 +233,9 @@ export function migrate(storage: AccountStorage): void {
       UPDATE coverage_gap_job SET staged_bytes=COALESCE((SELECT SUM(bytes) FROM gap_event e
         WHERE e.round_id=coverage_gap_job.round_id AND e.room_id=coverage_gap_job.room_id),0)
     `);
-    storage.sql.exec(`UPDATE room_gap SET state='open',reason=NULL
-      WHERE state='blocked' AND reason='history_unavailable' AND page_token IS NOT NULL`);
+    if (version !== 6)
+      storage.sql.exec(`UPDATE room_gap SET state='open',reason=NULL
+        WHERE state='blocked' AND reason='history_unavailable' AND page_token IS NOT NULL`);
     storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS gap_event_bytes_after_insert
       AFTER INSERT ON gap_event BEGIN
         UPDATE coverage_gap_job SET staged_bytes=staged_bytes+NEW.bytes WHERE round_id=NEW.round_id AND room_id=NEW.room_id;
@@ -237,8 +244,10 @@ export function migrate(storage: AccountStorage): void {
       AFTER DELETE ON gap_event BEGIN
         UPDATE coverage_gap_job SET staged_bytes=staged_bytes-OLD.bytes WHERE round_id=OLD.round_id AND room_id=OLD.room_id;
       END`);
-    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=6");
-    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (6)");
+    // Earlier caches mixed independently read profiles with room-scoped display names.
+    storage.sql.exec("DELETE FROM sender_profile");
+    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=7");
+    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (7)");
   });
 }
 

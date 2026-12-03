@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -27,6 +28,44 @@ const post = (origin: string, path: string, body: string | object, token = beare
     headers: { authorization: `Bearer ${token}` },
   });
 const response = async (res: Response) => [res.status, await res.json()];
+
+void test("the bundled Hermes policy matches main during a legacy broker outage", () => {
+  const require = createRequire(import.meta.url);
+  const path = "apps/hermes-plugin-leon/grok_box_browser/policy.cjs";
+  const { unreachableMessage } = require(root ? resolve(root, path) : `../../../${path}`) as {
+    unreachableMessage(this: void, detail: string, status: object | null, now: number): string;
+  };
+  const lead =
+    "The Grok box browser is unreachable (fixture outage). The Grok Bot cloud computer may have restarted.";
+  const suffix = " Try the browser again in about five minutes, and do other work meanwhile.";
+  const queued =
+    lead +
+    " A repair has been requested; the next message to any Grok bot, or the relay within a minute, sends it." +
+    suffix;
+  for (const status of [
+    null,
+    { result: "ok", detail: "provider detail" },
+    { result: "failed", failures: 1, detail: "provider detail" },
+  ])
+    assert.equal(unreachableMessage("fixture outage", status, now), queued);
+  assert.equal(
+    unreachableMessage("fixture outage", { result: "sent", repairAt: now - 120_000 }, now),
+    lead + " A Grok bot was asked to restart it 2 minute(s) ago." + suffix,
+  );
+  assert.equal(
+    unreachableMessage("fixture outage", { result: "skipped", detail: "fixture busy" }, now),
+    lead +
+      " The last repair couldn't be sent (fixture busy); it is retried every few minutes." +
+      suffix,
+  );
+  assert.equal(
+    unreachableMessage("fixture outage", { failures: 2 }, now),
+    lead +
+      " Automatic repairs through Grok Bot have failed 2 times in a row, so tell " +
+      'Leon the Grok box browser needs him (grok-box-browser README, "After the box restarts"). ' +
+      "Use another way to do the browser work for now.",
+  );
+});
 
 void test("Slack Puppet matches the main Worker with existing credentials and settings", async (t) => {
   const { default: worker } = await app("slack-as-leon");
@@ -240,12 +279,11 @@ void test("Grok roster matches the main Worker's list, answer and delete calls o
     "/mcp",
     rpc("tools/call", { name: "grok_bot_delete", arguments: { bot: "fixture-bot" } }),
   );
-  assert.deepEqual(
-    calls.map(([method]) => method),
-    root ? ["ListGrokBotAgents", "DeleteGrokBotAgent"] : ["ListGrokBotAgents"],
-  );
-  assert.equal(result[0], 200);
-  assert.equal(result[1].result.isError, !root);
+  assert.deepEqual(calls, [
+    ["ListGrokBotAgents", {}],
+    ["DeleteGrokBotAgent", { id: "fixture-bot" }],
+  ]);
+  assert.deepEqual(result, MAIN_GROK.remove);
 });
 
 void test("Slack-to-Linear matches main with connected bindings and relay ingress off", async () => {

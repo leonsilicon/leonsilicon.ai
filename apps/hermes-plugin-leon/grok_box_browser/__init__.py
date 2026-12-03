@@ -266,6 +266,8 @@ class Broker:
             with self.opener(urllib.request.Request(f"http://127.0.0.1:{self.config.local_port}/health"),
                              timeout=5) as response:
                 body = json.loads(response.read() or b"{}")
+                if not self.config.remote_repair:
+                    return bool(body.get("ok"))
                 return isinstance(body, dict) and body.get("ok") is True
         except (urllib.error.URLError, OSError, ValueError):
             return False
@@ -284,7 +286,7 @@ class Broker:
                         pass
                 status = self.request_repair("healthy" if probe_healthy else "unreachable")
                 raise RuntimeError(call(__file__, "unreachableMessage", exc.detail, status,
-                                        int(time.time() * 1000))) from None
+                                        int(time.time() * 1000), True)) from None
             # Usually a pause: wake the box, wait for the broker, and try once more.
             if not self.config.remote_repair and self.waker is not None and self.waker.wake(force=True) is not None:
                 waited = 0
@@ -297,7 +299,7 @@ class Broker:
                     self.sleep(3)
                     waited += 3
             raise RuntimeError(call(__file__, "unreachableMessage", exc.detail, self.request_repair(),
-                                    int(time.time() * 1000))) from None
+                                    int(time.time() * 1000), self.config.remote_repair)) from None
 
     def _request(self, method, path, body, timeout):
         self.forwarder.ensure()

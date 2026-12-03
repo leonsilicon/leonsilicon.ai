@@ -1793,7 +1793,9 @@ void test(
   async () => {
     let matrix: FakeHomeserver;
     const calls: string[] = [];
+    let linearReads = 0;
     const local = await listenLocal((request) => {
+      if (new URL(request.url).pathname.startsWith("/linear/")) linearReads++;
       if (request.headers.get("authorization") === "Bearer " + matrix.session.accessToken)
         calls.push(request.method + " " + new URL(request.url).pathname);
       return matrix.handle(request);
@@ -1956,6 +1958,11 @@ void test(
       assert.equal(state.pusherEnabled, false);
       assert.deepEqual(await json(runtime, "/fixture/shadow-storage"), { alarm: null, tables: [] });
       assert.equal(calls.length, before);
+      assert.equal(
+        linearReads,
+        0,
+        "shared Linear reader stays inactive through shadow and retirement",
+      );
     } finally {
       await harness.close();
       await local.close();

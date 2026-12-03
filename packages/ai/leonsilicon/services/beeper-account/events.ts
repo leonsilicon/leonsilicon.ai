@@ -35,6 +35,7 @@ type PendingRow = {
   due_at: number;
   attempts: number;
   key_wake: number;
+  received_at: number;
 };
 
 export interface RunContext {
@@ -70,7 +71,10 @@ class VerificationUnavailable extends RetryReceive {
 const bridgeWakeMigration = "bridge_pending_rechecked";
 const bridgeReplayAt = "bridge_replay_at";
 const mismatchReplayCutoff = "bridge_mismatch_replay_cutoff";
-type Replay = { kind: "pending" } | { kind: "legacy_bridge"; receivedAt: number };
+type ApplyOptions = {
+  replay?: "pending" | "legacy_bridge";
+  verification?: { replacement?: string | null };
+};
 
 const verificationLimit = 5;
 
@@ -181,18 +185,19 @@ export class Events {
 
   async apply(
     event: MatrixEnvelope,
+    receivedAt: number,
     ctx: RunContext,
     finish: () => void,
-    replay?: Replay,
-    verifying = false,
-    savedReplacement?: string | null,
-  ): Promise<void> {
+    options: ApplyOptions = {},
+  ): Promise<boolean> {
+    if (receivedAt <= ctx.now() - beeperDataRetention.journalMs) return false;
     try {
-      await this.#apply(event, ctx, finish, replay, savedReplacement);
+      return await this.#apply(event, receivedAt, ctx, finish, options);
     } catch (error) {
-      if (!(error instanceof RetryReceive) || replay || verifying) throw error;
-      this.storage.transactionSync(() => {
+      if (!(error instanceof RetryReceive) || options.replay || options.verification) throw error;
+      return this.storage.transactionSync(() => {
         const now = ctx.now();
+        if (receivedAt <= now - beeperDataRetention.journalMs) return false;
         this.storage.sql.exec(
           "INSERT OR IGNORE INTO coverage_verification(room_id,event_id,payload,opened_at,due_at) VALUES (?,?,?,?,?)",
           event.roomId,
@@ -204,10 +209,11 @@ export class Events {
             event.outerType,
             ...[replacementLocator(event)].filter((id) => id !== undefined),
           ]),
-          now,
+          receivedAt,
           retryAt(now, error),
         );
         finish();
+        return true;
       });
     }
   }
@@ -225,14 +231,16 @@ export class Events {
 
   async #apply(
     event: MatrixEnvelope,
+    receivedAt: number,
     ctx: RunContext,
     finish: () => void,
-    replay?: Replay,
-    savedReplacement?: string | null,
+    { replay, verification }: ApplyOptions,
   ) {
-    if (!replay && this.journal.seen(event.roomId, event.eventId)) {
+    const savedReplacement = verification?.replacement;
+    // The existing exact verification owns this event and its capture deadline.
+    if (!replay && this.journal.seen(event.roomId, event.eventId, !verification)) {
       this.storage.transactionSync(finish);
-      return;
+      return true;
     }
     let result: DecryptionResult | null = null;
     let payload: JsonObject | null = null;
@@ -345,16 +353,16 @@ export class Events {
       }
       if (owner !== event.sender) message = null;
     }
-    this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
       const now = ctx.now();
-      const receivedAt = replay?.kind === "legacy_bridge" ? replay.receivedAt : now;
+      if (receivedAt <= now - beeperDataRetention.journalMs) return false;
       const disposition =
         result?.kind === "invalid"
           ? `invalid:${result.reason}`
           : result?.kind === "missing_key"
             ? "missing_key:pending"
             : (result?.kind ?? event.outerType);
-      if (!replay) this.journal.markSeen(event, now, disposition);
+      if (!replay) this.journal.markSeen(event, receivedAt, disposition);
       else
         this.storage.sql.exec(
           "UPDATE event_seen SET disposition=? WHERE room_id=? AND event_id=?",
@@ -369,24 +377,26 @@ export class Events {
         if (editBase && !editBase.replaces) this.journal.rememberSource(editBase);
         if (replacement && original) {
           this.journal.record({ ...original, ts: original.ts || now }, receivedAt);
-          this.journal.markSeen(replacement, now, "bundled_replacement");
+          this.journal.markSeen(replacement, receivedAt, "bundled_replacement");
         }
         this.directory.touch(event);
         this.journal.record({ ...message, ts: message.ts || now }, receivedAt);
       }
-      if (pendingSession && replay?.kind !== "pending")
+      if (pendingSession && replay !== "pending")
         this.journal.pending(event, pendingSession, now, receivedAt);
       if (candidate) this.#acceptCandidate(event, candidate, now);
-      if (replay?.kind === "pending" && !pendingSession) this.journal.discardPending(event.eventId);
+      if (replay === "pending" && !pendingSession) this.journal.discardPending(event.eventId);
       finish();
+      return true;
     });
   }
 
-  get verificationDueAt(): number | null {
+  verificationDueAt(now: number): number | null {
     return (
       selectOne(
         this.storage.sql.exec<{ at: number | null }>(
-          "SELECT MIN(due_at) AS at FROM coverage_verification WHERE parked=0",
+          "SELECT MIN(due_at) AS at FROM coverage_verification WHERE parked=0 AND opened_at>?",
+          now - beeperDataRetention.journalMs,
         ),
       )?.at ?? null
     );
@@ -396,20 +406,23 @@ export class Events {
     return Boolean(
       selectOne(
         this.storage.sql.exec(
-          "UPDATE coverage_verification SET parked=0,attempts=0,due_at=? WHERE room_id=? AND event_id=? AND parked=1 RETURNING id",
+          "UPDATE coverage_verification SET parked=0,attempts=0,due_at=? WHERE room_id=? AND event_id=? AND parked=1 AND opened_at>? RETURNING id",
           now,
           roomId,
           eventId,
+          now - beeperDataRetention.journalMs,
         ),
       ),
     );
   }
 
   async retryVerification(ctx: RunContext) {
+    const now = ctx.now();
     const row = selectOne(
-      this.storage.sql.exec<{ id: number; payload: string; attempts: number }>(
-        "SELECT id,payload,attempts FROM coverage_verification WHERE parked=0 AND due_at<=? ORDER BY due_at,id LIMIT 1",
-        ctx.now(),
+      this.storage.sql.exec<{ id: number; payload: string; attempts: number; opened_at: number }>(
+        "SELECT id,payload,attempts,opened_at FROM coverage_verification WHERE parked=0 AND due_at<=? AND opened_at>? ORDER BY due_at,id LIMIT 1",
+        now,
+        now - beeperDataRetention.journalMs,
       ),
     );
     if (!row) return;
@@ -422,13 +435,12 @@ export class Events {
         throw new VerificationUnavailable();
       await this.apply(
         source,
+        row.opened_at,
         ctx,
         () => {
           this.storage.sql.exec("DELETE FROM coverage_verification WHERE id=?", row.id);
         },
-        undefined,
-        true,
-        replacement,
+        { verification: { replacement } },
       );
     } catch (error) {
       if (error instanceof MatrixUnknownTokenError) throw error;
@@ -550,7 +562,9 @@ export class Events {
     const pending =
       selectOne(
         this.storage.sql.exec<{ at: number | null }>(
-          "SELECT MIN(due_at) AS at FROM pending_key WHERE key_wake=1 OR attempts<?",
+          `SELECT MIN(p.due_at) AS at FROM pending_key p JOIN journal j USING(event_id)
+           WHERE j.received_at>? AND (p.key_wake=1 OR p.attempts<?)`,
+          now - beeperDataRetention.journalMs,
           pendingAttempts,
         ),
       )?.at ?? null;
@@ -604,8 +618,9 @@ export class Events {
           reviewed();
           continue;
         }
-        await this.apply(
+        const applied = await this.apply(
           event,
+          row.ts,
           ctx,
           () =>
             this.storage.sql.exec(
@@ -613,8 +628,9 @@ export class Events {
               row.room_id,
               row.event_id,
             ),
-          { kind: "legacy_bridge", receivedAt: row.ts },
+          { replay: "legacy_bridge" },
         );
+        if (!applied) reviewed();
       } catch (error) {
         if (error instanceof MatrixUnknownTokenError) throw error;
         if (error instanceof MatrixError && (error.status === 403 || error.status === 404)) {
@@ -635,10 +651,12 @@ export class Events {
     const now = ctx.now();
     const items = [
       ...this.storage.sql.exec<PendingRow>(
-        `SELECT * FROM pending_key
-      WHERE (key_wake=1 OR attempts<?) AND due_at<=? ORDER BY key_wake DESC,due_at,event_id LIMIT 5`,
+        `SELECT p.*,j.received_at FROM pending_key p JOIN journal j USING(event_id)
+         WHERE (p.key_wake=1 OR p.attempts<?) AND p.due_at<=? AND j.received_at>?
+         ORDER BY p.key_wake DESC,p.due_at,p.event_id LIMIT 5`,
         pendingAttempts,
         now,
+        now - beeperDataRetention.journalMs,
       ),
     ];
     for (const row of items) {
@@ -666,6 +684,7 @@ export class Events {
           );
         await this.apply(
           event,
+          row.received_at,
           ctx,
           () => {
             this.storage.sql.exec(
@@ -680,7 +699,7 @@ export class Events {
               row.event_id,
             );
           },
-          { kind: "pending" },
+          { replay: "pending" },
         );
       } catch (error) {
         if (error instanceof MatrixUnknownTokenError) throw error;

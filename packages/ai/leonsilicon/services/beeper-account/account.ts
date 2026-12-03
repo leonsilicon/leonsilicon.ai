@@ -453,7 +453,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     let runtime: AccountDevice | undefined;
     let misses = 0;
     for (const id of new Set(userIds)) {
-      let name = this.#directory.sender(id);
+      let name = this.#directory.sender(id, this.#clock.now());
       if (name === undefined && misses < 8 && state.mode !== "off" && !state.signed_out) {
         misses++;
         runtime ??= await this.#loadDevice(state);
@@ -559,6 +559,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return this.storage.transactionSync(() => {
       const more = this.#journal.prune(now);
       const moreGaps = this.#receive.pruneGaps(now);
+      const moreProfiles = this.#directory.pruneSenderCache(now);
       this.storage.sql.exec(
         "DELETE FROM sent_watch WHERE until_at<=?",
         now - beeperDataRetention.journalMs,
@@ -568,7 +569,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         now - beeperDataRetention.journalMs,
       );
       this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
-      return more || moreGaps;
+      return more || moreGaps || moreProfiles;
     });
   }
 
@@ -619,10 +620,12 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         LEFT JOIN coverage_gap_job j USING(round_id,room_id)
         WHERE (j.detached=1 OR (r.phase<>'capture' AND r.kind='sync' AND g.state<>'closed'))
         UNION ALL
-        SELECT room_id,event_id,opened_at,CASE parked WHEN 1 THEN 'event_verification_parked' ELSE 'unresolved_event_verification' END,'blocked' FROM coverage_verification
+        SELECT room_id,event_id,opened_at,CASE WHEN opened_at<=? THEN 'event_payload_expired'
+          WHEN parked=1 THEN 'event_verification_parked' ELSE 'unresolved_event_verification' END,'blocked' FROM coverage_verification
       ) gaps WHERE (? IS NULL OR room_id=?)
         AND (? IS NULL OR COALESCE((SELECT network FROM rooms WHERE room_id=gaps.room_id),'unknown') IN (?,'unknown',''))
         ORDER BY opened_at,room_id LIMIT 1`,
+        this.#clock.now() - beeperDataRetention.journalMs,
         roomId ?? null,
         roomId ?? null,
         network ?? null,
@@ -760,7 +763,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       (!retry || pending < retry.due_at)
     )
       this.#setJob("pending", Math.max(now, pending), 0);
-    const verification = this.#events.verificationDueAt;
+    const verification = this.#events.verificationDueAt(now);
     if (verification !== null && !this.#job("verification"))
       this.#setJob("verification", Math.max(now, verification), 0);
     const gap = this.#receive.gapDueAt;

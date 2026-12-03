@@ -21,6 +21,7 @@ import { decodeStored, selectOne, type AccountStorage } from "#storage";
 type RoundKind = "sync" | "directory";
 type Round = {
   id: number;
+  kind: RoundKind;
   from_token: string | null;
   next_token: string | null;
   phase: string;
@@ -56,6 +57,7 @@ const roomGapByteLimit = 8 * 1024 * 1024;
 const accountGapByteLimit = 32 * 1024 * 1024;
 const maxStageItems = 3400;
 const recordEncoder = new TextEncoder();
+const gapLoss = new Set(["gap_payload_expired", "sync_payload_expired", "gap_payload_limit"]);
 
 function projectDirectoryEvent(event: MatrixEnvelope): MatrixEnvelope {
   const { content, outerType } = event;
@@ -90,7 +92,10 @@ function projectDirectoryEvent(event: MatrixEnvelope): MatrixEnvelope {
       projected = { alias: take(content, "alias") };
       break;
     case "m.room.member":
-      projected = { displayname: take(content, "displayname") };
+      projected = {
+        displayname: take(content, "displayname"),
+        membership: take(content, "membership"),
+      };
       break;
     default:
       projected = {};
@@ -126,53 +131,77 @@ export class Receive {
     );
   }
 
+  #expireRound(round: Round): boolean {
+    if (round.kind === "directory") this.directory.discardSnapshot();
+    if (round.kind === "directory" || round.phase === "capture" || round.phase === "recapture")
+      return this.#purgeCapture(round, true);
+    // The account cursor still points to the previous committed round. Replay from it,
+    // but keep a scoped loss marker for progress whose raw timeline was removed.
+    this.storage.sql.exec("DELETE FROM room_gap WHERE round_id=? AND state='closed'", round.id);
+    this.storage.sql.exec(
+      `DELETE FROM coverage_gap_job WHERE round_id=? AND NOT EXISTS
+       (SELECT 1 FROM room_gap g WHERE g.round_id=coverage_gap_job.round_id AND g.room_id=coverage_gap_job.room_id)`,
+      round.id,
+    );
+    this.storage.sql.exec(
+      `INSERT OR IGNORE INTO room_gap
+       (room_id,from_token,state,reason,round_id,opened_at)
+       SELECT room_id,COALESCE(?, 'expired:' || ?),'blocked','sync_payload_expired',?,?
+       FROM (
+         SELECT room_id FROM round_room WHERE round_id=?
+         UNION SELECT room_id FROM sync_stage WHERE round_id=? AND room_id IS NOT NULL
+         UNION SELECT room_id FROM gap_event WHERE round_id=?
+       )`,
+      round.from_token,
+      round.id,
+      round.id,
+      round.captured_at,
+      round.id,
+      round.id,
+      round.id,
+    );
+    this.storage.sql.exec(
+      `INSERT OR IGNORE INTO coverage_gap_job(round_id,room_id,detached)
+        SELECT round_id,room_id,1 FROM room_gap WHERE round_id=? AND state<>'closed'`,
+      round.id,
+    );
+    this.storage.sql.exec("DELETE FROM gap_event WHERE round_id=?", round.id);
+    this.storage.sql.exec("DELETE FROM gap_cursor WHERE round_id=?", round.id);
+    this.storage.sql.exec(
+      "UPDATE room_gap SET state='blocked',reason='sync_payload_expired',page_token=NULL,to_token=NULL WHERE round_id=? AND state<>'closed'",
+      round.id,
+    );
+    this.storage.sql.exec(
+      "UPDATE coverage_gap_job SET initial_token=NULL,anchor_id=NULL,detached=1 WHERE round_id=?",
+      round.id,
+    );
+    this.storage.sql.exec("DELETE FROM sync_stage WHERE round_id=?", round.id);
+    this.storage.sql.exec("DELETE FROM round_room WHERE round_id=?", round.id);
+    this.storage.sql.exec("DELETE FROM sync_round WHERE id=?", round.id);
+    return true;
+  }
+
+  #expireGap(gap: Pick<Gap, "round_id" | "room_id">, now: number): boolean {
+    const expired = selectOne(
+      this.storage.sql.exec(
+        "SELECT 1 FROM gap_event WHERE round_id=? AND room_id=? AND received_at<=? LIMIT 1",
+        gap.round_id,
+        gap.room_id,
+        now - beeperDataRetention.journalMs,
+      ),
+    );
+    if (!expired) return false;
+    this.storage.transactionSync(() =>
+      this.#loseGap(gap.round_id, gap.room_id, "gap_payload_expired"),
+    );
+    return true;
+  }
+
   pruneGaps(now: number): boolean {
     const cutoff = now - beeperDataRetention.journalMs;
     for (const kind of ["sync", "directory"] as const) {
       const round = this.round(kind);
-      if (!round || round.captured_at > cutoff) continue;
-      if (kind === "directory") this.directory.discardSnapshot();
-      if (kind === "directory" || round.phase === "capture" || round.phase === "recapture") {
-        if (!this.#purgeCapture(round, true)) return true;
-        continue;
-      }
-      // The account cursor still points to the previous committed round. Replay from it,
-      // but keep a scoped loss marker for progress whose raw timeline was removed.
-      this.storage.sql.exec("DELETE FROM room_gap WHERE round_id=? AND state='closed'", round.id);
-      this.storage.sql.exec(
-        `DELETE FROM coverage_gap_job WHERE round_id=? AND NOT EXISTS
-         (SELECT 1 FROM room_gap g WHERE g.round_id=coverage_gap_job.round_id AND g.room_id=coverage_gap_job.room_id)`,
-        round.id,
-      );
-      this.storage.sql.exec(
-        `INSERT OR IGNORE INTO room_gap
-         (room_id,from_token,state,reason,round_id,opened_at)
-         SELECT room_id,COALESCE(?, 'expired:' || ?),'blocked','sync_payload_expired',?,?
-         FROM round_room WHERE round_id=?`,
-        round.from_token,
-        round.id,
-        round.id,
-        round.captured_at,
-        round.id,
-      );
-      this.storage.sql.exec(
-        `INSERT OR IGNORE INTO coverage_gap_job(round_id,room_id,detached)
-          SELECT round_id,room_id,1 FROM room_gap WHERE round_id=? AND state<>'closed'`,
-        round.id,
-      );
-      this.storage.sql.exec("DELETE FROM gap_event WHERE round_id=?", round.id);
-      this.storage.sql.exec("DELETE FROM gap_cursor WHERE round_id=?", round.id);
-      this.storage.sql.exec(
-        "UPDATE room_gap SET state='blocked',reason='sync_payload_expired',page_token=NULL,to_token=NULL WHERE round_id=? AND state<>'closed'",
-        round.id,
-      );
-      this.storage.sql.exec(
-        "UPDATE coverage_gap_job SET initial_token=NULL,anchor_id=NULL,detached=1 WHERE round_id=?",
-        round.id,
-      );
-      this.storage.sql.exec("DELETE FROM sync_stage WHERE round_id=?", round.id);
-      this.storage.sql.exec("DELETE FROM round_room WHERE round_id=?", round.id);
-      this.storage.sql.exec("DELETE FROM sync_round WHERE id=?", round.id);
+      if (round && round.captured_at <= cutoff && !this.#expireRound(round)) return true;
     }
 
     const expired = [
@@ -609,6 +638,7 @@ export class Receive {
   }
 
   async #gapStep(gap: Gap, ctx: RunContext, recovering = false): Promise<boolean> {
+    if (this.#expireGap(gap, ctx.now())) return true;
     const histories = [
       ...this.storage.sql.exec<{ token: string }>(
         "SELECT token FROM gap_cursor WHERE round_id=? AND room_id=?",
@@ -699,6 +729,7 @@ export class Receive {
       return null;
     });
     if (!page) return false;
+    if (this.#expireGap(gap, ctx.now())) return true;
     let blocked = false;
     this.storage.transactionSync(() => {
       const state =
@@ -750,7 +781,13 @@ export class Receive {
     for (let processed = 0; processed < 100; processed++) {
       if (ctx.signal.aborted || ctx.requests >= 16 || bytes >= stageByteLimit) return false;
       const row = selectOne(
-        this.storage.sql.exec<{ room_id: string; ordinal: number; payload: string }>(
+        this.storage.sql.exec<{
+          round_id: number;
+          room_id: string;
+          ordinal: number;
+          payload: string;
+          received_at: number;
+        }>(
           `SELECT e.* FROM gap_event e WHERE e.round_id=?
            AND NOT EXISTS (SELECT 1 FROM room_gap g WHERE g.round_id=e.round_id AND g.room_id=e.room_id AND g.state<>'closed')
            ORDER BY e.room_id,e.ordinal LIMIT 1`,
@@ -762,14 +799,20 @@ export class Receive {
         return true;
       }
       bytes += row.payload.length;
-      await this.events.apply(decodeStored<MatrixEnvelope>(row.payload), ctx, () =>
-        this.storage.sql.exec(
-          "DELETE FROM gap_event WHERE round_id=? AND room_id=? AND ordinal=?",
-          round.id,
-          row.room_id,
-          row.ordinal,
-        ),
+      if (this.#expireGap(row, ctx.now())) continue;
+      const applied = await this.events.apply(
+        decodeStored<MatrixEnvelope>(row.payload),
+        row.received_at,
+        ctx,
+        () =>
+          this.storage.sql.exec(
+            "DELETE FROM gap_event WHERE round_id=? AND room_id=? AND ordinal=?",
+            round.id,
+            row.room_id,
+            row.ordinal,
+          ),
       );
+      if (!applied) this.#expireGap(row, ctx.now());
     }
     return false;
   }
@@ -820,22 +863,25 @@ export class Receive {
           this.storage.sql.exec<{ round_id: number; reason: string | null }>(
             `SELECT g.round_id,g.reason FROM room_gap g LEFT JOIN coverage_gap_job j USING(round_id,room_id)
            WHERE g.room_id=? AND (g.state<>'closed' OR j.detached=1)
-           ORDER BY (g.reason IN ('gap_payload_expired','gap_payload_limit')) DESC,g.round_id DESC LIMIT 1`,
+           ORDER BY (g.reason IN ('gap_payload_expired','sync_payload_expired','gap_payload_limit')) DESC,g.round_id DESC LIMIT 1`,
             event.roomId,
           ),
         );
         if (blocked) {
           this.storage.transactionSync(() => {
-            if (blocked.reason !== "gap_payload_expired" && blocked.reason !== "gap_payload_limit")
+            if (!blocked.reason || !gapLoss.has(blocked.reason))
               this.#stageGap(
                 blocked.round_id,
                 event.roomId,
                 [[round.id * 250_001 + row.ordinal, event]],
-                ctx.now(),
+                round.captured_at,
               );
             this.#removeRow(round, sections.timeline, row.ordinal);
           });
-        } else await this.events.apply(event, ctx, finish);
+        } else if (!(await this.events.apply(event, round.captured_at, ctx, finish))) {
+          this.storage.transactionSync(() => this.#expireRound(round));
+          return false;
+        }
       } else
         this.storage.transactionSync(() => {
           this.directory.touch(event);
@@ -949,14 +995,15 @@ export class Receive {
       ),
     );
     if (!gap) return;
+    if (this.#expireGap(gap, ctx.now())) return;
     if (gap.state === "open") {
       await this.#gapStep(gap, ctx, true);
       return;
     }
     for (let i = 0; i < 100 && ctx.requests < 16 && !ctx.signal.aborted; i++) {
       const row = selectOne(
-        this.storage.sql.exec<{ ordinal: number; payload: string }>(
-          "SELECT ordinal,payload FROM gap_event WHERE round_id=? AND room_id=? ORDER BY ordinal LIMIT 1",
+        this.storage.sql.exec<{ ordinal: number; payload: string; received_at: number }>(
+          "SELECT ordinal,payload,received_at FROM gap_event WHERE round_id=? AND room_id=? ORDER BY ordinal LIMIT 1",
           gap.round_id,
           gap.room_id,
         ),
@@ -973,7 +1020,7 @@ export class Receive {
         return;
       }
       const event = decodeStored<MatrixEnvelope>(row.payload);
-      await this.events.apply(event, ctx, () => {
+      const applied = await this.events.apply(event, row.received_at, ctx, () => {
         this.storage.sql.exec(
           "DELETE FROM gap_event WHERE round_id=? AND room_id=? AND ordinal=?",
           gap.round_id,
@@ -986,6 +1033,10 @@ export class Receive {
           event.eventId,
         );
       });
+      if (!applied) {
+        this.#expireGap(gap, ctx.now());
+        return;
+      }
     }
   }
 
@@ -998,6 +1049,10 @@ export class Receive {
     round ??= await this.#capture(kind, ctx);
     const snapshot = kind === "directory";
     for (let steps = 0; steps < 14 && !ctx.signal.aborted && ctx.requests < 16; steps++) {
+      if (round.captured_at <= ctx.now() - beeperDataRetention.journalMs) {
+        this.storage.transactionSync(() => this.#expireRound(round));
+        return false;
+      }
       switch (round.phase) {
         case "global":
           if (!this.#localRows(round, sections.global, ctx, snapshot)) return false;
