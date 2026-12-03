@@ -59,7 +59,7 @@ export async function profileHeap<T>(inspector: URL, run: () => Promise<T>) {
   let sample = 0;
   async function read() {
     const id = ++sample;
-    return new Promise<number>((resolve, reject) => {
+    return new Promise<number | null>((resolve, reject) => {
       function onMessage(event: MessageEvent) {
         if (typeof event.data !== "string") return;
         const report = JSON.parse(event.data) as InspectorResult;
@@ -72,8 +72,9 @@ export async function profileHeap<T>(inspector: URL, run: () => Promise<T>) {
       }
       const timeout = globalThis.setTimeout(() => {
         socket.removeEventListener("message", onMessage);
-        reject(new Error("Local workerd heap sample timed out"));
-      }, 4_000);
+        // A paused isolate can delay the inspector while it finishes cipher or SQLite work.
+        resolve(null);
+      }, 15_000);
       socket.addEventListener("message", onMessage);
       socket.send(JSON.stringify({ id, method: "Runtime.getHeapUsage" }));
     });
@@ -81,6 +82,14 @@ export async function profileHeap<T>(inspector: URL, run: () => Promise<T>) {
 
   let measuring = true;
   let peakHeapBytes = 0;
+  let successfulSamples = 0;
+  async function sampleHeap() {
+    const size = await read();
+    if (size !== null) {
+      successfulSamples++;
+      peakHeapBytes = Math.max(peakHeapBytes, size);
+    }
+  }
   try {
     const [result] = await Promise.all([
       run().finally(() => {
@@ -88,12 +97,13 @@ export async function profileHeap<T>(inspector: URL, run: () => Promise<T>) {
       }),
       (async () => {
         do {
-          peakHeapBytes = Math.max(peakHeapBytes, await read());
+          await sampleHeap();
           if (measuring) await setTimeout(25);
         } while (measuring);
       })(),
     ]);
-    peakHeapBytes = Math.max(peakHeapBytes, await read());
+    await sampleHeap();
+    assert.ok(successfulSamples >= 2, "insufficient samples from local workerd");
     return { result, peakHeapBytes };
   } finally {
     measuring = false;

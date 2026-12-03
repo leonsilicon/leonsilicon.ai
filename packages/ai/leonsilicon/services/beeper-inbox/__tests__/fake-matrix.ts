@@ -36,10 +36,11 @@ export function fakeMatrix() {
           const value = metadata.get(url.pathname);
           return value
             ? Response.json(incoming.method === "PUT" ? {} : value)
-            : Response.json({}, { status: 404 });
+            : Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
         }
         if (pieces.includes("room_keys")) return Response.json({ session_data: {} });
-        if (pieces[4] !== "rooms") return Response.json({}, { status: 404 });
+        if (pieces[4] !== "rooms")
+          return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
         const id = pieces[5];
         switch (pieces[6]) {
           case "joined_members": {
@@ -49,12 +50,14 @@ export function fakeMatrix() {
           case "state":
             if (pieces[7] === "m.room.encryption" && id !== plainRoom)
               return Response.json({ algorithm: "m.megolm.v1.aes-sha2" });
-            return Response.json({}, { status: 404 });
+            return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
           case "messages":
             return Response.json({ chunk: history.get(id) ?? [], end: "next" });
           case "event": {
             const event = events.get(id + "/" + pieces[7]);
-            return event ? Response.json(event) : Response.json({}, { status: 404 });
+            return event
+              ? Response.json(event)
+              : Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
           }
           case "send": {
             const body = await readFakeObject(incoming);
@@ -71,7 +74,7 @@ export function fakeMatrix() {
             return Response.json({ event_id: sends.get(key)?.event_id });
           }
           default:
-            return Response.json({}, { status: 404 });
+            return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
         }
       }),
   };

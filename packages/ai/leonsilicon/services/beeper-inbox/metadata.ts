@@ -8,7 +8,7 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { InboxToolError, roomIdOf } from "#args";
 import { payloadHash } from "#ledger";
-import { httpStatus, matrixPath } from "#matrix";
+import { httpStatus, matrixNotFound, matrixPath } from "#matrix";
 import type { InboxAccount, InboxDatabase, InboxWriter } from "#ports";
 
 export type MetadataTarget =
@@ -76,7 +76,7 @@ export class CheckedMetadataWriter implements MetadataPublisher {
         ? { state: "found", record: record as JsonObject }
         : { state: "unavailable" };
     } catch (error) {
-      return httpStatus(error) === 404 ? { state: "missing" } : { state: "unavailable" };
+      return matrixNotFound(error) ? { state: "missing" } : { state: "unavailable" };
     }
   }
 

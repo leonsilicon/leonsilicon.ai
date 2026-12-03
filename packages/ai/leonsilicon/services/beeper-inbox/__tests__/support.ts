@@ -180,8 +180,11 @@ export function responseTransport(origin: string, fetcher: typeof fetch): Matrix
         signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) {
-        await response.body?.cancel();
-        throw Object.assign(new Error("fake Matrix HTTP failure"), { status: response.status });
+        const error: unknown = await response.json().catch(() => null);
+        throw Object.assign(new Error("fake Matrix HTTP failure"), {
+          status: response.status,
+          errcode: isRecord(error) ? error.errcode : undefined,
+        });
       }
       const json: unknown = await response.json();
       if (!isRecord(json)) throw new Error("test Matrix response not an object");

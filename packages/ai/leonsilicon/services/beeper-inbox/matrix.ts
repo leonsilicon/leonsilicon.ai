@@ -14,6 +14,10 @@ export function httpStatus(error: unknown) {
   return isRecord(error) && typeof error.status === "number" ? error.status : 0;
 }
 
+export function matrixNotFound(error: unknown) {
+  return isRecord(error) && error.status === 404 && error.errcode === "M_NOT_FOUND";
+}
+
 export function createInboxMatrix(transport: MatrixTransport): InboxMatrix {
   async function get(path: string) {
     const response = await transport.request("GET", path);
@@ -55,7 +59,7 @@ export function createInboxMatrix(transport: MatrixTransport): InboxMatrix {
     async encryption(roomId) {
       const path = roomPath(roomId) + "/state/";
       const state = await get(path + "m.room.encryption/").catch((error: unknown) => {
-        if (httpStatus(error) === 404) return null;
+        if (matrixNotFound(error)) return null;
         throw error;
       });
       if (!state) return null;
@@ -63,7 +67,7 @@ export function createInboxMatrix(transport: MatrixTransport): InboxMatrix {
         throw new InboxToolError("unavailable", "unsupported room encryption algorithm");
       }
       const history = await get(path + "m.room.history_visibility/").catch((error: unknown) => {
-        if (httpStatus(error) === 404) return { history_visibility: "shared" };
+        if (matrixNotFound(error)) return { history_visibility: "shared" };
         throw error;
       });
       const { history_visibility: historyVisibility } = history;

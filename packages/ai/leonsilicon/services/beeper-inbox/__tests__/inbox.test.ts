@@ -364,6 +364,19 @@ test("Go send keys, lost response, overlapping sends, derived retirement and mig
   });
   assert.match(matrix.wireSends.at(-1)?.path ?? "", /\/send\/m\.reaction\//);
 
+  matrix.faults.inject(
+    (req) => req.url.includes("/state/m.room.encryption"),
+    () => new Response("unknown upstream", { status: 404 }),
+  );
+  failed(
+    await reopened.callInbox("send_message", {
+      room_id: roomId,
+      text: "never fall back to plaintext",
+    }),
+    "send_failed",
+  );
+  assert.equal(matrix.sends.size, 2);
+
   const derived = { room_id: plainRoom, text: "plain" };
   const sent = ok(await reopened.callInbox("send_message", derived));
   assert.equal(sent.bridge_status.status, "not_applicable");
