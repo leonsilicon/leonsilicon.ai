@@ -169,6 +169,17 @@ export async function getOrOpenAgentThread(
   agent: AgentLabel,
   key: string,
 ): Promise<string> {
+  const existing = await findAgentThread(slack, channel, sourceTs, agent);
+  return existing ?? openAgentThread(slack, team, channel, sourceTs, agent, key);
+}
+
+export async function findAgentThread(
+  slack: SlackWebClient,
+  channel: string,
+  sourceTs: string,
+  agent: AgentLabel,
+  requireHistory = false,
+): Promise<string | null> {
   const identity = await slack.authTest();
   const history = await slack.call("conversations.history", {
     channel,
@@ -180,6 +191,7 @@ export async function getOrOpenAgentThread(
   const messages = Array.isArray(history.messages)
     ? (history.messages as Record<string, unknown>[])
     : [];
+  if (requireHistory && !history.ok) throw new Error("Slack history could not be verified.");
   const expectedBlockId = `${THREAD_EVENT}/${THREAD_LABELS[agent]}`;
   for (const msg of messages) {
     const blocks = Array.isArray(msg.blocks) ? (msg.blocks as { block_id?: string }[]) : [];
@@ -192,7 +204,7 @@ export async function getOrOpenAgentThread(
       return sourceTs;
     }
   }
-  return openAgentThread(slack, team, channel, sourceTs, agent, key);
+  return null;
 }
 
 interface PendingCodexReply {

@@ -35,3 +35,20 @@ node --test apps/paperclip-plugin-leon/__tests__/*.test.ts
 ## Configuration
 
 Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.
+
+## Remote Beeper and Grok
+
+Set `BEEPER_REMOTE_MCP=true` or enable **Use remote Beeper and Grok tools** in the plugin settings after the Workers have been provisioned. The default uses the local beeperd commands and Codex relay. A missing endpoint or credential in remote mode fails that capability.
+
+| Settings                                                   | Capability                                        |
+| ---------------------------------------------------------- | ------------------------------------------------- |
+| `BEEPER_INBOX_MCP_URL`, `BEEPER_INBOX_MCP_TOKEN`           | Inbox tools and streaming attachments             |
+| `BEEPER_CODEX_ROUTE_TOKEN`                                 | Codex route and receipt on the inbox URL's origin |
+| `SLACK22GROKBOT_MCP_URL`, `SLACK22GROKBOT_MCP_TOKEN`       | Grok tools                                        |
+| `SLACK22GROKBOT_REPAIR_URL`, `SLACK22GROKBOT_REPAIR_TOKEN` | Grok box repair request and status                |
+
+Use a dedicated Slack thread for Grok and Codex follow-ups. The Worker owns reply forwarding after the Codex route has a verified receipt. The Paperclip SDK identifies the run, so an identical send in the same run reuses its operation key. For a deliberate new inbox send with identical arguments, supply a new `idempotency_key`. After an ambiguous Slack root post, check the channel for its dedicated root before continuing.
+
+Attachments are saved under `<dataDir>/beeper-downloads` in private directories. `beeper_send_file` still accepts a local absolute `path`. The Grok box browser keeps its local broker connection and uses the Worker for repairs. Configure `GROK_BOX_WAKE_TOKEN` separately if the browser needs the direct wake capability.
+
+Fence and reconcile the Worker writers before switching back. The original Codex database remains available for the cutover export and rollback.

@@ -59,6 +59,15 @@ export interface LeonPluginConfig {
   linearApiKey: string;
   beeperBin: string;
   beeperHome: string;
+  beeperRemote?: {
+    inboxUrl: string;
+    inboxToken: string;
+    grokUrl: string;
+    grokToken: string;
+    routeToken: string;
+    repairUrl: string;
+    repairToken: string;
+  };
   orcaDeviceDir: string;
   autodeployToken: string;
   autodeploySlackChannel: string;
@@ -206,10 +215,15 @@ export async function loadConfig(
     process.env.LEON_SLACK_SOCKET_MODE;
 
   const beeperHome = pick("beeperHome", "BEEPERD_HOME") || "/paperclip/beeperd";
+  const remote = asBool(
+    rawCfg.beeperRemoteMcp ?? envFile.BEEPER_REMOTE_MCP ?? process.env.BEEPER_REMOTE_MCP,
+    false,
+  );
   const grokBoxWakeToken =
     (await secret("grokBoxWakeToken", "GROK_BOX_WAKE_TOKEN", "GROK_BOT_ROSTER_MCP_TOKEN")) ||
-    parseEnvFile(path.join(beeperHome, "slack22grokbot", "slack22grokbot.env"))
-      .GROK_BOT_ROSTER_MCP_TOKEN ||
+    (!remote &&
+      parseEnvFile(path.join(beeperHome, "slack22grokbot", "slack22grokbot.env"))
+        .GROK_BOT_ROSTER_MCP_TOKEN) ||
     "";
 
   return {
@@ -275,6 +289,17 @@ export async function loadConfig(
     linearApiKey: await secret("linearApiKey", "LINEAR_API_KEY"),
     beeperBin: pick("beeperBin", "SLACK22CODEX_BEEPER_BIN", "BEEPERD_BIN") || DEFAULT_BEEPER_BIN,
     beeperHome,
+    beeperRemote: remote
+      ? {
+          inboxUrl: pick("beeperInboxMcpUrl", "BEEPER_INBOX_MCP_URL"),
+          inboxToken: await secret("beeperInboxMcpToken", "BEEPER_INBOX_MCP_TOKEN"),
+          grokUrl: pick("grokMcpUrl", "SLACK22GROKBOT_MCP_URL"),
+          grokToken: await secret("grokMcpToken", "SLACK22GROKBOT_MCP_TOKEN"),
+          routeToken: await secret("beeperCodexRouteToken", "BEEPER_CODEX_ROUTE_TOKEN"),
+          repairUrl: pick("grokRepairUrl", "SLACK22GROKBOT_REPAIR_URL"),
+          repairToken: await secret("grokRepairToken", "SLACK22GROKBOT_REPAIR_TOKEN"),
+        }
+      : undefined,
     orcaDeviceDir: pick("orcaDeviceDir", "ORCA_DEVICE_HOME") || DEFAULT_ORCA_DEVICE_DIR,
     autodeployToken: await secret("autodeployToken", "AUTODEPLOY_TOKEN"),
     autodeploySlackChannel: pick("autodeploySlackChannel", "AUTODEPLOY_SLACK_CHANNEL"),

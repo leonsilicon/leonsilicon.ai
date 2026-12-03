@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { readFile, readdir, realpath, stat, symlink, truncate } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { listenLocal, readGoFixture } from "@-/ai.leonsilicon.testing.beeper-integrations";
+import { McpClient, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
+import { BeeperAndGrokTools } from "#beeper-tools";
+import { GrokBoxBrowserService } from "#grok-box-browser";
 import {
   attributedReply,
   CodexRelay,
@@ -459,4 +468,438 @@ test("hermes22muse re-keys legacy h_ handoffs to UUIDs across relay tables", () 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Beeper configured off keeps both exact local binary commands", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = baseConfig(dir);
+  cfg.beeperBin = path.join(dir, "beeperd");
+  writeFileSync(
+    cfg.beeperBin,
+    '#!/bin/sh\nprintf \'{"home":"%s","command":"%s","arg":"%s","details":"%s"}\' "$BEEPERD_HOME" "$1" "$2" "$3"\n',
+    { mode: 0o700 },
+  );
+  const tools = new BeeperAndGrokTools({
+    config: cfg,
+    slack: new SlackWebClient(""),
+    codexRelay: null,
+    getActiveTurn: () => undefined,
+    log() {},
+  });
+  assert.deepEqual(await tools.callInboxTool("inbox_status", {}), {
+    home: dir,
+    command: "tool",
+    arg: "inbox_status",
+    details: "{}",
+  });
+  assert.deepEqual(await tools.callGrokTool("grok_bots", {}), {
+    home: dir,
+    command: "extension",
+    arg: "slack22grokbot",
+    details: "grok_bots",
+  });
+});
+
+test("remote Paperclip tools preserve handoff provenance, park uncertain Slack writes, and save verified files", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const handoffs = (await readGoFixture("handoffBlocks")) as {
+    block: string;
+    thread: { channel: string; threadTs: string };
+    text: string;
+  }[];
+  const dot = handoffs.find((item) => item.block === "codex")!;
+  const channel = dot.thread.channel;
+  const taskRoot = "1795279999.000001";
+  const grokRoot = "1795280000.123457";
+  const workspace = "TWORKSPACE";
+  const text = "a < b & c";
+  const bytes = Buffer.from("a verified attachment");
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  let retryRead = true;
+  let loseGrokResponse = true;
+  let corruptFile = false;
+  let forgeReceipt = false;
+  let repairRequests = 0;
+  let slackPostCount = 0;
+  let dropSlack = false;
+  const events: string[] = [];
+  const grokKeys: (string | null)[] = [];
+  const grokEffects = new Set<string>();
+  const dotEffects = new Map<string, Record<string, unknown>>();
+  let reserved: Record<string, unknown> | undefined;
+  let sent: Record<string, unknown> | undefined;
+  let ready = false;
+
+  const fake = await listenLocal(async (request) => {
+    const url = new URL(request.url);
+    const auth = request.headers.get("authorization");
+    if (url.pathname.startsWith("/routes/")) {
+      assert.equal(auth, "Bearer route-token");
+      const dto = (await request.json()) as Record<string, unknown>;
+      assert.equal(dto.team, workspace);
+      assert.equal(dto.channel, channel);
+      assert.equal(dto.root, dot.thread.threadTs);
+      assert.equal(dto.roomId, "!dot:example");
+      if (url.pathname.endsWith("/receipt")) {
+        events.push("receipt");
+        assert.equal(dto.idempotencyKey, reserved?.idempotencyKey);
+        assert.deepEqual(dto.receipt, sent);
+        ready = true;
+      } else {
+        events.push("reserve");
+        assert.equal(typeof dto.idempotencyKey, "string");
+        reserved = dto;
+      }
+      return Response.json({
+        ok: true,
+        value: {
+          state: ready ? "ready" : "pending",
+          routeId: "route",
+          ...(ready ? { receipt: sent } : {}),
+        },
+      });
+    }
+    if (url.pathname === "/repair/request" || url.pathname === "/repair/status") {
+      assert.equal(auth, "Bearer repair-token");
+      if (request.method === "POST") {
+        repairRequests++;
+        const dto = (await request.json()) as Record<string, unknown>;
+        assert.equal(dto.callerProbe, "unreachable");
+        assert.equal(dto.detail, "HTTP 503");
+        assert.equal(typeof dto.id, "string");
+      }
+      return Response.json({ result: "failed", repairAt: null, failures: 2, detail: null });
+    }
+    assert.equal(auth, url.pathname === "/grok" ? "Bearer grok-token" : "Bearer inbox-token");
+    if (url.pathname === "/media/uploads") {
+      events.push("upload");
+      assert.equal(request.headers.get("Content-Length"), String(bytes.length));
+      assert.equal(request.headers.get("Content-Type"), "application/pdf");
+      assert.equal(request.headers.get("X-Beeper-Filename"), "report.pdf");
+      assert.deepEqual(Buffer.from(await request.arrayBuffer()), bytes);
+      return Response.json({ upload_id: "upload-1", bytes: bytes.length, sha256: sha });
+    }
+    if (url.pathname === "/media/downloads/download-1") {
+      assert.equal(request.headers.get("X-Beeper-Download-Grant"), "opaque-grant");
+      return new Response(corruptFile ? Buffer.alloc(bytes.length, 42) : bytes);
+    }
+    const msg = (await request.json()) as {
+      id: number;
+      method: string;
+      params: { name: string; arguments: Record<string, unknown> };
+    };
+    const answer = (result: Record<string, unknown>) =>
+      Response.json({ jsonrpc: "2.0", id: msg.id, result });
+    const tool = (value: Record<string, unknown>) =>
+      answer({ content: [{ type: "text", text: JSON.stringify(value) }] });
+    assert.match(request.headers.get("accept") ?? "", /application\/json.*text\/event-stream/);
+    if (msg.method === "initialize") return answer({ protocolVersion: "2025-06-18" });
+    assert.equal(request.headers.get("mcp-protocol-version"), "2025-06-18");
+    if (msg.method === "notifications/initialized") return new Response(null, { status: 202 });
+
+    const { name, arguments: args } = msg.params;
+    if (name === "list_messages") {
+      events.push("list_messages");
+      if (retryRead) {
+        retryRead = false;
+        return new Response(null, { status: 503 });
+      }
+      const body = JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { structuredContent: { messages: [{ text }] } },
+      });
+      return new Response(
+        ":keepalive\r\n\r\nevent: message\r\ndata: " +
+          body.replace(',"id"', ',\r\ndata: "id"') +
+          "\r\n\r\n",
+        {
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      );
+    }
+    if (name === "get_conversation") {
+      return tool({
+        room_id: args.room_id,
+        network:
+          args.room_id === "!dot:example"
+            ? "chatgpt"
+            : args.room_id === "!grok:example"
+              ? "grok"
+              : "muse",
+      });
+    }
+    if (name === "send_message") {
+      events.push("send_message");
+      if (args.room_id === "!muse:example") {
+        assert.equal("slack_channel" in args, false);
+        return tool({ status: "sent", event_id: "$muse" });
+      }
+      assert.equal(args.slack_channel, channel);
+      assert.equal(args.slack_thread_ts, dot.thread.threadTs);
+      assert.equal(args.idempotency_key, reserved?.idempotencyKey);
+      const dotKey = request.headers.get("Idempotency-Key");
+      assert.ok(dotKey);
+      assert.equal(args.idempotency_key, dotKey);
+      assert.equal(args.text, text);
+      sent = dotEffects.get(dotKey) ?? {
+        status: "sent",
+        room_id: args.room_id,
+        event_id: "$dot",
+        txn_id: "bi-txn",
+        slack_identifier: "slack:" + channel + "/" + dot.thread.threadTs,
+        codex_session_title: "Task slack:" + channel + "/" + dot.thread.threadTs,
+      };
+      dotEffects.set(dotKey, sent);
+      return tool(forgeReceipt ? { ...sent, event_id: "", room_id: "!other:example" } : sent);
+    }
+    if (name === "send_file") {
+      assert.equal(args.upload_id, "upload-1");
+      assert.equal("path" in args, false);
+      return tool({ status: "sent", file: { upload_id: "upload-1", filename: "report.pdf" } });
+    }
+    if (name === "download_attachment") {
+      return tool({
+        room_id: args.room_id,
+        event_id: args.event_id,
+        filename: "../../report.pdf",
+        bytes: bytes.length,
+        sha256: sha,
+        content_type: "application/pdf",
+        download_id: "download-1",
+        download_grant: "opaque-grant",
+        grant_expires_at: Date.now() + 30_000,
+      });
+    }
+    if (name === "grok_bot_send") {
+      const grokKey = request.headers.get("Idempotency-Key");
+      assert.ok(grokKey);
+      grokKeys.push(grokKey);
+      grokEffects.add(grokKey);
+      assert.equal(args.slack_thread_ts, grokRoot);
+      if (loseGrokResponse) {
+        loseGrokResponse = false;
+        // The relay may have committed before this reply is lost.
+        throw new Error("drop accepted Grok response");
+      }
+      return tool({ ok: true, sent: { messageID: "$grok" } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  t.after(() => fake.close());
+
+  class Slack extends SlackWebClient {
+    async authTest() {
+      return { teamId: workspace, userId: "UAPP", botId: "BAPP" };
+    }
+    async call(method: string, args: Record<string, unknown> = {}) {
+      assert.equal(method, "conversations.history");
+      const labels = new Map([
+        [dot.thread.threadTs, "codex"],
+        [grokRoot, "grok"],
+      ]);
+      const label = typeof args.oldest === "string" && labels.get(args.oldest);
+      return {
+        ok: true,
+        messages: label
+          ? [
+              {
+                ts: args.oldest,
+                user: "UAPP",
+                blocks: [{ block_id: "leonsilicon_agent_thread/" + label }],
+              },
+            ]
+          : [],
+      };
+    }
+    async postMessage() {
+      slackPostCount++;
+      if (dropSlack) throw new Error("drop accepted Slack root response");
+      return { ok: true, channel, ts: dot.thread.threadTs };
+    }
+  }
+
+  const cfg = baseConfig(dataDir);
+  cfg.beeperRemote = {
+    inboxUrl: fake.origin + "/inbox",
+    inboxToken: "inbox-token",
+    grokUrl: fake.origin + "/grok",
+    grokToken: "grok-token",
+    routeToken: "route-token",
+    repairUrl: fake.origin,
+    repairToken: "repair-token",
+  };
+  cfg.beeperBin = path.join(dataDir, "beeperd");
+  const binaryInvoked = path.join(dataDir, "binary-invoked");
+  writeFileSync(cfg.beeperBin, "#!/bin/sh\ntouch '" + binaryInvoked + "'\n", { mode: 0o700 });
+  const build = () =>
+    new BeeperAndGrokTools({
+      config: cfg,
+      slack: new Slack("unused"),
+      codexRelay: null,
+      getActiveTurn: () => undefined,
+      log() {},
+    });
+  const tools = build();
+  assert.deepEqual(await tools.callInboxTool("list_messages", {}), { messages: [{ text }] });
+  const codex = {
+    room_id: "!dot:example",
+    slack_channel: channel,
+    slack_thread_ts: taskRoot,
+    text,
+  };
+  forgeReceipt = true;
+  assert.match(
+    JSON.stringify(await tools.callInboxTool("send_message", codex, "same-run")),
+    /does not match/,
+  );
+  assert.equal(events.includes("receipt"), false);
+  forgeReceipt = false;
+  assert.deepEqual(await build().callInboxTool("send_message", codex, "same-run"), sent);
+  assert.equal(slackPostCount, 1);
+  assert.equal(dotEffects.size, 1);
+  assert.deepEqual(events.slice(2), [
+    "reserve",
+    "send_message",
+    "reserve",
+    "send_message",
+    "receipt",
+  ]);
+  assert.deepEqual(await build().callInboxTool("send_message", codex, "same-run"), sent);
+  assert.deepEqual(events.slice(-2), ["receipt", "reserve"]);
+
+  assert.match(
+    JSON.stringify(await tools.callInboxTool("send_message", { ...codex, slack_follow_up: true })),
+    /reserved/,
+  );
+  assert.match(
+    JSON.stringify(await tools.callInboxTool("send_message", { room_id: "!grok:example", text })),
+    /grok_bot_send/,
+  );
+  assert.deepEqual(await tools.callInboxTool("send_message", { room_id: "!muse:example", text }), {
+    status: "sent",
+    event_id: "$muse",
+  });
+  dropSlack = true;
+  const later = { ...codex, text: "different handoff" };
+  assert.match(
+    JSON.stringify(await tools.callInboxTool("send_message", later, "same-run")),
+    /opening is unresolved/,
+  );
+  assert.match(
+    JSON.stringify(await build().callInboxTool("send_message", later, "same-run")),
+    /opening is unresolved/,
+  );
+  assert.equal(slackPostCount, 2);
+  assert.equal((await readdir(path.join(dataDir, "agent-threads"))).includes("codex.db"), false);
+
+  const grok = { bot: "Grok Bot", text, slack_channel: channel, slack_thread_ts: grokRoot };
+  assert.match(
+    JSON.stringify(await tools.callGrokTool("grok_bot_send", grok, "grok-run")),
+    /outcome is unknown/,
+  );
+  assert.equal(grokKeys.length, 1);
+  assert.deepEqual(await build().callGrokTool("grok_bot_send", grok, "grok-run"), {
+    ok: true,
+    sent: { messageID: "$grok" },
+  });
+  assert.equal(grokKeys[0], grokKeys[1]);
+  assert.equal(grokEffects.size, 1);
+
+  const onDisk = path.join(dataDir, "report.pdf");
+  writeFileSync(onDisk, bytes);
+  const secret = path.join(dataDir, "env");
+  const disguise = path.join(dataDir, "disguise.pdf");
+  writeFileSync(secret, "secret");
+  await symlink(secret, disguise);
+  assert.match(
+    JSON.stringify(
+      await tools.callInboxTool("send_file", { room_id: "!muse:example", path: disguise }),
+    ),
+    /credentials file/,
+  );
+  assert.deepEqual(
+    await tools.callInboxTool("send_file", { room_id: "!muse:example", path: onDisk }),
+    {
+      status: "sent",
+      file: { path: await realpath(onDisk), filename: "report.pdf" },
+    },
+  );
+  const large = path.join(dataDir, "huge.pdf");
+  writeFileSync(large, "");
+  await truncate(large, 50 * 1024 * 1024 + 1);
+  assert.match(
+    JSON.stringify(
+      await tools.callInboxTool("send_file", { room_id: "!muse:example", path: large }),
+    ),
+    /50 MiB/,
+  );
+  const request = { room_id: "!muse:example", event_id: "$file" };
+  const saved = (await tools.callInboxTool("download_attachment", request)) as {
+    path: string;
+    filename: string;
+  };
+  assert.equal(saved.filename, "report.pdf");
+  assert.equal("download_grant" in saved, false);
+  assert.deepEqual(await readFile(saved.path), bytes);
+  assert.equal((await stat(saved.path)).mode & 0o777, 0o600);
+  const repeat = (await tools.callInboxTool("download_attachment", request)) as { path: string };
+  assert.notEqual(repeat.path, saved.path);
+  corruptFile = true;
+  assert.match(
+    JSON.stringify(await tools.callInboxTool("download_attachment", request)),
+    /SHA-256/,
+  );
+  assert.equal((await readdir(path.dirname(path.dirname(saved.path)))).length, 2);
+  await assert.rejects(stat(binaryInvoked), { code: "ENOENT" });
+
+  const broker = await listenLocal(() => new Response(null, { status: 503 }));
+  t.after(() => broker.close());
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  assert.match(JSON.stringify(await box.ensureSession({ task: "DEMO-1" })), /failed 2 times/);
+  assert.equal(repairRequests, 1);
+  assert.match(JSON.stringify(await box.status()), /"failures":2/);
+  await assert.rejects(stat(path.join(dataDir, "grok-box-browser")), { code: "ENOENT" });
+
+  ready = false;
+  corruptFile = false;
+  const fixture = fileURLToPath(
+    new URL("../../hermes-plugin-leon/agent_threads/__tests__/remote_client.py", import.meta.url),
+  );
+  const { stdout } = await promisify(execFile)("python3", [fixture, fake.origin], {
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    timeout: 20_000,
+  });
+  assert.equal(stdout.trim(), "Hermes remote and rollback paths passed");
+  assert.equal(ready, true);
+});
+
+test("Streamable HTTP preserves both catalogs and refuses unsupported negotiation", async (t) => {
+  const inbox = (await readGoFixture("inboxTools")) as { tools: unknown[] };
+  const grok = (await readGoFixture("grokTools")) as { tools: unknown[] };
+  const server = await listenLocal(async (request) => {
+    const service = new URL(request.url).pathname.slice(1);
+    assert.equal(request.headers.get("authorization"), "Bearer " + service);
+    const { id, method } = (await request.json()) as { id: number; method: string };
+    if (method === "notifications/initialized") return new Response(null, { status: 202 });
+    const result =
+      method === "initialize"
+        ? { protocolVersion: service === "bad" ? "1900-01-01" : "2025-11-25" }
+        : { tools: service === "inbox" ? inbox.tools : grok.tools };
+    return Response.json({ id, jsonrpc: "2.0", result });
+  });
+  t.after(() => server.close());
+  for (const [service, catalog] of [
+    ["inbox", inbox],
+    ["grok", grok],
+  ] as const) {
+    const client = new McpClient(new RemoteEndpoint(server.origin + "/" + service, service));
+    assert.deepEqual((await client.listTools()).tools, catalog.tools);
+  }
+  const client = new McpClient(new RemoteEndpoint(server.origin + "/bad", "bad"));
+  await assert.rejects(client.listTools(), /unsupported protocol version/);
 });
