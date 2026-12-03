@@ -156,8 +156,10 @@ export class Slack22OrcaService {
         host === "macbook" ? this.config.slack22orcaMacbook : this.config.slack22orcaMini;
       finalArgs.push("--environment", envName);
     }
+    let stdout: string;
+    let processError: string | undefined;
     try {
-      const { stdout } = await execFileAsync(cli, finalArgs, {
+      ({ stdout } = await execFileAsync(cli, finalArgs, {
         env: childEnv({
           ORCA_DEVICE_HOME: this.config.orcaDeviceDir,
           ORCA_USER_DATA: this.config.slack22orcaDeviceProfile,
@@ -165,24 +167,43 @@ export class Slack22OrcaService {
         }),
         timeout: timeoutSec * 1000,
         maxBuffer: 8 * 1024 * 1024,
-      });
-      return { value: JSON.parse(stdout) as T };
+      }));
     } catch (err) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      let retry: string | undefined;
-      if (e.stdout) {
-        try {
-          const parsed = JSON.parse(e.stdout) as { operationId?: string };
-          if (typeof parsed.operationId === "string") retry = parsed.operationId;
-        } catch {
-          // ignore
-        }
-      }
-      return {
-        error: (e.stderr || e.message || String(err)).trim().slice(0, 400),
-        ...(retry ? { retry } : {}),
-      };
+      const e = err as { stdout?: string; code?: string | number; killed?: boolean };
+      stdout = e.stdout ?? "";
+      // The execFile error message can contain the prompt in the command line.
+      processError = e.killed ? "Orca CLI timed out" : `Orca CLI failed (${e.code ?? "unknown"})`;
     }
+
+    // Both local and paired CLI commands return a runtime envelope. Failed commands can
+    // still write a receipt to stdout, including the ID needed for a replay-only retry.
+    const invalidResponse = { error: processError ?? "Invalid Orca CLI response" };
+    try {
+      const envelope = JSON.parse(stdout) as {
+        ok?: boolean;
+        result?: T;
+        error?: { code?: string; data?: { operationId?: string } };
+      } | null;
+      if (envelope?.ok === false) {
+        const retry = envelope.error?.data?.operationId;
+        return {
+          error: envelope.error?.code || invalidResponse.error,
+          ...(typeof retry === "string" && retry ? { retry } : {}),
+        };
+      }
+      if (
+        !processError &&
+        envelope?.ok === true &&
+        envelope.result &&
+        typeof envelope.result === "object" &&
+        !Array.isArray(envelope.result)
+      ) {
+        return { value: envelope.result };
+      }
+    } catch {
+      return invalidResponse;
+    }
+    return invalidResponse;
   }
 
   private entryKeys(entries: { kind?: string; role?: string; text?: string }[]): string[] {

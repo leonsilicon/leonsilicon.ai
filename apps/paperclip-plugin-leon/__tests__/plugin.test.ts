@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { readFile, readdir, realpath, stat, symlink, truncate } from "node:fs/promises";
@@ -28,6 +29,7 @@ import { API_ROUTE_KEYS, PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
 import manifest from "#manifest";
 import { isMuseChatId, MuseService, operationId } from "#muse";
+import { Slack22OrcaService } from "#slack22orca";
 import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
@@ -124,6 +126,97 @@ test("config parses env files and hyphenated/underscored disabled features", () 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Paperclip delegates to a paired Orca repo, replays an interrupted launch, and reads its reply", async (t) => {
+  const dir = makeTempDir();
+  const config = baseConfig(dir);
+  config.slack22orcaDeviceCli = path.join(dir, "orca");
+  writeFileSync(
+    config.slack22orcaDeviceCli,
+    `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const [group, command, ...args] = process.argv.slice(2);
+assert.equal(args[args.indexOf("--environment") + 1], "MacBook");
+assert.ok(args.includes("--json"));
+const reply = (result) => console.log(JSON.stringify({ id: "request", ok: true, result }));
+switch (group + " " + command) {
+  case "repo list":
+    reply({ repos: [{ id: "tilde-id", kind: "git", displayName: "tilde" }] });
+    break;
+  case "agent installed":
+    reply({ agents: [{ id: "codex" }] });
+    break;
+  case "worktree create":
+    assert.equal(args[args.indexOf("--repo") + 1], "id:tilde-id");
+    if (args.includes("--retry-launch")) {
+      assert.equal(args[args.indexOf("--retry-launch") + 1], "launch-id");
+      reply({
+        launch: {
+          outcome: { kind: "structured", sessionId: "session-id" },
+          prompt: { outcome: "journaled" },
+        },
+      });
+    } else {
+      console.log(JSON.stringify({
+        id: "request", ok: false,
+        error: { code: "runtime_timeout", data: { operationId: "launch-id" } },
+      }));
+      process.exitCode = 1;
+    }
+    break;
+  case "agent read":
+    assert.equal(args[0], "orca_session_id:session-id");
+    reply({
+      state: "done",
+      entries: [{ kind: "message", role: "assistant", text: "Connection verified." }],
+    });
+    break;
+  default:
+    throw new Error("Unexpected Orca command: " + group + " " + command);
+}
+`,
+    { mode: 0o700 },
+  );
+
+  const slack = new SlackWebClient("");
+  const messages: string[] = [];
+  t.mock.method(slack, "postMessage", async ({ text }: { text: string }) => {
+    messages.push(text);
+    return { ok: true };
+  });
+  const relay = new Slack22OrcaService({
+    config,
+    slack,
+    getActiveTurn: () => undefined,
+    log() {},
+  });
+  const db = new DatabaseSync(path.join(dir, "slack22orca", "relay.db"));
+  t.after(() => {
+    relay.stop();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const result = (await relay.delegateTool({
+    task: "Check the Orca connection.",
+    repo: "tilde",
+    channel: "C123",
+    thread_ts: "1796314570.123456",
+  })) as { ok: boolean; job_id: string };
+  assert.equal(result.ok, true, JSON.stringify(result));
+
+  const job = db.prepare("SELECT state, operation, session FROM jobs WHERE id = ?");
+  const deadline = Date.now() + 5_000;
+  while (job.get(result.job_id)?.operation === null && Date.now() < deadline) {
+    await delay(10);
+  }
+  assert.equal(job.get(result.job_id)?.operation, "launch-id");
+  db.prepare("UPDATE jobs SET due = 0 WHERE id = ?").run(result.job_id);
+  await relay.tick();
+  assert.equal(job.get(result.job_id)?.session, "session-id");
+  await relay.tick();
+  assert.equal(job.get(result.job_id)?.state, "done");
+  assert.ok(messages.some((text) => text.includes("Connection verified.")));
 });
 
 test("Paperclip opens a Grok broker profile and drives its Chrome through the plugin", async (t) => {
