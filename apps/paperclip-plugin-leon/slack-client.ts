@@ -84,10 +84,36 @@ const GET_METHODS = new Set([
   "conversations.history",
   "conversations.replies",
   "conversations.members",
+  "files.info",
   "users.conversations",
   "users.info",
   "users.list",
 ]);
+
+const IMAGE_EXTENSIONS = new Map([
+  ["image/gif", "gif"],
+  ["image/jpeg", "jpg"],
+  ["image/png", "png"],
+  ["image/webp", "webp"],
+]);
+
+interface SlackFile {
+  id?: string;
+  mimetype?: string;
+  is_external?: boolean;
+  mode?: string;
+  size?: number;
+  url_private_download?: string;
+  url_private?: string;
+  thumb_1024?: string;
+  thumb_960?: string;
+  thumb_720?: string;
+}
+
+function slackDownloadUrl(value: string | undefined): URL | null {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  return url?.origin === "https://files.slack.com" && !url.username && !url.password ? url : null;
+}
 
 export class SlackWebClient {
   readonly token: string;
@@ -197,6 +223,77 @@ export class SlackWebClient {
       return channel.name;
     }
     return cached ?? channelId;
+  }
+
+  async downloadImage(
+    input: unknown,
+    maxBytes: number,
+  ): Promise<{
+    bytes: Buffer;
+    extension: string;
+  } | null> {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    let file = input as SlackFile;
+    if (file.is_external || file.mode === "external") return null;
+    const privateUrl = () =>
+      slackDownloadUrl(file.url_private_download) ?? slackDownloadUrl(file.url_private);
+    if (
+      (!file.mimetype || !privateUrl()) &&
+      typeof file.id === "string" &&
+      /^F[A-Z0-9]+$/.test(file.id)
+    ) {
+      if (file.mimetype && !file.mimetype.startsWith("image/")) return null;
+      const info = await this.call("files.info", { file: file.id });
+      if (!info.ok || !info.file || typeof info.file !== "object") {
+        if (file.mimetype?.startsWith("image/"))
+          throw new Error("Slack image metadata unavailable");
+        return null;
+      }
+      file = info.file as SlackFile;
+    }
+    if (!file.mimetype?.startsWith("image/") || file.is_external || file.mode === "external")
+      return null;
+    const thumbnail = [file.thumb_1024, file.thumb_960, file.thumb_720]
+      .map(slackDownloadUrl)
+      .find((url) => url !== null);
+    const fits = file.size === undefined || file.size <= maxBytes;
+    const url = (fits && IMAGE_EXTENSIONS.has(file.mimetype) ? privateUrl() : null) ?? thumbnail;
+    if (!url || !this.token) throw new Error("Slack image download unavailable");
+
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${this.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    const extension = IMAGE_EXTENSIONS.get(contentType ?? "");
+    if (
+      !response.ok ||
+      !response.body ||
+      !extension ||
+      Number(response.headers.get("content-length")) > maxBytes
+    ) {
+      await response.body?.cancel();
+      throw new Error("Slack image download failed or exceeded the size limit");
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) throw new Error("Slack image exceeded the size limit");
+        chunks.push(value);
+      }
+      if (!size) throw new Error("Slack image download was empty");
+      return { bytes: Buffer.concat(chunks, size), extension };
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 
   async postMessage(params: {

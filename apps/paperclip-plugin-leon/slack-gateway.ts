@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
@@ -89,6 +91,7 @@ interface AutoJoinState {
 }
 
 const UNSEEN_KEEP_MS = 120_000;
+const MAX_SLACK_IMAGE_BYTES = 20 * 1024 * 1024;
 const LOST_TURN_NOTE =
   "[Notice: The previous Slack turn in this conversation was interrupted by a gateway restart. " +
   "Some of its tool calls or external side effects may already have happened. Check what was done " +
@@ -656,6 +659,31 @@ export class SlackGateway {
       return;
     }
 
+    // A mention can arrive before the message event that includes its files.
+    let initialFiles = Array.isArray(event.files) ? event.files : [];
+    if (event.type === "app_mention" && !initialFiles.length) {
+      const threadTs =
+        typeof event.thread_ts === "string" && event.thread_ts !== ts ? event.thread_ts : undefined;
+      const lookup = await this.slack.call(
+        threadTs ? "conversations.replies" : "conversations.history",
+        {
+          channel,
+          ...(threadTs && { ts: threadTs }),
+          oldest: ts,
+          latest: ts,
+          inclusive: true,
+          limit: 1,
+        },
+      );
+      const message = Array.isArray(lookup.messages)
+        ? lookup.messages.find((candidate: { ts?: string } | null) => candidate?.ts === ts)
+        : undefined;
+      if (Array.isArray(message?.files)) {
+        initialFiles = message.files;
+        event.files = initialFiles;
+      }
+    }
+
     // 7. autolinear intake for Leon's DM / #project-* / #watcher-* messages
     let targetChannel = channel;
     let targetTs = ts;
@@ -737,6 +765,7 @@ export class SlackGateway {
           convKey,
           turnContext,
           event,
+          initialFiles,
           autolinearPrefix,
           replyFlat,
           reportRoute,
@@ -829,13 +858,22 @@ export class SlackGateway {
     convKey: string;
     turnContext: SlackTurnContext;
     event: Record<string, unknown>;
+    initialFiles: unknown[];
     autolinearPrefix: string;
     replyFlat: boolean;
     reportRoute: string;
     trackReaction: boolean;
   }): Promise<void> {
-    const { convKey, turnContext, event, autolinearPrefix, replyFlat, reportRoute, trackReaction } =
-      opts;
+    const {
+      convKey,
+      turnContext,
+      event,
+      initialFiles,
+      autolinearPrefix,
+      replyFlat,
+      reportRoute,
+      trackReaction,
+    } = opts;
     const { chat_id: channel, message_id: ts, thread_id: threadTs } = turnContext;
 
     if (!this.config.companyId || !this.config.agentId) {
@@ -858,6 +896,7 @@ export class SlackGateway {
 
     let succeeded = false;
     let activeRunId = "";
+    let imageDir: string | undefined;
     try {
       // Optional hermes22muse Task Progress opening / routing metadata
       let taskProgressInfo:
@@ -917,6 +956,39 @@ export class SlackGateway {
         .join(" ");
 
       const messageText = String(event.text ?? "").trim();
+      const images: string[] = [];
+      let unreadableImages = 0;
+      let imageBytesLeft = MAX_SLACK_IMAGE_BYTES;
+      for (const file of initialFiles) {
+        try {
+          const image = await this.slack.downloadImage(file, imageBytesLeft);
+          if (!image) continue;
+          imageDir ??= await mkdtemp(path.join(tmpdir(), "paperclip-slack-images-"));
+          const imagePath = path.join(imageDir, `image-${images.length + 1}.${image.extension}`);
+          await writeFile(imagePath, image.bytes, { mode: 0o600 });
+          images.push(imagePath);
+          imageBytesLeft -= image.bytes.length;
+        } catch {
+          unreadableImages++;
+        }
+      }
+      if (images.length) {
+        contextBlocks.push(
+          [
+            "Images attached to the original Slack message are available at these local paths. Inspect them with the image-viewing tool before answering.",
+            ...images,
+          ].join("\n"),
+        );
+      }
+      if (unreadableImages) {
+        this.log(
+          "warn",
+          `slack-gateway: ${unreadableImages} image attachment(s) unavailable in ${channel}/${ts}`,
+        );
+        contextBlocks.push(
+          `${unreadableImages} Slack image attachment(s) could not be loaded. If needed to answer, ask the user to reattach the image.`,
+        );
+      }
       const prompt = [sourceLine, ...contextBlocks, "---", messageText || "(empty message)"].join(
         "\n\n",
       );
@@ -1005,6 +1077,11 @@ export class SlackGateway {
     } finally {
       if (activeRunId) this.activeTurnsByRun.delete(activeRunId);
       this.activeTurnChats.delete(channel);
+      if (imageDir) {
+        await rm(imageDir, { recursive: true, force: true }).catch(() => {
+          this.log("warn", "slack-gateway: could not clean up temporary image attachments");
+        });
+      }
       this.db
         .prepare("UPDATE active_turns SET status = ? WHERE turn_id = ?")
         .run(succeeded ? "done" : "failed", turnId);

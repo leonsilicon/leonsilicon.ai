@@ -36,6 +36,8 @@ node --test apps/paperclip-plugin-leon/__tests__/*.test.ts
 
 Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.
 
+The Slack bot needs `files:read` for uploaded images. The gateway downloads images from the original Slack message and gives the agent local files to inspect on its first turn, including after AutoLinear moves the message. The agent and plugin worker need a shared local filesystem. Each turn can load up to 20 MiB of images. The gateway removes the temporary files when the turn ends.
+
 ## Grok Bot browser
 
 Paperclip agents use `grok_box_browser_action` to navigate, inspect, and interact with Chrome on Grok Bot's cloud computer. Start with `navigate` or `tabs`, take a `snapshot`, and pass its `tab_id` and a fresh `ref` to `click` or `type`. When a page opens a new tab, use `tabs` for its ID. Slack runs use the current Linear issue or Slack conversation profile by default. Other runs can pass a stable `task` to keep using the same profile across runs.

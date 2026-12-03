@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir, realpath, stat, symlink, truncate } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { listenLocal, readGoFixture } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { McpClient, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
 import { BeeperAndGrokTools } from "#beeper-tools";
@@ -31,12 +32,142 @@ import manifest from "#manifest";
 import { isMuseChatId, MuseService, operationId } from "#muse";
 import { Slack22OrcaService } from "#slack22orca";
 import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
-import type { SlackTurnContext } from "#slack-gateway";
+import { SlackGateway, type SlackTurnContext } from "#slack-gateway";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
 
 function makeTempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), "paperclip-plugin-leon-test-"));
 }
+
+test("Paperclip can inspect the initial Slack image after AutoLinear moves the message", async (t) => {
+  const dataDir = makeTempDir();
+  const config = {
+    ...baseConfig(dataDir),
+    autolinearToken: "autolinear-test-token",
+    slackBotToken: "slack-test-token",
+    disabledFeatures: new Set(["agent_threads"]),
+  };
+  const image = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+JM7sAAAAASUVORK5CYII=",
+    "base64",
+  );
+  let imageRequests = 0;
+  const prompts: string[] = [];
+  const paths: string[] = [];
+  const receivedImages: Buffer[] = [];
+
+  t.mock.method(globalThis, "fetch", async (input: URL | string, options: RequestInit) => {
+    const url = new URL(input);
+    if (url.href === config.autolinearUrl) {
+      return Response.json({
+        ok: true,
+        issue: { identifier: "DEMO-1", url: "https://linear.example/demo-1" },
+        channel: { id: "CDEST", name: "leon-1-test" },
+        ts: "101.000001",
+      });
+    }
+    if (url.hostname === "files.slack.com") {
+      assert.equal(new Headers(options.headers).get("authorization"), "Bearer slack-test-token");
+      assert.equal(options.redirect, "error");
+      imageRequests++;
+      return new Response(new Uint8Array(image), { headers: { "content-type": "image/png" } });
+    }
+    if (url.pathname === "/api/auth.test") {
+      return Response.json({ ok: true, user_id: "UBOT", bot_id: "BBOT", team_id: "TTEST" });
+    }
+    return Response.json({ ok: true });
+  });
+
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    agents: {
+      sessions: {
+        async create() {
+          return { sessionId: "session-1" };
+        },
+        async sendMessage(
+          _sessionId: string,
+          _companyId: string,
+          options: { prompt: string; onEvent: (event: AgentSessionEvent) => void },
+        ) {
+          prompts.push(options.prompt);
+          const imagePath = options.prompt.match(/^\/(?:.*)\/image-1\.png$/m)?.[0];
+          if (imagePath) {
+            paths.push(imagePath);
+            receivedImages.push(await readFile(imagePath));
+          }
+          setImmediate(() =>
+            options.onEvent({
+              sessionId: "session-1",
+              runId: "run-1",
+              seq: 1,
+              eventType: "done",
+              stream: "system",
+              message: "NO_REPLY",
+              payload: null,
+            }),
+          );
+          return { runId: "run-1" };
+        },
+      },
+    },
+  } as unknown as PluginContext;
+  const gateway = new SlackGateway({ ctx, config, hooks: {} });
+  t.after(() => {
+    gateway.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  await gateway.handleSlackMessage(
+    {
+      type: "message",
+      subtype: "file_share",
+      channel: "DORIGINAL",
+      channel_type: "im",
+      ts: "100.000001",
+      user: config.slackOwnerUserId,
+      text: "How do I do this?",
+      files: [
+        {
+          id: "FIMAGE",
+          mimetype: "image/png",
+          url_private_download: "https://files.slack.com/files-pri/TTEST-FIMAGE/download/image.png",
+        },
+      ],
+    },
+    "TTEST",
+  );
+
+  assert.equal(imageRequests, 1);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Source: slack channel=CDEST \(#leon-1-test\)/);
+  assert.match(prompts[0], /Inspect them with the image-viewing tool before answering/);
+  assert.match(prompts[0], /How do I do this\?$/);
+  assert.deepEqual(receivedImages, [image]);
+  await assert.rejects(stat(paths[0]), { code: "ENOENT" });
+});
+
+test("Slack image downloads keep the bot token on Slack's private file host", async (t) => {
+  const fetchImage = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("Unexpected network request");
+  });
+  const slack = new SlackWebClient("slack-test-token");
+  assert.equal(
+    await slack.downloadImage(
+      { is_external: true, mimetype: "image/png", url_private: "https://example.com/image.png" },
+      2048,
+    ),
+    null,
+  );
+  await assert.rejects(
+    slack.downloadImage(
+      { mimetype: "image/png", url_private: "https://example.com/image.png" },
+      2048,
+    ),
+    /Slack image download unavailable/,
+  );
+  assert.equal(fetchImage.mock.callCount(), 0);
+});
 
 function baseConfig(dataDir: string): LeonPluginConfig {
   return {
