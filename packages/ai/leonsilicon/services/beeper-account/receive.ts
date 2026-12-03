@@ -268,6 +268,17 @@ export class Receive {
       return found;
     });
     let ordinal = 0;
+    let bufferedBytes = 0;
+    const buffered: SyncRecord[] = [];
+    const snapshot = kind === "directory";
+    const flush = () => {
+      if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
+      this.storage.transactionSync(() => {
+        for (const record of buffered) this.#stage(round, record, ++ordinal, snapshot);
+      });
+      buffered.length = 0;
+      bufferedBytes = 0;
+    };
     ctx.requests++;
     try {
       const capture = await ctx.client.sync(
@@ -283,10 +294,21 @@ export class Receive {
         },
         (record) => {
           if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
-          this.#stage(round, record, ++ordinal, kind === "directory");
+          const item =
+            snapshot && (record.kind === "state" || record.kind === "timeline")
+              ? { ...record, event: projectDirectoryEvent(record.event) }
+              : record;
+          const chars = JSON.stringify(item).length;
+          if (
+            buffered.length &&
+            (buffered.length >= 64 || (bufferedBytes + chars) * 3 > stageByteLimit)
+          )
+            flush();
+          buffered.push(item);
+          bufferedBytes += chars;
         },
       );
-      if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
+      flush();
       if (kind === "sync" && capture.nextBatch === cursor)
         throw new RetryReceive("repeated_sync_cursor");
       this.storage.transactionSync(() => {

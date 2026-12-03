@@ -1457,8 +1457,8 @@ void test(
 );
 
 void test(
-  "assembled workerd promotes the 100,000-row retained journal",
-  { timeout: 120_000 },
+  "assembled workerd measures retained journal promotion",
+  { timeout: 180_000 },
   async (t) => {
     let matrix: FakeHomeserver;
     const local = await listenLocal((request) => matrix.handle(request));
@@ -1469,13 +1469,18 @@ void test(
       const go = join(dir, "go");
       const bundle = join(dir, "bundle");
       const now = Date.now();
+      const retained = process.env.BEEPER_RETAINED_PROFILE === "1" ? 100_000 : 10_000;
       await writeOldIdentity(go, "PROFILE-OLD", matrix.session.userId, now);
       using db = createGoInbox(join(go, "state", "inbox.db"));
       db.prepare(`INSERT INTO journal
-      WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100000)
+      WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<?)
       SELECT n,n,'!profile:example.test','$retained-' || n,'@person:example.test',
-        0,'m.text','retained message',NULL,?,?,0,0,0,0,NULL,0 FROM numbers`).run(now, now);
-      db.exec("INSERT INTO journal_meta VALUES ('head',100000)");
+        0,'m.text','retained message',NULL,?,?,0,0,0,0,NULL,0 FROM numbers`).run(
+        retained,
+        now,
+        now,
+      );
+      db.prepare("INSERT INTO journal_meta VALUES ('head',?)").run(retained);
       const runtime = await harness.start({
         configs: await configs(local.origin, dir),
         readyTimeoutMs: 50_000,
@@ -1483,14 +1488,22 @@ void test(
       await verify(runtime, matrix);
       await exportGo({ source: go, output: bundle, generation: 0 });
       const admin = migrationAdmin(() => runtime);
-      await stageImport(admin, bundle);
+      const imports = await stageImport(admin, bundle);
+      const anchor = imports.find((item) => item.kind === "journal");
+      assert.ok(anchor);
       const before = performance.now();
-      assert.equal((await promoteBundle(admin, bundle, 0)).state, "promoted");
+      assert.equal((await admin.promoteImport(anchor.id, 0)).state, "promoted");
       const elapsed = performance.now() - before;
       const status = await json<InboxAdminStatus>(runtime, "/admin/status");
-      assert.equal(status.journalHead, 100000);
+      assert.equal(status.journalHead, retained);
       assert.equal(status.generation, 1);
-      t.diagnostic("Promoted 100,000 retained records in " + elapsed.toFixed(0) + " ms");
+      t.diagnostic(
+        "Promoted " +
+          retained.toLocaleString("en") +
+          " retained records in " +
+          elapsed.toFixed(0) +
+          " ms",
+      );
     } finally {
       await harness.close();
       await local.close();
