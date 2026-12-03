@@ -14,6 +14,15 @@ export class BeeperAccount extends Account {
     };
   }
 
+  async snapshotFixture(dataset: string) {
+    return this.ctx.storage.sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM migration_snapshot WHERE dataset=?",
+        dataset,
+      )
+      .one().count;
+  }
+
   async retentionFixture(age: boolean, receivedAt?: number) {
     const { sql } = this.ctx.storage;
     if (receivedAt !== undefined) {
@@ -42,11 +51,18 @@ type Env = Omit<Settings, "ACCOUNT"> & {
 export default {
   ...worker,
   async fetch(request: Request, env: Env): Promise<Response> {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/fixture/shadow-snapshot")
+      return Response.json(
+        await env.ACCOUNT.getByName("account").snapshotFixture(
+          url.searchParams.get("dataset") ?? "",
+        ),
+      );
     if (path === "/fixture/shadow-storage")
       return Response.json(await env.ACCOUNT.getByName("account").storageFixture());
     if (path === "/fixture/shadow-retention") {
-      const receivedAt = new URL(request.url).searchParams.get("receivedAt");
+      const receivedAt = url.searchParams.get("receivedAt");
       return Response.json(
         await env.ACCOUNT.getByName("account").retentionFixture(
           request.method === "POST",

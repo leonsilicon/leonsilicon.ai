@@ -398,11 +398,11 @@ export class Events {
         )
           this.journal.rememberSource(editBase);
         if (replacement && original) {
-          this.journal.record({ ...original, ts: original.ts || now }, receivedAt);
+          this.journal.record({ ...original, ts: original.ts || now }, receivedAt, now);
           this.journal.markSeen(replacement, receivedAt, "bundled_replacement");
         }
         this.directory.touch(event);
-        this.journal.record({ ...message, ts: message.ts || now }, receivedAt);
+        this.journal.record({ ...message, ts: message.ts || now }, receivedAt, now);
       }
       if (pendingSession && replay !== "pending")
         this.journal.pending(event, pendingSession, now, receivedAt);

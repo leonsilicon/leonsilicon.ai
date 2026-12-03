@@ -404,29 +404,24 @@ void test(
       );
       assert.equal(calls.length, beforeBlocked);
       await mode("off", shadow.generation);
-      await t.test(
-        "a pinned export shares its rows' seven-day deadline",
-        { todo: "Review 6" },
-        async () => {
-          const expiresAt = Date.now() + 5_000;
-          await json(
-            runtime,
-            "/fixture/shadow-retention?receivedAt=" + (expiresAt - 7 * 86_400_000),
-          );
-          const frozen = await http(runtime, "/admin/export/journal");
-          assert.equal(frozen.status, 200);
-          const [manifest, ...rows] = (await frozen.text()).trimEnd().split("\n");
-          assert.match(rows.join("\n"), /\$shadow-member/);
-          const { datasetId } = JSON.parse(manifest) as { datasetId: string };
+      let expiredDataset = "";
+      await t.test("a pinned export shares its rows' seven-day deadline", async () => {
+        const expiresAt = Date.now() + 5_000;
+        await json(runtime, "/fixture/shadow-retention?receivedAt=" + (expiresAt - 7 * 86_400_000));
+        const frozen = await http(runtime, "/admin/export/journal");
+        assert.equal(frozen.status, 200);
+        const [manifest, ...rows] = (await frozen.text()).trimEnd().split("\n");
+        assert.match(rows.join("\n"), /\$shadow-member/);
+        const { datasetId } = JSON.parse(manifest) as { datasetId: string };
+        expiredDataset = datasetId;
+        assert.ok(await json<number>(runtime, "/fixture/shadow-snapshot?dataset=" + datasetId));
 
-          await setTimeout(Math.max(0, expiresAt - Date.now() + 10));
-          const visible = await json<{ visible: string[] }>(runtime, "/fixture/shadow-retention");
-          assert.deepEqual(visible.visible, ["$shadow-owner"]);
-          const reread = await http(runtime, "/admin/export/journal?datasetId=" + datasetId);
-          if (reread.ok) assert.doesNotMatch(await reread.text(), /\$shadow-member/);
-          else assert.equal(reread.status, 503);
-        },
-      );
+        await setTimeout(Math.max(0, expiresAt - Date.now() + 10));
+        const visible = await json<{ visible: string[] }>(runtime, "/fixture/shadow-retention");
+        assert.deepEqual(visible.visible, ["$shadow-owner"]);
+        const reread = await http(runtime, "/admin/export/journal?datasetId=" + datasetId);
+        assert.equal(reread.status, 503);
+      });
       const age = () =>
         json<{ keys: number; journal: string[]; visible: string[] }>(
           runtime,
@@ -438,14 +433,6 @@ void test(
       assert.ok(beforeRetention.keys > 0);
       assert.deepEqual(beforeRetention.journal, ["$shadow-member", "$shadow-owner"]);
       assert.deepEqual(beforeRetention.visible, ["$shadow-owner"]);
-      const retainedExport = join(dir, "after-expiry");
-      await exportWorker(
-        migrationAdmin(() => runtime),
-        retainedExport,
-      );
-      const retainedJournal = await readFile(join(retainedExport, "journal.ndjson"), "utf8");
-      assert.doesNotMatch(retainedJournal, /\$shadow-member/);
-      assert.match(retainedJournal, /\$shadow-owner/);
       const beforeWatchdog = calls.length;
       assert.equal((await http(runtime, "/fixture/watchdog", "POST", {})).status, 204);
       assert.deepEqual(await json(runtime, "/fixture/shadow-retention"), {
@@ -454,6 +441,15 @@ void test(
         visible: ["$shadow-owner"],
       });
       assert.equal(calls.length, beforeWatchdog);
+      assert.equal(await json(runtime, "/fixture/shadow-snapshot?dataset=" + expiredDataset), 0);
+      const retainedExport = join(dir, "after-expiry");
+      await exportWorker(
+        migrationAdmin(() => runtime),
+        retainedExport,
+      );
+      const retainedJournal = await readFile(join(retainedExport, "journal.ndjson"), "utf8");
+      assert.doesNotMatch(retainedJournal, /\$shadow-member/);
+      assert.match(retainedJournal, /\$shadow-owner/);
       assert.deepEqual(await json(runtime, "/admin/pusher", "PUT", { enabled: false }), {
         enabled: false,
       });

@@ -37,6 +37,8 @@ const localTables = ["journal", "journal_meta", "rooms", "directory_meta", "send
 type LocalTable = (typeof localTables)[number];
 const streamBatch = 128;
 const exportLifetimeMs = 60 * 60_000;
+// Older snapshots used 1 and could survive the oldest included journal row.
+const boundedExportComplete = 2;
 const importLifetimeMs = 24 * exportLifetimeMs;
 const manifestId = (record: ImportManifest) => record.datasetId + "." + record.kind;
 const noStore = { "cache-control": "no-store", "content-type": "application/x-ndjson" };
@@ -132,7 +134,7 @@ export class StateMigration {
         `DELETE FROM migration_snapshot WHERE rowid IN (
         SELECT s.rowid FROM migration_snapshot s WHERE NOT EXISTS (
           SELECT 1 FROM migration_deadline d WHERE d.direction='export' AND d.dataset=s.dataset
-          AND d.expires_at>?
+          AND d.expires_at>? AND d.complete<>1
         ) LIMIT 500
       )`,
         now,
@@ -141,7 +143,7 @@ export class StateMigration {
         `DELETE FROM migration_export WHERE rowid IN (
         SELECT e.rowid FROM migration_export e WHERE NOT EXISTS (
           SELECT 1 FROM migration_deadline d WHERE d.direction='export' AND d.dataset=e.dataset
-          AND d.expires_at>?
+          AND d.expires_at>? AND d.complete<>1
         ) LIMIT 50
       )`,
         now,
@@ -187,7 +189,10 @@ export class StateMigration {
       )`,
         now,
       );
-      sql.exec("DELETE FROM migration_deadline WHERE expires_at<=?", now);
+      sql.exec(
+        "DELETE FROM migration_deadline WHERE expires_at<=? OR (direction='export' AND complete=1)",
+        now,
+      );
     });
   }
 
@@ -868,14 +873,23 @@ export class StateMigration {
       }
     const current = await this.status();
     requireState(current.mode !== "live" && generation === current.generation);
-    const now = Date.now();
-    const expiresAt = now + exportLifetimeMs;
-    const cutoff = now - beeperDataRetention.journalMs;
-    this.storage.transactionSync(() => {
+    const expiresAt = this.storage.transactionSync(() => {
+      const now = Date.now();
+      const cutoff = now - beeperDataRetention.journalMs;
+      const { oldest } = this.storage.sql
+        .exec<{ oldest: number | null }>(
+          "SELECT MIN(received_at) AS oldest FROM journal WHERE received_at>?",
+          cutoff,
+        )
+        .one();
+      const deadline = Math.min(
+        now + exportLifetimeMs,
+        oldest === null ? Infinity : oldest + beeperDataRetention.journalMs,
+      );
       this.storage.sql.exec(
         "INSERT INTO migration_deadline(direction,dataset,expires_at) VALUES ('export',?,?)",
         dataset,
-        expiresAt,
+        deadline,
       );
       this.storage.sql.exec("DELETE FROM migration_frozen");
       this.freezeTable("journal", "journal", sourceDeviceId, cutoff);
@@ -924,6 +938,7 @@ export class StateMigration {
             "INSERT INTO migration_frozen VALUES ('codex',?)",
             JSON.stringify({ type: "row", table, row }),
           );
+      return deadline;
     });
     for (const kind of migrationKinds) {
       const chunks: ImportManifest["chunks"] = [];
@@ -978,8 +993,10 @@ export class StateMigration {
       );
     }
     this.storage.transactionSync(() => {
+      requireState(Date.now() < expiresAt);
       this.storage.sql.exec(
-        "UPDATE migration_deadline SET complete=1 WHERE direction='export' AND dataset=?",
+        "UPDATE migration_deadline SET complete=? WHERE direction='export' AND dataset=?",
+        boundedExportComplete,
         dataset,
       );
       this.storage.sql.exec("DELETE FROM migration_export WHERE dataset<>?", dataset);
@@ -995,7 +1012,7 @@ export class StateMigration {
       dataset = await this.freeze();
     }
     const deadline = this.deadline("export", dataset);
-    requireState(deadline?.complete && deadline.expires_at > Date.now());
+    requireState(deadline?.complete === boundedExportComplete && deadline.expires_at > Date.now());
     const expiresAt = deadline.expires_at;
     const saved = this.storage.sql
       .exec<{ manifest: string }>(
@@ -1009,25 +1026,28 @@ export class StateMigration {
     const { sql } = this.storage;
     let index = -1;
     return new Response(
-      new ReadableStream<Uint8Array>({
-        pull(controller) {
-          requireState(Date.now() < expiresAt);
-          if (index === -1) controller.enqueue(encodeLine(manifest));
-          else {
-            const row = sql
-              .exec<{ bytes: ArrayBuffer }>(
-                "SELECT bytes FROM migration_snapshot WHERE dataset=? AND kind=? AND idx=?",
-                dataset!,
-                kind,
-                index,
-              )
-              .one();
-            controller.enqueue(new Uint8Array(row.bytes));
-          }
-          index++;
-          if (index === manifest.chunks.length) controller.close();
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            requireState(Date.now() < expiresAt);
+            if (index === -1) controller.enqueue(encodeLine(manifest));
+            else {
+              const row = sql
+                .exec<{ bytes: ArrayBuffer }>(
+                  "SELECT bytes FROM migration_snapshot WHERE dataset=? AND kind=? AND idx=?",
+                  dataset!,
+                  kind,
+                  index,
+                )
+                .one();
+              controller.enqueue(new Uint8Array(row.bytes));
+            }
+            index++;
+            if (index === manifest.chunks.length) controller.close();
+          },
         },
-      }),
+        { highWaterMark: 0 },
+      ),
       { headers: noStore },
     );
   }

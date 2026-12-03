@@ -27,13 +27,24 @@ Run the commands below from `beeper-shadow/` with Bash 4+, Node 24+ and Vite+. K
    "$wrangler" deployments list --config apps/beeper-inbox/wrangler.jsonc
    ```
 
-   Verify the inbox's sole Custom Domain, minute retention watchdog, distinct admin and pusher credentials and empty account. Set `BEEPER_INBOX_URL=https://beeper-inbox.leonsilicon.ai` and make the admin token available to the CLI through approved secret handling. Confirm the feed and Grok scripts remain inert. Record that the inbox has no service, queue, R2 or asset binding and accepts only setup, receiving, export and retirement requests. Verify existing production version IDs are unchanged.
+   Verify the inbox's sole Custom Domain, minute retention watchdog, distinct admin and pusher credentials and empty account. Load the admin token through approved secret handling and export the URL and token in the shell that will run the CLI. Confirm the feed and Grok scripts remain inert. Record that the inbox has no service, queue, R2 or asset binding and accepts only setup, receiving, export and retirement requests. Verify existing production version IDs are unchanged.
 
 ## Sign in, observe shadow and verify retention
 
 1. Before requesting an email, record the approved 30-day SQLite point-in-time recovery window, the principals allowed to restore, and the expiry check in the private release record. Leon's decision is recorded in the [plan](SERVERLESS.md#leons-decisions-on-2026-12-02-and-2026-12-03). Run the credential-free CLI help and the authenticated local configuration check. Require an empty Worker device status and record the existing Matrix device inventory privately. The check does not contact Beeper.
 
+   Create a fresh owner-only XDG configuration directory under the absolute `PRIVATE_RUN` path. Put it on the approved encrypted volume and exclude it from backups. Reuse this exact directory when resuming the same attempt.
+
    ```bash
+   set -euo pipefail
+   umask 077
+   case "$PRIVATE_RUN" in /*) ;; *) exit 1 ;; esac
+   export XDG_CONFIG_HOME="$PRIVATE_RUN/config"
+   mkdir -m 700 "$XDG_CONFIG_HOME"
+   export BEEPER_INBOX_URL=https://beeper-inbox.leonsilicon.ai
+   : "${BEEPER_INBOX_ADMIN_TOKEN:?Load the scoped admin token privately}"
+   export BEEPER_INBOX_ADMIN_TOKEN
+
    node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts --help
    node --input-type=module -e '
    const url = new URL("/admin/setup/preflight", process.env.BEEPER_INBOX_URL);
@@ -52,10 +63,17 @@ Run the commands below from `beeper-shadow/` with Bash 4+, Node 24+ and Vite+. K
    node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts login start --email "$BEEPER_LOGIN_EMAIL"
    node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts login finish
    node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts verify
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts status
+   WORKER_IDENTITY=$(node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts status | node -e '
+     const { device } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+     if (device?.state !== "verified" ||
+         !/^@[!-~]{1,254}$/.test(device.identity?.userId ?? "") ||
+         !/^[!-~]{1,255}$/.test(device.identity?.deviceId ?? "")) process.exit(1);
+     console.log(device.identity.userId, device.identity.deviceId);
+   ') || exit 1
+   read -r WORKER_USER WORKER_DEVICE <<< "$WORKER_IDENTITY" || exit 1
    ```
 
-   If device creation lost its reply, stop at the CLI's `creating` checkpoint. Compare the before/after Beeper device inventories with Leon and retire the exact stray device if confirmed. Archive or remove the owner-only checkpoint only after that reconciliation. A `handover` checkpoint can retry `login finish` for the exact saved device. First read back Worker status and reconcile any identity mismatch or lost keys acknowledgement. The file can contain a session token. Keep it out of transcripts and backups. If abandoning at either stage, revoke only the new device after reconciling its identity. The old daemon stays the sole writer.
+   Compare `WORKER_USER` and `WORKER_DEVICE` with the verified inventory and record them privately. The checkpoint is `$XDG_CONFIG_HOME/beeper-inbox/pending-login.json` and the lock directory is `$XDG_CONFIG_HOME/beeper-inbox/login.lock`. Clear a leftover lock only after confirming the previous login process has exited. If device creation lost its reply, stop at the CLI's `creating` checkpoint. Compare the before/after Beeper device inventories with Leon and retire the exact stray device if confirmed. Archive or remove the owner-only checkpoint only after that reconciliation. A `handover` checkpoint can retry `login finish` for the exact saved device. First read back Worker status and reconcile any identity mismatch or lost keys acknowledgement. The file can contain a session token. Keep it out of transcripts and backups. If abandoning at either stage, revoke only the new device after reconciling its identity. The old daemon stays the sole writer.
 
 3. Use the mode helper below throughout the rehearsal. It reads a fresh generation, checks the response before printing the new generation, and fails closed if a requested fence is ambiguous. Invoke each transition with an explicit failure exit.
 
@@ -114,7 +132,7 @@ Run the commands below from `beeper-shadow/` with Bash 4+, Node 24+ and Vite+. K
    inbox status
    ```
 
-4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. A repeated verification failure parks after five attempts. Once the source is available, use the authenticated `admin /admin/coverage/retry-event "$RETRY_EVENT"` command with JSON containing the held `roomId` and `eventId`. Verify the exact hold clears in status after readback. Resolve unexplained gaps ahead of the fence. Make an old-side snapshot in shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
+4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. A repeated verification failure parks after five attempts. Once the source is available, use the authenticated `admin /admin/coverage/retry-event "$RETRY_EVENT"` command with JSON containing the held `roomId` and `eventId`. Verify the exact hold clears in status after readback. Resolve unexplained gaps ahead of the fence. Use the `export_go old-shadow` command below to make the old-side snapshot at the recorded shadow generation. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files. The Worker snapshot expires when its earliest included journal row reaches seven days or after one hour, whichever comes first. If it expires during export, retry the Worker export into a fresh private destination and audit that snapshot.
 
    ```sh
    export_go old-shadow "$SHADOW_GEN"
