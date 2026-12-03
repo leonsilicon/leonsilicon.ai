@@ -399,11 +399,12 @@ Each worker starts with this document, [the contracts README](../../packages/ai/
 
 ## 9. Questions and risks
 
-### Leon's decisions on 2026-12-02
+### Leon's decisions on 2026-12-02 and 2026-12-03
 
 1. **Unannounced messages.** Use 30 s ordinary sweeps, 3 s while Grok work is active and 1 s checks after a send. Pushed messages and tool reads start immediately. Keep these numbers configurable at the `checkedSweepCadence` boundary in `services/beeper-contracts/scheduling.ts`.
 2. **Cloudflare data.** Keep the seven-day decrypted journal and attachments in a private bucket for up to seven days, with scoped agent credentials. The retention limits live in `services/beeper-contracts/scheduling.ts`.
 3. **Worker-owned forwarding and repair.** Codex forwarding moves into the Workers and Grok box upkeep uses the outbound sandbox heartbeat. `CodexRouter` in `services/beeper-contracts/services.ts` and `BoxRepair` in `services/beeper-contracts/integrations.ts` are the respective adapter boundaries.
+4. **Point-in-time recovery window (decided 2026-12-03).** Leon accepted Cloudflare's 30-day point-in-time recovery for Durable Object SQLite as a separate recovery window: the system keeps decrypted content for at most seven days, and older states of the database stay restorable by Cloudflare's recovery for up to 30 days. Only principals who can deploy Workers to Leon's Cloudflare account can restore. No per-day encryption keys are built. The runbook's recovery-window step is satisfied by this record.
 
 ### Gates before going live
 
