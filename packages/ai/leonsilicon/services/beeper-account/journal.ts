@@ -1,0 +1,415 @@
+import {
+  beeperDataRetention,
+  isJsonObject,
+  isRecord,
+  type JournalEntry,
+  type JournalPage,
+  type JsonObject,
+  type MatrixEnvelope,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import { selectOne, type AccountStorage } from "#storage";
+
+export const pendingAttempts = 5;
+export const pendingCadence = 60_000;
+const pageBytes = 2 * 1024 * 1024;
+const mediaTypes = new Set(["m.image", "m.video", "m.audio", "m.file"]);
+
+export type JournalMessage = Pick<
+  JournalEntry,
+  | "roomId"
+  | "eventId"
+  | "sender"
+  | "isMe"
+  | "type"
+  | "text"
+  | "html"
+  | "ts"
+  | "replyTo"
+  | "attachments"
+> & { replaces: string | null; sourceId: string };
+
+export function readMessage(
+  event: MatrixEnvelope,
+  payload: JsonObject,
+  own: string,
+): JournalMessage | null {
+  const relation = object(payload["m.relates_to"]);
+  const replaces = relation.rel_type === "m.replace" ? matrixEventId(relation.event_id) : null;
+  if (relation.rel_type === "m.replace" && (!replaces || !isJsonObject(payload["m.new_content"])))
+    return null;
+  if (replaces === event.eventId) return null;
+  const message = replaces ? object(payload["m.new_content"]) : payload;
+  const reply = object(message["m.relates_to"]);
+  const replyTo =
+    reply.rel_type === "m.thread" && reply.is_falling_back === true
+      ? null
+      : matrixEventId(object(reply["m.in_reply_to"]).event_id);
+  const type = string(message.msgtype);
+  let text = string(message.body);
+  let html = string(message.formatted_body);
+  if (replyTo) {
+    text = text.replace(/^> <[^\n]+>[^\n]*\n(?:> [^\n]*\n)*\n/, "");
+    html = html.replace(/^<mx-reply>[\s\S]*?<\/mx-reply>/, "");
+  }
+  return {
+    roomId: event.roomId,
+    eventId: replaces ?? event.eventId,
+    sourceId: event.eventId,
+    replaces,
+    sender: event.sender,
+    isMe: event.sender === own,
+    type,
+    text,
+    html: html || null,
+    ts: event.originServerTs,
+    replyTo,
+    attachments: mediaTypes.has(type) ? 1 : 0,
+  };
+}
+
+export function object(value: unknown): JsonObject {
+  return isRecord(value) ? (value as JsonObject) : {};
+}
+export function string(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+export function matrixEventId(value: unknown): string | null {
+  return typeof value === "string" && value.startsWith("$") && value.length <= 2048 ? value : null;
+}
+
+type Row = Omit<JournalEntry, "isMe" | "edited" | "redacted"> & {
+  isMe: number;
+  edited: number;
+  redacted: number;
+  pending: number;
+  editTs: number | null;
+  editId: string | null;
+};
+const columns = `seq, rev, room_id AS roomId, event_id AS eventId, sender, is_me AS isMe,
+  type, text, html, ts, received_at AS receivedAt, edited, redacted, reply_to AS replyTo,
+  attachments, pending, edit_ts AS editTs, edit_id AS editId`;
+
+function entry(row: Row): JournalEntry {
+  const { pending: _pending, editId: _id, editTs: _ts, edited, isMe, redacted, ...fields } = row;
+  return { ...fields, edited: Boolean(edited), isMe: Boolean(isMe), redacted: Boolean(redacted) };
+}
+export function clampCount(limit: number | undefined, fallback: number, max: number): number {
+  return Number.isSafeInteger(limit) && limit ? Math.min(max, Math.max(1, limit)) : fallback;
+}
+
+export class Journal {
+  private readonly storage: AccountStorage;
+
+  constructor(storage: AccountStorage) {
+    this.storage = storage;
+  }
+
+  position(key: string): number {
+    return (
+      selectOne(
+        this.storage.sql.exec<{ value: number }>(
+          "SELECT value FROM journal_meta WHERE key = ?",
+          key,
+        ),
+      )?.value ?? 0
+    );
+  }
+
+  #next(): number {
+    const value = this.position("head") + 1;
+    if (!Number.isSafeInteger(value)) throw new RangeError("Journal position limit");
+    this.storage.sql.exec(
+      "INSERT OR REPLACE INTO journal_meta(key,value) VALUES ('head',?)",
+      value,
+    );
+    this.storage.sql.exec("UPDATE journal_wake SET head = ? WHERE id = 1", value);
+    return value;
+  }
+
+  #find(eventId: string): Row | undefined {
+    return selectOne(
+      this.storage.sql.exec<Row>("SELECT " + columns + " FROM journal WHERE event_id = ?", eventId),
+    );
+  }
+
+  owner(roomId: string, eventId: string): string | undefined {
+    const row = this.#find(eventId);
+    return row?.roomId === roomId ? row.sender : undefined;
+  }
+
+  seen(roomId: string, eventId: string): boolean {
+    return Boolean(
+      selectOne(
+        this.storage.sql.exec(
+          "SELECT 1 FROM event_seen WHERE room_id = ? AND event_id = ?",
+          roomId,
+          eventId,
+        ),
+      ),
+    );
+  }
+
+  markSeen(event: MatrixEnvelope, now: number, disposition: string): void {
+    this.storage.sql.exec(
+      "INSERT OR IGNORE INTO event_seen VALUES(?,?,?,?)",
+      event.roomId,
+      event.eventId,
+      now,
+      disposition,
+    );
+  }
+
+  /** Called in the same transaction as source deduplication and the staged-event checkpoint. */
+  record(message: JournalMessage, now: number): void {
+    const {
+      eventId,
+      roomId,
+      sender,
+      sourceId,
+      replaces,
+      text,
+      type,
+      ts,
+      html,
+      replyTo,
+      attachments,
+    } = message;
+    const old = this.#find(eventId);
+    if (
+      old &&
+      (old.roomId !== roomId ||
+        old.sender !== sender ||
+        old.redacted ||
+        (!old.pending && !replaces))
+    )
+      return;
+    if (
+      replaces &&
+      old?.editTs != null &&
+      (ts < old.editTs || (ts === old.editTs && sourceId <= (old.editId ?? "")))
+    )
+      return;
+    if (
+      selectOne(
+        this.storage.sql.exec(
+          "SELECT 1 FROM redaction_target WHERE room_id = ? AND event_id = ?",
+          roomId,
+          eventId,
+        ),
+      )
+    )
+      return;
+    // A duplicate content update still records the source edit ordering without publishing a new revision.
+    if (
+      old?.edited &&
+      replaces &&
+      old.type === type &&
+      old.text === text &&
+      old.html === html &&
+      old.attachments === attachments &&
+      (replyTo === null || old.replyTo === replyTo)
+    ) {
+      this.storage.sql.exec(
+        "UPDATE journal SET edit_ts = ?, edit_id = ? WHERE event_id = ?",
+        ts,
+        sourceId,
+        eventId,
+      );
+      return;
+    }
+    const rev = this.#next();
+    if (old) {
+      this.storage.sql.exec(
+        `UPDATE journal SET rev=?, type=?, text=?, html=?,
+        ts=CASE WHEN pending=1 THEN ? ELSE ts END, edited=?, pending=0, is_me=?,
+        reply_to=COALESCE(?,reply_to), attachments=?, edit_ts=?, edit_id=? WHERE event_id=?`,
+        rev,
+        type,
+        text,
+        html,
+        ts,
+        Number(Boolean(replaces)),
+        Number(message.isMe),
+        replyTo,
+        attachments,
+        replaces ? ts : null,
+        replaces ? sourceId : null,
+        eventId,
+      );
+      this.storage.sql.exec("DELETE FROM pending_key WHERE event_id = ?", eventId);
+    } else {
+      this.storage.sql.exec(
+        `INSERT INTO journal (seq,rev,room_id,event_id,sender,is_me,type,text,html,
+        ts,received_at,edited,reply_to,attachments,edit_ts,edit_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        rev,
+        rev,
+        roomId,
+        eventId,
+        sender,
+        Number(message.isMe),
+        type,
+        text,
+        html,
+        ts,
+        now,
+        Number(Boolean(replaces)),
+        replyTo,
+        attachments,
+        replaces ? ts : null,
+        replaces ? sourceId : null,
+      );
+    }
+  }
+
+  redact(roomId: string, eventId: string, now: number): void {
+    this.storage.sql.exec(
+      "INSERT OR IGNORE INTO redaction_target VALUES (?,?,?)",
+      roomId,
+      eventId,
+      now,
+    );
+    const old = this.#find(eventId);
+    if (!old || old.redacted || old.roomId !== roomId) return;
+    this.storage.sql.exec(
+      "UPDATE journal SET rev=?, redacted=1, pending=0, text='', html=NULL WHERE event_id=?",
+      this.#next(),
+      eventId,
+    );
+    this.storage.sql.exec("DELETE FROM pending_key WHERE event_id = ?", eventId);
+  }
+
+  pending(event: MatrixEnvelope, sessionId: string, now: number): void {
+    if (
+      this.#find(event.eventId) ||
+      selectOne(
+        this.storage.sql.exec(
+          "SELECT 1 FROM redaction_target WHERE room_id=? AND event_id=?",
+          event.roomId,
+          event.eventId,
+        ),
+      )
+    )
+      return;
+    const rev = this.#next();
+    this.storage.sql.exec(
+      `INSERT INTO journal
+      (seq,rev,room_id,event_id,sender,is_me,type,text,ts,received_at,pending)
+      VALUES (?,?,?,?,?,0,'','',?,?,1)`,
+      rev,
+      rev,
+      event.roomId,
+      event.eventId,
+      event.sender,
+      now,
+      now,
+    );
+    this.storage.sql.exec(
+      `INSERT INTO pending_key(event_id,room_id,session_id,due_at,sender,ts)
+      VALUES (?,?,?,?,?,?)`,
+      event.eventId,
+      event.roomId,
+      sessionId,
+      now + pendingCadence,
+      event.sender,
+      event.originServerTs,
+    );
+  }
+
+  discardPending(eventId: string): void {
+    this.storage.sql.exec("DELETE FROM pending_key WHERE event_id=?", eventId);
+    this.storage.sql.exec("DELETE FROM journal WHERE event_id=? AND pending=1", eventId);
+  }
+
+  changes(
+    input: { after: number; roomId?: string; limit?: number },
+    coveredSince: number,
+  ): JournalPage {
+    if (!Number.isSafeInteger(input.after) || input.after < 0)
+      throw new RangeError("Invalid journal position");
+    const limit = clampCount(input.limit, 200, 1_000);
+    const room = input.roomId ? " AND room_id = ?" : "";
+    const rows = this.storage.sql.exec<Row>(
+      "SELECT " +
+        columns +
+        " FROM journal WHERE pending=0 AND rev>?" +
+        room +
+        " ORDER BY rev LIMIT ?",
+      input.after,
+      ...(input.roomId ? [input.roomId] : []),
+      limit + 1,
+    );
+    const { entries, more } = boundedEntries(rows, limit);
+    return {
+      entries,
+      more,
+      cursor: entries.at(-1)?.rev ?? input.after,
+      head: this.position("head"),
+      floor: this.position("floor"),
+      coveredSince,
+    };
+  }
+
+  latest(
+    input: { roomId: string; limit: number; sinceMs?: number },
+    coveredSince: number,
+  ): JournalEntry[] {
+    const limit = clampCount(input.limit, 1, 500);
+    const rows = this.storage.sql.exec<Row>(
+      "SELECT " +
+        columns +
+        " FROM journal WHERE pending=0 AND room_id=? AND ts>=? ORDER BY ts DESC,seq DESC LIMIT ?",
+      input.roomId,
+      Math.max(input.sinceMs ?? 0, coveredSince),
+      limit,
+    );
+    return boundedEntries(rows, limit).entries.reverse();
+  }
+
+  prune(now: number): boolean {
+    const cutoff = now - beeperDataRetention.journalMs;
+    const spill =
+      selectOne(
+        this.storage.sql.exec<{ seq: number }>(
+          "SELECT seq FROM journal ORDER BY seq DESC LIMIT 1 OFFSET ?",
+          beeperDataRetention.journalMaxRows,
+        ),
+      )?.seq ?? 0;
+    const rows = [
+      ...this.storage.sql.exec<{ seq: number; rev: number; event_id: string }>(
+        "SELECT seq,rev,event_id FROM journal WHERE received_at<? OR seq<=? LIMIT 500",
+        cutoff,
+        spill,
+      ),
+    ];
+    let floor = this.position("floor");
+    for (const row of rows) {
+      this.storage.sql.exec("DELETE FROM pending_key WHERE event_id=?", row.event_id);
+      this.storage.sql.exec("DELETE FROM journal WHERE seq=?", row.seq);
+      floor = Math.max(floor, row.rev);
+    }
+    this.storage.sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('floor',?)", floor);
+    this.storage.sql.exec(
+      "DELETE FROM event_seen WHERE rowid IN (SELECT rowid FROM event_seen WHERE ts<? LIMIT 1000)",
+      cutoff,
+    );
+    this.storage.sql.exec(
+      "DELETE FROM redaction_target WHERE rowid IN (SELECT rowid FROM redaction_target WHERE at<? LIMIT 500)",
+      cutoff,
+    );
+    return rows.length === 500;
+  }
+}
+
+function boundedEntries(rows: Iterable<Row>, limit: number) {
+  let bytes = 0;
+  const entries: JournalEntry[] = [];
+  for (const row of rows) {
+    const dto = entry(row);
+    const size = new TextEncoder().encode(JSON.stringify(dto)).length;
+    if (entries.length && (entries.length >= limit || bytes + size > pageBytes))
+      return { entries, more: true };
+    entries.push(dto);
+    bytes += size;
+  }
+  return { entries, more: false };
+}
