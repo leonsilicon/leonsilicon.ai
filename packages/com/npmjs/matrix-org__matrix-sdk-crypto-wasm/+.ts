@@ -1,1 +1,2 @@
-// oxlint-disable unicorn/no-empty-file -- Reserved for this package's public exports.
+export type * from "@matrix-org/matrix-sdk-crypto-wasm";
+export { loadMatrixCrypto, wasmMemoryBytes } from "#workers";

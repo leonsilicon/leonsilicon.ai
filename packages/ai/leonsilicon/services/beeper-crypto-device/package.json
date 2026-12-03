@@ -2,14 +2,19 @@
   "name": "@-/ai.leonsilicon.services.beeper-crypto-device",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#*": "./*.ts",
+    "#workerd-worker": "./__tests__/workerd-worker.ts",
+    "#test-values": "./__tests__/values.ts",
+    "#test-key-server": "./__tests__/key-server.ts",
+    "#workerd-profile": "./__tests__/workerd-profile.ts"
+  },
   "exports": {
-    ".": "./+.ts"
+    ".": "./+.ts",
+    "./_testing": "./+_testing.ts"
   },
   "dependencies": {
     "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
-    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
-    "@-/com.npmjs.fake-indexeddb": "workspace:*",
     "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm": "workspace:*",
     "@-/com.npmjs.react-native-indexeddb-sqlite": "workspace:*"
   },
