@@ -45,15 +45,14 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "beeper-inbox",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grok-slack-approvals/approvals.ts"), [
-    "beeper-inbox",
     "slack22grokbot",
   ]);
+  assert.deepEqual(affected("beeper-sites.vite.config.mjs"), ["beeper-inbox", "slack22grokbot"]);
   assert.deepEqual(affected("apps/landing/wrangler.jsonc"), ["landing"]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grok-bot-roster/roster.ts"), [
     "grok-bot-roster",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grokbot22zami/watcher.ts"), [
-    "beeper-inbox",
     "grokbot22zami",
     "slack22grokbot",
   ]);

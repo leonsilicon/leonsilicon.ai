@@ -78,13 +78,7 @@ export async function equalSecret(actual: string, expected: string) {
   return diff === 0;
 }
 
-/** Apply at the journal boundary and before displaying raw history or forwarding a mirror. */
-export function redactBoxEnrollment(text: string) {
-  return text.replace(
-    /gbb-enroll-v1\.[a-f0-9-]{36}\.[a-f0-9]{64}/g,
-    "[Grok box enrollment redacted]",
-  );
-}
+export { redactBoxEnrollment } from "@-/ai.leonsilicon.services.beeper-contracts";
 
 export function setupCommand(grant: Enrollment, bearer: string) {
   const { release, origin } = grant;

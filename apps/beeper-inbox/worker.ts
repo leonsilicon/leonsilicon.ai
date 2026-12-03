@@ -98,10 +98,33 @@ function modeInput(value: Record<string, unknown>): ModeChange | undefined {
   };
 }
 
+const shadowAdmin = new Set([
+  "GET /admin/setup/preflight",
+  "GET /admin/status",
+  "GET /admin/device",
+  "GET /admin/backup-version",
+  "PUT /admin/session",
+  "POST /admin/signatures",
+  "PUT /admin/backup-key",
+  "PUT /admin/mode",
+  "PUT /admin/pusher",
+  "POST /admin/sweep",
+  "POST /admin/coverage/retry",
+  "POST /admin/coverage/retry-event",
+  "POST /admin/crypto/reconcile",
+  "POST /admin/directory/refresh",
+  "POST /admin/device/retire",
+  "POST /admin/effects/drain",
+  ...migrationKinds.map((kind) => "GET /admin/export/" + kind),
+]);
+
 async function admin(request: Request, url: URL, env: Settings): Promise<Response> {
   if (!bearer(request, env.BEEPER_INBOX_ADMIN_TOKEN)) return needAuth();
   if (request.headers.has("origin")) return new Response(null, { status: 403 });
   const key = request.method + " " + url.pathname;
+  const shadowOnly = env.BEEPER_SHADOW_ONLY === "1";
+  if (shadowOnly && !shadowAdmin.has(key) && !key.startsWith("GET /admin/account-data/"))
+    return notFound();
   if (key === "GET /admin/setup/preflight") {
     await checkSessionWrapKey(env.BEEPER_INBOX_SESSION_WRAP_KEY);
     const origin = new URL(env.BEEPER_INBOX_PUBLIC_ORIGIN ?? "");
@@ -120,8 +143,7 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       origin.origin !== url.origin ||
       matrix.origin !== "https://matrix.beeper.com" ||
       matrix.href !== matrix.origin + "/" ||
-      !env.BEEPER_ATTACHMENTS ||
-      !env.BEEPER_JOURNAL_WAKE ||
+      (!shadowOnly && (!env.BEEPER_ATTACHMENTS || !env.BEEPER_JOURNAL_WAKE)) ||
       !env.BEEPER_INBOX_PUSH_KEY ||
       new Set(credentials).size !== credentials.length
     )
@@ -161,7 +183,7 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
   switch (key) {
     case "GET /admin/status": {
       const status = await account.status();
-      if (status.device.state === "empty") return reply(status);
+      if (status.device.state === "empty" || shadowOnly) return reply(status);
       const consumers = await Promise.allSettled([
         codexObject(env).status(),
         linearObject(env).status(),
@@ -261,6 +283,13 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       );
     case "PUT /admin/mode": {
       const input = modeInput(value);
+      if (
+        shadowOnly &&
+        (input?.mode === "live" ||
+          Object.keys(input?.consumers ?? {}).length ||
+          input?.rollbackFence)
+      )
+        return refused();
       return input ? reply(await account.changeMode(input)) : refused();
     }
     case "POST /admin/mode/recover-first-live":
@@ -592,6 +621,8 @@ export default {
         );
         return await matrixNotify(request, check, (hint) => accountObject(env).wakeForPush(hint));
       }
+      if (path.startsWith("/admin/")) return await admin(request, url, env);
+      if (env.BEEPER_SHADOW_ONLY === "1") return notFound();
       if (path === "/mcp")
         return createInboxMcp({
           allowedOrigins: env.BEEPER_INBOX_PUBLIC_ORIGIN ? [env.BEEPER_INBOX_PUBLIC_ORIGIN] : [],
@@ -607,7 +638,6 @@ export default {
         if (request.headers.has("origin")) return new Response(null, { status: 403 });
         return await accountObject(env).media(request, mediaPrincipal(env.BEEPER_INBOX_MCP_TOKEN));
       }
-      if (path.startsWith("/admin/")) return await admin(request, url, env);
       if (path === "/routes/codex" || path === "/routes/codex/receipt")
         return await routes(request, env);
       if (env.ASSETS) return (await serveSite(request, env.ASSETS)) ?? notFound();
@@ -669,6 +699,10 @@ export default {
 
   async scheduled(_event: unknown, env: Settings) {
     const account = accountObject(env);
+    if (env.BEEPER_SHADOW_ONLY === "1") {
+      await Promise.all([account.maintainMigrationRetention(), account.rearm()]);
+      return;
+    }
     await Promise.all([
       account.maintainMigrationRetention(),
       (async () => {

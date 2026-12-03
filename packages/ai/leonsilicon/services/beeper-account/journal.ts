@@ -161,6 +161,28 @@ export class Journal {
     return row?.roomId === roomId ? row.sender : undefined;
   }
 
+  #expiredOrigin(roomId: string, eventId: string): boolean {
+    return Boolean(
+      selectOne(
+        this.storage.sql.exec(
+          "SELECT 1 FROM journal_expired_origin WHERE room_id=? AND event_id=?",
+          roomId,
+          eventId,
+        ),
+      ),
+    );
+  }
+
+  canCacheReadback(roomId: string, eventId: string, originTs: number, now: number): boolean {
+    const cutoff = now - beeperDataRetention.journalMs;
+    const local = this.#find(eventId);
+    return (
+      !this.#expiredOrigin(roomId, eventId) &&
+      originTs > cutoff &&
+      (local?.roomId !== roomId || local.receivedAt > cutoff)
+    );
+  }
+
   seen(roomId: string, eventId: string, includeVerification: boolean): boolean {
     return Boolean(
       selectOne(
@@ -256,6 +278,7 @@ export class Journal {
     const html = originalHtml === null ? null : this.redactText(originalHtml);
     const old = this.#find(eventId);
     if (old && (old.roomId !== roomId || old.sender !== sender || old.redacted)) return;
+    if (!replaces && this.#expiredOrigin(roomId, eventId)) return;
     if (!this.rememberSource(message)) return;
     if (old && receivedAt < old.receivedAt)
       this.storage.sql.exec(
@@ -342,17 +365,20 @@ export class Journal {
     }
   }
 
-  missingRedactionBase(roomId: string, replacementId: string) {
+  missingRedactionBase(roomId: string, replacementId: string, now: number) {
     return selectOne(
       this.storage.sql.exec<{ event_id: string; sender: string }>(
         `SELECT j.event_id,j.sender FROM journal j
-       WHERE j.room_id=? AND j.edit_id=? AND j.redacted=0
+       WHERE j.room_id=? AND j.edit_id=? AND j.redacted=0 AND j.received_at>?
+       AND NOT EXISTS (SELECT 1 FROM journal_expired_origin x WHERE x.room_id=j.room_id
+         AND x.event_id=j.event_id)
        AND NOT EXISTS (SELECT 1 FROM journal_message_source s WHERE s.room_id=j.room_id
          AND s.original_id=j.event_id AND s.source_id<>?)
        AND NOT EXISTS (SELECT 1 FROM journal_source_truncated t WHERE t.room_id=j.room_id
          AND t.original_id=j.event_id)`,
         roomId,
         replacementId,
+        now - beeperDataRetention.journalMs,
         replacementId,
       ),
     );
@@ -367,8 +393,8 @@ export class Journal {
       now,
     );
     const active = selectOne(
-      this.storage.sql.exec<{ event_id: string }>(
-        "SELECT event_id FROM journal WHERE room_id=? AND edit_id=? AND redacted=0",
+      this.storage.sql.exec<{ event_id: string; received_at: number }>(
+        "SELECT event_id,received_at FROM journal WHERE room_id=? AND edit_id=? AND redacted=0",
         roomId,
         eventId,
       ),
@@ -379,18 +405,21 @@ export class Journal {
       eventId,
     );
     if (active) {
-      const source = selectOne(
-        this.storage.sql.exec<{ payload: string }>(
-          `SELECT payload FROM journal_message_source
+      const source =
+        active.received_at > now - beeperDataRetention.journalMs
+          ? selectOne(
+              this.storage.sql.exec<{ payload: string }>(
+                `SELECT payload FROM journal_message_source
          WHERE room_id=? AND original_id=? AND (edited=1 OR NOT EXISTS (
           SELECT 1 FROM journal_source_truncated WHERE room_id=? AND original_id=?
          )) ORDER BY edited DESC,ts DESC,source_id DESC LIMIT 1`,
-          roomId,
-          active.event_id,
-          roomId,
-          active.event_id,
-        ),
-      );
+                roomId,
+                active.event_id,
+                roomId,
+                active.event_id,
+              ),
+            )
+          : undefined;
       const message = source ? decodeStored<JournalMessage>(source.payload) : undefined;
       this.storage.sql.exec(
         `UPDATE journal SET rev=?,type=?,text=?,html=?,reply_to=?,attachments=?,edited=?,edit_ts=?,edit_id=?
@@ -596,8 +625,14 @@ export class Journal {
         ),
       )?.seq ?? 0;
     const rows = [
-      ...this.storage.sql.exec<{ seq: number; rev: number; event_id: string; room_id: string }>(
-        "SELECT seq,rev,event_id,room_id FROM journal WHERE received_at<=? OR seq<=? LIMIT 500",
+      ...this.storage.sql.exec<{
+        seq: number;
+        rev: number;
+        event_id: string;
+        room_id: string;
+        received_at: number;
+      }>(
+        "SELECT seq,rev,event_id,room_id,received_at FROM journal WHERE received_at<=? OR seq<=? LIMIT 500",
         cutoff,
         spill,
       ),
@@ -605,6 +640,13 @@ export class Journal {
     let floor = this.position("floor");
     const transferHead = this.position("transfer_head");
     for (const row of rows) {
+      if (row.received_at <= cutoff)
+        this.storage.sql.exec(
+          "INSERT OR IGNORE INTO journal_expired_origin VALUES (?,?,?)",
+          row.room_id,
+          row.event_id,
+          row.received_at,
+        );
       this.storage.sql.exec(
         `INSERT INTO journal_room_floor VALUES (?,?) ON CONFLICT(room_id)
         DO UPDATE SET rev=MAX(rev,excluded.rev)`,

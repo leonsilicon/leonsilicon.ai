@@ -37,7 +37,7 @@
     },
   ],
   "assets": {
-    "directory": "../../dist/www",
+    "directory": "../../dist/beeper-www",
     "binding": "ASSETS",
     "run_worker_first": true,
     "html_handling": "none",

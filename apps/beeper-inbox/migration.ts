@@ -1,6 +1,7 @@
 import type { DurableObjectStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
 import {
   beeperDataRetention,
+  redactBoxEnrollment,
   feedNames,
   isDeadline,
   type ExportKind,
@@ -29,7 +30,6 @@ import {
   type StateRecord,
   type WriterFence,
 } from "@-/ai.leonsilicon.services.beeper-migration/wire";
-import { redactBoxEnrollment } from "@-/ai.leonsilicon.services.grok-box-repair";
 import type { LegacyCodexReply, LegacyCodexRoute } from "@-/ai.leonsilicon.services.slack22chatgpt";
 import { codexObject, type Settings } from "#config";
 

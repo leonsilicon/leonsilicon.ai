@@ -80,15 +80,30 @@ if [ "$(state)" != Running ]; then
   # The first run joins with the one-time key in tailscale-authkey; after that the login lives in state/.
   key=$home/tailscale-authkey
   if [ -s "$key" ]; then
-    ts up --auth-key="file:$key" --hostname="$hostname" --advertise-tags=tag:grok-box \
-      --accept-dns=false --accept-routes=false --timeout=60s >/dev/null 2>&1 || echo "tailscale join failed"
+    join=(up --auth-key="file:$key" --hostname="$hostname" --advertise-tags=tag:grok-box
+      --accept-dns=false --accept-routes=false --timeout=60s)
+    if [ "$#" -eq 0 ]; then
+      ts "${join[@]}"
+      rm -f "$key"
+    else
+      ts "${join[@]}" >/dev/null 2>&1 || echo "tailscale join failed"
+    fi
   else
-    ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s >/dev/null 2>&1 || true
+    if [ "$#" -eq 0 ]; then
+      ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s || true
+    else
+      ts up --hostname="$hostname" --accept-dns=false --accept-routes=false --timeout=30s >/dev/null 2>&1 || true
+    fi
   fi
 fi
-rm -f "$home/tailscale-authkey"
-# Let the local broker report NeedsLogin even while the tailnet port is unavailable.
-ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null 2>&1 || echo "tailscale serve unavailable"
+
+if [ "$#" -eq 0 ]; then
+  ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null
+else
+  rm -f "$home/tailscale-authkey"
+  # Let the enrolled broker report NeedsLogin while the tailnet port is unavailable.
+  ts serve --bg --tcp="$port" "tcp://127.0.0.1:$port" >/dev/null 2>&1 || echo "tailscale serve unavailable"
+fi
 
 # The broker, on Node 22+ (it needs the built-in WebSocket client) or Bun.
 runtime=bun

@@ -1,3 +1,4 @@
+export { redactBoxEnrollment } from "#integrations";
 export {
   normalizeGrokCard,
   grokApprovalDigest,

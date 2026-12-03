@@ -121,6 +121,8 @@ export function affectedWorkers(workspace: Workspace, changed: readonly string[]
     const inputs = workerInputs(workspace, worker).map((dir) => `${dir}/`);
     const hit = changed.some(
       (file) =>
+        (file === "beeper-sites.vite.config.mjs" &&
+          (worker.app === "beeper-inbox" || worker.app === "slack22grokbot")) ||
         (!NOT_BUILT.test(file) && inputs.some((dir) => file.startsWith(dir))) ||
         ROOT_INPUTS.some((input) =>
           input.endsWith("/") ? file.startsWith(input) : file === input,

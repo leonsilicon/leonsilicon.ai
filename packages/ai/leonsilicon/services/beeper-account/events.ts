@@ -263,12 +263,20 @@ export class Events {
         const target = await this.#target(event.roomId, targetId, ctx);
         if (target && hasConfirmedRedaction(event, target)) {
           redaction = targetId;
-          const base = this.journal.missingRedactionBase(event.roomId, targetId);
+          const base = this.journal.missingRedactionBase(event.roomId, targetId, ctx.now());
           if (base) {
             const source = await this.#target(event.roomId, base.event_id, ctx);
             if (source.sender !== base.sender || source.stateKey !== undefined)
               throw new VerificationUnavailable();
-            if (!source.unsigned?.redacted_because) {
+            if (
+              !source.unsigned?.redacted_because &&
+              this.journal.canCacheReadback(
+                source.roomId,
+                source.eventId,
+                source.originServerTs,
+                ctx.now(),
+              )
+            ) {
               if (isEncryptedEnvelope(source)) {
                 const decoded = await ctx.cryptoWork(() => this.#decrypt(source, ctx, true));
                 if (decoded.kind !== "message") throw new VerificationUnavailable();
@@ -370,11 +378,25 @@ export class Events {
           event.roomId,
           event.eventId,
         );
-      if (redactionBase) this.journal.rememberSource(redactionBase);
+      if (
+        redactionBase &&
+        this.journal.canCacheReadback(
+          redactionBase.roomId,
+          redactionBase.eventId,
+          redactionBase.ts,
+          now,
+        )
+      )
+        this.journal.rememberSource(redactionBase);
       if (redaction) this.journal.redact(event, redaction, now);
 
       if (message) {
-        if (editBase && !editBase.replaces) this.journal.rememberSource(editBase);
+        if (
+          editBase &&
+          !editBase.replaces &&
+          this.journal.canCacheReadback(editBase.roomId, editBase.eventId, editBase.ts, now)
+        )
+          this.journal.rememberSource(editBase);
         if (replacement && original) {
           this.journal.record({ ...original, ts: original.ts || now }, receivedAt);
           this.journal.markSeen(replacement, receivedAt, "bundled_replacement");

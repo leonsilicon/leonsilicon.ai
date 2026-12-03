@@ -54,6 +54,7 @@ export interface Settings {
   BEEPER_INBOX_ADMIN_TOKEN?: string;
   BEEPER_INBOX_MCP_TOKEN?: string;
   BEEPER_INBOX_AGENT_WRITES?: string;
+  BEEPER_SHADOW_ONLY?: string;
   BEEPER_INBOX_BRIDGE_ROOMS?: string;
   BEEPER_GROK_RESERVATIONS_PER_HOUR?: string;
   BEEPER_CODEX_ROUTE_TOKEN?: string;

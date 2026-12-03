@@ -17,7 +17,11 @@ const serviceTests = globSync(
 // Build each site's HTML entrypoint at its reverse-hostname path in dist/www.
 const pages = globSync("**/*.html", {
   cwd: www,
-  exclude: ["**/node_modules/**"],
+  exclude: [
+    "**/node_modules/**",
+    "ai/leonsilicon/beeper-inbox/**",
+    "ai/leonsilicon/slack22grokbot/**",
+  ],
 }).map((page) => `${www}/${page}`);
 
 export default defineConfig({
@@ -69,10 +73,11 @@ export default defineConfig({
   },
   run: {
     tasks: {
+      "build:beeper-sites": { command: "vp build --config beeper-sites.vite.config.mjs" },
       "deploy:beeper-inbox": {
         cache: false,
         command:
-          "tsc --noEmit && vp build && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
       },
       "deploy:beeper-to-slack": {
         cache: false,
@@ -82,7 +87,7 @@ export default defineConfig({
       "deploy:slack22grokbot": {
         cache: false,
         command:
-          "tsc --noEmit && vp build && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
       },
       test: {
         cache: false,

@@ -117,6 +117,10 @@ export const schema = `
   CREATE TABLE IF NOT EXISTS journal_eviction (
     event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, rev INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS journal_expired_origin (
+    room_id TEXT NOT NULL, event_id TEXT NOT NULL, received_at INTEGER NOT NULL,
+    PRIMARY KEY(room_id,event_id)
+  );
   CREATE TABLE IF NOT EXISTS pending_key (
     event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, session_id TEXT NOT NULL,
     due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -180,7 +184,17 @@ export function migrate(storage: AccountStorage): void {
   const version = selectOne(
     storage.sql.exec<{ version: number }>("SELECT version FROM beeper_account_schema"),
   )?.version;
-  if (version === 7) return;
+  if (version === 8) return;
+  if (version === 7) {
+    storage.transactionSync(() => {
+      storage.sql.exec(`CREATE TABLE IF NOT EXISTS journal_expired_origin (
+        room_id TEXT NOT NULL, event_id TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY(room_id,event_id)
+      )`);
+      storage.sql.exec("UPDATE beeper_account_schema SET version=8");
+    });
+    return;
+  }
   if (
     version !== undefined &&
     version !== 1 &&
@@ -246,8 +260,8 @@ export function migrate(storage: AccountStorage): void {
       END`);
     // Earlier caches mixed independently read profiles with room-scoped display names.
     storage.sql.exec("DELETE FROM sender_profile");
-    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=7");
-    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (7)");
+    if (version !== undefined) storage.sql.exec("UPDATE beeper_account_schema SET version=8");
+    else storage.sql.exec("INSERT INTO beeper_account_schema VALUES (8)");
   });
 }
 

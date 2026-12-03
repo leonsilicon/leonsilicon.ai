@@ -1260,7 +1260,7 @@ void test("a delayed shadow capture keeps its original plaintext retention deadl
   );
 });
 
-void test("review reproduction: a late edit brings an expired plaintext original back into shadow storage", async (t) => {
+void test("a late edit and its redaction keep an expired plaintext original out of shadow storage", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
   f.server.addRoom(room);
@@ -1283,19 +1283,63 @@ void test("review reproduction: a late edit brings an expired plaintext original
       .prepare("SELECT payload FROM journal_message_source WHERE original_id=? AND source_id=?")
       .get(original, original)?.payload;
   assert.equal(basePayload(), undefined);
+  assert.ok(
+    f.database.prepare("SELECT 1 FROM journal_expired_origin WHERE event_id=?").get(original),
+  );
+  f.restart();
 
   f.say(edit, "late edit placeholder", room, sender, {
     "m.relates_to": { rel_type: "m.replace", event_id: original },
     "m.new_content": { msgtype: "m.text", body: "late edit placeholder" },
   });
   await f.account.requestSync({ reason: "tool" });
-  assert.match(String(basePayload()), /expired placeholder/);
+  assert.equal(basePayload(), undefined);
+  assert.equal(
+    (await f.account.changes({ after: 0, roomId: room })).entries[0]?.text,
+    "late edit placeholder",
+  );
 
   const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
   await client.redact(room, edit, "redact-late-edit");
   await f.account.requestSync({ reason: "tool" });
   const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
-  assert.equal(entries.find(({ eventId }) => eventId === original)?.text, originalText);
+  assert.equal(entries.find(({ eventId }) => eventId === original)?.text, "");
+  assert.equal(basePayload(), undefined);
+});
+
+void test("an edit of a previously unseen old plaintext event verifies ownership without retaining its body", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+
+  const original = "$unseen-original";
+  const edit = "$unseen-original-edit";
+  f.server.injectTimelineEvent(room, {
+    event_id: original,
+    type: "m.room.message",
+    sender,
+    content: { msgtype: "m.text", body: "old unseen body" },
+    origin_server_ts: f.clock.now() - 8 * 86_400_000,
+  });
+  await f.open("shadow");
+  assert.deepEqual((await f.account.changes({ after: 0, roomId: room })).entries, []);
+  f.say(edit, "fresh edit", room, sender, {
+    "m.relates_to": { rel_type: "m.replace", event_id: original },
+    "m.new_content": { msgtype: "m.text", body: "fresh edit" },
+  });
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(
+    (await f.account.changes({ after: 0, roomId: room })).entries[0]?.text,
+    "fresh edit",
+  );
+  const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+  await client.redact(room, edit, "redact-unseen-edit");
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal((await f.account.changes({ after: 0, roomId: room })).entries[0]?.text, "");
+  assert.equal(
+    f.database.prepare("SELECT 1 FROM journal_message_source WHERE source_id=?").get(original),
+    undefined,
+  );
 });
 
 for (const detached of [false, true]) {

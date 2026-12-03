@@ -22,7 +22,6 @@
     "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
     "@-/ai.leonsilicon.services.beeper-media": "workspace:*",
     "@-/ai.leonsilicon.services.beeper-migration": "workspace:*",
-    "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
     "@-/ai.leonsilicon.services.linear-issue-metadata": "workspace:*",
     "@-/ai.leonsilicon.services.slack22chatgpt": "workspace:*"
   },

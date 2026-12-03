@@ -19,10 +19,11 @@ node --test apps/beeper-to-slack/__tests__/workerd.test.ts apps/slack22grokbot/_
 
 The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and temporary SQLite, Queue and R2 stores. Rehearse the clean-account bootstrap graph, signed events, deadlines, promotion and reverse comparison before the release. Check [the plan's live-only list](SERVERLESS.md#live-only-observations-ordered-by-risk) for operations requiring authorization and account-side readback.
 
-## Bootstrap before connecting any Workers
+## Stage 2 merge and connect
 
-1. Verify the exact account and zone, intended Custom Domains, script names and owners. Record last working deployment IDs, source revisions, routes and triggers for `linear-slack-sync`, `slack-as-leon` and `grok-bot-roster`. Separately verify the **GitHub production** `CLOUDFLARE_API_TOKEN` has account Queues Edit, including read and write, and can look up both queues and register each Worker consumer. The operator's provisioning token has its own grants for R2 and Queues. Keep the GitHub repository variables `BEEPER_CONNECTED_RELEASE` and `BEEPER_SLACK_INGRESS_RELEASE` absent. The planner holds the three new scripts and `slack22linear` on ordinary pushes and recovery dispatches.
-2. After release authorization, provision the private bucket, both queues, and lifecycle rules. Check that public access and public R2 custom domains are disabled. Verify the actual queue names and the rules with the account's resource readback.
+1. Complete and review the [Stage 1 shadow comparison](https://github.com/leonsilicon/leonsilicon.ai/blob/leonsilicon/beeper-stage1-shadow/beeper-shadow/apps/beeperd/SERVERLESS-RUNBOOK.md). Keep the inbox in shadow and the Go daemon as the sole writer. Record the Stage 1 inbox version and the exact shadow generation, device and pusher identities. Keep both GitHub release variables `BEEPER_CONNECTED_RELEASE` and `BEEPER_SLACK_INGRESS_RELEASE` absent.
+2. Review Stage 2 against the resulting `main` before merging. Run the deploy planner with production's current settings. For every selected existing Worker, compare production-shaped HTTP responses and outbound requests, schedules, secrets, bindings, DO storage and the legacy static asset bytes. Replay the legacy Hermes and Paperclip plugin paths and the no-argument Grok box repair. Verify dry runs of the existing, connected and inert profiles, and the assembled shadow and cutover fixtures. Record and resolve differences before approving the merge. This is a separate review from Stage 1. Merge Stage 2 only after the comparison and this merge-safety check, and before switching on any consumer.
+3. Verify production's deploy token and the operator provisioning token have the required account grants. Provision the private attachments bucket, both queues and lifecycle rules. Verify the actual queue names, empty consumer inventories, and private bucket policy by account-side readback.
 
    ```sh
    wrangler=node_modules/.bin/wrangler
@@ -36,129 +37,72 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    "$wrangler" queues list
    ```
 
-3. Upload the three inert profiles below in order. They register the exact connected scripts, entrypoint exports and migration tags. Their first uploads need no credentials besides the Wrangler account credentials. For any authorized first upload whose profile requires Worker secrets, pass `--secrets-file "$APP_SECRETS"` with the complete intended secret set in an owner-only JSON or env file. Remove the file after the upload. Inert profiles have no HTTP routes, assets, cron, queues, or service bindings.
-
-   ```bash
-   set -euo pipefail
-   wrangler=node_modules/.bin/wrangler
-   for app in beeper-inbox beeper-to-slack slack22grokbot; do
-     "$wrangler" deploy --config "apps/$app/wrangler.bootstrap.jsonc"
-     "$wrangler" deployments list --config "apps/$app/wrangler.bootstrap.jsonc"
-   done
-   ```
-
-4. On a separate authorized release, verify all three inert versions are active. Publish the reviewed scoped HTTP endpoints on the existing `slack-as-leon` and `grok-bot-roster` scripts before enabling their new credentials. Verify the narrow RPC and HTTP capabilities, exact secret filters, bucket and queues, domains and trigger ownership. Set `BEEPER_CONNECTED_RELEASE=enabled` in the GitHub repository variables and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot`. This explicit dispatch also picks up changes that were held during successful CI runs. All required peer script names and entrypoints now exist before any connected upload. Inspect the three version IDs and confirm the existing Slack/Linear version still serves normal traffic. Keep `BEEPER_SLACK_INGRESS_RELEASE` absent through shadow so ordinary pushes and manual releases keep the current receiver deployed. Use the repository deployment tasks for ongoing vars and secrets. The tasks use Varlock's `--secrets-file` upload.
-5. Leave `SLACK_RELAY_TEAM_ID` in `/linear-slack-sync` unset through bootstrap and shadow. It enables Beeper callbacks on the existing Slack Events receiver. The inbox and Slack Puppet use `BEEPER_SLACK_TEAM_ID` for Codex reads independently of Grok. Provision the inbox admin, wrap and pusher credentials for device setup. The connected release also resolves the existing read-only `LINEAR_ISSUE_METADATA_TOKEN` for the inbox and Grok Workers when it is present in Infisical. The Linear publisher and Grok relay keep that credential idle until their respective consumers are enabled. Defer the agent bearer and all externally usable Slack, Decisions, Grok and box output credentials until their specific trial is authorized. Use separate credentials per capability. The Grok Worker uses `SLACK22GROKBOT_WORKER_BOT_TOKEN` for approvals. The xapp token, legacy Slack bot token and broad daemon bearers stay in the legacy filter. Preserve the old Slack manifest and install.
-6. If connected release fails before a device is created, clear `BEEPER_CONNECTED_RELEASE` first. In Actions cancel any queued or running Deploy jobs for the three new Workers, including reusable Deploy jobs under CI. Wait for them to become terminal and verify no upload is in progress. Until restoration is complete, suspend releases that could redeploy the supporting Workers. Restore `slack-as-leon` and `grok-bot-roster` if they changed during the release, using their recorded source/config and the matching deployment tasks. Read back their approved versions, secret filters and prior attachments. Verify the recorded `linear-slack-sync` version is still active. Redeploy the three inert profiles from step 3. They publish empty cron lists and preserve the registered migration tags. In Workers & Pages → Settings → Domains & Routes, explicitly detach `beeper-inbox.leonsilicon.ai` and `slack22grokbot.leonsilicon.ai` if either is still attached to its new script. In Queues, read the current consumer of each queue and run the corresponding command only if that exact consumer exists.
+4. Verify the three scripts registered by Stage 1 and the exact SQLite migrations. Record the working versions, routes, triggers and settings for `linear-slack-sync`, `slack-as-leon` and `grok-bot-roster`. Review the new scoped capabilities of Slack Puppet and the roster before adding new credentials. Leave `SLACK_RELAY_TEAM_ID` unset on `linear-slack-sync`. Keep `BEEPER_SLACK_INGRESS_RELEASE` absent. Set `BEEPER_CONNECTED_RELEASE=enabled` only for the authorized release and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot`. Review Varlock's credential mapping privately before uploading. Preserve the current inbox wrap key and pusher keys exactly, and verify the existing shadow device, generation and local receive cursor after the upload. Keep the shared read-only `LINEAR_ISSUE_METADATA_TOKEN` idle until the corresponding trial. Defer externally usable Slack, Decisions, Grok, box and agent output credentials to the corresponding authorized trials. Verify the three new version IDs, the inbox watchdog and pusher, and the original Slack-to-Linear version.
+5. If the connected release fails, clear `BEEPER_CONNECTED_RELEASE`. Cancel queued/running jobs for the new Workers, wait for terminal status and verify no upload is in progress. Restore the recorded Stage 1 shadow inbox profile and its identical credentials while the device still exists. Restore the inert feed and Grok profiles from Stage 1 and restore the prior Slack Puppet or roster version if needed. Confirm the recorded Slack-to-Linear version is active. Detach only the new Grok Custom Domain if attached. Inspect both queues and remove only the exact new inbox consumer if present.
 
    ```bash
    "$wrangler" queues consumer remove beeper-journal-wake beeper-inbox
    "$wrangler" queues consumer remove beeper-journal-wake-dlq beeper-inbox
    ```
 
-   Read back both queues, both domains, all three schedules, and Workers.dev and preview settings before lifting the release hold. Keep bucket and queues private. If a device holds data, use the fenced shadow retirement procedure first and keep the inbox retention cron until that procedure is verified.
+   Verify the retained inbox domain, retention cron, account device, and mode, and read back the queue consumers and both inert scripts. Use [the shadow-only abort](#abort-a-shadow-only-attempt) if retiring the device. Keep retention running until its active store is verified empty.
 
-## Sign in, observe shadow and verify retention
+## Checked admin and migration helpers
 
-1. Before requesting an email, record the approved 30-day SQLite point-in-time recovery window, the principals allowed to restore, and the expiry check in the private release record. Leon's decision is recorded in the [plan](SERVERLESS.md#leons-decisions-on-2026-12-02-and-2026-12-03). Run the credential-free CLI help and the authenticated local configuration check. Require an empty Worker device status and record the existing Matrix device inventory privately. The check does not contact Beeper.
+Load these helpers in the operator shell in the Stage 2 checkout before transferring the writer. Keep the shadow comparison and approved operator export from Stage 1 available in `PRIVATE_RUN` for audit.
 
-   ```bash
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts --help
-   node --input-type=module -e '
-   const url = new URL("/admin/setup/preflight", process.env.BEEPER_INBOX_URL);
-   const response = await fetch(url, {
-     redirect: "error",
-     headers: { authorization: "Bearer " + process.env.BEEPER_INBOX_ADMIN_TOKEN },
-   });
-   if (!response.ok || (await response.json()).ready !== true) process.exit(1);
-   '
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts status
-   ```
-
-2. **Leon in person** authorizes the email request and creating a production Matrix device. Enter the code at the hidden prompt. Verify the returned device identity against the inventory. **Leon in person** authorizes cross-signing and enters the recovery key at the separate hidden verification prompt.
-
-   ```sh
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts login start --email "$BEEPER_LOGIN_EMAIL"
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts login finish
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts verify
-   node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts status
-   ```
-
-   If device creation lost its reply, stop at the CLI's `creating` checkpoint. Compare the before/after Beeper device inventories with Leon and retire the exact stray device if confirmed. Archive or remove the owner-only checkpoint only after that reconciliation. A `handover` checkpoint can retry `login finish` for the exact saved device. First read back Worker status and reconcile any identity mismatch or lost keys acknowledgement. The file can contain a session token. Keep it out of transcripts and backups. If abandoning at either stage, revoke only the new device after reconciling its identity. The old daemon stays the sole writer.
-
-3. Use the mode helper below throughout the rehearsal. It reads a fresh generation, checks the response before printing the new generation, and fails closed if a requested fence is ambiguous. Invoke each transition with an explicit failure exit.
-
-   ```bash
-   # Checked mode commands
-   set -euo pipefail
-   inbox() { node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts "$@"; }
-   admin() {
-     node --input-type=module -e '
-       const [path, body] = process.argv.slice(1);
-       const response = await fetch(new URL(path, process.env.BEEPER_INBOX_URL), {
-         redirect: "error", method: body ? "POST" : "GET",
-         headers: { authorization: "Bearer " + process.env.BEEPER_INBOX_ADMIN_TOKEN,
-                    "content-type": "application/json" }, body,
-       });
-       if (!response.ok) process.exit(1);
-       console.log(JSON.stringify(await response.json()));
-     ' "$@"
-   }
-   mode_generation() {
-     node -e '
-       const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-       if (!Number.isSafeInteger(s.generation) || s.generation < 0 ||
-           (process.argv[1] && s.mode !== process.argv[1]) ||
-           (process.argv[1] === "off" && s.fenced !== true) ||
-           (["off", "live"].includes(process.argv[1]) &&
-             (!Array.isArray(s.ambiguousOperations) || s.ambiguousOperations.length))) {
-         process.exit(1);
-       }
-       console.log(s.generation);
-     ' "${1:-}"
-   }
-   stop_checked() {
-     BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop | node -e '
-       const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-       if (result.stopped !== true) process.exit(1);
-     ' && test ! -S "$OLD_SOCKET"
-   }
-   change_mode() {
-     local target=$1 current response generation
-     shift
-     current=$(inbox status | mode_generation) || return
-     response=$(inbox mode "$target" --generation "$current" "$@") || return
-     generation=$(printf '%s\n' "$response" | mode_generation "$target") || return
-     if [ "$generation" -lt "$current" ]; then return 1; fi
-     printf '%s\n' "$generation"
-   }
-   export_go() {
-     local bundle=$1 generation=$2
-     shift 2
-     if [ -n "${CODEX_DBS:-}" ]; then set -- "$@" --codex "$CODEX_DBS"; fi
-     if [ -n "${REPAIR_DIR:-}" ]; then set -- "$@" --repair "$REPAIR_DIR"; fi
-     inbox migration export-go --source "$GO_HOME" --output "$PRIVATE_RUN/$bundle" --generation "$generation" "$@"
-   }
-   ```
-
-   ```sh
-   SHADOW_GEN=$(change_mode shadow) || exit 1
-   inbox pusher on
-   inbox sweep
-   inbox refresh-directory
-   inbox status
-   ```
-
-4. Observe seven days of pushed, sweep-only, muted and own traffic while the existing writer runs. Before enabling any consumer, confirm the shadow journal contains readable content from a bridge-managed member and from the owner typing in the native app. Both must have directly delivered bridge keys. Compare the exact Matrix IDs, outer senders, and the owner's `is_me` flag with the old reader. Compare streamed edits and redactions, delayed keys, the nearest gap and p50/p95/p99 latency. Verify that an inaccessible reference leaves a visible coverage warning and healthy rooms advance. A repeated verification failure parks after five attempts. Once the source is available, use the authenticated `admin /admin/coverage/retry-event "$RETRY_EVENT"` command with JSON containing the held `roomId` and `eventId`. Verify the exact hold clears in status after readback. Resolve unexplained gaps ahead of the fence. Make an old-side snapshot in shadow with the same export command used below for `final-go`, using `--generation "$SHADOW_GEN"` and the fresh `old-shadow` destination. Go's SQLite export must use a consistent SQLite snapshot with its associated consumer state files.
-
-   ```sh
-   export_go old-shadow "$SHADOW_GEN"
-   inbox migration export-worker --output "$PRIVATE_RUN/shadow"
-   inbox migration audit --source "$PRIVATE_RUN/shadow" --baseline "$PRIVATE_RUN/old-shadow" --device "$WORKER_DEVICE"
-   ```
-
-5. Verify the [active-store retention boundaries](SERVERLESS.md#active-store-retention) for the journal, room sessions, staged data and private R2, including incomplete multipart lifecycle. Inspect both running and off mode. An aged session with no remaining in-window dependency must expire even when it has no usable backup. Verify a recent event on a still-needed session can decrypt and the shared backup remains unchanged during shadow. Keep retention cron active while the object holds data. The application deletes expired R2 objects in bounded pages, and lifecycle provides a separate cleanup path. Verify the separately approved recovery window, restore access, data residency and downstream log access and redaction with the account owners.
-6. Keep deliberate operator copies encrypted, with access limited to the named cutover operators. Record who produced each copy, its purpose and deletion deadline. Remove routine shadow exports after comparison and keep the final cutover and reconciliation bundles only through Leon's approved rollback window. Verify removal of staging copies, backups and credentials at the end of that window.
+```bash
+# Checked mode commands
+set -euo pipefail
+inbox() { node packages/ai/leonsilicon/services/beeper-inbox-cli/_beeper-inbox.ts "$@"; }
+admin() {
+  node --input-type=module -e '
+    const [path, body] = process.argv.slice(1);
+    const response = await fetch(new URL(path, process.env.BEEPER_INBOX_URL), {
+      redirect: "error", method: body ? "POST" : "GET",
+      headers: { authorization: "Bearer " + process.env.BEEPER_INBOX_ADMIN_TOKEN,
+                 "content-type": "application/json" }, body,
+    });
+    if (!response.ok) process.exit(1);
+    console.log(JSON.stringify(await response.json()));
+  ' "$@"
+}
+mode_generation() {
+  node -e '
+    const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (!Number.isSafeInteger(s.generation) || s.generation < 0 ||
+        (process.argv[1] && s.mode !== process.argv[1]) ||
+        (process.argv[1] === "off" && s.fenced !== true) ||
+        (["off", "live"].includes(process.argv[1]) &&
+          (!Array.isArray(s.ambiguousOperations) || s.ambiguousOperations.length))) {
+      process.exit(1);
+    }
+    console.log(s.generation);
+  ' "${1:-}"
+}
+stop_checked() {
+  BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop | node -e '
+    const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (result.stopped !== true) process.exit(1);
+  ' && test ! -S "$OLD_SOCKET"
+}
+change_mode() {
+  local target=$1 current response generation
+  shift
+  current=$(inbox status | mode_generation) || return
+  response=$(inbox mode "$target" --generation "$current" "$@") || return
+  generation=$(printf '%s\n' "$response" | mode_generation "$target") || return
+  if [ "$generation" -lt "$current" ]; then return 1; fi
+  printf '%s\n' "$generation"
+}
+export_go() {
+  local bundle=$1 generation=$2
+  shift 2
+  if [ -n "${CODEX_DBS:-}" ]; then set -- "$@" --codex "$CODEX_DBS"; fi
+  if [ -n "${REPAIR_DIR:-}" ]; then set -- "$@" --repair "$REPAIR_DIR"; fi
+  inbox migration export-go --source "$GO_HOME" --output "$PRIVATE_RUN/$bundle" --generation "$generation" "$@"
+}
+```
 
 ## Transfer the writer
 

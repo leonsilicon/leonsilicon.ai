@@ -9,6 +9,7 @@ import {
 import {
   feedNames,
   beeperDataRetention,
+  redactBoxEnrollment,
   type FeedName,
   type GrokSendIntent,
   isJsonObject,
@@ -63,7 +64,6 @@ import {
   maxDownloadBytes,
   maxUploadBytes,
 } from "@-/ai.leonsilicon.services.beeper-media";
-import { redactBoxEnrollment } from "@-/ai.leonsilicon.services.grok-box-repair";
 import { isDotNetwork } from "@-/ai.leonsilicon.services.slack22chatgpt";
 import {
   codexObject,
