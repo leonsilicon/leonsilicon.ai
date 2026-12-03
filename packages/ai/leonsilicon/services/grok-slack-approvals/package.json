@@ -2,14 +2,25 @@
   "name": "@-/ai.leonsilicon.services.grok-slack-approvals",
   "private": true,
   "type": "module",
-  "imports": {},
+  "imports": {
+    "#approvals": "./approvals.ts",
+    "#cards": "./cards.ts",
+    "#state": "./state.ts",
+    "#sweep": "./sweep.ts",
+    "#wire": "./wire.ts",
+    "#worker": "./worker.ts",
+    "#fixtures": "./__tests__/fixtures.ts"
+  },
   "exports": {
-    ".": "./+.ts"
+    ".": "./+.ts",
+    "./worker": "./+worker.ts"
   },
   "dependencies": {
     "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*",
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
   }
 }
