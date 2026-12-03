@@ -143,7 +143,14 @@ void test(
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-grok-codex-"));
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = {
+        configs: await configs(local.origin, dir, {
+          [parent]: fakeBridgePin(matrix.session.userId, bridge, "grok"),
+          [task]: fakeBridgePin(matrix.session.userId, bridge, "grok"),
+          [dot]: fakeBridgePin(matrix.session.userId, dotBridge, "chatgpt"),
+        }),
+        readyTimeoutMs: 50_000,
+      };
       let runtime = await harness.start(options);
       const status = () =>
         json<
@@ -182,9 +189,10 @@ void test(
             );
           });
       await verify(runtime, matrix);
+      const generation = await completeTransfer(runtime, dir, matrix, 0);
       await json(runtime, "/admin/mode", "PUT", {
         mode: "live",
-        expectedGeneration: 0,
+        expectedGeneration: generation,
         consumers: { slack22grokbot: true, slack22chatgpt: true },
       });
       await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
@@ -493,26 +501,8 @@ void test(
       await waitFor(state, ({ journalHead }) => journalHead === 5);
       generation = (await mode("off", generation)).generation;
 
-      await mkdir(join(go, "state"), { recursive: true });
-      await writeFile(join(go, "state", "session.json"), JSON.stringify({ deviceId: oldDevice }), {
-        mode: 0o600,
-      });
-      using fixture = new DatabaseSync(join(go, "state", "inbox.db"));
-      for (const table of [
-        "journal",
-        "journal_meta",
-        "rooms",
-        "directory_meta",
-        "sends",
-      ] as const) {
-        fixture.exec(
-          "CREATE TABLE " +
-            table +
-            " (" +
-            columns[table].map(([name, type]) => name + " " + type).join(",") +
-            ")",
-        );
-      }
+      await writeOldIdentity(go, oldDevice, matrix.session.userId, fenceAt);
+      using fixture = createGoInbox(join(go, "state", "inbox.db"));
       const insert = fixture.prepare(
         "INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
@@ -621,7 +611,7 @@ void test(
       await stageImport(control, old);
       await runtime.stop();
       runtime = await harness.start(options);
-      await assert.rejects(promoteBundle(control, old, generation));
+      await assert.rejects(promoteBundle(control, old, generation, fenceAt - 1));
       assert.equal((await state()).journalHead, 5);
       const promoted = await promoteBundle(control, old, generation, fenceAt);
       assert.equal(promoted.state, "promoted");
@@ -632,24 +622,31 @@ void test(
       assert.equal(afterPromote.mode, "off");
       assert.equal(afterPromote.journalHead, 5);
       generation = (await mode("live", afterPromote.generation)).generation;
-      const sent = await json<{ result: { structuredContent?: { event_id: string } } }>(
-        runtime,
-        "/mcp",
-        "POST",
-        {
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: {
-            name: "send_message",
-            arguments: {
-              room_id: room,
-              text: "New owner sends once",
-              idempotency_key: "migration-rehearsal",
+      const send = (key: string) =>
+        json<{ result: { structuredContent?: { event_id: string } } }>(
+          runtime,
+          "/mcp",
+          "POST",
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "send_message",
+              arguments: {
+                room_id: room,
+                text: "New owner sends once",
+                idempotency_key: key,
+              },
             },
           },
-        },
-        agentToken,
+          agentToken,
+        );
+      const sent = await send("migration-rehearsal");
+      const alias = await send("migration-alias");
+      assert.equal(
+        alias.result.structuredContent?.event_id,
+        sent.result.structuredContent?.event_id,
       );
       assert.ok(sent.result.structuredContent?.event_id);
       assert.equal(matrix.sends.length, 1);
@@ -683,6 +680,12 @@ void test(
         restored.prepare("SELECT event_id FROM sends WHERE status='sent'").get()?.event_id,
         sent.result.structuredContent?.event_id,
       );
+      for (const key of ["migration-rehearsal", "migration-alias"])
+        assert.equal(
+          restored.prepare("SELECT event_id FROM sends WHERE key=?").get("k:" + room + ":" + key)
+            ?.event_id,
+          sent.result.structuredContent?.event_id,
+        );
       assert.equal(matrix.sends.length, 1);
       assert.equal((await state()).mode, "off");
       using restoredCodex = new DatabaseSync(join(rollback, "agent-threads", "codex.db"), {
@@ -720,12 +723,64 @@ const objects = (classes: Record<string, string>) => ({
   migrations: [{ tag: "v1", new_sqlite_classes: Object.values(classes) }],
 });
 
-async function configs(origin: string, dir: string) {
+const fakeBridgePin = (owner: string, bridge: string, network: string) => ({
+  sender: owner,
+  bridge,
+  network,
+  stateKey: "fake.bridge",
+  type: "m.bridge",
+});
+
+function createGoInbox(path: string) {
+  const db = new DatabaseSync(path);
+  for (const table of ["journal", "journal_meta", "rooms", "directory_meta", "sends"] as const)
+    db.exec(
+      "CREATE TABLE " +
+        table +
+        " (" +
+        columns[table].map(([name, type]) => name + " " + type).join(",") +
+        ")",
+    );
+  return db;
+}
+
+async function writeOldIdentity(dir: string, deviceId: string, userId: string, fencedAt: number) {
+  await mkdir(join(dir, "state"), { recursive: true });
+  await writeFile(join(dir, "state", "session.json"), JSON.stringify({ deviceId, userId }), {
+    mode: 0o600,
+  });
+  await writeFile(
+    join(dir, "state", "writer-fence.json"),
+    JSON.stringify({ id: "a".repeat(32), deviceId, userId, fencedAt }),
+    { mode: 0o600 },
+  );
+}
+
+async function completeTransfer(
+  runtime: WorkerdInstance,
+  dir: string,
+  matrix: FakeHomeserver,
+  generation: number,
+) {
+  const go = join(dir, "mock-go");
+  const bundle = join(dir, "mock-bundle");
+  await writeOldIdentity(go, "TEST-OLD", matrix.session.userId, Date.now());
+  using db = createGoInbox(join(go, "state", "inbox.db"));
+  db.exec("INSERT INTO journal_meta VALUES ('head',0)");
+  const client = migrationAdmin(() => runtime);
+  await exportGo({ source: go, output: bundle, generation });
+  await stageImport(client, bundle);
+  await promoteBundle(client, bundle, generation);
+  return generation + 1;
+}
+
+async function configs(origin: string, dir: string, pins: JsonObject = {}) {
   const inbox = {
     ...worker("beeper-inbox", app("./entry.ts")),
     ...objects({ ACCOUNT: "BeeperAccount", CODEX: "CodexRelay", LINEAR: "LinearMetadata" }),
     vars: {
       BEEPER_MATRIX_ORIGIN: origin,
+      BEEPER_INBOX_BRIDGE_ROOMS: JSON.stringify(pins),
       BEEPER_INBOX_PUBLIC_ORIGIN: accountOrigin,
       BEEPER_INBOX_ADMIN_TOKEN: adminToken,
       BEEPER_INBOX_MCP_TOKEN: agentToken,
@@ -858,16 +913,24 @@ function canonical(value: JsonValue): string {
 }
 const b64 = (item: string) => Buffer.from(item, "base64url").toString("base64").replace(/=+$/, "");
 
-async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver) {
+async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver, recoverUpload = false) {
   const { userId, deviceId, accessToken, homeserver } = matrix.session;
   const signing = generateKeyPairSync("ed25519");
   const publicKey = b64(signing.publicKey.export({ format: "jwk" }).x!);
   const keyId = "ed25519:" + publicKey;
+  const master = generateKeyPairSync("ed25519");
+  const masterPublic = b64(master.publicKey.export({ format: "jwk" }).x!);
+  const masterId = "ed25519:" + masterPublic;
+  const self = { user_id: userId, usage: ["self_signing"], keys: { [keyId]: publicKey } };
+  const selfSignature = sign(null, Buffer.from(canonical(self)), master.privateKey)
+    .toString("base64")
+    .replace(/=+$/, "");
   const upload = await matrix.fetch(homeserver + "/_matrix/client/v3/keys/device_signing/upload", {
     method: "POST",
     headers: { authorization: "Bearer " + accessToken, "content-type": "application/json" },
     body: JSON.stringify({
-      self_signing_key: { user_id: userId, usage: ["self_signing"], keys: { [keyId]: publicKey } },
+      master_key: { user_id: userId, usage: ["master"], keys: { [masterId]: masterPublic } },
+      self_signing_key: { ...self, signatures: { [userId]: { [masterId]: selfSignature } } },
     }),
   });
   assert.equal(upload.status, 200);
@@ -881,11 +944,27 @@ async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver) {
     count: 0,
     etag: "0",
   });
+  if (recoverUpload)
+    matrix.injectFault(
+      (request) => new URL(request.url).pathname.endsWith("/keys/upload"),
+      { kind: "reply", response: () => Response.json({ unexpected: true }) },
+      1,
+      "after",
+    );
   const handover = await json<{ state: string; stage: string }>(runtime, "/admin/session", "PUT", {
     setupId: "offline-setup",
     session: matrix.session,
   });
-  assert.deepEqual([handover.state, handover.stage], ["pending", "verification"]);
+  if (recoverUpload) {
+    assert.deepEqual([handover.state, handover.stage], ["pending", "keys"]);
+    const parked = await json<{ cryptoEffects: { upload: boolean } }>(runtime, "/admin/status");
+    assert.equal(parked.cryptoEffects.upload, true);
+    await assert.rejects(json(runtime, "/admin/crypto/reconcile", "POST", { deviceId: "OTHER" }));
+    const result = await json<{ upload: boolean }>(runtime, "/admin/crypto/reconcile", "POST", {
+      deviceId,
+    });
+    assert.equal(result.upload, false);
+  } else assert.deepEqual([handover.state, handover.stage], ["pending", "verification"]);
   const device = await json<JsonObject>(runtime, "/admin/device");
   delete device.signatures;
   delete device.unsigned;
@@ -905,6 +984,21 @@ async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver) {
     base64,
   });
   assert.equal(installed.state, "verified");
+  return async (other: string) => {
+    const client = createMatrixClient(matrix.session, { fetch: matrix.fetch });
+    const data = await client.request("POST", "/_matrix/client/v3/keys/query", {
+      device_keys: { [userId]: [other] },
+    });
+    assert.ok(isRecord(data) && isRecord(data.device_keys) && isRecord(data.device_keys[userId]));
+    const record = data.device_keys[userId][other] as JsonObject;
+    const { signatures: _signatures, unsigned: _unsigned, ...content } = record;
+    const signature = sign(null, Buffer.from(canonical(content)), signing.privateKey)
+      .toString("base64")
+      .replace(/=+$/, "");
+    await client.request("POST", "/_matrix/client/v3/keys/signatures/upload", {
+      [userId]: { [other]: { ...content, signatures: { [userId]: { [keyId]: signature } } } },
+    });
+  };
 }
 
 void test(
@@ -946,8 +1040,14 @@ void test(
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-assembled-crypto-"));
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = {
+        configs: await configs(local.origin, dir, {
+          [room]: fakeBridgePin(matrix.session.userId, bridgeUser, "whatsapp"),
+        }),
+        readyTimeoutMs: 50_000,
+      };
       let runtime = await harness.start(options);
+      let currentToken = agentToken;
       const call = async <T>(name: string, input: unknown) => {
         const result = await json<{
           result: { structuredContent?: T; isError?: boolean; content?: unknown };
@@ -961,7 +1061,7 @@ void test(
             method: "tools/call",
             params: { name, arguments: input },
           },
-          agentToken,
+          currentToken,
         );
         assert.ok(result.result.structuredContent, JSON.stringify(result.result));
         return result.result.structuredContent;
@@ -990,13 +1090,30 @@ void test(
         assert.equal(result.kind, "message");
         return result.message?.body;
       };
-      await verify(runtime, matrix);
+      const signOwnerDevice = await verify(runtime, matrix, true);
       for (const peer of peers) await flush(peer);
-      await json(runtime, "/admin/mode", "PUT", { mode: "live", expectedGeneration: 0 });
+      await signOwnerDevice("OWNER-OTHER");
+      await assert.rejects(
+        json(runtime, "/admin/mode", "PUT", { mode: "live", expectedGeneration: 0 }),
+      );
+      const generation = await completeTransfer(runtime, dir, matrix, 0);
+      await json(runtime, "/admin/mode", "PUT", { mode: "live", expectedGeneration: generation });
       await waitFor(
         () => json<InboxAdminStatus>(runtime, "/admin/status"),
         ({ lastSyncOk }) => Boolean(lastSyncOk),
       );
+      const previousUpload = await runtime.fetch(runtime.origin + "/media/uploads", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + currentToken,
+          "content-type": "text/plain",
+          "x-beeper-filename": "previous.txt",
+          "content-length": "8",
+        },
+        body: "old token".slice(0, 8),
+      });
+      assert.equal(previousUpload.status, 201, await previousUpload.clone().text());
+      const previousHandle = ((await previousUpload.json()) as { upload_id: string }).upload_id;
       const input = {
         room_id: room,
         text: "A private fixture message",
@@ -1010,10 +1127,27 @@ void test(
         accepted.promise,
         pending.then(() => assert.fail("The fixture PUT did not land")),
       ]);
-      for (const peer of peers) assert.equal((await decrypt(peer, 0))?.body, input.text);
+      for (const peer of peers)
+        assert.equal(
+          (
+            await decrypt(peer, 0).catch((error: unknown) => {
+              throw new Error("Decrypt failed for " + peer.deviceId, { cause: error });
+            })
+          )?.body,
+          input.text,
+        );
       await runtime.stop();
       assert.equal(await pending, "interrupted");
-      runtime = await harness.start(options);
+      currentToken = "rotated-offline-agent";
+      runtime = await harness.start({ ...options, vars: { BEEPER_INBOX_MCP_TOKEN: currentToken } });
+      await assert.rejects(
+        call("send_file", {
+          room_id: room,
+          upload_id: previousHandle,
+          idempotency_key: "old-capability",
+        }),
+      );
+
       const results = await Promise.all([
         call<{ event_id: string }>("send_message", input),
         call<{ event_id: string }>("send_message", input),
@@ -1027,11 +1161,12 @@ void test(
         matrix.addDevice({ userId: matrix.session.userId, deviceId: "OWNER-NEW" }),
       ];
       for (const peer of newPeers) await flush(peer);
+      await signOwnerDevice("OWNER-NEW");
       await json(runtime, "/admin/sweep", "POST", {});
       const upload = await runtime.fetch(runtime.origin + "/media/uploads", {
         method: "POST",
         headers: {
-          authorization: "Bearer " + agentToken,
+          authorization: "Bearer " + currentToken,
           "content-type": "text/plain",
           "x-beeper-filename": "fixture.txt",
           "content-length": "11",
@@ -1066,6 +1201,21 @@ void test(
         event_id: results[0].event_id,
         key: "👍",
       });
+      matrix.injectTimelineEvent(room, {
+        type: "m.bridge",
+        state_key: "fake.bridge",
+        sender: bridgeUser,
+        origin_server_ts: Date.now(),
+        content: { protocol: { id: "whatsapp" }, bridgebot: bridgeUser },
+      });
+      await assert.rejects(
+        call("send_message", {
+          room_id: room,
+          text: "changed descriptor",
+          idempotency_key: "forged-bridge",
+        }),
+      );
+      assert.equal(matrix.sends.length, 3);
     } finally {
       await harness.close();
       await local.close();
@@ -1124,9 +1274,18 @@ void test(
       return id;
     });
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = {
+        configs: await configs(local.origin, dir),
+        vars: { BEEPER_SWEEP_MS: "8000" },
+        readyTimeoutMs: 50_000,
+      };
       let runtime = await harness.start(options);
-      const status = () => json<InboxAdminStatus>(runtime, "/admin/status");
+      const status = () =>
+        json<
+          InboxAdminStatus & {
+            coverage?: { state: string };
+          }
+        >(runtime, "/admin/status");
       assert.equal((await status()).device.state, "empty");
       assert.equal(
         (await http(runtime, "/admin/status", "GET", undefined, agentToken)).status,
@@ -1141,11 +1300,19 @@ void test(
         expectedGeneration: 0,
       });
       await json(runtime, "/admin/pusher", "PUT", { enabled: true });
-      await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      await waitFor(
+        status,
+        ({ lastSyncOk, coverage }) => Boolean(lastSyncOk) && coverage?.state === "covered",
+      );
       assert.equal(fakes.slack.messages.length, 0);
       state = await json(runtime, "/admin/mode", "PUT", {
-        mode: "live",
+        mode: "off",
         expectedGeneration: state.generation,
+      });
+      const generation = await completeTransfer(runtime, dir, matrix, state.generation);
+      state = await json(runtime, "/admin/mode", "PUT", {
+        mode: "live",
+        expectedGeneration: generation,
         consumers: {
           ...Object.fromEntries(feedNames.map((name) => [name, true])),
           "linear-issue-metadata": true,
@@ -1297,6 +1464,62 @@ void test(
       await harness.close();
       await local.close();
       await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+void test(
+  "assembled workerd measures retained journal promotion",
+  { timeout: 180_000 },
+  async (t) => {
+    let matrix: FakeHomeserver;
+    const local = await listenLocal((request) => matrix.handle(request));
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-retained-promotion-"));
+    try {
+      const go = join(dir, "go");
+      const bundle = join(dir, "bundle");
+      const now = Date.now();
+      const retained = process.env.BEEPER_RETAINED_PROFILE === "1" ? 100_000 : 10_000;
+      await writeOldIdentity(go, "PROFILE-OLD", matrix.session.userId, now);
+      using db = createGoInbox(join(go, "state", "inbox.db"));
+      db.prepare(`INSERT INTO journal
+      WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<?)
+      SELECT n,n,'!profile:example.test','$retained-' || n,'@person:example.test',
+        0,'m.text','retained message',NULL,?,?,0,0,0,0,NULL,0 FROM numbers`).run(
+        retained,
+        now,
+        now,
+      );
+      db.prepare("INSERT INTO journal_meta VALUES ('head',?)").run(retained);
+      const runtime = await harness.start({
+        configs: await configs(local.origin, dir),
+        readyTimeoutMs: 50_000,
+      });
+      await verify(runtime, matrix);
+      await exportGo({ source: go, output: bundle, generation: 0 });
+      const admin = migrationAdmin(() => runtime);
+      const imports = await stageImport(admin, bundle);
+      const anchor = imports.find((item) => item.kind === "journal");
+      assert.ok(anchor);
+      const before = performance.now();
+      assert.equal((await admin.promoteImport(anchor.id, 0)).state, "promoted");
+      const elapsed = performance.now() - before;
+      const status = await json<InboxAdminStatus>(runtime, "/admin/status");
+      assert.equal(status.journalHead, retained);
+      assert.equal(status.generation, 1);
+      t.diagnostic(
+        "Promoted " +
+          retained.toLocaleString("en") +
+          " retained records in " +
+          elapsed.toFixed(0) +
+          " ms",
+      );
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { recursive: true, force: true });
     }
   },
 );

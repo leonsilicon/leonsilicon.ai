@@ -28,6 +28,8 @@ export interface RoomEncryptionContext {
   roomId: string;
   /** The authenticated bridge recipient when the room is bridged. */
   expectedBridgeUserId?: string;
+  /** Pinned by proving the recovery-derived signature on this device at enrollment. */
+  ownerSelfSigningKey?: string;
   joinedUsers: readonly string[];
   algorithm: "m.megolm.v1.aes-sha2";
   historyVisibility: "invited" | "joined" | "shared" | "world_readable";
@@ -53,7 +55,7 @@ export interface MatrixCryptoDevice {
     fetchSession: (version: string) => Promise<unknown>,
   ): Promise<boolean>;
   encryptMessage(input: OutboundMessage): Promise<JsonObject>;
-  /** Recheck the recipients and policy immediately before the first event PUT. */
+  /** Recheck the recipients and policy immediately before each event PUT. */
   assertOutboundCurrent(
     room: RoomEncryptionContext,
     sessionId: string,

@@ -27,7 +27,7 @@ import {
   type OutboundMessage,
   type OutboundRoom,
 } from "#outbound";
-import { flushOutgoing, initializeEffects, isJsonObject } from "#outgoing";
+import { flushOutgoing, initializeEffects, isJsonObject, settled } from "#outgoing";
 import {
   initializeRoomKeyAges,
   pruneRoomStore,
@@ -66,6 +66,8 @@ export interface CryptoDevice extends MatrixCryptoDevice {
   flushBackup(send: Send): Promise<boolean>;
   prune(send: Send, options?: KeyRetentionOptions): Promise<KeyRetentionStats>;
   stats(): CryptoDeviceStats;
+  reconcileUpload(send: Send): Promise<void>;
+  abandonClaim(userId: string, deviceId: string): void;
 }
 
 class PersistentCryptoDevice implements CryptoDevice {
@@ -100,15 +102,27 @@ class PersistentCryptoDevice implements CryptoDevice {
     return flushOutgoing(this.#machine, send, this.#storage.sql);
   }
 
+  reconcileUpload(send: Send) {
+    return flushOutgoing(this.#machine, send, this.#storage.sql, {
+      ...this.#who,
+      ...this.identity(),
+    });
+  }
+
+  abandonClaim(userId: string, deviceId: string) {
+    settled(this.#storage.sql, "claim", JSON.stringify([userId, deviceId]));
+  }
+
   async receive(slice: SyncCryptoInput): Promise<void> {
-    this.#requireStoreCapacity();
+    const encoded = JSON.stringify(slice.toDevice);
+    this.#requireStoreCapacity(new TextEncoder().encode(encoded).length * 3);
     const c = loadMatrixCrypto();
     using lists = new c.DeviceLists(
       slice.deviceLists.changed.map((id) => new c.UserId(id)),
       slice.deviceLists.left.map((id) => new c.UserId(id)),
     );
     const processed = await this.#machine.receiveSyncChanges(
-      JSON.stringify(slice.toDevice),
+      encoded,
       lists,
       new Map(Object.entries(slice.oneTimeKeyCounts)),
       slice.unusedFallbackKeyTypes === undefined
@@ -185,6 +199,7 @@ class PersistentCryptoDevice implements CryptoDevice {
     sessionId: string,
     fetchSession: (version: string) => Promise<unknown>,
   ) {
+    this.#requireStoreCapacity();
     return restoreSession(this.#machine, roomId, sessionId, fetchSession);
   }
 
@@ -246,8 +261,9 @@ class PersistentCryptoDevice implements CryptoDevice {
     };
   }
 
-  #requireStoreCapacity() {
-    if (this.stats().growthGuardReached)
+  #requireStoreCapacity(projectedBytes = 0) {
+    const { recordBytes, wasmMemoryBytes } = this.stats();
+    if (estimatedBytes(recordBytes, wasmMemoryBytes) + projectedBytes >= 88 * MiB)
       throw new Error("Matrix crypto store reached its growth guard");
   }
 }

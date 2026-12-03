@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import {
   feedNames,
   isJsonObject,
   type JsonValue,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { readBundle, readChunks } from "#bundle";
-import { encodeLine, position, requireMigration, sha256 } from "#format";
+import { encodeLine, position, requireMigration } from "#format";
 import { ambiguousSend, applyFileRecord, checkRow, rowKey } from "#state";
+
+const digest = (value: JsonValue) => createHash("sha256").update(encodeLine(value)).digest("hex");
 
 export async function inspectBundle(directory: string, targetDeviceId?: string) {
   const manifests = await readBundle(directory);
@@ -15,16 +18,30 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   const seqs = new Map<number, string>();
   const revs = new Set<number>();
   const journal = new Map<string, { seq: number; rev: number }>();
+  const evictions = new Map<string, { seq: number; rev: number }>();
+  let journalFloor = 0;
   const journalPayloads = new Map<string, string>();
   const statusCounts = { pending: 0, unknown: 0, failed: 0, sent: 0 };
   const counts: Record<string, number> = {};
   let foreignSends = 0;
   let holds = 0;
+  const metadataHolds: string[] = [];
   let head = 0;
   let coveredSince = 0;
   for (const manifest of manifests) {
     for await (const { records } of readChunks(directory, manifest)) {
       for (const record of records) {
+        if (record.type === "writer-fence") continue;
+        if (record.type === "metadata-hold") {
+          metadataHolds.push(record.path);
+          holds++;
+          continue;
+        }
+        if (record.type === "journal-eviction") {
+          requireMigration(!evictions.has(record.eventId), "Duplicate journal eviction.");
+          evictions.set(record.eventId, { seq: record.seq, rev: record.rev });
+          continue;
+        }
         if (record.type === "hold") {
           holds++;
           continue;
@@ -37,7 +54,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
         const row = checkRow(table, record.row);
         const key = `${table}:${rowKey(table, row)}`;
         requireMigration(!hashes.has(key), "Duplicate migration row.");
-        hashes.set(key, { kind: manifest.kind, digest: await sha256(encodeLine(row)) });
+        hashes.set(key, { kind: manifest.kind, digest: digest(row) });
         counts[table] = (counts[table] ?? 0) + 1;
         if (table === "journal") {
           const { seq, rev, event_id: eventId } = row;
@@ -60,11 +77,18 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
             received_at: _receivedAt,
             ...payload
           } = row;
-          journalPayloads.set(eventId, await sha256(encodeLine(payload)));
+          journalPayloads.set(eventId, digest(payload));
         }
         if (table === "journal_meta" && row.key === "head") {
           requireMigration(position(row.value), "Invalid journal head.");
           head = row.value;
+        }
+        if (table === "journal_meta" && row.key === "floor") {
+          requireMigration(
+            position(row.value) && row.value <= first.journalHead,
+            "Invalid journal floor.",
+          );
+          journalFloor = row.value;
         }
         if (table === "journal_meta" && row.key === "covered_since") {
           requireMigration(position(row.value), "Invalid journal coverage.");
@@ -79,6 +103,11 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
       }
     }
   }
+  for (const [id, eviction] of evictions)
+    requireMigration(
+      eviction.rev <= journalFloor && !journal.has(id) && !seqs.has(eviction.seq),
+      "Journal eviction conflicts with retained history.",
+    );
   requireMigration(head === first.journalHead, "Journal head differs from manifest.");
   const feeds: Record<
     string,
@@ -150,12 +179,13 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   for (const [name, value] of files) {
     hashes.set(name, {
       kind: name.startsWith("slack22grokbot/") ? "grok" : "feed",
-      digest: await sha256(encodeLine(value)),
+      digest: digest(value),
     });
   }
   return {
     hashes,
     journal,
+    evictions,
     journalPayloads,
     files,
     manifests,
@@ -171,6 +201,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
       statusCounts,
       foreignSends,
       holds,
+      ...(metadataHolds.length ? { metadataHolds } : {}),
     },
   };
 }

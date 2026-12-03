@@ -15,6 +15,20 @@ import { httpStatus, matrixPath } from "#matrix";
 import { decodeMessage, formatMessage, isRedacted, related, type Message } from "#message";
 import type { InboxAccount, InboxMatrix } from "#ports";
 
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right))
+    return (
+      left.length === right.length && left.every((value, index) => sameJson(value, right[index]))
+    );
+  if (!isJsonObject(left) || !isJsonObject(right)) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]))
+  );
+}
+
 type Converted = { raw: MatrixEnvelope; message: Message | null; error?: string };
 
 export class InboxHistory {
@@ -128,6 +142,28 @@ export class InboxHistory {
       }
       return { raw, message: decodeMessage(raw, body, this.userId) };
     }).catch(() => ({ raw, message: null, error: "crypto unavailable" }));
+  }
+
+  async findSent(roomId: string, txn: string, wire: { eventType: string; content: JsonObject }) {
+    const page = await this.matrix.messages({
+      roomId,
+      cursor: "",
+      direction: "backward",
+      limit: 100,
+    });
+    const matches = page.events.flatMap((event) => {
+      if (!isJsonObject(event)) return [];
+      const raw = checkMatrixEnvelope(event, { source: "room_bucket", roomId });
+      return raw &&
+        raw.sender === this.userId &&
+        raw.stateKey === undefined &&
+        raw.outerType === wire.eventType &&
+        raw.unsigned?.transaction_id === txn &&
+        sameJson(raw.content, wire.content)
+        ? [raw.eventId]
+        : [];
+    });
+    return matches.length === 1 ? matches[0] : null;
   }
 
   async read(roomId: string, eventId: string, rawReadback = false): Promise<Converted> {

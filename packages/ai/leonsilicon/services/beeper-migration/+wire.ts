@@ -8,6 +8,8 @@ export {
   migrationKinds,
   readWireExport,
   sha256,
+  writerFence,
+  type WriterFence,
   type RowTable,
   type StateRecord,
 } from "#format";

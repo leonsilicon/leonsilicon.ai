@@ -6,6 +6,8 @@ import {
 import { loadMatrixCrypto, type OlmMachine } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 
+import { CryptoRequestDeferred, CryptoRequestParked } from "#errors";
+
 export const matrixClient = "/_matrix/client/v3";
 type Outgoing = Awaited<ReturnType<OlmMachine["outgoingRequests"]>>[number];
 type Send = MatrixTransport["request"];
@@ -13,15 +15,6 @@ type Send = MatrixTransport["request"];
 /** The bound Matrix transport returns parsed JSON. */
 export function isJsonObject(value: unknown): value is JsonObject {
   return isRecord(value);
-}
-
-export class CryptoRequestParked extends Error {
-  readonly operation: "upload" | "claim";
-
-  constructor(operation: "upload" | "claim") {
-    super("A Matrix key " + operation + " requires reconciliation");
-    this.operation = operation;
-  }
 }
 
 export function isDefiniteRejection(error: unknown): boolean {
@@ -50,9 +43,15 @@ export async function digest(value: string): Promise<string> {
   ).toHex();
 }
 
-export async function flushOutgoing(machine: OlmMachine, send: Send, sql?: SqlStorage) {
+export async function flushOutgoing(
+  machine: OlmMachine,
+  send: Send,
+  sql?: SqlStorage,
+  reconciliation?: { userId: string; deviceId: string; ed25519: string; curve25519: string },
+) {
   const c = loadMatrixCrypto();
   const requests = await machine.outgoingRequests();
+  let sawUpload = false;
   try {
     for (const request of requests) {
       if (request instanceof c.KeysQueryRequest) {
@@ -62,29 +61,73 @@ export async function flushOutgoing(machine: OlmMachine, send: Send, sql?: SqlSt
           await send("POST", matrixClient + "/keys/query", requestBody(request)),
         );
       } else if (request instanceof c.KeysUploadRequest) {
+        sawUpload = true;
         const body = requestBody(request);
-        const key = "this-device";
-        if (sql?.exec("SELECT 1 FROM beeper_crypto_effect WHERE kind = 'upload'").toArray().length)
-          throw new CryptoRequestParked("upload");
+        const key = "this-device:" + (await digest(request.body));
+        const pending = sql
+          ?.exec<{ effect_key: string }>(
+            "SELECT effect_key FROM beeper_crypto_effect WHERE kind='upload' LIMIT 1",
+          )
+          .toArray()[0]?.effect_key;
+        if (pending) {
+          if (!reconciliation || pending !== key) throw new CryptoRequestParked("upload");
+          const { userId, deviceId, ed25519, curve25519 } = reconciliation;
+          const profile = await send("POST", matrixClient + "/keys/query", {
+            device_keys: { [userId]: [deviceId] },
+          });
+          if (
+            !isJsonObject(profile) ||
+            !isJsonObject(profile.device_keys) ||
+            (isJsonObject(profile.failures) && Object.keys(profile.failures).length)
+          )
+            throw new CryptoRequestParked("upload");
+          const devices = profile.device_keys[userId];
+          if (!isJsonObject(devices)) throw new CryptoRequestParked("upload");
+          const advertised = devices[deviceId];
+          if (
+            advertised !== undefined &&
+            (!isJsonObject(advertised) ||
+              !isJsonObject(advertised.keys) ||
+              advertised.user_id !== userId ||
+              advertised.device_id !== deviceId ||
+              advertised.keys["ed25519:" + deviceId] !== ed25519 ||
+              advertised.keys["curve25519:" + deviceId] !== curve25519)
+          )
+            throw new CryptoRequestParked("upload");
+        }
         reserve(sql, "upload", key);
         let response: unknown;
         try {
           response = await send("POST", matrixClient + "/keys/upload", body);
         } catch (error) {
-          if (!sql || isDefiniteRejection(error)) {
+          if (
+            !sql ||
+            (!pending && (isDefiniteRejection(error) || error instanceof CryptoRequestDeferred))
+          ) {
             settled(sql, "upload", key);
             throw error;
           }
           throw new CryptoRequestParked("upload");
         }
-        if (!isJsonObject(response) || !isJsonObject(response.one_time_key_counts))
-          throw new Error("Invalid Matrix keys upload response");
+        if (
+          !isJsonObject(response) ||
+          !isJsonObject(response.one_time_key_counts) ||
+          Object.values(response.one_time_key_counts).some(
+            (count) => !Number.isSafeInteger(count) || Number(count) < 0,
+          )
+        )
+          throw new CryptoRequestParked("upload");
         await acknowledge(machine, request, response);
         settled(sql, "upload", key);
       }
       // Room shares are dispatched only from the room-scoped send path, after its roster check.
       // Interactive verification and unsolicited transfers have no worker-side authorization.
     }
+    if (
+      !sawUpload &&
+      sql?.exec("SELECT 1 FROM beeper_crypto_effect WHERE kind='upload' LIMIT 1").toArray().length
+    )
+      throw new CryptoRequestParked("upload");
   } finally {
     for (const request of requests) request.free();
   }

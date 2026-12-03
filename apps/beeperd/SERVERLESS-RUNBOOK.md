@@ -76,31 +76,31 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
 
 ## Transfer the writer
 
-1. **Leon in person** authorizes the cutover. Keep the Worker in shadow while quiescing every old extension and both old client producers. Stop old Socket Mode and drain approved actions and unknown receipts. Keep the old credentials and device intact. Arrange a receive-only daemon with `BEEPERD_SERVICES=none`. Verify the old client's watchdog cannot resume any writes by opening its old tools.
+1. **Leon in person** authorizes the cutover. Keep the Worker in shadow while quiescing every old extension and both old client producers. Stop old Socket Mode and drain approved actions and unknown receipts. Keep the old credentials and device intact. Build the fence-aware binary with `vpr -w build:beeperd` and install it by hand on the old writer host before the switch. Update each watchdog and agent entrypoint to use that same binary and state directory. The fence disables extensions when they restart. Verify that the old device still receives and that each former producer receives a writer-fenced refusal when calling its Matrix write tools.
 
    Once the old clients have been quiesced, run these commands on the old writer host. Set `BEEPERD_BIN` to its current binary and `GO_HOME` to its existing device state directory.
 
    ```sh
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop
-   BEEPERD_HOME="$GO_HOME" BEEPERD_SERVICES=none "$BEEPERD_BIN" start
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence engage
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" start
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" status
    ```
 
-2. Confirm the old writers are fenced and record that boundary using a synchronized clock. Carry the resulting `FENCE_AT` value into the Worker session. Leave the Worker in shadow long enough to complete the last sync. Turn it off and record the target generation `IMPORT_GEN` from its status. Export the final Go SQLite and consumer state from the old host or a secure snapshot copy while the old delivery writers remain fenced. Pass explicit Codex and repair paths if present and use the authorized bundle transfer.
+2. Check that `status` reports the same fence ID and old device as `writer-fence engage`. The old host's clock must be synchronized. Keep `state/writer-fence.json` with the private snapshot. The Go export includes the matching device fence, and promotion records it with the imported generation. Leave the Worker in shadow long enough to complete the last sync. Turn it off and record the target generation `IMPORT_GEN` from its status. Export the final Go SQLite and consumer state from the old host or a secure snapshot copy while the old delivery writers remain fenced. Pass explicit Codex and repair paths if present and use the authorized bundle transfer.
 
    ```sh
-   FENCE_AT=$(node -p 'Date.now()')
    vpx _beeper-inbox status
    vpx _beeper-inbox mode off --generation "$GEN"
    vpx _beeper-inbox status
    vpx _beeper-inbox migration export-go --source "$GO_HOME" --output "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN"
    vpx _beeper-inbox migration audit --source "$PRIVATE_RUN/final-go" --baseline "$PRIVATE_RUN/shadow" --device "$WORKER_DEVICE"
    vpx _beeper-inbox migration stage --source "$PRIVATE_RUN/final-go"
-   vpx _beeper-inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN" --shadow-fence-at "$FENCE_AT"
+   vpx _beeper-inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN"
    vpx _beeper-inbox status
    ```
 
-   Resolve any quarantined Matrix or Slack effects from the same old device or exact provider readback. A tail operation at or before the recorded fence requires reconciliation in the old snapshot. Read back each existing destination and root, including private channels. A successful promotion advances the generation. Verify the imported journal head and consumer cursors before opening writes.
+   Resolve any quarantined Matrix or Slack effects from the same old device or exact provider readback. A tail operation at or before the recorded fence requires reconciliation in the old snapshot. Read back each existing destination and root, including private channels. A successful promotion advances the generation. Verify the imported journal head, consumer cursors and `writerTransfer` status before opening writes.
 
 3. **Leon in person** switches the Grok Slack app from Socket Mode to HTTP interactivity at `https://slack22grokbot.leonsilicon.ai/slack/interactivity`. Confirm delivery to the separate signed Slack Events API on `linear-slack.leonsilicon.ai`. Preserve the former configuration. Configure both agent gateways with the documented remote MCP settings and separate scoped route and repair credentials. Set `BEEPER_REMOTE_MCP=1` in both gateways and the two Hermes MCP subprocesses. Keep the existing MCP server names and use these commands with the installed adapter path.
 
@@ -109,7 +109,9 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
    python3 "$HERMES_HOME/plugins/leon/agent_threads/remote_stdio.py" grok
    ```
 
-4. **Leon in person** approves the first live send and the first Slack card answer. Enable only the first authorized feed and the verified account writer. Repeat the mode command with the current generation and an explicit `--enable` list after validating each consumer. A missing setting or unreconciled import blocks that consumer.
+4. Configure `BEEPER_INBOX_BRIDGE_ROOMS` as a JSON object keyed by approved Matrix room ID. Each value binds the normalized `network`, joined `bridge` user ID, authorized state event `sender`, `stateKey` and `type`. Confirm these coordinates independently with Leon before entering them. The Worker requires a device signature under the owner's enrolled self-signing key before sharing with a second owner device.
+
+   **Leon in person** approves the first live send and the first Slack card answer. Enable only the first authorized feed and the verified account writer. Repeat the mode command with the current generation and an explicit `--enable` list after validating each consumer. A missing setting or unreconciled import blocks that consumer.
 
    ```sh
    vpx _beeper-inbox mode live --generation "$PROMOTED_GEN" --yes --enable whatsapp2slack
@@ -120,11 +122,12 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
 
 ## Roll back
 
-1. **Leon in person** authorizes the rollback and any Slack app change. Fence all Worker outputs before re-enabling the old clients. Poll authenticated status until in-flight work settles or is quarantined. Keep unresolved consumers paused. Export Worker progress and another old receive-only snapshot while old outputs remain fenced.
+1. **Leon in person** authorizes the rollback and any Slack app change. Fence all Worker outputs before re-enabling the old clients. Poll authenticated status until `effects.inFlight` is zero. Run `drain-account` while off to read back scopes with a pending account-data PUT. Exports include unresolved metadata scopes as holds. A rollback preview refuses any remaining hold, so keep the old writer fenced until those receipts have been resolved. Keep unresolved external consumers paused. Export Worker progress and another old receive-only snapshot while old outputs remain fenced.
 
    ```sh
    vpx _beeper-inbox mode off --generation "$LIVE_GEN"
    vpx _beeper-inbox status
+   vpx _beeper-inbox drain-account
    vpx _beeper-inbox migration export-worker --output "$PRIVATE_RUN/reverse"
    vpx _beeper-inbox migration export-go --source "$GO_HOME" --output "$PRIVATE_RUN/reverse-baseline" --generation "$OFF_GEN"
    ```
@@ -136,5 +139,5 @@ The assembled fixture starts local Wrangler with a temporary SQLite, Queue and R
    vpx _beeper-inbox migration prepare-rollback --source "$PRIVATE_RUN/reverse" --baseline "$PRIVATE_RUN/reverse-baseline" --cutover "$PRIVATE_RUN/final-go" --device "$OLD_DEVICE" --output "$PRIVATE_RUN/restore"
    ```
 
-3. Review provider receipts and compare the staged database to the old writer's exact path. On the old host, with its daemon and clients quiesced, back up its data directory with its existing permissions. Install the reconciled `state/inbox.db` and consumer state files from `$PRIVATE_RUN/restore`. Preserve the old `session.json`, crypto database and pickle key. Restore the old Grok manifest and Socket Mode and set `BEEPER_REMOTE_MCP=0` in both agent runtimes before restarting them. Start with the old inbox and re-enable only reconciled consumers. Confirm one writer and no repeated sink receipt.
+3. Review provider receipts and compare the staged database to the old writer's exact path. On the old host, with its daemon and clients quiesced, back up its data directory with its existing permissions. Install the reconciled `state/inbox.db` and consumer state files from `$PRIVATE_RUN/restore`. Preserve the old `session.json`, crypto database and pickle key. Restore the old Grok manifest and Socket Mode and set `BEEPER_REMOTE_MCP=0` in both agent runtimes before restarting them. With the Worker still off, stop the old receive-only daemon and run `BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence release`. Start with the old inbox and re-enable only reconciled consumers. Confirm one writer and no repeated sink receipt.
 4. **Leon in person** retires the old Matrix device only after the agreed retention and rollback window. Retire temporary exports and credentials per the agreed retention policy after confirming the replacement reader and writer are healthy.

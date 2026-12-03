@@ -32,10 +32,14 @@ import {
   type ToolResult,
   type ToolOutput,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
-import { openCryptoDevice } from "@-/ai.leonsilicon.services.beeper-crypto-device";
+import {
+  CryptoRequestParked,
+  openCryptoDevice,
+} from "@-/ai.leonsilicon.services.beeper-crypto-device";
 import {
   BeeperInbox,
   CheckedMetadataWriter,
+  metadataAttempts,
   SendLedger,
   createInboxMatrix,
   type InboxAccount,
@@ -55,7 +59,6 @@ import {
   codexObject,
   defaultAppId,
   defaultMatrixOrigin,
-  inboxPrincipal,
   linearObject,
   modeOff,
   type Settings,
@@ -69,6 +72,9 @@ import {
   type SealedSession,
 } from "#device";
 import { StateMigration } from "#migration";
+import type { WriterFence } from "@-/ai.leonsilicon.services.beeper-migration/wire";
+
+type WriterTransfer = { dataset: string; fence: WriterFence; generation: number };
 
 type Gates = Partial<Record<ConsumerName, boolean>>;
 
@@ -77,6 +83,7 @@ interface Setup {
   identity: MatrixIdentity;
   keysUploaded: boolean;
   signatureUploaded: boolean;
+  ownerSelfSigningKey?: string;
   backupVersion?: string;
   verifiedAt?: number;
 }
@@ -179,7 +186,12 @@ export class BeeperAccount extends DurableObject<Settings> {
   async consumerMode(consumer: ConsumerName): Promise<AccountMode> {
     const { mode, generation } = await this.mode();
     return {
-      mode: mode === "live" && this.#gates()[consumer] === true ? "live" : "off",
+      mode:
+        this.ctx.storage.kv.get("writer-transfer") &&
+        mode === "live" &&
+        this.#gates()[consumer] === true
+          ? "live"
+          : "off",
       generation,
     };
   }
@@ -221,6 +233,7 @@ export class BeeperAccount extends DurableObject<Settings> {
       verified: Boolean(setup?.verifiedAt && !signed_out),
       enabled:
         mode === "live" &&
+        Boolean(this.ctx.storage.kv.get("writer-transfer")) &&
         !signed_out &&
         (purpose === "inbox" ||
           gates[
@@ -232,10 +245,10 @@ export class BeeperAccount extends DurableObject<Settings> {
     };
   }
 
-  private async freshRoom(client: MatrixClient, owner: string, roomId: string) {
+  private async freshRoom(client: MatrixClient, owner: string, roomId: string, forWrite = false) {
     const joined = Object.keys(await client.joinedMembers(roomId));
     if (!joined.includes(owner)) return null;
-    const bridges: { type: string; stateKey: string; content: JsonObject }[] = [];
+    const bridges: { type: string; stateKey: string; sender: string; content: JsonObject }[] = [];
     let encrypted = false;
     let name: string | null = null;
     await client.roomState(roomId, (event) => {
@@ -247,7 +260,12 @@ export class BeeperAccount extends DurableObject<Settings> {
         bridges.length < 16 &&
         event.stateKey !== undefined
       )
-        bridges.push({ type: event.outerType, stateKey: event.stateKey, content: event.content });
+        bridges.push({
+          type: event.outerType,
+          stateKey: event.stateKey,
+          sender: event.sender,
+          content: event.content,
+        });
     });
     const preferred = bridges.filter(({ type }) => type === "m.bridge");
     const candidates = preferred.length ? preferred : bridges;
@@ -259,9 +277,40 @@ export class BeeperAccount extends DurableObject<Settings> {
       typeof bridge?.bridgebot === "string" && bridge.bridgebot.startsWith("@")
         ? bridge.bridgebot
         : null;
+    if (forWrite) {
+      const input: unknown = JSON.parse(this.env.BEEPER_INBOX_BRIDGE_ROOMS ?? "{}");
+      if (!isJsonObject(input)) return null;
+      const pin = Object.hasOwn(input, roomId) ? input[roomId] : undefined;
+      if (pin !== undefined || bridge) {
+        if (
+          !isJsonObject(pin) ||
+          !bridgeSender ||
+          !joined.includes(bridgeSender) ||
+          pin.network !== network ||
+          pin.bridge !== bridgeSender ||
+          pin.sender !== candidates[0]?.sender ||
+          pin.stateKey !== candidates[0]?.stateKey ||
+          pin.type !== candidates[0]?.type ||
+          bridges.length >= 16
+        )
+          return null;
+      }
+      if (encrypted && !bridgeSender && joined.length > 1) return null;
+    }
     const roomType = bridge?.["com.beeper.room_type"] ?? bridge?.["com.beeper.room_type.v2"];
     const isDirect = roomType === "dm" || (joined.length === 2 && !name);
-    return { roomId, name, network, bridgeSender, isDirect, encrypted, joined };
+    const ownerSelfSigningKey = this.#setup()?.ownerSelfSigningKey;
+    if (forWrite && encrypted && !ownerSelfSigningKey) return null;
+    return {
+      roomId,
+      name,
+      network,
+      bridgeSender,
+      isDirect,
+      encrypted,
+      joined,
+      ownerSelfSigningKey,
+    };
   }
 
   private async openComponents() {
@@ -329,7 +378,7 @@ export class BeeperAccount extends DurableObject<Settings> {
           : null;
       },
       senderNames: (ids) => controller.senderNames(ids),
-      sendRoom: (roomId) => this.freshRoom(client, userId, roomId),
+      sendRoom: (roomId) => this.freshRoom(client, userId, roomId, true),
       writer: (purpose) => this.writer(purpose),
       deviceRevision: (_roomId, joined) => controller.deviceRevision(joined),
       watchBridge: (input) => controller.afterSend(input),
@@ -386,7 +435,39 @@ export class BeeperAccount extends DurableObject<Settings> {
     else kv.put("media-retention", { next: now + 86_400_000, index: 0 });
   }
 
-  async status(): Promise<InboxAdminStatus> {
+  private effectStatus() {
+    const sends = (this.#ledger ??= new SendLedger(this.ctx.storage)).ambiguousOperations();
+    return {
+      inFlight: this.#mutations,
+      sends,
+      accountData: Array.from(metadataAttempts(this.ctx.storage), ({ path }) => path).slice(
+        0,
+        1000,
+      ),
+    };
+  }
+
+  async drainAccount() {
+    if (this.#changing || this.#exporting || this.#mutations || this.modeState().mode !== "off")
+      throw new Error("Account must be off and idle to drain writes");
+    this.#changing = true;
+    try {
+      if ([...metadataAttempts(this.ctx.storage)].length)
+        await (await this.components()).metadata.reconcilePending();
+      return this.effectStatus();
+    } finally {
+      this.#changing = false;
+    }
+  }
+
+  async status(): Promise<
+    InboxAdminStatus & {
+      effects?: ReturnType<BeeperAccount["effectStatus"]>;
+      writerTransfer?: WriterTransfer;
+      coverage?: ReturnType<AccountController["coverage"]>;
+      cryptoEffects?: { upload: boolean; claims: { userId: string; deviceId: string }[] };
+    }
+  > {
     const setup = this.#setup();
     if (!setup) return { ...modeOff, device: { state: "empty" }, pusherEnabled: false };
     const { mode, generation, signed_out } = this.modeState();
@@ -406,6 +487,13 @@ export class BeeperAccount extends DurableObject<Settings> {
           };
     const coverage = this.controller().coverage();
     const head = await this.controller().journalHead();
+    const cryptoEffects = this.ctx.storage.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='beeper_crypto_effect'",
+      )
+      .toArray().length
+      ? this.cryptoEffectStatus()
+      : undefined;
     return {
       mode: signed_out ? "off" : mode,
       generation,
@@ -415,6 +503,10 @@ export class BeeperAccount extends DurableObject<Settings> {
       directoryRevision: head.directoryRevision,
       coveredSince: coverage.coveredSince,
       pendingKeys: coverage.waitingForKeys,
+      coverage,
+      cryptoEffects,
+      effects: this.effectStatus(),
+      writerTransfer: this.ctx.storage.kv.get<WriterTransfer>("writer-transfer"),
       ...(coverage.lastSuccessfulSync === null ? {} : { lastSyncOk: coverage.lastSuccessfulSync }),
     };
   }
@@ -505,11 +597,50 @@ export class BeeperAccount extends DurableObject<Settings> {
       await this.controller().withCrypto(async (device) => {
         const latest = this.#setup()!;
         if (latest.keysUploaded) return;
-        await device.crypto.flush(device.client.request);
+        try {
+          await device.crypto.flush(device.client.request);
+        } catch (error) {
+          if (error instanceof CryptoRequestParked) return;
+          throw error;
+        }
         this.ctx.storage.kv.put(setupKey, { ...latest, keysUploaded: true });
       });
     }
     return (await this.status()).device;
+  }
+
+  private cryptoEffectStatus() {
+    const rows = this.ctx.storage.sql.exec<{ kind: string; effect_key: string }>(
+      "SELECT kind,effect_key FROM beeper_crypto_effect ORDER BY kind,effect_key LIMIT 1025",
+    );
+    let upload = false;
+    const claims: { userId: string; deviceId: string }[] = [];
+    for (const { kind, effect_key } of rows) {
+      if (kind === "upload") upload = true;
+      else if (kind === "claim") {
+        const [userId, deviceId] = JSON.parse(effect_key) as [string, string];
+        claims.push({ userId, deviceId });
+      }
+    }
+    return { upload, claims };
+  }
+
+  async reconcileCrypto(input: { deviceId: string; claim?: { userId: string; deviceId: string } }) {
+    const setup = this.#setup();
+    if (!setup || setup.identity.deviceId !== input.deviceId)
+      throw new Error("Crypto reconciliation requires the original device");
+    return this.controller().withCrypto(async (device) => {
+      if (input.claim) {
+        device.crypto.abandonClaim?.(input.claim.userId, input.claim.deviceId);
+      } else {
+        if (!device.crypto.reconcileUpload) throw new Error("Crypto reconciliation unavailable");
+        await device.crypto.reconcileUpload(device.client.request);
+        const current = this.#setup()!;
+        if (!current.keysUploaded)
+          this.ctx.storage.kv.put(setupKey, { ...current, keysUploaded: true });
+      }
+      return this.cryptoEffectStatus();
+    });
   }
 
   async device() {
@@ -547,8 +678,17 @@ export class BeeperAccount extends DurableObject<Settings> {
     if (!setup?.keysUploaded || (await this.mode()).mode === "live")
       throw new Error("Device setup unavailable");
     const { client, crypto, session } = await this.loadDevice();
-    await uploadDeviceSignature(client, session, signed, crypto.identity());
-    this.ctx.storage.kv.put(setupKey, { ...this.#setup()!, signatureUploaded: true });
+    const ownerSelfSigningKey = await uploadDeviceSignature(
+      client,
+      session,
+      signed,
+      crypto.identity(),
+    );
+    this.ctx.storage.kv.put(setupKey, {
+      ...this.#setup()!,
+      signatureUploaded: true,
+      ownerSelfSigningKey,
+    });
   }
 
   async installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus> {
@@ -617,6 +757,12 @@ export class BeeperAccount extends DurableObject<Settings> {
       }
       if (this.ctx.storage.kv.get("migration-active"))
         throw new Error("Finish the staged migration first");
+      const transfer = this.ctx.storage.kv.get<WriterTransfer>("writer-transfer");
+      if (
+        input.mode === "live" &&
+        (!transfer || (previous.mode !== "live" && transfer.generation !== previous.generation))
+      )
+        throw new Error("The imported old writer transfer is required before enabling live writes");
       const requested = input.consumers ?? {};
       const previousGates = this.#gates();
       const gates: Gates =
@@ -631,8 +777,13 @@ export class BeeperAccount extends DurableObject<Settings> {
       // Close local effects before doing RPC. The downstream gate reads this durable state.
       this.ctx.storage.kv.put("consumer-gates", input.mode === "live" ? gates : {});
       const actual = await controller.setMode(input.mode, previous.generation);
-      const ambiguous = (this.#ledger ??= new SendLedger(this.ctx.storage)).ambiguousOperations();
-      if (this.#mutations) ambiguous.push("account-in-flight");
+      if (previous.mode === "live" && actual.mode !== "live")
+        this.ctx.storage.kv.delete("writer-transfer");
+      const effects = this.effectStatus();
+      const ambiguous = effects.sends;
+      if (effects.inFlight) ambiguous.push("account-in-flight");
+      if (effects.accountData.length) ambiguous.push("matrix-account-data");
+
       const targets =
         previous.mode !== actual.mode && actual.mode !== "live"
           ? (Object.keys(previousGates) as ConsumerName[])
@@ -720,12 +871,12 @@ export class BeeperAccount extends DurableObject<Settings> {
     return inbox.callInbox("list_conversations", { ...input, refresh: false });
   }
 
-  async media(request: Request) {
+  async media(request: Request, capability: string) {
     if (!this.writer("inbox").enabled) return new Response(null, { status: 503 });
     return this.track(async () => {
       const { media } = await this.components();
       return createMediaHandler(media, async () =>
-        this.writer("inbox").enabled ? inboxPrincipal : null,
+        this.writer("inbox").enabled ? capability : null,
       )(request);
     });
   }
@@ -748,7 +899,7 @@ export class BeeperAccount extends DurableObject<Settings> {
     const gate = this.writer("codex");
     if (!gate.enabled || !gate.verified) return { allowed: false, generation: gate.generation };
     const { client, userId } = await this.loadDevice();
-    const room = await this.freshRoom(client, userId, roomId);
+    const room = await this.freshRoom(client, userId, roomId, true);
     const current = this.writer("codex");
     return {
       allowed: Boolean(
@@ -819,6 +970,10 @@ export class BeeperAccount extends DurableObject<Settings> {
     } finally {
       this.#exporting = false;
     }
+  }
+
+  retryCoverage(kind: "sync" | "directory") {
+    return this.controller().retryBlockedCoverage(kind);
   }
 
   async refreshDirectory() {

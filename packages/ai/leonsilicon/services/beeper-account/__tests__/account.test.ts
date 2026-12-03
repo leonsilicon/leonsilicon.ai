@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { CryptoRequestParked } from "@-/ai.leonsilicon.services.beeper-crypto-device/errors";
 import type {
   JsonObject,
   JournalWake,
@@ -62,10 +63,16 @@ function setup() {
   const server = createFakeHomeserver({ syncWire: { roomsFirst: true } });
   const trace: (string | null)[] = [];
   const history = { requests: 0 };
+  let beforeNextSync: (() => void) | undefined;
   const client = createMatrixClient(server.session, {
     fetch: async (request, init) => {
       const url = new URL(request instanceof Request ? request.url : request.toString());
-      if (url.pathname.endsWith("/sync")) trace.push(url.searchParams.get("since"));
+      if (url.pathname.endsWith("/sync")) {
+        trace.push(url.searchParams.get("since"));
+        const before = beforeNextSync;
+        beforeNextSync = undefined;
+        before?.();
+      }
       if (url.pathname.endsWith("/messages")) history.requests++;
       return server.fetch(request, init);
     },
@@ -142,6 +149,7 @@ function setup() {
     keys,
     trace,
     history,
+    crypto,
     wakes,
     run,
     cursor,
@@ -156,8 +164,93 @@ function setup() {
     dropNextWake() {
       dropWake = true;
     },
+    beforeNextSync(run: () => void) {
+      beforeNextSync = run;
+    },
   };
 }
+
+void test("shadow bootstrap covers every message after its recorded cutoff", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.beforeNextSync(() => {
+      f.clock.advance(1);
+      f.say("$during-bootstrap-first", "first");
+      f.clock.advance(1);
+      f.say("$during-bootstrap-second", "second");
+    });
+    await f.open("shadow");
+    f.restart();
+    await f.account.requestSync({ reason: "tool" });
+    assert.equal(f.account.coverage().state, "covered");
+    assert.deepEqual(
+      (await f.account.changes({ after: 0 })).entries.map((entry) => entry.eventId),
+      ["$during-bootstrap-first", "$during-bootstrap-second"],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("a redaction target lookup failure leaves another room ingesting", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room);
+    f.server.addRoom(other);
+    await f.open("shadow");
+    f.say("$original", "original");
+    await f.account.requestSync({ reason: "tool" });
+    const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    await client.redact(room, "$original", "redact-once");
+    f.say("$other-room", "independent message", other);
+    f.server.injectFault(
+      (request) => decodeURIComponent(new URL(request.url).pathname).endsWith("/event/$original"),
+      { kind: "reply", response: () => Response.json({ errcode: "M_FORBIDDEN" }, { status: 403 }) },
+      10,
+    );
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    f.clock.advance(2_000);
+    await f.run();
+    assert.deepEqual(
+      (await f.account.changes({ after: 0, roomId: other })).entries.map((entry) => entry.eventId),
+      ["$other-room"],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+void test("a bridge receipt that sync sees before the watch remains available", async () => {
+  const f = setup();
+  try {
+    f.server.addRoom(room, { bridgeBot: sender });
+    f.server.setSendStatus(room, "FAIL_PERMANENT");
+    await f.open();
+    const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    const { eventId } = await client.sendEvent(room, "m.room.message", "early-status", {
+      msgtype: "m.text",
+      body: "message",
+    });
+    assert.equal(
+      (await client.bridgeStatus(room, sender, eventId)).receipt?.status,
+      "FAIL_PERMANENT",
+    );
+    await f.account.requestSync({ reason: "tool" });
+    f.restart();
+    await f.account.afterSend({
+      roomId: room,
+      eventId,
+      bridgeSender: sender,
+      generation: (await f.account.mode()).generation,
+    });
+    await f.run();
+    assert.equal(f.account.bridgeStatus(room, eventId)?.status, "FAIL_PERMANENT");
+  } finally {
+    f.database.close();
+  }
+});
 
 void test("Go journal positions, edit-first, confirmed redaction, replay and sparse cursors", async () => {
   const f = setup();
@@ -427,6 +520,7 @@ void test("directory matches Go bridge aliases, tags, mutes and snapshot freshne
     f.server.setRoomAccountData(room, "m.tag", { tags: { z: {}, a: {} } });
     f.server.setAccountData("m.direct", { [sender]: [room] });
     await f.open();
+    const scanned = f.history.requests;
     const found = f.account.roomRecord(room);
     assert.ok(found);
     assert.deepEqual(
@@ -496,6 +590,7 @@ void test("directory matches Go bridge aliases, tags, mutes and snapshot freshne
         "a-b-c",
       ],
     );
+    assert.equal(f.history.requests, scanned);
   } finally {
     f.database.close();
   }
@@ -545,4 +640,157 @@ void test("stale cursor recovers against an established room anchor and repeated
   } finally {
     f.database.close();
   }
+});
+
+void test("a terminal room gap survives eviction while unrelated rooms keep their room-scoped cursor", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.server.addRoom(other);
+  await f.open("shadow");
+  for (let n = 0; n < 60; n++) f.say("$isolated-" + n, "blocked room");
+  f.say("$unrelated", "available", other);
+  const cursor = f.cursor();
+  f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+    kind: "reply",
+    response: () => Response.json({ chunk: [] }),
+  });
+  await f.account.requestSync({ reason: "tool" });
+  f.restart();
+  f.clock.advance(2_000);
+  await f.run();
+  assert.notEqual(f.cursor(), cursor);
+  assert.equal(f.account.coverage().oldestGap?.roomId, room);
+  assert.equal(
+    (await f.account.changes({ after: 0, roomId: other })).entries[0]?.eventId,
+    "$unrelated",
+  );
+  await assert.rejects(f.account.changes({ after: 0, roomId: room }), /coverage_gap/);
+  assert.equal(await f.account.retryBlockedCoverage(), true);
+  for (let n = 0; n < 5 && f.account.coverage().oldestGap; n++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  assert.equal((await f.account.changes({ after: 0, roomId: room })).entries.length, 60);
+});
+
+void test("a scoped late key binds an unknown imported session after periodic retries expire", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room, { encrypted: true });
+  await f.open("shadow");
+  f.server.injectTimelineEvent(room, {
+    type: "m.room.encrypted",
+    event_id: "$imported-late",
+    sender,
+    content: { session_id: "import-retry" },
+    origin_server_ts: f.clock.now(),
+  });
+  await f.account.requestSync({ reason: "tool" });
+  const head = (await f.account.journalHead()).head;
+  f.database.prepare("UPDATE pending_key SET attempts=5,session_id=''").run();
+  f.database.prepare("UPDATE journal SET attempts=5 WHERE pending=1").run();
+  assert.equal(f.account.coverage().exhaustedKeys, 1);
+  f.restart();
+  f.server.queueToDevice({ type: "m.room_key", sender, content: { session_id: "import-retry" } });
+  await f.account.requestSync({ reason: "tool" });
+  const row = (await f.account.changes({ after: head, roomId: room })).entries[0];
+  assert.deepEqual([row?.seq, row?.rev, row?.text], [head, head + 1, "decrypted"]);
+});
+
+void test("redacting active edits restores the previous verified source at the original sequence", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  f.say("$base", "original");
+  for (const [id, body] of [
+    ["$edit-one", "one"],
+    ["$edit-two", "two"],
+  ]) {
+    f.clock.advance(1);
+    f.say(id, body, room, sender, {
+      "m.relates_to": { rel_type: "m.replace", event_id: "$base" },
+      "m.new_content": { msgtype: "m.text", body },
+    });
+  }
+  await f.account.requestSync({ reason: "tool" });
+  const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+  for (const [index, target, text] of [
+    [0, "$edit-two", "one"],
+    [1, "$edit-one", "original"],
+  ] as const) {
+    f.restart();
+    await client.redact(room, target, "redact-" + index);
+    await f.account.requestSync({ reason: "tool" });
+    const row = (await f.account.changes({ after: 3 + index, roomId: room })).entries[0];
+    assert.deepEqual(
+      [row?.seq, row?.rev, row?.text, row?.edited],
+      [1, 4 + index, text, index === 0],
+    );
+  }
+});
+
+void test("a parked device upload and exhausted crypto request allowance leave sync checkpointed", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  let requests = 0;
+  f.crypto.flush = async (send) => {
+    for (let i = 0; i < 20; i++) {
+      await send("POST", "/_matrix/client/v3/keys/query", { device_keys: {} });
+      requests++;
+    }
+    throw new CryptoRequestParked("upload");
+  };
+  await f.open("shadow");
+  assert.ok(f.cursor());
+  assert.ok(requests > 0 && requests <= 15);
+  f.crypto.flush = async () => {
+    throw new CryptoRequestParked("upload");
+  };
+  f.restart();
+  f.say("$after-parked-keys", "received");
+  f.clock.advance(1_000);
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(
+    (await f.account.changes({ after: 0, roomId: room })).entries[0]?.eventId,
+    "$after-parked-keys",
+  );
+});
+
+void test("retention records exact evictions for rows in the transferred journal", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+  f.say("$aged-cutover", "expires after seven days");
+  await f.account.requestSync({ reason: "tool" });
+  f.database.prepare("INSERT INTO journal_meta VALUES ('transfer_head',1)").run();
+  f.clock.advance(8 * 86_400_000);
+  await f.run();
+  const row = f.database.prepare("SELECT event_id,seq,rev FROM journal_eviction").get();
+  assert.deepEqual({ ...row }, { event_id: "$aged-cutover", seq: 1, rev: 1 });
+  assert.equal((await f.account.changes({ after: 0 })).floor, 1);
+});
+
+void test("a failed backup upload cannot skip independently verified pruning", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  let pruned = 0;
+  let triedBackup = 0;
+  Object.assign(f.crypto, {
+    async prune() {
+      pruned++;
+    },
+    async flushBackup() {
+      triedBackup++;
+      throw new Error("backup upload unavailable");
+    },
+  });
+  await f.open("shadow");
+  f.clock.advance(60_000);
+  await f.run();
+  assert.equal(triedBackup, 1);
+  assert.equal(pruned, 1);
 });

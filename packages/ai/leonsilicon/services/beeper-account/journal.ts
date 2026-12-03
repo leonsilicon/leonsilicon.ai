@@ -7,7 +7,7 @@ import {
   type JsonObject,
   type MatrixEnvelope,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
-import { selectOne, type AccountStorage } from "#storage";
+import { decodeStored, selectOne, type AccountStorage } from "#storage";
 
 export const pendingAttempts = 5;
 export const pendingCadence = 60_000;
@@ -161,6 +161,56 @@ export class Journal {
     );
   }
 
+  rememberSource(message: JournalMessage) {
+    const { roomId, eventId, sourceId, ts, replaces } = message;
+    const redacted = selectOne(
+      this.storage.sql.exec(
+        "SELECT 1 FROM redaction_target WHERE room_id=? AND event_id IN (?,?)",
+        roomId,
+        eventId,
+        sourceId,
+      ),
+    );
+    if (redacted) return false;
+    const data = {
+      ...message,
+      text: this.redactText(message.text),
+      html: message.html === null ? null : this.redactText(message.html),
+    };
+    this.storage.sql.exec(
+      "INSERT OR IGNORE INTO journal_message_source VALUES (?,?,?,?,?,?)",
+      roomId,
+      eventId,
+      sourceId,
+      ts,
+      Number(Boolean(replaces)),
+      JSON.stringify(data),
+    );
+    const spill = selectOne(
+      this.storage.sql.exec(
+        "SELECT 1 FROM journal_message_source WHERE room_id=? AND original_id=? AND edited=1 LIMIT 1 OFFSET 12",
+        roomId,
+        eventId,
+      ),
+    );
+    if (spill) {
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO journal_source_truncated VALUES (?,?)",
+        roomId,
+        eventId,
+      );
+      this.storage.sql.exec(
+        `DELETE FROM journal_message_source WHERE rowid IN (
+        SELECT rowid FROM journal_message_source WHERE room_id=? AND original_id=? AND edited=1
+        ORDER BY ts DESC,source_id DESC LIMIT -1 OFFSET 12
+      )`,
+        roomId,
+        eventId,
+      );
+    }
+    return true;
+  }
+
   /** Called in the same transaction as source deduplication and the staged-event checkpoint. */
   record(message: JournalMessage, now: number): void {
     const {
@@ -187,6 +237,7 @@ export class Journal {
         (!old.pending && !replaces))
     )
       return;
+    if (!this.rememberSource(message)) return;
     if (
       replaces &&
       old?.editTs != null &&
@@ -273,6 +324,48 @@ export class Journal {
       eventId,
       now,
     );
+    const active = selectOne(
+      this.storage.sql.exec<{ event_id: string }>(
+        "SELECT event_id FROM journal WHERE room_id=? AND edit_id=? AND redacted=0",
+        roomId,
+        eventId,
+      ),
+    );
+    this.storage.sql.exec(
+      "DELETE FROM journal_message_source WHERE room_id=? AND source_id=?",
+      roomId,
+      eventId,
+    );
+    if (active) {
+      const source = selectOne(
+        this.storage.sql.exec<{ payload: string }>(
+          `SELECT payload FROM journal_message_source
+         WHERE room_id=? AND original_id=? AND (edited=1 OR NOT EXISTS (
+          SELECT 1 FROM journal_source_truncated WHERE room_id=? AND original_id=?
+         )) ORDER BY edited DESC,ts DESC,source_id DESC LIMIT 1`,
+          roomId,
+          active.event_id,
+          roomId,
+          active.event_id,
+        ),
+      );
+      const message = source ? decodeStored<JournalMessage>(source.payload) : undefined;
+      this.storage.sql.exec(
+        `UPDATE journal SET rev=?,type=?,text=?,html=?,reply_to=?,attachments=?,edited=?,edit_ts=?,edit_id=?
+         WHERE room_id=? AND event_id=?`,
+        this.#next(),
+        message?.type ?? "",
+        message?.text ?? "",
+        message?.html ?? null,
+        message?.replyTo ?? null,
+        message?.attachments ?? 0,
+        Number(Boolean(message?.replaces)),
+        message?.replaces ? message.ts : null,
+        message?.replaces ? message.sourceId : null,
+        roomId,
+        active.event_id,
+      );
+    }
     const old = this.#find(eventId);
     if (!old || (old.roomId === roomId && !old.redacted))
       this.storage.sql.exec(
@@ -289,6 +382,16 @@ export class Journal {
       eventId,
     );
     this.storage.sql.exec("DELETE FROM pending_key WHERE event_id = ?", eventId);
+    this.storage.sql.exec(
+      "DELETE FROM journal_message_source WHERE room_id=? AND original_id=?",
+      roomId,
+      eventId,
+    );
+    this.storage.sql.exec(
+      "DELETE FROM journal_source_truncated WHERE room_id=? AND original_id=?",
+      roomId,
+      eventId,
+    );
   }
 
   pending(event: MatrixEnvelope, sessionId: string, now: number): void {
@@ -395,8 +498,21 @@ export class Journal {
       ),
     ];
     let floor = this.position("floor");
+    const transferHead = this.position("transfer_head");
     for (const row of rows) {
       this.storage.sql.exec("DELETE FROM pending_key WHERE event_id=?", row.event_id);
+      if (row.seq <= transferHead)
+        this.storage.sql.exec(
+          "INSERT OR REPLACE INTO journal_eviction VALUES (?,?,?)",
+          row.event_id,
+          row.seq,
+          row.rev,
+        );
+      this.storage.sql.exec("DELETE FROM journal_message_source WHERE original_id=?", row.event_id);
+      this.storage.sql.exec(
+        "DELETE FROM journal_source_truncated WHERE original_id=?",
+        row.event_id,
+      );
       this.storage.sql.exec("DELETE FROM journal WHERE seq=?", row.seq);
       floor = Math.max(floor, row.rev);
     }

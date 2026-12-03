@@ -52,6 +52,16 @@ function pathFor(userId: string, input: MetadataTarget) {
   throw new InboxToolError("bad_argument", "unsupported metadata scope");
 }
 
+export function metadataAttempts(db: InboxDatabase, limit = 1000) {
+  db.sql.exec(
+    "CREATE TABLE IF NOT EXISTS inbox_metadata_attempt (path TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+  );
+  return db.sql.exec<{ path: string; digest: string }>(
+    "SELECT path,digest FROM inbox_metadata_attempt ORDER BY path LIMIT ?",
+    limit,
+  );
+}
+
 /** Account-side PUT/GET and durable ambiguity resolution, shared by both publisher ports. */
 export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount {
   private readonly active = new Set<string>();
@@ -66,6 +76,18 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     db.sql.exec(
       "CREATE TABLE IF NOT EXISTS inbox_metadata_attempt (path TEXT PRIMARY KEY, digest TEXT NOT NULL)",
     );
+  }
+
+  async reconcilePending() {
+    for (const { path, digest } of metadataAttempts(this.db, 16)) {
+      const result = await this.read(path);
+      if (this.matches(result, digest))
+        this.db.sql.exec(
+          "DELETE FROM inbox_metadata_attempt WHERE path=? AND digest=?",
+          path,
+          digest,
+        );
+    }
   }
 
   private async read(path: string): Promise<MetadataRead> {
@@ -127,6 +149,9 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
         if (pending.digest === digest) return "verified";
       }
       if (!this.mayWrite(writer, input)) return "not_attempted";
+      const before = await this.read(path);
+      if (!this.mayWrite(writer, input) || before.state === "unavailable") return "not_attempted";
+      if (this.matches(before, digest)) return "verified";
       this.db.sql.exec(
         "INSERT INTO inbox_metadata_attempt (path, digest) VALUES (?, ?)",
         path,

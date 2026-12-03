@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,9 +11,14 @@ import {
   prepareRollback,
   stageImport,
 } from "@-/ai.leonsilicon.services.beeper-migration";
-import { overlayJournal, sendDisposition } from "@-/ai.leonsilicon.services.beeper-migration/wire";
+import {
+  migrationKinds,
+  overlayJournal,
+  sendDisposition,
+  type StateRecord,
+} from "@-/ai.leonsilicon.services.beeper-migration/wire";
 import { inspectBundle } from "#audit";
-import { readHeader } from "#bundle";
+import { readHeader, writeKind } from "#bundle";
 import { row, setupGo, setupMarkers } from "#__tests__/fixtures";
 
 test("Go WAL snapshot, sequence and revision fidelity, all seven feed states, Grok progress and rollback", async (t) => {
@@ -209,4 +214,70 @@ test("shadow keeps the canonical prefix, applies ordered edits and redactions on
     sendDisposition({ ...reservation, row: { ...reservation.row, status: "sent" } }),
     "deduplicate",
   );
+});
+
+test("rollback accepts exact aged-out cutover evidence and refuses a missing row or a parked metadata scope", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "beeper-aged-cutover-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const old = join(dir, "cutover");
+  const baseline: StateRecord[] = [
+    {
+      type: "row",
+      table: "journal",
+      row: row("$aged", { seq: 1, rev: 3, received_at: Date.now() - 8 * 86_400_000 }),
+    },
+    { type: "row", table: "journal", row: row("$kept", { seq: 2, rev: 2 }) },
+    { type: "row", table: "journal_meta", row: { key: "head", value: 3 } },
+  ];
+  const write = async (
+    path: string,
+    sourceDeviceId: string,
+    journal: StateRecord[],
+    holds: StateRecord[] = [],
+  ) => {
+    await mkdir(path);
+    for (const kind of migrationKinds)
+      await writeKind(
+        path,
+        kind,
+        { datasetId: "test-bundle", sourceDeviceId, generation: 3, journalHead: 3 },
+        kind === "journal" ? journal : kind === "sends" ? holds : [],
+      );
+  };
+  const floor: StateRecord = {
+    type: "row",
+    table: "journal_meta",
+    row: { key: "floor", value: 3 },
+  };
+  const eviction: StateRecord = { type: "journal-eviction", eventId: "$aged", seq: 1, rev: 3 };
+  await write(old, "DAEMON", baseline);
+  for (const [name, journal, holds, accepted] of [
+    ["valid", [...baseline.slice(1), floor, eviction], [], true],
+    ["missing", [...baseline.slice(1), floor], [], false],
+    [
+      "parked",
+      [...baseline.slice(1), floor, eviction],
+      [
+        {
+          type: "metadata-hold",
+          path: "/_matrix/client/v3/user/%40a%3Atest/rooms/%21r%3Atest/account_data/ai.leonsilicon.linear.project",
+          digest: "a".repeat(64),
+        },
+      ],
+      false,
+    ],
+  ] as [string, StateRecord[], StateRecord[], boolean][]) {
+    const candidate = join(dir, name);
+    await write(candidate, "WORKER", journal, holds);
+    const check = prepareRollback({
+      candidate,
+      baseline: old,
+      cutover: old,
+      output: join(dir, "restore"),
+      targetDeviceId: "DAEMON",
+      dryRun: true,
+    });
+    if (accepted) assert.equal((await check).journalHead, 3);
+    else await assert.rejects(check);
+  }
 });

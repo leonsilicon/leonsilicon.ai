@@ -15,6 +15,7 @@ import {
   migrationKinds,
   position,
   requireMigration,
+  writerFence,
   tablesByKind,
   type RowTable,
   type StateRecord,
@@ -211,6 +212,13 @@ export async function exportGo(input: GoExport) {
       "Invalid or missing daemon device identity.",
     );
     const deviceId = session.deviceId;
+    const marker = await jsonFile(join(source, "state", "writer-fence.json"));
+    const fence = marker === undefined ? undefined : writerFence(marker);
+    requireMigration(
+      !fence || (fence.deviceId === deviceId && fence.userId === session.userId),
+      "The old writer fence does not match the exported device.",
+    );
+
     const temp = join(staging, ".inbox.sqlite");
     const db = await copyDatabase(join(source, "state", "inbox.db"), temp);
     let journalHead: number;
@@ -230,6 +238,7 @@ export async function exportGo(input: GoExport) {
         else if (kind === "codex") records = await readCodex(input.codex ?? [], staging);
         else
           records = (function* () {
+            if (kind === "sends" && fence) yield { type: "writer-fence", fence } as const;
             for (const table of tables) yield* tableRecords(db, table, deviceId);
           })();
         await writeKind(staging, kind, origin, records);
