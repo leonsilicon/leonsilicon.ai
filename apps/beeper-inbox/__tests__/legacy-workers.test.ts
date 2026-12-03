@@ -154,6 +154,7 @@ void test("Grok roster matches the main Worker's list, answer and delete calls o
   const agentId = "fixture-agent";
   const key = `${agentId}/fixture-card`;
   const jwt = `fixture.${Buffer.from(JSON.stringify({ exp: now / 1000 + 50 * 86_400 })).toString("base64url")}.fixture`;
+  let malformedRoster = false;
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     const url = new URL(input);
     assert.equal(url.origin, "https://api2.cursor.sh");
@@ -162,7 +163,12 @@ void test("Grok roster matches the main Worker's list, answer and delete calls o
     calls.push([method, JSON.parse(init.body as string)]);
     switch (method) {
       case "ListGrokBotAgents":
-        return Response.json({ agents: [{ id: "fixture-bot", agentId, name: "Task" }] });
+        return Response.json({
+          agents: [
+            { id: "fixture-bot", agentId, name: "Task" },
+            ...(malformedRoster ? [null] : []),
+          ],
+        });
       case "ListGrokBotAgentStatuses":
         return Response.json({
           statuses: [{ agentId, client: { lastActivityAtMs: String(now) } }],
@@ -226,6 +232,20 @@ void test("Grok roster matches the main Worker's list, answer and delete calls o
     }),
   );
   assert.deepEqual({ list, answer, remove, calls }, MAIN_GROK);
+
+  // The legacy lookup used to stop at the exact match, before inspecting the trailing row.
+  malformedRoster = true;
+  calls.length = 0;
+  const result = await check(
+    "/mcp",
+    rpc("tools/call", { name: "grok_bot_delete", arguments: { bot: "fixture-bot" } }),
+  );
+  assert.deepEqual(
+    calls.map(([method]) => method),
+    root ? ["ListGrokBotAgents", "DeleteGrokBotAgent"] : ["ListGrokBotAgents"],
+  );
+  assert.equal(result[0], 200);
+  assert.equal(result[1].result.isError, !root);
 });
 
 void test("Slack-to-Linear matches main with connected bindings and relay ingress off", async () => {

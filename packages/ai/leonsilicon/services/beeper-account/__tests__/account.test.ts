@@ -1202,6 +1202,79 @@ void test("off-mode retention drops abandoned captures and preserves applied sco
   );
 });
 
+void test("review reproduction: applying a delayed shadow capture restarts plaintext retention", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+
+  // Start from a complete capture whose timeline had to resume in a later activation.
+  const captured = f.clock.now();
+  const from = f.cursor();
+  const record = JSON.stringify({
+    kind: "timeline",
+    event: {
+      roomId: room,
+      eventId: "$delayed-capture",
+      sender,
+      outerType: "m.room.message",
+      content: { msgtype: "m.text", body: "placeholder" },
+      originServerTs: captured,
+    },
+  });
+  f.database
+    .prepare("INSERT INTO sync_round VALUES (100,'sync',?,?,'timeline',?,0,0)")
+    .run(from, from, captured);
+  f.database
+    .prepare("INSERT INTO sync_stage VALUES (100,5,1,?,?,?)")
+    .run(room, record, Buffer.byteLength(record));
+  const day = 86_400_000;
+  f.clock.advance(6 * day);
+  f.restart();
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.database.prepare("SELECT payload FROM sync_stage").get(), undefined);
+  assert.equal(
+    f.database.prepare("SELECT received_at FROM journal WHERE event_id='$delayed-capture'").get()
+      ?.received_at,
+    captured + 6 * day,
+  );
+
+  f.clock.advance(day + 1);
+  f.account.pruneLocalRetention(f.clock.now());
+  const [{ text }] = await f.account.latest({ roomId: room, limit: 1 });
+  assert.equal(text, "placeholder");
+});
+
+void test("review reproduction: aged sender names survive room departure and off-mode pruning", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room, { members: [sender] });
+  await f.open("shadow");
+
+  f.server.injectTimelineEvent(room, {
+    type: "m.room.member",
+    sender,
+    state_key: sender,
+    content: { membership: "join", displayname: "placeholder" },
+    origin_server_ts: f.clock.now(),
+  });
+  await f.account.requestSync({ reason: "tool" });
+  const { userId } = f.server.session;
+  f.server.injectTimelineEvent(room, {
+    type: "m.room.member",
+    sender: userId,
+    state_key: userId,
+    content: { membership: "leave" },
+    origin_server_ts: f.clock.now(),
+  });
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.account.roomRecord(room), undefined);
+  await f.account.setMode("off", 1);
+  f.clock.advance(8 * 86_400_000);
+  f.account.pruneLocalRetention(f.clock.now());
+  assert.deepEqual(await f.account.senderNames([sender]), { [sender]: "placeholder" });
+});
+
 void test("permanent verifier failures park across restarts and reopen only the exact scope", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
