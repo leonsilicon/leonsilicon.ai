@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
+import { GrokRepair, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
 import type { LeonPluginConfig } from "#config";
 
 export class GrokBoxBrowserService {
@@ -23,7 +25,7 @@ export class GrokBoxBrowserService {
     this.config = opts.config;
     this.log = opts.log;
     this.sharedDir = path.join(opts.config.dataDir, "grok-box-browser");
-    mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
+    if (!this.config.beeperRemote) mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
   }
 
   start(): void {
@@ -127,6 +129,40 @@ export class GrokBoxBrowserService {
     }
   }
 
+  private repairClient(): GrokRepair {
+    const remote = this.config.beeperRemote;
+    if (!remote?.repairUrl || !remote.repairToken)
+      throw new Error("Remote repair is not configured.");
+    return new GrokRepair(new RemoteEndpoint(remote.repairUrl, remote.repairToken));
+  }
+
+  private async repairStatus(): Promise<unknown> {
+    if (!this.config.beeperRemote) return this.readRepairStatus();
+    try {
+      return await this.repairClient().status();
+    } catch {
+      return null;
+    }
+  }
+
+  private async repairMessage(detail: string): Promise<string> {
+    if (!this.config.beeperRemote) {
+      this.writeRepairRequest(detail);
+      return grokBoxBrowser.unreachableMessage(detail, this.readRepairStatus(), Date.now());
+    }
+    try {
+      const status = await this.repairClient().request({
+        id: randomUUID(),
+        requestedAt: Date.now(),
+        callerProbe: "unreachable",
+        detail,
+      });
+      return grokBoxBrowser.unreachableMessage(detail, status, Date.now());
+    } catch {
+      return "The Grok box browser is unreachable. Remote repair could not be confirmed.";
+    }
+  }
+
   async ensureSession(params: {
     task?: string;
     channel_id?: string;
@@ -160,11 +196,10 @@ export class GrokBoxBrowserService {
       );
       if (!res.ok) {
         const detail = `HTTP ${res.status}`;
-        this.writeRepairRequest(detail);
         return {
           ok: false,
           task,
-          error: grokBoxBrowser.unreachableMessage(detail, this.readRepairStatus(), Date.now()),
+          error: await this.repairMessage(detail),
         };
       }
       const data = (await res.json()) as { ws?: string; seeded_cookies?: number };
@@ -179,12 +214,15 @@ export class GrokBoxBrowserService {
         ),
       };
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      this.writeRepairRequest(detail);
+      const detail = this.config.beeperRemote
+        ? "broker connection failed"
+        : err instanceof Error
+          ? err.message
+          : String(err);
       return {
         ok: false,
         task,
-        error: grokBoxBrowser.unreachableMessage(detail, this.readRepairStatus(), Date.now()),
+        error: await this.repairMessage(detail),
       };
     }
   }
@@ -211,7 +249,7 @@ export class GrokBoxBrowserService {
       host: `${this.config.grokBoxHost}:${this.config.grokBoxPort}`,
       healthy,
       healthDetail,
-      repairStatus: this.readRepairStatus(),
+      repairStatus: await this.repairStatus(),
       activeTasks: [...this.activeTasks],
     };
   }

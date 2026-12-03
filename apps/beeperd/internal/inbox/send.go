@@ -354,6 +354,9 @@ func explicitKey(args map[string]any) *string {
 // SendMessage sends text into one of Leon's existing conversations, as Leon. fromGrokRelay is true
 // only for the Grok relay inside this daemon, which alone may deliver a handoff to a Grok room.
 func (ib *Inbox) SendMessage(ctx context.Context, args map[string]any, fromGrokRelay bool) (map[string]any, error) {
+	if err := ib.paths.RequireWriter(); err != nil {
+		return nil, err
+	}
 	core, _, err := ib.ready()
 	if err != nil {
 		return nil, err
@@ -445,6 +448,9 @@ func (ib *Inbox) SendMessage(ctx context.Context, args map[string]any, fromGrokR
 
 // SendFile sends a file from Hermes's machine into a conversation.
 func (ib *Inbox) SendFile(ctx context.Context, args map[string]any) (map[string]any, error) {
+	if err := ib.paths.RequireWriter(); err != nil {
+		return nil, err
+	}
 	core, _, err := ib.ready()
 	if err != nil {
 		return nil, err
@@ -571,6 +577,9 @@ func (ib *Inbox) SendFile(ctx context.Context, args map[string]any) (map[string]
 
 // SendReaction reacts to a message.
 func (ib *Inbox) SendReaction(ctx context.Context, args map[string]any) (map[string]any, error) {
+	if err := ib.paths.RequireWriter(); err != nil {
+		return nil, err
+	}
 	core, _, err := ib.ready()
 	if err != nil {
 		return nil, err

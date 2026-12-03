@@ -4,12 +4,24 @@ import { defineConfig } from "vite-plus";
 import flatcap from "eslint-plugin-flatcap";
 
 const www = fileURLToPath(new URL("www", import.meta.url));
+const workspace = fileURLToPath(new URL(".", import.meta.url));
 const ai = "packages/ai/leonsilicon";
+const serviceTests = globSync(
+  [
+    `${ai}/{services,testing}/**/__tests__/*.test.ts`,
+    "apps/{beeper-inbox,beeper-to-slack,slack22grokbot}/__tests__/*.test.ts",
+  ],
+  { cwd: workspace },
+).sort();
 
 // Build each site's HTML entrypoint at its reverse-hostname path in dist/www.
 const pages = globSync("**/*.html", {
   cwd: www,
-  exclude: ["**/node_modules/**"],
+  exclude: [
+    "**/node_modules/**",
+    "ai/leonsilicon/beeper-inbox/**",
+    "ai/leonsilicon/slack22grokbot/**",
+  ],
 }).map((page) => `${www}/${page}`);
 
 export default defineConfig({
@@ -55,12 +67,33 @@ export default defineConfig({
       "**/pylock.toml",
     ],
   },
+  test: {
+    root: workspace,
+    include: [`${ai}/testing/beeper-integrations/__tests__/workspace.vitest.ts`],
+  },
   run: {
     tasks: {
+      "build:beeper-sites": { command: "vp build --config beeper-sites.vite.config.mjs" },
+      "deploy:beeper-inbox": {
+        cache: false,
+        command:
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:beeper-to-slack": {
+        cache: false,
+        command:
+          "tsc --noEmit && cd apps/beeper-to-slack && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:slack22grokbot": {
+        cache: false,
+        command:
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
+      },
       test: {
         cache: false,
         command: [
-          "node --test",
+          // The largest workerd fixtures each open real WASM, SQLite and R2 state.
+          "node --test --test-concurrency=2",
           `${ai}/configs/cloudflare/__tests__/*.test.ts`,
           `${ai}/configs/deploy-targets/__tests__/*.test.ts`,
           `${ai}/configs/env-file/__tests__/*.test.ts`,
@@ -73,18 +106,8 @@ export default defineConfig({
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
-          ...[
-            "autolinear",
-            "dailylinear",
-            "gmail2slack",
-            "grok-bot-roster",
-            "grokbot22zami",
-            "orca-bridge",
-            "orcahermes-device",
-            "slack-as-leon",
-            "slack22linear",
-            "waker",
-          ].map((service) => `${ai}/services/${service}/__tests__/*.test.ts`),
+          "apps/beeper-inbox/__tests__/review-safety.mjs",
+          ...serviceTests,
         ].join(" "),
       },
       typecheck: { command: "tsc --noEmit" },

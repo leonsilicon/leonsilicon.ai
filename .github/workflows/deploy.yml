@@ -9,7 +9,8 @@ name: Deploy
 # mirror commit. The rest of what runs on Hermes Cloud is deployed by hand (DEVELOPMENT.md).
 #
 # Secrets live in the `production` environment, which only main can use: CLOUDFLARE_API_TOKEN (an
-# account-owned token: Workers Scripts edit, Workers Routes edit on leonsilicon.ai, Account Settings read, and Connectivity
+# account-owned token: Workers Scripts edit, Workers Routes edit on leonsilicon.ai, Account Settings read,
+# Queues Write on this account for consumer registration (also permits queue lookup), and Connectivity
 # Directory bind for the cronometer and kvm-pilot Workers' VPC bindings to the Paperclip host), INFISICAL_CLIENT_ID and
 # INFISICAL_CLIENT_SECRET (varlock resolves #slack-as-leon / #slack22linear / #autolinear / #dailylinear / #feedwaker / #gmail2slack / #cronometer / #grok-bot-roster / #grokbot22zami / #kvm-pilot / #todoist-automations,
 # Todoist's API token included, from Infisical), and the CLOUDFLARE_ACCOUNT_ID variable.
@@ -51,10 +52,14 @@ jobs:
           sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # Hold the new scripts through bootstrap and the existing receiver through shadow.
+      # Pushes and manual dispatches use the same gates.
       - name: Choose the Workers
         id: plan
         env:
           BASE: ${{ steps.base.outputs.sha }}
+          BEEPER_CONNECTED_RELEASE: ${{ vars.BEEPER_CONNECTED_RELEASE }}
+          BEEPER_SLACK_INGRESS_RELEASE: ${{ vars.BEEPER_SLACK_INGRESS_RELEASE }}
           ONLY: ${{ inputs.workers }}
         run: |
           targets=packages/ai/leonsilicon/configs/deploy-targets/_deploy-targets.ts

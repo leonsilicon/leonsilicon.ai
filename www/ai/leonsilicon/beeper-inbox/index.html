@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Read Beeper conversations and send approved messages and attachments."
+    />
+    <title>Beeper Inbox · beeper-inbox.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="/"> Beeper Inbox</a>
+      <nav aria-label="On this page"><a href="#connect">Connect</a></nav>
+    </header>
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">beeper-inbox.leonsilicon.ai</p>
+          <h1>Beeper Inbox</h1>
+          <p class="summary">
+            Read Beeper conversations and send approved messages and attachments.
+          </p>
+          <div class="hero-actions">
+            <a class="primary" href="#connect">Connect</a>
+            <span class="health"
+              >Worker status <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+      </div>
+      <section class="guide" id="connect">
+        <h2>Connect over MCP</h2>
+        <div class="guide-body">
+          <p>
+            Add the URL as a Streamable HTTP server in Paperclip or Hermes. Set the
+            <code>Authorization</code> header to <code>Bearer &lt;token&gt;</code> with the scoped
+            token issued by the operator.
+          </p>
+          <div class="snippet">
+            <code id="endpoint">https://beeper-inbox.leonsilicon.ai/mcp</code>
+            <button type="button" aria-describedby="endpoint" data-copy aria-live="polite" hidden>
+              Copy
+            </button>
+          </div>
+          <p>
+            Message reads go directly to the conversation. Send only with Leon’s permission. The
+            status indicator checks Worker availability.
+          </p>
+        </div>
+      </section>
+    </main>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+      mountServicePage();
+    </script>
+  </body>
+</html>

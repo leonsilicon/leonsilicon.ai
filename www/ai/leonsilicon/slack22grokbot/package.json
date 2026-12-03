@@ -1,0 +1,10 @@
+{
+  "name": "@-apps/ai.leonsilicon.slack22grokbot",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {},
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"
+  }
+}

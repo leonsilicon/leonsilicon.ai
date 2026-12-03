@@ -1,0 +1,25 @@
+{
+  "name": "@-/ai.leonsilicon.services.grok-box-repair",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#bootstrap": "./bootstrap.ts",
+    "#http": "./http.ts",
+    "#repair": "./repair.ts",
+    "#store": "./store.ts",
+    "#tailscale": "./tailscale.ts",
+    "#worker": "./worker.ts"
+  },
+  "exports": {
+    ".": "./+.ts",
+    "./worker": "./+worker.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
+  }
+}

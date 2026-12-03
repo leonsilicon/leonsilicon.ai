@@ -1,0 +1,23 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-to-slack",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#channel": "./channel.ts",
+    "#decisions": "./decisions.ts",
+    "#feed": "./feed.ts",
+    "#format": "./format.ts",
+    "#settings": "./settings.ts",
+    "#state": "./state.ts",
+    "#transport": "./transport.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

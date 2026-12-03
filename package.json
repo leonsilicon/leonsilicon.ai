@@ -10,7 +10,9 @@
       "www/**"
     ],
     "catalog": {
+      "@cloudflare/workers-types": "5.20261201.1",
       "@krzysztofkobra/orca-mcp": "0.1.1",
+      "@matrix-org/matrix-sdk-crypto-wasm": "19.1.0",
       "@modelcontextprotocol/sdk": "1.32.2",
       "@paperclipai/plugin-sdk": "2026.1117.0",
       "@todoist/automations-cli": "2.2.0",
@@ -18,9 +20,12 @@
       "@varlock/cloudflare-integration": "1.6.3",
       "@varlock/infisical-plugin": "2.1.3",
       "citty": "0.1.6",
+      "citty-universal": "0.2.2",
       "eslint-plugin-flatcap": "0.1.0",
+      "fake-indexeddb": "6.2.7",
       "jose": "6.2.17",
       "openai": "7.45.1",
+      "react-native-indexeddb-sqlite": "0.2.0",
       "typescript": "7.0.2",
       "varlock": "1.24.0",
       "vite-plus": "1.5.0",
@@ -48,5 +53,8 @@
   "engines": {
     "node": ">=24"
   },
-  "packageManager": "bun@1.4.4"
+  "packageManager": "bun@1.4.4",
+  "patchedDependencies": {
+    "fake-indexeddb@6.2.7": "patches.gen/fake-indexeddb@6.2.7.patch"
+  }
 }

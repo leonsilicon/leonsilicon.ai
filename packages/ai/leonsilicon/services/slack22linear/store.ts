@@ -621,10 +621,17 @@ export class Store {
     );
   }
 
-  dueJobs(now: number, limit: number): Job[] {
+  dueJobs(now: number, limit: number, lane?: "legacy" | "relay"): Job[] {
+    const filter =
+      lane === "legacy"
+        ? " AND kind NOT IN ('relay-grok','relay-codex')"
+        : lane === "relay"
+          ? " AND kind IN ('relay-grok','relay-codex')"
+          : "";
+
     return this.#sql
       .exec(
-        `SELECT id, kind, payload, attempts FROM queue WHERE not_before <= ? ORDER BY created_at, id LIMIT ?`,
+        `SELECT id, kind, payload, attempts FROM queue WHERE not_before <= ?${filter} ORDER BY created_at, id LIMIT ?`,
         now,
         limit,
       )

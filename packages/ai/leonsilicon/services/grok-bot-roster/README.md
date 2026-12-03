@@ -38,6 +38,8 @@ A bot that needs Leon stops and shows a card in the Grok Bot app: a question, an
 
 A card is `{ key, bot, type, title, lines, code?, options, fields, links, state, outcome?, unsupported?, asked_at?, expires_at?, slack?, onepassword? }`. `onepassword` marks a 1Password access request: `{ access_request_id, app_link, logins: [{ website, reason }] }`, where `app_link` is the `onepassword://grant-brokered-access?…` link that opens it in the 1Password app. `key` is `<agent ID>/<entry ID>`, and `slack` is the thread the bot works for: the one a task bot is named for (`Task slack:<channel>/<thread_ts>`), or the one named in the last handoff the bot got.
 
+The Worker relay uses a separate `GROK_ROSTER_RELAY_TOKEN`. This scope can query an exact card, receives `actionVersion` for supported pending actions, and must send `expectedVersion`, `expectedAction` and `interactionId` to answer. The existing roster bearer continues to use the card fields and request shapes above.
+
 **Reading.** `ListGrokBotAgents`, then `ListGrokBotAgentStatuses`, then `ListGrokBotTranscriptEntries` for each bot that worked in the last half hour or has a tracked card (the last 60 rows, further back for a tracked card). A row is JSON, `{ kind: "send-message", id, message: { type, … } }`, and the card's outcome is in the row (`respondedValue`, `credentialResolution`, `formResolution`, …) or in the card's own `status`. A poll with nothing to read is two calls and about 0.4 s.
 
 **Answering** makes the call the desktop app makes for that card, after reading the card again, so a card that ended meanwhile is refused:

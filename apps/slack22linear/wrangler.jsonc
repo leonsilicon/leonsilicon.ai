@@ -8,6 +8,14 @@
   "preview_urls": false,
   // A Custom Domain per hostname; Cloudflare issues its certificate.
   "routes": [{ "pattern": "linear-slack.leonsilicon.ai", "custom_domain": true }],
+  "services": [
+    { "binding": "SLACK22GROKBOT", "service": "slack22grokbot", "entrypoint": "GrokService" },
+    {
+      "binding": "BEEPER_SLACK_EVENTS",
+      "service": "beeper-inbox",
+      "entrypoint": "BeeperSlackEvents",
+    },
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "SYNC", "class_name": "SyncObject" },

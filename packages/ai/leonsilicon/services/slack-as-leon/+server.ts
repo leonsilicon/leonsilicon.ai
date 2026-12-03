@@ -11,6 +11,7 @@ export {
   isGrokBotPost,
   isMarked,
   newClientMsgId,
+  slackAgentMarker,
 } from "#marker";
 export type { Agent, Poster } from "#marker";
 export {
@@ -33,5 +34,7 @@ export type {
   SentRecord,
   ServiceOptions,
 } from "#service";
-export { botClient, SlackError, sessionClient } from "#slack";
+export { createPrivateSlackReads } from "#private-reads";
+export type { PrivateSlackReadSettings } from "#private-reads";
+export { botClient, SlackError, sessionClient, privateSessionClient } from "#slack";
 export type { SlackCall, SlackParams, SlackResponse, SlackSession } from "#slack";

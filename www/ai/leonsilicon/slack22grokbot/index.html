@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Give a Grok task bot browser work from a dedicated Slack thread."
+    />
+    <title>Slack to Grok Bot · slack22grokbot.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="/"> Slack to Grok Bot</a>
+      <nav aria-label="On this page"><a href="#connect">Connect</a></nav>
+    </header>
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">slack22grokbot.leonsilicon.ai</p>
+          <h1>Slack to Grok Bot</h1>
+          <p class="summary">Give a Grok task bot browser work from a dedicated Slack thread.</p>
+          <div class="hero-actions">
+            <a class="primary" href="#connect">Connect</a>
+            <span class="health"
+              >Worker status <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+      </div>
+      <section class="guide" id="connect">
+        <h2>Connect over MCP</h2>
+        <div class="guide-body">
+          <p>
+            Add the URL as a Streamable HTTP server with the Grok relay token. Set the
+            <code>Authorization</code> header to <code>Bearer &lt;token&gt;</code> with the scoped
+            token issued by the operator.
+          </p>
+          <div class="snippet">
+            <code id="endpoint">https://slack22grokbot.leonsilicon.ai/mcp</code>
+            <button type="button" aria-describedby="endpoint" data-copy aria-live="polite" hidden>
+              Copy
+            </button>
+          </div>
+          <p>
+            Task replies return to the original Slack thread. Approval buttons and forms are handled
+            in Slack. The status indicator checks Worker availability.
+          </p>
+        </div>
+      </section>
+    </main>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+      mountServicePage();
+    </script>
+  </body>
+</html>

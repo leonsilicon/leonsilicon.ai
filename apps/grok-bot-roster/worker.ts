@@ -21,6 +21,7 @@ interface Env {
   /** `session`: Leon's Grok Bot sign-in for this service. */
   STATE: KVNamespace;
   GROK_BOT_ROSTER_MCP_TOKEN: string;
+  GROK_ROSTER_RELAY_TOKEN?: string;
   GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
 }
 

@@ -1,4 +1,6 @@
 export { IssueMetadata } from "#issue-metadata";
+export { deliverRelayWake, readRelayEventBody, readRetirementInput, relayWake } from "#relay-wake";
+export type { Relay, SlackThreadWake, SlackThreadWakeSink } from "#relay-wake";
 export {
   AWAITING_PREFIX,
   COMMAND_KEYS,
@@ -110,7 +112,7 @@ export type {
   Turns,
   WakerAnswer,
 } from "#sync";
-export { hmacHex, verifyLinear, verifySlack } from "#verify";
+export { hmacHex, verifyLegacySlack, verifyLinear, verifySlack } from "#verify";
 export {
   parseWakerReply,
   quietMentions,

@@ -1,8 +1,0 @@
-{
-  "name": "@-apps/beeper-to-slack",
-  "private": true,
-  "type": "module",
-  "devDependencies": {
-    "@cloudflare/workers-types": "catalog:"
-  }
-}

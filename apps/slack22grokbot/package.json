@@ -1,0 +1,27 @@
+{
+  "name": "@-apps/slack22grokbot",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#worker": "./worker.ts",
+    "#bindings": "./worker-configuration.d.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-slack-approvals": "workspace:*",
+    "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#slack22grokbot"
+  }
+}

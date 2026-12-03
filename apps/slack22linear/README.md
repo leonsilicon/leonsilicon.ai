@@ -82,3 +82,9 @@ Hermes answers Autolinear's reminders because the bot's user ID is in Hermes's `
 - Only the sidebar, invites and unarchiving use the session. Channels and posts use the bot.
 - Webhooks are verified by signature and timestamp. `/admin/*` needs the bearer token.
 - The first bot token was shown once in a tool output during setup. It was revoked (`auth.revoke`) and the app reinstalled before any token was stored.
+
+## Beeper relay wakes
+
+The existing signed `POST /slack/events` path can wake Beeper's Grok and Codex relays. The connected profile binds `SLACK22GROKBOT` to `GrokService` and `BEEPER_SLACK_EVENTS` to `BeeperSlackEvents`. The deployment planner holds this receiver through shadow. `SLACK_RELAY_TEAM_ID` enables the relay and its strict signed ingress rules. A relay-off deployment uses the legacy receiver. `SLACK_RELAY_ALLOW_RETIREMENT=true` enables the authoritative retirement read on a relay-enabled receiver.
+
+The hook schedules the event ID and exact Slack thread coordinates in SyncObject independently of the existing Slack acknowledgement. Each installed relay has its own deduplicated job and retry state. Foreign workspaces, externally shared channels, DMs, root messages and ordinary message edits are ineligible. Existing Linear and Waker handling still uses its established filters. See the service README for the job semantics.

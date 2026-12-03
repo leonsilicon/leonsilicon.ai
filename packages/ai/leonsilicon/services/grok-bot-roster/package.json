@@ -13,5 +13,8 @@
   },
   "exports": {
     ".": "./+server.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
   }
 }

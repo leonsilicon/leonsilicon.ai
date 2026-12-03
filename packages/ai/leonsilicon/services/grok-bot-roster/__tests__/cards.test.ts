@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { grokApprovalDigest, normalizeGrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { test } from "node:test";
 import { GrokBotApi, memorySessionStore } from "#api";
 import { CardRefused, Cards } from "#cards";
@@ -283,6 +284,28 @@ test("answering a question sends the choice's value, a typed answer, or a skip",
     entryId: "t1s1",
   });
   assert.equal(skipped.made("RespondGrokBotWidget").length, 0);
+});
+
+test("a scoped answer rechecks the actual pending card before a provider action", async () => {
+  const rows = [card("t1s1", question(["A", "B"]))];
+  const fixture = setup({ transcripts: { [TASK]: rows } });
+  const fresh = async () => {
+    const card = normalizeGrokCard((await fixture.cards.list([], true)).cards[0]);
+    assert.ok(card?.actionVersion);
+    return { expectedAction: await grokApprovalDigest(card), expectedVersion: card.actionVersion };
+  };
+  const args = {
+    key: `${TASK}/t1s1`,
+    option: "o0",
+    scoped: true,
+    ...(await fresh()),
+    interactionId: "signed-action",
+  };
+  rows[0] = card("t1s1", question(["New", "B"]));
+  await assert.rejects(fixture.cards.answer(args), /pending card changed/);
+  assert.equal(fixture.made("RespondGrokBotWidget").length, 0);
+  await fixture.cards.answer({ ...args, ...(await fresh()) });
+  assert.equal(fixture.made("RespondGrokBotWidget")[0]?.body.value, "New (value)");
 });
 
 test("a pick-any question and a several-step question are answered the way the app writes them", async () => {

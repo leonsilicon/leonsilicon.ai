@@ -8,6 +8,7 @@
     "#agent-threads": "./agent-threads.ts",
     "#autodeploy": "./autodeploy.ts",
     "#beeper-tools": "./beeper-tools.ts",
+    "#beeper-remote": "./beeper-remote.ts",
     "#child-env": "./child-env.ts",
     "#config": "./config.ts",
     "#constants": "./constants.ts",
@@ -28,9 +29,12 @@
   "dependencies": {
     "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
     "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",
     "@-/com.npmjs.paperclipai__plugin-sdk": "workspace:*"
   },
   "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
   },

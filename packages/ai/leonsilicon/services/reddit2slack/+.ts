@@ -1,0 +1,1 @@
+export { redditFeed } from "#config";

@@ -1,0 +1,37 @@
+{
+  "name": "@-apps/beeper-inbox",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#account": "./account.ts",
+    "#config": "./config.ts",
+    "#device": "./device.ts",
+    "#objects": "./objects.ts",
+    "#worker": "./worker.ts",
+    "#migration": "./migration.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-account": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-crypto-device": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-inbox": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-media": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-migration": "workspace:*",
+    "@-/ai.leonsilicon.services.linear-issue-metadata": "workspace:*",
+    "@-/ai.leonsilicon.services.slack22chatgpt": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#beeper-inbox"
+  }
+}

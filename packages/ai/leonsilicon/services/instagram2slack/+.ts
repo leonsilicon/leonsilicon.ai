@@ -1,0 +1,1 @@
+export { instagramFeed } from "#config";

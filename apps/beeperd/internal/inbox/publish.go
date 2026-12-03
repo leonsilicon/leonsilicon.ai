@@ -33,6 +33,9 @@ func (ib *Inbox) PublishProjectVisibility(ctx context.Context, record map[string
 }
 
 func (ib *Inbox) publishAccountData(ctx context.Context, suffix string, record map[string]any) error {
+	if err := ib.paths.RequireWriter(); err != nil {
+		return err
+	}
 	_, session, err := ib.ready()
 	if err != nil {
 		return err
