@@ -1,4 +1,5 @@
 import {
+  beeperDataRetention,
   boundedRetryAt,
   isRecord,
   type JsonObject,
@@ -487,8 +488,11 @@ export async function encryptOutbound(
   using settings = new c.EncryptionSettings();
   settings.historyVisibility = c.HistoryVisibility[histories[room.historyVisibility]];
   settings.sharingStrategy = c.CollectStrategy.allDevices();
-  if (room.rotationPeriodMs !== undefined)
-    settings.rotationPeriod = BigInt(room.rotationPeriodMs) * 1000n;
+  const rotationMs = Math.min(
+    room.rotationPeriodMs ?? beeperDataRetention.journalMs,
+    beeperDataRetention.journalMs,
+  );
+  settings.rotationPeriod = BigInt(rotationMs) * 1000n;
   if (room.rotationPeriodMessages !== undefined)
     settings.rotationPeriodMessages = BigInt(room.rotationPeriodMessages);
   const shares = await (async () => {

@@ -29,8 +29,22 @@ export async function verifySlack(
   body: string,
   now: number,
 ): Promise<boolean> {
-  if (!timestamp || !signature || !/^\d{1,12}$/.test(timestamp)) return false;
-  if (!(Math.abs(now - Number(timestamp) * 1000) <= MAX_SKEW_MS)) return false;
+  return (
+    Boolean(timestamp && /^\d{1,12}$/.test(timestamp)) &&
+    verifyLegacySlack(secret, timestamp, signature, body, now)
+  );
+}
+
+/** Preserve the existing receiver's signature behavior during a relay-off release. */
+export async function verifyLegacySlack(
+  secret: string,
+  timestamp: string | null,
+  signature: string | null,
+  body: string,
+  now: number,
+): Promise<boolean> {
+  if (!timestamp || !signature) return false;
+  if (Math.abs(now - Number(timestamp) * 1000) > MAX_SKEW_MS) return false;
   return equal(signature, `v0=${await hmacHex(secret, `v0:${timestamp}:${body}`)}`);
 }
 

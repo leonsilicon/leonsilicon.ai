@@ -143,7 +143,7 @@ export class Journal {
       row.redacted ||
       row.pending ||
       row.ts < boundary ||
-      row.receivedAt < now - beeperDataRetention.journalMs
+      row.receivedAt <= now - beeperDataRetention.journalMs
     )
       return null;
     const unresolved = selectOne(
@@ -471,6 +471,7 @@ export class Journal {
   changes(
     input: { after: number; roomId?: string; limit?: number },
     coveredSince: number,
+    now: number,
     network?: string,
   ): JournalPage {
     if (!Number.isSafeInteger(input.after) || input.after < 0)
@@ -480,16 +481,19 @@ export class Journal {
     const partition = network
       ? " AND COALESCE((SELECT network FROM rooms WHERE room_id=journal.room_id),'unknown') IN (?,'unknown','')"
       : "";
+    const cutoff = now - beeperDataRetention.journalMs;
+    const scope = [...(input.roomId ? [input.roomId] : []), ...(network ? [network] : [])];
+    const expiredRev = this.#expiredRevision(cutoff, room + partition, scope);
     const rows = this.storage.sql.exec<Row>(
       "SELECT " +
         columns +
-        " FROM journal WHERE pending=0 AND rev>?" +
+        " FROM journal WHERE pending=0 AND rev>? AND received_at>?" +
         room +
         partition +
         " ORDER BY rev LIMIT ?",
       input.after,
-      ...(input.roomId ? [input.roomId] : []),
-      ...(network ? [network] : []),
+      cutoff,
+      ...scope,
       limit + 1,
     );
     const { entries, more } = boundedEntries(rows, limit);
@@ -500,11 +504,12 @@ export class Journal {
       more,
       cursor,
       head,
-      floor: this.position("floor"),
+      floor: this.retentionFloor(now),
       ...(input.roomId
         ? {
             roomFloor: Math.max(
               this.position("room_floor_unknown"),
+              expiredRev,
               selectOne(
                 this.storage.sql.exec<{ rev: number }>(
                   "SELECT rev FROM journal_room_floor WHERE room_id=?",
@@ -518,6 +523,7 @@ export class Journal {
         ? {
             roomFloor: Math.max(
               this.position("room_floor_unknown"),
+              expiredRev,
               selectOne(
                 this.storage.sql.exec<{ rev: number }>(
                   `SELECT COALESCE(MAX(f.rev),0) AS rev
@@ -533,21 +539,38 @@ export class Journal {
     };
   }
 
-  retentionFloor(): number {
-    return this.position("floor");
+  #expiredRevision(cutoff: number, scope = "", values: string[] = []): number {
+    return (
+      selectOne(
+        this.storage.sql.exec<{ rev: number }>(
+          "SELECT COALESCE(MAX(rev),0) AS rev FROM journal WHERE received_at<=?" + scope,
+          cutoff,
+          ...values,
+        ),
+      )?.rev ?? 0
+    );
+  }
+
+  retentionFloor(now: number): number {
+    return Math.max(
+      this.position("floor"),
+      this.#expiredRevision(now - beeperDataRetention.journalMs),
+    );
   }
 
   latest(
     input: { roomId: string; limit: number; sinceMs?: number },
     coveredSince: number,
+    now: number,
   ): JournalEntry[] {
     const limit = clampCount(input.limit, 1, 500);
     const rows = this.storage.sql.exec<Row>(
       "SELECT " +
         columns +
-        " FROM journal WHERE pending=0 AND room_id=? AND ts>=? ORDER BY ts DESC,seq DESC LIMIT ?",
+        " FROM journal WHERE pending=0 AND room_id=? AND ts>=? AND received_at>? ORDER BY ts DESC,seq DESC LIMIT ?",
       input.roomId,
       Math.max(input.sinceMs ?? 0, coveredSince),
+      now - beeperDataRetention.journalMs,
       limit,
     );
     return boundedEntries(rows, limit).entries.reverse();
@@ -564,7 +587,7 @@ export class Journal {
       )?.seq ?? 0;
     const rows = [
       ...this.storage.sql.exec<{ seq: number; rev: number; event_id: string; room_id: string }>(
-        "SELECT seq,rev,event_id,room_id FROM journal WHERE received_at<? OR seq<=? LIMIT 500",
+        "SELECT seq,rev,event_id,room_id FROM journal WHERE received_at<=? OR seq<=? LIMIT 500",
         cutoff,
         spill,
       ),

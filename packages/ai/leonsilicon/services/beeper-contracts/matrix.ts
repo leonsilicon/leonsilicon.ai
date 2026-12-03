@@ -154,7 +154,7 @@ export type DecryptionResult =
   | { kind: "retryable"; reason: "storage" | "transport" }
   | {
       kind: "invalid";
-      reason: "room_mismatch" | "sender_mismatch" | "invalid_content";
+      reason: "room_mismatch" | "sender_mismatch" | "invalid_content" | "retention_expired";
       retrySenderProof?: true;
     };
 

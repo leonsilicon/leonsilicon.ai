@@ -3,8 +3,8 @@ import worker from "#worker";
 import { BeeperSlackEvents } from "#worker";
 import type { BeeperFeedReader, GrokInbox } from "#worker";
 import { codexObject, type Settings } from "#config";
+import { BeeperAccount as Account } from "#worker";
 export {
-  BeeperAccount,
   CodexRelay,
   LinearMetadata,
   BeeperFeedReader,
@@ -14,7 +14,37 @@ export {
   BeeperSlackEvents,
 } from "#worker";
 
-type Env = Settings & {
+export class BeeperAccount extends Account {
+  async storageFixture() {
+    return {
+      alarm: await this.ctx.storage.getAlarm(),
+      tables: this.ctx.storage.sql
+        .exec(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN
+          ('sqlite_sequence','__miniflare_do_name')`)
+        .toArray(),
+    };
+  }
+
+  async retentionFixture(age: boolean) {
+    const { sql } = this.ctx.storage;
+    if (age) {
+      const at = Date.now() - 8 * 86_400_000;
+      sql.exec("UPDATE journal SET received_at=? WHERE event_id='$shadow-member'", at);
+      sql.exec("UPDATE room_key_age SET first_seen_at=?,last_used_at=?", at, at);
+    }
+    return {
+      keys: sql.exec<{ count: number }>("SELECT count(*) AS count FROM room_key_age").one().count,
+      journal: sql
+        .exec<{ event_id: string }>("SELECT event_id FROM journal ORDER BY seq")
+        .toArray()
+        .map(({ event_id }) => event_id),
+      visible: (await this.changes({ after: 0 })).entries.map(({ eventId }) => eventId),
+    };
+  }
+}
+
+type Env = Omit<Settings, "ACCOUNT"> & {
+  ACCOUNT: { getByName(name: string): BeeperAccount };
   FIXTURE_PEERS: { control(input: unknown): Promise<unknown> };
   FIXTURE_GROK: { fetch(request: Request): Promise<Response> };
   FIXTURE_SLACK_WAKE: Pick<BeeperSlackEvents, "slackThreadChanged">;
@@ -26,6 +56,12 @@ export default {
   ...worker,
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/fixture/shadow-storage")
+      return Response.json(await env.ACCOUNT.getByName("account").storageFixture());
+    if (url.pathname === "/fixture/shadow-retention")
+      return Response.json(
+        await env.ACCOUNT.getByName("account").retentionFixture(request.method === "POST"),
+      );
     if (url.pathname === "/fixture/shadow-capabilities") {
       const attempts = await Promise.allSettled([
         env.FIXTURE_FEED_READ.feedChanges("discord2slack", { after: 0 }),

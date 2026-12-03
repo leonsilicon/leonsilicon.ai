@@ -23,6 +23,7 @@ import {
   Routines,
   Store,
   Sync,
+  verifyLegacySlack,
   verifyLinear,
   verifySlack,
 } from "@-/ai.leonsilicon.services.slack22linear";
@@ -91,6 +92,7 @@ interface Env {
   /** Relay delivery is gated by the configured Slack workspace and each private binding. */
   SLACK_RELAY_TEAM_ID?: string;
   SLACK_RELAY_ALLOW_CHALLENGE?: string;
+  SLACK_RELAY_ALLOW_RETIREMENT?: string;
   SLACK22GROKBOT?: SlackThreadWakeSink;
   BEEPER_SLACK_EVENTS?: SlackThreadWakeSink;
   /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
@@ -220,42 +222,45 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/slack/events") {
       const team = relayWorkspace(env);
-      const body = await (team ? readRelayEventBody(request) : request.text()).catch(
-        () => undefined,
-      );
+      const body = team
+        ? await readRelayEventBody(request).catch(() => undefined)
+        : await request.text();
       if (body === undefined) return json({ error: "invalid event body" }, 400);
       if (body === null) return json({ error: "invalid event size" }, 413);
       const secret = env.LINEAR_SYNC_SLACK_SIGNING_SECRET;
+      const timestamp = request.headers.get("x-slack-request-timestamp");
       const signed = () =>
-        verifySlack(
+        (team ? verifySlack : verifyLegacySlack)(
           secret ?? "",
-          request.headers.get("x-slack-request-timestamp"),
+          timestamp,
           request.headers.get("x-slack-signature"),
           body,
           now,
         );
-      if (team && !secret) return json({ error: "not configured" }, 503);
-      if (team && !(await signed())) return json({ error: "bad signature" }, 401);
       type Envelope = Record<string, unknown> & { event_id?: string; event?: SlackEventPayload };
       let payload: Envelope;
-      try {
-        payload = JSON.parse(body) as Envelope;
-      } catch {
-        return json({ error: "invalid JSON" }, 400);
-      }
-      if (!payload || typeof payload !== "object" || Array.isArray(payload))
-        return json({ error: "invalid event" }, 400);
-      // Keep the unsigned URL verification used while creating the existing Slack app.
-      if (secret && !team && !(await signed())) return json({ error: "bad signature" }, 401);
-      if (payload.type === "url_verification") {
+      if (team) {
+        if (!secret) return json({ error: "not configured" }, 503);
+        if (!(await signed())) return json({ error: "bad signature" }, 401);
+        try {
+          payload = JSON.parse(body) as Envelope;
+        } catch {
+          return json({ error: "invalid JSON" }, 400);
+        }
+        if (!payload || typeof payload !== "object" || Array.isArray(payload))
+          return json({ error: "invalid event" }, 400);
         if (
-          (team && env.SLACK_RELAY_ALLOW_CHALLENGE !== "true") ||
-          typeof payload.challenge !== "string" ||
-          payload.challenge.length > 512
+          payload.type === "url_verification" &&
+          (env.SLACK_RELAY_ALLOW_CHALLENGE !== "true" ||
+            typeof payload.challenge !== "string" ||
+            payload.challenge.length > 512)
         )
           return json({ error: "verification unavailable" }, 403);
-        return json({ challenge: payload.challenge });
+      } else {
+        payload = JSON.parse(body) as Envelope;
+        if (secret && !(await signed())) return json({ error: "bad signature" }, 401);
       }
+      if (payload.type === "url_verification") return json({ challenge: payload.challenge });
       if (!secret) return json({ error: "not configured" }, 503);
       const config = loadConfig(env as Record<string, string | undefined>);
       if (payload.type === "event_callback" && payload.event) {
@@ -299,8 +304,7 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/linear/webhook") {
-      const body = await request.text().catch(() => undefined);
-      if (body === undefined) return json({ error: "invalid event body" }, 400);
+      const body = await request.text();
       if (
         !(await verifyLinear(
           env.LINEAR_WEBHOOK_SECRET,
@@ -328,7 +332,12 @@ export default {
       return json({ queued: kind });
     }
 
-    if (request.method === "POST" && url.pathname === "/matrix/issue-metadata/retirement") {
+    if (
+      request.method === "POST" &&
+      url.pathname === "/matrix/issue-metadata/retirement" &&
+      relayWorkspace(env) &&
+      env.SLACK_RELAY_ALLOW_RETIREMENT === "true"
+    ) {
       if (!metadataAuthorized(request, env.LINEAR_ISSUE_METADATA_TOKEN))
         return json({ error: "unauthorized" }, 401);
       return stub(env).fetch(new Request("https://sync/issue-metadata/retirement", request));
@@ -479,9 +488,16 @@ export class SyncObject {
       const issue = this.#store.issue(issueId);
       return json({ channel: issue && !issue.archived ? issue.channelId : null });
     }
-    if (request.method === "POST" && url.pathname === "/issue-metadata/retirement") {
+    if (
+      request.method === "POST" &&
+      url.pathname === "/issue-metadata/retirement" &&
+      relayWorkspace(this.#env) &&
+      this.#env.SLACK_RELAY_ALLOW_RETIREMENT === "true"
+    ) {
       const body = await readRetirementInput(request);
       if (!body) return json({ error: "invalid_channel" }, 400);
+      if (body.team !== this.#env.SLACK_RELAY_TEAM_ID)
+        return json({ error: "workspace_mismatch" }, 403);
       const { team_id } = await botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN)("auth.test");
       if (typeof team_id !== "string" || team_id !== body.team)
         return json({ error: "workspace_mismatch" }, 403);

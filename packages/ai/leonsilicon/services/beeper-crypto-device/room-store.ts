@@ -1,29 +1,27 @@
 import {
   beeperDataRetention,
-  boundedRetryAt,
   isDeadline,
   isRecord,
-  type MatrixTransport,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import type { OlmMachine } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 import { encodeKey } from "@-/com.npmjs.react-native-indexeddb-sqlite";
 import type { SqlStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
 import type { CryptoStorage } from "#crypto-device";
-import { backupSessionPath, isCurrentBackup, readBackupSession } from "#backup";
+import { loadMatrixCrypto } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 
 export const storeName = "crypto";
 const database = storeName + "::matrix-sdk-crypto";
 const schemaVersion = 107;
 const inbound = "inbound_group_sessions3";
+const outbound = "outbound_group_sessions";
 const separator = "\u001d";
-const retryMs = 86_400_000;
 const batchSize = 24;
 
 export interface KeyRetentionOptions {
   now?: number;
   retentionMs?: number;
-  /** Caller supplies the account's pending-key check under the same serial executor. */
-  protectedSession?: (roomId: string, sessionId: string) => boolean;
+  /** Timestamp of a still-retained event waiting on an exact session. */
+  pendingSince?: (roomId: string, sessionId: string) => number | undefined;
   limit?: number;
   deadlineAt?: number;
 }
@@ -34,8 +32,6 @@ export interface KeyRetentionStats {
   checked: number;
   removed: number;
   protected: number;
-  unverified: number;
-  unavailable: number;
   more: boolean;
 }
 
@@ -43,30 +39,39 @@ interface AgeRecord extends Record<string, SqlStorageValue> {
   primary_key: string;
   room_id: string;
   session_id: string;
-  last_used_at: number;
+  store: number;
 }
 
-export function inboundStore(sql: SqlStorage): number {
+export function roomStores(sql: SqlStorage) {
   const { schema } = sql
     .exec<{ schema: string }>("SELECT schema FROM idb_database WHERE name = ?", database)
     .one();
   const layout: unknown = JSON.parse(schema);
   if (isRecord(layout) && layout.version === schemaVersion && Array.isArray(layout.stores)) {
-    for (const store of layout.stores) {
-      if (
-        isRecord(store) &&
-        store.name === inbound &&
-        typeof store.id === "number" &&
-        store.keyPath === null &&
-        store.autoIncrement === false
-      )
-        return store.id;
-    }
+    const stores: unknown[] = layout.stores;
+    const id = (name: string) => {
+      for (const store of stores) {
+        if (
+          isRecord(store) &&
+          store.name === name &&
+          typeof store.id === "number" &&
+          store.keyPath === null &&
+          store.autoIncrement === false
+        )
+          return store.id;
+      }
+    };
+    const incoming = id(inbound);
+    const outgoing = id(outbound);
+    if (incoming !== undefined && outgoing !== undefined)
+      return { inbound: incoming, outbound: outgoing };
   }
   throw new Error("Unsupported Matrix crypto store schema");
 }
 
-export function initializeRoomKeyAges(storage: CryptoStorage, store: number) {
+type RoomStores = ReturnType<typeof roomStores>;
+
+export function initializeRoomKeyAges(storage: CryptoStorage, stores: RoomStores) {
   storage.transactionSync(() => {
     const { sql } = storage;
     sql.exec(`CREATE TABLE IF NOT EXISTS room_key_age (
@@ -74,13 +79,13 @@ export function initializeRoomKeyAges(storage: CryptoStorage, store: number) {
       first_seen_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, backup_verified INTEGER NOT NULL DEFAULT 0,
       next_check_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (store, primary_key)
     ) WITHOUT ROWID`);
-    sql.exec(
-      "CREATE INDEX IF NOT EXISTS beeper_crypto_key_due ON room_key_age (store, next_check_at, last_used_at)",
-    );
+    sql.exec("CREATE INDEX IF NOT EXISTS room_key_expiry ON room_key_age (last_used_at)");
     sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_age_progress (
       store INTEGER PRIMARY KEY, last_key TEXT NOT NULL, done INTEGER NOT NULL
     ) WITHOUT ROWID`);
-    backfill(sql, store, batchSize, Date.now());
+    const now = Date.now();
+    backfill(sql, stores.inbound, batchSize, now, false);
+    backfill(sql, stores.outbound, batchSize, now, true);
   });
 }
 
@@ -97,14 +102,22 @@ function decodePrimaryKey(encoded: string) {
   return { roomId: part.replaceAll("\u001e" + separator, separator), sessionId: match[2] };
 }
 
-export function recordRoomKey(sql: SqlStorage, store: number, key: string, now: number) {
-  const ids = decodePrimaryKey(key);
-  if (!ids) return;
+export function recordRoomKey(
+  sql: SqlStorage,
+  store: number,
+  key: string,
+  now: number,
+  outgoing: boolean,
+) {
+  const ids =
+    outgoing && key.startsWith("s!")
+      ? { roomId: key.slice(1), sessionId: "" }
+      : decodePrimaryKey(key);
+  if (ids === null) return;
   sql.exec(
     `INSERT INTO room_key_age (store, primary_key, room_id, session_id, first_seen_at, last_used_at)
     VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(store, primary_key) DO UPDATE SET last_used_at = excluded.last_used_at,
-      backup_verified = 0, next_check_at = 0`,
+    ON CONFLICT(store, primary_key) DO NOTHING`,
     store,
     key,
     ids.roomId,
@@ -114,16 +127,23 @@ export function recordRoomKey(sql: SqlStorage, store: number, key: string, now: 
   );
 }
 
-export function markRoomKeyUsed(sql: SqlStorage, store: number, roomId: string, sessionId: string) {
+export function markRoomKeyUsed(
+  sql: SqlStorage,
+  store: number,
+  roomId: string,
+  sessionId: string,
+  at: number,
+) {
+  if (at > Date.now()) return;
   sql.exec(
-    "UPDATE room_key_age SET last_used_at = ? WHERE store = ? AND primary_key = ?",
-    Date.now(),
+    "UPDATE room_key_age SET last_used_at = MAX(last_used_at, ?) WHERE store = ? AND primary_key = ?",
+    at,
     store,
-    keyFor(roomId, sessionId),
+    sessionId ? keyFor(roomId, sessionId) : encodeKey(roomId),
   );
 }
 
-function backfill(sql: SqlStorage, store: number, limit: number, now: number) {
+function backfill(sql: SqlStorage, store: number, limit: number, now: number, outgoing: boolean) {
   const progress = sql
     .exec<{ last_key: string; done: number }>(
       "SELECT last_key, done FROM beeper_crypto_age_progress WHERE store = ?",
@@ -148,7 +168,7 @@ function backfill(sql: SqlStorage, store: number, limit: number, now: number) {
         .exec("SELECT 1 FROM room_key_age WHERE store = ? AND primary_key = ?", store, key)
         .toArray().length
     )
-      recordRoomKey(sql, store, key, now);
+      recordRoomKey(sql, store, key, now, outgoing);
   }
   sql.exec(
     "INSERT OR REPLACE INTO beeper_crypto_age_progress VALUES (?, ?, ?)",
@@ -166,7 +186,12 @@ function openStore(factory: IDBFactory): Promise<IDBDatabase> {
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
       const db = request.result;
-      if (db.version === schemaVersion && db.objectStoreNames.contains(inbound)) resolve(db);
+      if (
+        db.version === schemaVersion &&
+        db.objectStoreNames.contains(inbound) &&
+        db.objectStoreNames.contains(outbound)
+      )
+        resolve(db);
       else {
         db.close();
         reject(new Error("Unsupported Matrix crypto store schema"));
@@ -175,76 +200,26 @@ function openStore(factory: IDBFactory): Promise<IDBDatabase> {
   });
 }
 
-function readKey(db: IDBDatabase, primary: string): Promise<unknown> {
+function removeKey(db: IDBDatabase, store: string, primary: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const request = db.transaction(inbound).objectStore(inbound).get(primary.slice(1));
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
-  });
-}
-
-function removeKey(db: IDBDatabase, primary: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(inbound, "readwrite");
+    const tx = db.transaction(store, "readwrite");
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error ?? new Error("Matrix key eviction transaction aborted"));
-    tx.objectStore(inbound).delete(primary.slice(1));
+    tx.objectStore(store).delete(primary.slice(1));
   });
-}
-
-/** Compare the exported session with the schema 107 unencrypted vodozemac pickle. */
-function matchesSession(
-  value: unknown,
-  roomId: string,
-  remote: NonNullable<Awaited<ReturnType<typeof readBackupSession>>>,
-) {
-  if (
-    !isRecord(value) ||
-    typeof value.pickled_session !== "string" ||
-    value.pickled_session.length > 65_536
-  )
-    return false;
-  // The pinned SDK serializes the unencrypted pickle as base64 JSON.
-  let stored: unknown;
-  try {
-    const bytes = Uint8Array.from(atob(value.pickled_session), (char) => char.charCodeAt(0));
-    stored = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    return false;
-  }
-  if (
-    !isRecord(stored) ||
-    stored.room_id !== roomId ||
-    stored.sender_key !== remote.session.sender_key ||
-    !isRecord(stored.signing_key) ||
-    !isRecord(remote.session.sender_claimed_keys) ||
-    stored.signing_key.ed25519 !== remote.session.sender_claimed_keys.ed25519
-  )
-    return false;
-  const pickle = isRecord(stored.pickle) ? stored.pickle : null;
-  const ratchet = pickle && isRecord(pickle.initial_ratchet) ? pickle.initial_ratchet : null;
-  if (!ratchet || ratchet.counter !== remote.index || remote.reportedIndex !== remote.index)
-    return false;
-  const bytes = ratchet.inner;
-  return (
-    Array.isArray(bytes) &&
-    bytes.length === 128 &&
-    remote.exported.subarray(5, 133).every((byte, offset) => byte === bytes[offset])
-  );
 }
 
 export async function pruneRoomStore(
   machine: OlmMachine,
   factory: IDBFactory,
-  store: number,
+  stores: RoomStores,
   storage: CryptoStorage,
-  send: MatrixTransport["request"],
   {
     now = Date.now(),
     retentionMs = beeperDataRetention.journalMs,
     limit = batchSize,
     deadlineAt = Date.now() + 10_000,
-    protectedSession,
+    pendingSince,
   }: KeyRetentionOptions = {},
 ): Promise<KeyRetentionStats> {
   if (
@@ -256,100 +231,58 @@ export async function pruneRoomStore(
     limit > batchSize
   )
     throw new Error("Invalid Matrix key retention budget");
-  const sql = storage.sql;
-  const { indexed, more } = storage.transactionSync(() => backfill(sql, store, limit, now));
+  const { sql } = storage;
+  const incoming = storage.transactionSync(() => backfill(sql, stores.inbound, limit, now, false));
+  const outgoing = storage.transactionSync(() => backfill(sql, stores.outbound, limit, now, true));
   const stats: KeyRetentionStats = {
     windowMs: retentionMs,
-    indexed,
-    more,
+    indexed: incoming.indexed + outgoing.indexed,
+    more: incoming.more || outgoing.more,
     checked: 0,
     removed: 0,
     protected: 0,
-    unverified: 0,
-    unavailable: 0,
   };
+  const cutoff = now - retentionMs;
   const candidates = sql
     .exec<AgeRecord>(
-      `SELECT primary_key, room_id, session_id, last_used_at
-    FROM room_key_age WHERE store = ? AND next_check_at <= ? AND last_used_at <= ?
-    ORDER BY next_check_at, last_used_at LIMIT ?`,
-      store,
-      now,
-      now - retentionMs,
+      `SELECT store, primary_key, room_id, session_id FROM room_key_age
+       WHERE last_used_at <= ? ORDER BY last_used_at LIMIT ?`,
+      cutoff,
       limit + 1,
     )
     .toArray();
   if (!candidates.length) return stats;
   stats.more ||= candidates.length > limit;
-  const retryAt = boundedRetryAt({ now, fallbackMs: retryMs, maxMs: retryMs });
-  const defer = (entry: AgeRecord) =>
-    sql.exec(
-      "UPDATE room_key_age SET next_check_at = ? WHERE store = ? AND primary_key = ?",
-      retryAt,
-      store,
-      entry.primary_key,
-    );
-
-  using backup = await machine.getBackupKeys();
-  using key = backup.decryptionKey;
-  const version = backup.backupVersion;
-  const current = key && version && (await isCurrentBackup(send, key, version).catch(() => false));
   const db = await openStore(factory);
   try {
-    for (const entry of candidates.slice(0, limit)) {
+    for (const { store, room_id: room, session_id: session, primary_key: key } of candidates.slice(
+      0,
+      limit,
+    )) {
       if (Date.now() >= deadlineAt) {
         stats.more = true;
         break;
       }
-      const { room_id: room, session_id: session, primary_key: primary } = entry;
       stats.checked++;
-      if (
-        protectedSession?.(room, session) ||
-        sql
-          .exec(
-            `SELECT 1 FROM beeper_crypto_room WHERE room_id = ? AND session_id = ?
-         UNION ALL SELECT 1 FROM beeper_crypto_share WHERE room_id = ? LIMIT 1`,
-            room,
-            session,
-            room,
-          )
-          .toArray().length
-      ) {
-        stats.protected++;
-        defer(entry);
-        continue;
+      if (store === stores.inbound) {
+        const pending = pendingSince?.(room, session);
+        if (pending !== undefined && pending > cutoff) {
+          markRoomKeyUsed(sql, store, room, session, pending);
+          stats.protected++;
+          continue;
+        }
+        await removeKey(db, inbound, key);
+      } else {
+        const c = loadMatrixCrypto();
+        using roomId = new c.RoomId(room);
+        // Invalidate the SDK's warm copy before deleting its persistent row.
+        await machine.invalidateGroupSession(roomId);
+        await removeKey(db, outbound, key);
+        storage.transactionSync(() => {
+          sql.exec("DELETE FROM beeper_crypto_room WHERE room_id = ?", room);
+          sql.exec("DELETE FROM beeper_crypto_share WHERE room_id = ?", room);
+        });
       }
-      if (!current || !key || !version) {
-        stats.unavailable++;
-        defer(entry);
-        continue;
-      }
-      let remote: Awaited<ReturnType<typeof readBackupSession>>;
-      try {
-        remote = await readBackupSession(key, session, () =>
-          send("GET", backupSessionPath(room, session, version)),
-        );
-      } catch {
-        stats.unavailable++;
-        defer(entry);
-        continue;
-      }
-      if (!remote || !matchesSession(await readKey(db, primary), room, remote)) {
-        stats.unverified++;
-        defer(entry);
-        continue;
-      }
-      if (protectedSession?.(room, session)) {
-        stats.protected++;
-        defer(entry);
-        continue;
-      }
-      sql.exec(
-        "UPDATE room_key_age SET backup_verified = 1 WHERE store = ? AND primary_key = ?",
-        store,
-        primary,
-      );
-      await removeKey(db, primary);
       stats.removed++;
     }
   } finally {

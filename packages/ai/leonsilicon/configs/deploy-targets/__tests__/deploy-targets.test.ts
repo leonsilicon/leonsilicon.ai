@@ -164,14 +164,18 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
 
 const planner = fileURLToPath(new URL("../_deploy-targets.ts", import.meta.url));
 
-test("CI holds the connected quartet on push, recovery and manual release until bootstrap", () => {
+test("CI holds connected Workers until bootstrap and the Slack receiver through shadow", () => {
   const all = workspace.workers.map(({ app }) => app);
   const released = [...connectedBeeperApps];
   const before = all.filter((app) => !connectedBeeperApps.has(app));
-  const plan = (args: string[], release = "") =>
+  const plan = (args: string[], release = "", ingress = "") =>
     spawnSync(process.execPath, [planner, ...args], {
       encoding: "utf8",
-      env: { ...process.env, BEEPER_CONNECTED_RELEASE: release },
+      env: {
+        ...process.env,
+        BEEPER_CONNECTED_RELEASE: release,
+        BEEPER_SLACK_INGRESS_RELEASE: ingress,
+      },
     });
   for (const args of [["--all"], ["--only", "all"], ["--base", "0"]]) {
     const result = plan(args);
@@ -183,8 +187,16 @@ test("CI holds the connected quartet on push, recovery and manual release until 
   assert.ok(JSON.parse(push.stdout).every((app: string) => !connectedBeeperApps.has(app)));
   const request = ["--only", released.join(",")];
   assert.equal(plan(request).status, 2);
-  assert.deepEqual(JSON.parse(plan(request, "enabled").stdout), released);
-  assert.deepEqual(JSON.parse(plan(["--all"], "enabled").stdout), all);
+  assert.equal(plan(request, "enabled").status, 2);
+  assert.equal(plan(request, "", "enabled").status, 2);
+  const shadow = released.filter((app) => app !== "slack22linear");
+  assert.deepEqual(JSON.parse(plan(["--only", shadow.join(",")], "enabled").stdout), shadow);
+  assert.deepEqual(
+    JSON.parse(plan(["--all"], "enabled").stdout),
+    all.filter((app) => app !== "slack22linear"),
+  );
+  assert.deepEqual(JSON.parse(plan(request, "enabled", "enabled").stdout), released);
+  assert.deepEqual(JSON.parse(plan(["--all"], "enabled", "enabled").stdout), all);
 });
 
 interface WranglerProfile {

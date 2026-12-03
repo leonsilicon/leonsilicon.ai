@@ -970,7 +970,6 @@ export interface AnswerArgs {
   expectedVersion?: string;
   interactionId?: string;
   scoped?: boolean;
-  legacyPresentation?: boolean;
 }
 
 export interface Answered {
@@ -1160,7 +1159,6 @@ export class Cards {
     expectedVersion,
     interactionId,
     scoped,
-    legacyPresentation,
   }: AnswerArgs): Promise<Answered> {
     const [agentId, entryId] = split(key);
     let drafts;
@@ -1186,15 +1184,14 @@ export class Cards {
       throw new CardRefused(found.card.unsupported ?? "That card can't be answered here.");
     const step = found.act(option, values);
     const taken = { agent_id: agentId, entry_id: entryId, type: found.card.type, option };
-    if (expectedAction !== undefined || interactionId !== undefined) {
-      const normalized = normalizeGrokCard(
-        legacyPresentation ? { ...found.card, actionVersion: undefined } : found.card,
-      );
+    if (scoped) {
+      const normalized = normalizeGrokCard(found.card);
       if (
         !expectedAction ||
         !interactionId ||
         !normalized ||
-        (scoped && (!expectedVersion || normalized.actionVersion !== expectedVersion)) ||
+        !expectedVersion ||
+        normalized.actionVersion !== expectedVersion ||
         (await grokApprovalDigest(normalized)) !== expectedAction
       )
         throw new CardRefused("The pending card changed. Refresh the Slack approval.");
@@ -1380,7 +1377,7 @@ export class Cards {
       if (!draft) continue;
       const { act, ...shown } = draft;
       const asked = number(row.timestampMs);
-      const version = actionVersion(draft, agentId, row.id, thread);
+      const version = strict ? actionVersion(draft, agentId, row.id, thread) : undefined;
       found.push({
         card: {
           key: `${agentId}/${row.id}`,

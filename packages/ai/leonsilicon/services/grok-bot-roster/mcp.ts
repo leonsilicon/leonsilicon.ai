@@ -141,25 +141,29 @@ async function serveCards(
       )
         return reply(400, { ok: false, error: "invalid_exact_card" });
       const result = await cards.list(track, scoped, exact);
-      return reply(200, {
-        ok: true,
-        ...result,
-        cards: scoped
-          ? result.cards.filter((card) => !card.onepassword)
-          : result.cards.map(({ actionVersion: _version, ...card }) => card),
-      });
+      if (scoped) result.cards = result.cards.filter((card) => !card.onepassword);
+      return reply(200, { ok: true, ...result });
     }
-    const expectedAction = text(body.expectedAction);
-    const interactionId = text(body.interactionId);
-    const expectedVersion = text(body.expectedVersion);
-    if (scoped && !/^[a-f0-9]{64}$/.test(expectedVersion))
-      return reply(400, { ok: false, error: "invalid_action_version" });
-    if (
-      (scoped || expectedAction || interactionId) &&
-      (!/^[a-f0-9]{64}$/.test(expectedAction) || !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(interactionId))
-    )
-      return reply(400, { ok: false, error: "invalid_action_proof" });
-    const values: Record<string, string> = Object.create(null) as Record<string, string>;
+    const proof = scoped
+      ? {
+          scoped,
+          expectedAction: text(body.expectedAction),
+          interactionId: text(body.interactionId),
+          expectedVersion: text(body.expectedVersion),
+        }
+      : undefined;
+    if (proof) {
+      if (!/^[a-f0-9]{64}$/.test(proof.expectedVersion))
+        return reply(400, { ok: false, error: "invalid_action_version" });
+      if (
+        !/^[a-f0-9]{64}$/.test(proof.expectedAction) ||
+        !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(proof.interactionId)
+      )
+        return reply(400, { ok: false, error: "invalid_action_proof" });
+    }
+    const values: Record<string, string> = scoped
+      ? (Object.create(null) as Record<string, string>)
+      : {};
     if (body.values && typeof body.values === "object")
       for (const [name, value] of Object.entries(body.values))
         if (typeof value === "string") values[name] = value;
@@ -169,8 +173,7 @@ async function serveCards(
         key: text(body.key),
         option: text(body.option),
         values,
-        ...(expectedAction ? { expectedAction, interactionId } : {}),
-        ...(scoped ? { scoped, expectedVersion } : { legacyPresentation: true }),
+        ...proof,
       }),
     );
   } catch (error) {

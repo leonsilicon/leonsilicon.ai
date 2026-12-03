@@ -443,30 +443,60 @@ void test(
         early.event,
       );
 
-      const agedAt = Date.now() + 8 * 86_400_000;
+      const now = Date.now();
+      const agedAt = now - 8 * 86_400_000;
       const incomingId = sessionId(incoming.content as JsonObject);
       const recoverable = server.backups.get(roomId)?.get(incomingId);
       assert.ok(recoverable);
       server.backups.get(roomId)!.set(incomingId, { ...recoverable, first_message_index: 1234 });
       server.version = "wrong-version";
-      const wrongVersion = await call<KeyRetentionStats>(account, "/prune", { now: agedAt });
-      assert.equal(wrongVersion.removed, 0);
-      assert.ok(wrongVersion.unavailable > 0);
-      server.version = backupVersion;
+      assert.ok((await call<number>(account, "/outbound-count")) > 0);
+      await call(account, "/age-keys", { at: agedAt });
+      plaintext(
+        await call(account, "/decrypt", late.event),
+        text("after owner device joined"),
+        late.event,
+      );
+      assert.deepEqual(
+        await call(account, "/decrypt", { ...early.event, origin_server_ts: agedAt }),
+        {
+          kind: "invalid",
+          reason: "retention_expired",
+        },
+      );
       const aged = await call<KeyRetentionStats>(account, "/prune", {
-        now: agedAt + 2 * 86_400_000,
+        now,
         protect: retryRoomId,
       });
       assert.ok(aged.protected > 0);
-      assert.ok(aged.unverified > 0);
       assert.ok(aged.removed > 0, JSON.stringify(aged));
-      plaintext(await call(account, "/decrypt", incoming), text("before restart"), incoming);
+      assert.equal(await call(account, "/outbound-count"), 0);
+      assert.deepEqual(await call(account, "/decrypt", incoming), {
+        kind: "missing_key",
+        sessionId: incomingId,
+      });
+      plaintext(
+        await call(account, "/decrypt", late.event),
+        text("after owner device joined"),
+        late.event,
+      );
       const afterPrune = await call<DecryptionResult>(account, "/decrypt", firstEvent);
       assert.deepEqual(afterPrune, { kind: "missing_key", sessionId: firstId });
 
       await account.stop();
       account = await accounts.start(options);
+      assert.equal(await call(account, "/outbound-count"), 0);
       assert.deepEqual(await call(account, "/decrypt", firstEvent), afterPrune);
+      assert.deepEqual(await call(account, "/decrypt", incoming), {
+        kind: "missing_key",
+        sessionId: incomingId,
+      });
+      plaintext(
+        await call(account, "/decrypt", late.event),
+        text("after owner device joined"),
+        late.event,
+      );
+      server.version = backupVersion;
       assert.equal(await call(account, "/restore", { room: roomId, sessionId: firstId }), true);
       plaintext(await call(account, "/decrypt", firstEvent), text("outbound text"), firstEvent);
     } finally {

@@ -63,3 +63,5 @@ The tests use a fake Slack and a fake clock, so they need no session.
 - `POST /internal/beeper/slack-marker` accepts `{channel, threadTs?, key, since}`. The channel and sending bot or user must be explicitly configured. Match the exact key in `metadata.event_payload.marker`, `client_msg_id` or a block ID. The result is `{ts}` for one matching post, `{missing: true}` after a complete scan, or `{uncertain: true}` on conflicting markers, read failure or an incomplete scan. Feed and card writers should set the metadata marker and persist the attempt time before posting. A caller must reconcile a lost write according to its own delivery policy.
 
 These endpoints use separate bearer credentials from the MCP and legacy Grok bridge scopes. They perform bounded Slack reads. A rate limit returns to the caller so its durable alarm can schedule the retry.
+
+`POST /slack22grokbot/marker` is available when a dedicated `SLACK_PUPPET_GROK_MARKER_TOKEN` and exact `SLACK_PUPPET_GROK_THREAD_PINS` are configured. The same thread pins scope the dedicated Grok relay bearer. Hermes continues to use the legacy thread and message paths.

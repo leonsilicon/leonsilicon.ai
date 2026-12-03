@@ -1,5 +1,6 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import {
+  beeperDataRetention,
   checkDecryptedMessage,
   type DecryptionResult,
   type MatrixCryptoDevice,
@@ -38,7 +39,7 @@ import { flushOutgoing, initializeEffects, isJsonObject, settled } from "#outgoi
 import {
   initializeRoomKeyAges,
   pruneRoomStore,
-  inboundStore,
+  roomStores,
   markRoomKeyUsed,
   storeName,
   type KeyRetentionOptions,
@@ -71,7 +72,7 @@ export interface CryptoDevice extends MatrixCryptoDevice {
   setBackupKey(base64: string, version: string, expectedPublicKey: string): Promise<boolean>;
   /** Use a bounded maintenance job; returns true while more backup work may be pending. */
   flushBackup(send: Send): Promise<boolean>;
-  prune(send: Send, options?: KeyRetentionOptions): Promise<KeyRetentionStats>;
+  prune(options?: KeyRetentionOptions): Promise<KeyRetentionStats>;
   stats(): CryptoDeviceStats;
   reconcileUpload(send: Send): Promise<void>;
   abandonClaim(userId: string, deviceId: string): void;
@@ -81,20 +82,20 @@ class PersistentCryptoDevice implements CryptoDevice {
   readonly #machine: OlmMachine;
   readonly #idb: PersistentIndexedDB;
   readonly #storage: CryptoStorage;
-  readonly #store: number;
+  readonly #stores: ReturnType<typeof roomStores>;
   readonly #who: MatrixIdentity;
 
   constructor(
     machine: OlmMachine,
     idb: PersistentIndexedDB,
     storage: CryptoStorage,
-    store: number,
+    stores: ReturnType<typeof roomStores>,
     who: MatrixIdentity,
   ) {
     this.#machine = machine;
     this.#idb = idb;
     this.#storage = storage;
-    this.#store = store;
+    this.#stores = stores;
     this.#who = who;
   }
 
@@ -145,6 +146,8 @@ class PersistentCryptoDevice implements CryptoDevice {
     queryDeviceKeys?: Send,
   ): Promise<DecryptionResult> {
     const { roomId, sender, eventId, content, originServerTs } = envelope;
+    if (originServerTs <= Date.now() - beeperDataRetention.journalMs)
+      return { kind: "invalid", reason: "retention_expired" };
     const c = loadMatrixCrypto();
     let checkingBackupSender = false;
     try {
@@ -198,7 +201,13 @@ class PersistentCryptoDevice implements CryptoDevice {
       }
       const result = checkDecryptedMessage(envelope, raw, mismatch);
       if (result.kind === "message" || result.kind === "ignored")
-        markRoomKeyUsed(this.#storage.sql, this.#store, roomId, content.session_id);
+        markRoomKeyUsed(
+          this.#storage.sql,
+          this.#stores.inbound,
+          roomId,
+          content.session_id,
+          originServerTs,
+        );
       return result;
     } catch (error) {
       if (checkingBackupSender) throw error;
@@ -236,22 +245,31 @@ class PersistentCryptoDevice implements CryptoDevice {
     return restoreSession(this.#machine, roomId, sessionId, fetchSession);
   }
 
-  async prune(send: Send, options?: KeyRetentionOptions) {
+  async prune(options?: KeyRetentionOptions) {
     const stats = await pruneRoomStore(
       this.#machine,
       this.#idb.factory,
-      this.#store,
+      this.#stores,
       this.#storage,
-      send,
       options,
     );
     this.#storage.kv.put("beeper_room_key_retention_stats", stats);
     return stats;
   }
 
-  encryptMessage(input: OutboundMessage) {
+  async encryptMessage(input: OutboundMessage) {
     this.#requireStoreCapacity();
-    return encryptOutbound(this.#machine, this.#storage, this.#who, input);
+    const result = await encryptOutbound(this.#machine, this.#storage, this.#who, input);
+    markRoomKeyUsed(this.#storage.sql, this.#stores.outbound, input.room.roomId, "", Date.now());
+    if (typeof result.session_id === "string")
+      markRoomKeyUsed(
+        this.#storage.sql,
+        this.#stores.inbound,
+        input.room.roomId,
+        result.session_id,
+        Date.now(),
+      );
+    return result;
   }
 
   assertOutboundCurrent(
@@ -272,7 +290,11 @@ class PersistentCryptoDevice implements CryptoDevice {
   }
 
   close() {
-    this.#machine.close();
+    try {
+      this.#machine.close();
+    } finally {
+      releaseFactory(this.#idb.factory);
+    }
   }
 
   stats(): CryptoDeviceStats {
@@ -308,6 +330,11 @@ const opened = new WeakMap<
     device: Promise<PersistentCryptoDevice>;
   }
 >();
+
+function releaseFactory(factory: IDBFactory) {
+  // The adapter installs its mirrored database on the isolate's global object at open.
+  if (globalThis.indexedDB === factory) Reflect.deleteProperty(globalThis, "indexedDB");
+}
 
 /** Share one initialized machine for this account object lifetime. */
 export async function openCryptoDevice(
@@ -353,24 +380,29 @@ async function initialize(
     onCommitError: () => undefined,
     onLoadError: () => undefined,
   });
-  if (estimatedBytes(sqlite.liveRecordBytes(), wasmMemoryBytes()) >= 96 * MiB)
-    throw new Error("Matrix crypto store is too large to hydrate within the growth guard");
-  using handle = await c.StoreHandle.open(storeName, undefined);
-  const machine = await c.OlmMachine.initFromStore(user, device, handle);
+  let machine: OlmMachine | undefined;
   try {
+    if (estimatedBytes(sqlite.liveRecordBytes(), wasmMemoryBytes()) >= 96 * MiB)
+      throw new Error("Matrix crypto store is too large to hydrate within the growth guard");
+    using handle = await c.StoreHandle.open(storeName, undefined);
+    machine = await c.OlmMachine.initFromStore(user, device, handle);
     machine.roomKeyForwardingEnabled = false;
     machine.roomKeyRequestsEnabled = false;
     const { sql } = ctx.storage;
-    const store = inboundStore(sql);
-    initializeRoomKeyAges(ctx.storage, store);
-    sqlite.trackRecords(store);
+    const stores = roomStores(sql);
+    initializeRoomKeyAges(ctx.storage, stores);
+    sqlite.trackRecords(stores);
     initializeEffects(sql);
     initializeOutbound(sql);
     await restoreRecipientTrust(machine, sql);
     await enableStoredBackup(machine);
-    return new PersistentCryptoDevice(machine, idb, ctx.storage, store, who);
+    return new PersistentCryptoDevice(machine, idb, ctx.storage, stores, who);
   } catch (error) {
-    machine.close();
+    try {
+      machine?.close();
+    } finally {
+      releaseFactory(idb.factory);
+    }
     throw error;
   }
 }

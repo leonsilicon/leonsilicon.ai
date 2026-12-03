@@ -59,13 +59,16 @@ if (args.includes("--all") || only === "all") {
     reason = `${changed.length} file(s) changed since ${base?.slice(0, 12)}`;
   }
 }
-if (process.env.BEEPER_CONNECTED_RELEASE !== "enabled") {
-  const held = workers.filter((app) => connectedBeeperApps.has(app));
-  if (held.length) {
-    console.error(`deploy-targets: held for Beeper bootstrap: ${held.join(", ")}`);
-    if (only && only !== "all") process.exit(2);
-    workers = workers.filter((app) => !connectedBeeperApps.has(app));
-  }
+const held = workers.filter(
+  (app) =>
+    connectedBeeperApps.has(app) &&
+    (process.env.BEEPER_CONNECTED_RELEASE !== "enabled" ||
+      (app === "slack22linear" && process.env.BEEPER_SLACK_INGRESS_RELEASE !== "enabled")),
+);
+if (held.length) {
+  console.error(`deploy-targets: held for Beeper rollout: ${held.join(", ")}`);
+  if (only && only !== "all") process.exit(2);
+  workers = workers.filter((app) => !held.includes(app));
 }
 console.error(`deploy-targets: ${workers.length ? workers.join(", ") : "nothing"} (${reason})`);
 process.stdout.write(`${JSON.stringify(workers)}\n`);

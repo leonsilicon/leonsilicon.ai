@@ -335,7 +335,8 @@ export function createHandler(
     }
     const bridgeRead = path === "/slack22grokbot/thread";
     const bridgeWrite = path === "/slack22grokbot/message";
-    const bridgeMarker = path === "/slack22grokbot/marker";
+    const bridgeMarker =
+      path === "/slack22grokbot/marker" && config.grokMarkerToken && config.grokThreads?.size;
     if (!bridgeRead && !bridgeWrite && !bridgeMarker && path !== "/" && path !== "/mcp")
       return reply(404, { error: "not_found" });
     const authorization = request.headers.get("authorization") ?? "";
@@ -349,7 +350,10 @@ export function createHandler(
           ? "codex"
           : null;
     const markerOnly =
-      bridgeMarker && config.grokMarkerToken && sameToken(bearer, config.grokMarkerToken);
+      bridgeMarker &&
+      !poster &&
+      config.grokMarkerToken &&
+      sameToken(bearer, config.grokMarkerToken);
     const relayOnly =
       (bridgeRead || bridgeWrite) &&
       config.grokRelayToken &&
@@ -362,12 +366,11 @@ export function createHandler(
     if (request.method !== "POST") return reply(405, { error: "Use stateless MCP POST requests" });
 
     if (bridgeMarker) {
-      if (config.grokMarkerToken ? !markerOnly : poster !== "hermes")
-        return reply(403, { error: "forbidden" });
+      if (!markerOnly) return reply(403, { error: "forbidden" });
       try {
         const args = await readBoundedJson(request, 4096);
         if (!isRecord(args)) return reply(400, { error: "invalid_json" });
-        if (markerOnly && !config.grokThreads?.has(`${text(args.channel)}/${text(args.threadTs)}`))
+        if (!config.grokThreads?.has(`${text(args.channel)}/${text(args.threadTs)}`))
           return reply(403, { error: "thread_not_approved" });
         return reply(
           200,
@@ -384,13 +387,24 @@ export function createHandler(
       }
     }
     let payload: unknown;
-    try {
-      payload = await readBoundedJson(request, 256 * 1024);
-    } catch {
-      return reply(400, { error: "invalid_or_oversized_json" });
+    if (relayOnly) {
+      try {
+        payload = await readBoundedJson(request, 256 * 1024);
+      } catch {
+        return reply(400, { error: "invalid_or_oversized_json" });
+      }
+    } else {
+      const raw = await request.text();
+      if (raw.length > 256 * 1024) return reply(413, { error: "request_too_large" });
+      if ((bridgeRead || bridgeWrite) && poster !== "hermes")
+        return reply(403, { error: "forbidden" });
+      try {
+        payload = JSON.parse(raw) as unknown;
+      } catch {
+        return reply(400, { error: "invalid_json" });
+      }
     }
     if (bridgeRead || bridgeWrite) {
-      if (poster !== "hermes" && !relayOnly) return reply(403, { error: "forbidden" });
       if (!isRecord(payload)) return reply(400, { error: "invalid_json" });
       const args = payload;
       const target = {

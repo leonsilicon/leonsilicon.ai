@@ -1873,6 +1873,33 @@ void test(
         "rejected",
       ]);
       await mode("off", shadow.generation);
+      const age = () =>
+        json<{ keys: number; journal: string[]; visible: string[] }>(
+          runtime,
+          "/fixture/shadow-retention",
+          "POST",
+          {},
+        );
+      const beforeRetention = await age();
+      assert.ok(beforeRetention.keys > 0);
+      assert.deepEqual(beforeRetention.journal, ["$shadow-member", "$shadow-owner"]);
+      assert.deepEqual(beforeRetention.visible, ["$shadow-owner"]);
+      const retainedExport = join(dir, "after-expiry");
+      await exportWorker(
+        migrationAdmin(() => runtime),
+        retainedExport,
+      );
+      const retainedJournal = await readFile(join(retainedExport, "journal.ndjson"), "utf8");
+      assert.doesNotMatch(retainedJournal, /\$shadow-member/);
+      assert.match(retainedJournal, /\$shadow-owner/);
+      const beforeWatchdog = calls.length;
+      assert.equal((await http(runtime, "/fixture/watchdog", "POST", {})).status, 204);
+      assert.deepEqual(await json(runtime, "/fixture/shadow-retention"), {
+        keys: 0,
+        journal: ["$shadow-owner"],
+        visible: ["$shadow-owner"],
+      });
+      assert.equal(calls.length, beforeWatchdog);
       assert.deepEqual(await json(runtime, "/admin/pusher", "PUT", { enabled: false }), {
         enabled: false,
       });
@@ -1901,11 +1928,33 @@ void test(
         });
       assert.equal((await retire("wrong-device")).status, 503);
       assert.equal((await retire(identity.deviceId)).status, 200);
+      assert.equal((await status()).device.state, "empty");
+      assert.deepEqual(await json(runtime, "/fixture/shadow-storage"), { alarm: null, tables: [] });
+      assert.equal(calls.length, before);
+
+      const replacement = matrix.addDevice({ userId: owner, deviceId: "REPLACEMENT-FIXTURE" });
+      const replacementState = await json<InboxAdminStatus["device"]>(
+        runtime,
+        "/admin/session",
+        "PUT",
+        {
+          setupId: "offline-replacement",
+          session: replacement,
+        },
+      );
+      assert.deepEqual(replacementState, {
+        state: "pending",
+        stage: "verification",
+        identity: { userId: owner, deviceId: replacement.deviceId },
+      });
+      matrix.signOut(replacement);
+      assert.equal((await retire(replacement.deviceId)).status, 200);
       await runtime.stop();
       runtime = await harness.start(options);
       const state = await json<InboxAdminStatus>(runtime, "/admin/status");
       assert.equal(state.device.state, "empty");
       assert.equal(state.pusherEnabled, false);
+      assert.deepEqual(await json(runtime, "/fixture/shadow-storage"), { alarm: null, tables: [] });
       assert.equal(calls.length, before);
     } finally {
       await harness.close();

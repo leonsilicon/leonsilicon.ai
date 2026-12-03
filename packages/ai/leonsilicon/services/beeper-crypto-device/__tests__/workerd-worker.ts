@@ -11,6 +11,7 @@ import { loadMatrixCrypto, wasmMemoryBytes } from "@-/com.npmjs.matrix-org__matr
 import { createBridgeDevice, type BridgeDevice } from "#bridge-device";
 import { openCryptoDevice, type CryptoContext } from "#crypto-device";
 import { backupSessionPath } from "#backup";
+import { roomStores } from "#room-store";
 import type { OutboundRoom } from "#outbound";
 import { owner, newBridge, bulkSender, sync, backupVersion } from "#test-values";
 
@@ -202,7 +203,25 @@ export class TestDevice {
       }
       case "/prune": {
         const { now, protect } = await json<{ now: number; protect?: string }>(request);
-        return device.prune(send, { now, protectedSession: (room) => room === protect });
+        return device.prune({ now, pendingSince: (room) => (room === protect ? now : undefined) });
+      }
+      case "/age-keys": {
+        const { at } = await json<{ at: number }>(request);
+        this.#ctx.storage.sql.exec(
+          "UPDATE room_key_age SET first_seen_at=?, last_used_at=?",
+          at,
+          at,
+        );
+        return true;
+      }
+      case "/outbound-count": {
+        const { sql } = this.#ctx.storage;
+        return sql
+          .exec<{ count: number }>(
+            "SELECT count(*) AS count FROM idb_record WHERE store=?",
+            roomStores(sql).outbound,
+          )
+          .one().count;
       }
       case "/bulk": {
         const { from, to } = await json<{ from: number; to: number }>(request);

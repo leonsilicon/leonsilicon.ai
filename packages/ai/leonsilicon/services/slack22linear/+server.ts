@@ -112,7 +112,7 @@ export type {
   Turns,
   WakerAnswer,
 } from "#sync";
-export { hmacHex, verifyLinear, verifySlack } from "#verify";
+export { hmacHex, verifyLegacySlack, verifyLinear, verifySlack } from "#verify";
 export {
   parseWakerReply,
   quietMentions,

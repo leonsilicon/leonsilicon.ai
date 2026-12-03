@@ -1,4 +1,5 @@
 import {
+  beeperDataRetention,
   boundedRetryAt,
   checkedSweepCadence,
   isDeadline,
@@ -509,7 +510,12 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
 
   async changes(input: Parameters<InboxJournal["changes"]>[0], network?: string) {
     return this.storage.transactionSync(() =>
-      this.#journal.changes(input, this.#readBoundary(input.roomId, network), network),
+      this.#journal.changes(
+        input,
+        this.#readBoundary(input.roomId, network),
+        this.#clock.now(),
+        network,
+      ),
     );
   }
 
@@ -539,7 +545,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
   }
 
   journalRetentionFloor() {
-    return this.#journal.retentionFloor();
+    return this.#journal.retentionFloor(this.#clock.now());
   }
 
   receiveRounds() {
@@ -553,15 +559,54 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return this.storage.transactionSync(() => {
       const more = this.#journal.prune(now);
       const moreGaps = this.#receive.pruneGaps(now);
-      this.storage.sql.exec("DELETE FROM sent_watch WHERE until_at<?", now - 7 * 86_400_000);
-      this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
+      this.storage.sql.exec(
+        "DELETE FROM sent_watch WHERE until_at<=?",
+        now - beeperDataRetention.journalMs,
+      );
+      this.storage.sql.exec(
+        "DELETE FROM bridge_receipt WHERE at<=?",
+        now - beeperDataRetention.journalMs,
+      );
       this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
       return more || moreGaps;
     });
   }
 
+  pruneCryptoRetention(now: number) {
+    return this.withCrypto(({ crypto }) => this.#pruneCrypto(crypto, now));
+  }
+
+  async #pruneCrypto(crypto: AccountDevice["crypto"], now: number) {
+    const cutoff = now - beeperDataRetention.journalMs;
+    return crypto.prune?.({
+      now,
+      pendingSince: (roomId, sessionId) =>
+        selectOne(
+          this.storage.sql.exec<{ at: number | null }>(
+            `SELECT MAX(at) AS at FROM (
+                  SELECT j.received_at AS at FROM pending_key p JOIN journal j USING (event_id)
+                    WHERE p.room_id=?1 AND p.session_id=?2 AND j.received_at>?3
+                  UNION ALL
+                  SELECT r.captured_at FROM sync_stage s JOIN sync_round r ON r.id=s.round_id
+                    WHERE s.room_id=?1 AND r.captured_at>?3 AND r.kind='sync'
+                    AND json_extract(s.payload,'$.event.outerType')='m.room.encrypted'
+                    AND json_extract(s.payload,'$.event.content.session_id')=?2
+                  UNION ALL
+                  SELECT e.received_at FROM gap_event e
+                    WHERE e.room_id=?1 AND e.received_at>?3
+                    AND json_extract(e.payload,'$.outerType')='m.room.encrypted'
+                    AND json_extract(e.payload,'$.content.session_id')=?2
+                )`,
+            roomId,
+            sessionId,
+            cutoff,
+          ),
+        )?.at ?? undefined,
+    });
+  }
+
   async latest(input: Parameters<InboxJournal["latest"]>[0]) {
-    return this.#journal.latest(input, this.#readBoundary(input.roomId));
+    return this.#journal.latest(input, this.#readBoundary(input.roomId), this.#clock.now());
   }
 
   #coverageGap(roomId?: string, network?: string) {
@@ -877,26 +922,11 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
           return ctx.client.request(method, path, body, ctx.signal);
         };
         const more = await ctx.cryptoWork(async () => {
-          const retention = await crypto.prune?.(send, {
-            now,
-            deadlineAt: ctx.now() + 1_000,
-            limit: Math.max(1, 15 - ctx.requests),
-            protectedSession: (roomId, sessionId) =>
-              Boolean(
-                selectOne(
-                  this.storage.sql.exec(
-                    "SELECT 1 FROM pending_key WHERE room_id=? AND (session_id=? OR session_id='')",
-                    roomId,
-                    sessionId,
-                  ),
-                ),
-              ),
-          });
-          if (ctx.requests >= 16) return true;
+          const retention = await this.#pruneCrypto(crypto, now);
           if (!canUpload()) return retention?.more;
+          if (ctx.requests >= 16) return true;
           try {
-            const backup = await crypto.flushBackup?.(send);
-            return backup || retention?.more;
+            return (await crypto.flushBackup?.(send)) || retention?.more;
           } catch (error) {
             if (!(error instanceof CryptoRequestDeferred)) throw error;
             return true;

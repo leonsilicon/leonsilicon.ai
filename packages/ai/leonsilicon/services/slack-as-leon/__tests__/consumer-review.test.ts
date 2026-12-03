@@ -10,6 +10,7 @@ test("the real Slack Puppet handler finds a lost Grok mirror receipt through the
   const replyTs = "1800000001.000001";
   const eventId = "$review-mirror";
   const token = "fixture-only";
+  const marker = "fixture-marker";
   const publicOrigin = "https://slack-puppet.invalid";
   const root = { ts: threadTs, user: "U12345678", text: "Grok task" };
   const messages: Record<string, unknown>[] = [root];
@@ -35,12 +36,20 @@ test("the real Slack Puppet handler finds a lost Grok mirror receipt through the
     slack,
     memoryRateStore(),
   );
-  const fetch = createHandler({ token, publicOrigin }, service);
-  const request = (path: string, body: Record<string, string>) =>
+  const fetch = createHandler(
+    {
+      token,
+      publicOrigin,
+      grokMarkerToken: marker,
+      grokThreads: new Set([channel + "/" + threadTs]),
+    },
+    service,
+  );
+  const request = (path: string, body: Record<string, string>, bearer = token) =>
     fetch(
       new Request(publicOrigin + path, {
         method: "POST",
-        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        headers: { authorization: "Bearer " + bearer, "content-type": "application/json" },
         body: JSON.stringify(body),
       }),
     );
@@ -54,12 +63,16 @@ test("the real Slack Puppet handler finds a lost Grok mirror receipt through the
   assert.equal(write.status, 200);
   assert.equal(posts, 1);
 
-  const lookup = await request("/slack22grokbot/marker", {
-    channel,
-    threadTs,
-    eventId,
-    since: threadTs,
-  });
+  const lookup = await request(
+    "/slack22grokbot/marker",
+    {
+      channel,
+      threadTs,
+      eventId,
+      since: threadTs,
+    },
+    marker,
+  );
   assert.equal(lookup.status, 200);
   assert.deepEqual(await lookup.json(), { ts: replyTs });
   assert.equal(posts, 1);

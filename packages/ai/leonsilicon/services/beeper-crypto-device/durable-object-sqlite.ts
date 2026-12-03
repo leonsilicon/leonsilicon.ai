@@ -1,5 +1,5 @@
 import type { SyncSqlite } from "@-/com.npmjs.react-native-indexeddb-sqlite";
-import { recordRoomKey } from "#room-store";
+import { recordRoomKey, type roomStores } from "#room-store";
 import type { CryptoStorage } from "#crypto-device";
 
 /** The adapter's synchronous SQL transactions have no reads or awaits between writes. */
@@ -7,7 +7,7 @@ export function durableObjectSqlite(storage: CryptoStorage) {
   const sql = storage.sql;
   let buffered: { source: string; params: unknown[] }[] | undefined;
   const bindings = (params: unknown[]) => params.map((p) => p ?? null);
-  let inbound: number | undefined;
+  let rooms: ReturnType<typeof roomStores> | undefined;
   const bytes =
     "length(CAST(key AS BLOB)) + length(CAST(value AS BLOB)) + coalesce(length(blob), 0)";
   const rows = (where = "", params: unknown[] = []) =>
@@ -22,7 +22,7 @@ export function durableObjectSqlite(storage: CryptoStorage) {
     const [store, key] = params;
     const put = source.startsWith("INSERT OR REPLACE INTO idb_record");
     const remove = source.startsWith("DELETE FROM idb_record WHERE store = ?");
-    if (inbound === undefined || typeof store !== "number" || (!put && !remove)) {
+    if (!rooms || typeof store !== "number" || (!put && !remove)) {
       sql.exec(source, ...params);
       return;
     }
@@ -36,14 +36,15 @@ export function durableObjectSqlite(storage: CryptoStorage) {
       after.records - before.records,
       after.size - before.size,
     );
-    if (store !== inbound) return;
-    if (put && typeof key === "string") recordRoomKey(sql, store, key, Date.now());
+    if (store !== rooms.inbound && store !== rooms.outbound) return;
+    if (put && typeof key === "string")
+      recordRoomKey(sql, store, key, Date.now(), store === rooms.outbound);
     if (remove)
       sql.exec("DELETE FROM room_key_age " + where.replace("AND key", "AND primary_key"), ...scope);
   }
 
   return {
-    trackRecords(store: number) {
+    trackRecords(stores: ReturnType<typeof roomStores>) {
       storage.transactionSync(() => {
         sql.exec(`CREATE TABLE IF NOT EXISTS beeper_crypto_totals (
           id INTEGER PRIMARY KEY, records INTEGER NOT NULL, record_bytes INTEGER NOT NULL
@@ -52,7 +53,7 @@ export function durableObjectSqlite(storage: CryptoStorage) {
         const { records, size } = rows();
         sql.exec("INSERT OR REPLACE INTO beeper_crypto_totals VALUES (1, ?, ?)", records, size);
       });
-      inbound = store;
+      rooms = stores;
     },
     liveRecordBytes() {
       return rows().size;
@@ -102,5 +103,8 @@ export function durableObjectSqlite(storage: CryptoStorage) {
         },
       };
     },
-  } satisfies SyncSqlite & { trackRecords(store: number): void; liveRecordBytes(): number };
+  } satisfies SyncSqlite & {
+    trackRecords(stores: ReturnType<typeof roomStores>): void;
+    liveRecordBytes(): number;
+  };
 }

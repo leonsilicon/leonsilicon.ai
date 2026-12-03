@@ -178,6 +178,48 @@ test("migration payloads expire off, promotion receipts survive, and oversized c
   assert.deepEqual(await reservations.json(), ["allowed", "refused", "refused"]);
 });
 
+test("the runbook shadow abort fences and drains only the Worker", () => {
+  const runbook = readFileSync(
+    new URL("../../beeperd/SERVERLESS-RUNBOOK.md", import.meta.url),
+    "utf8",
+  );
+  const branch = runbook
+    .split("## Abort a shadow-only attempt\n")[1]
+    ?.split("\n## Roll back and retire")[0];
+  const fence = branch?.match(
+    /\x60\x60\x60bash\n(\s*# Checked shadow-only fence and drain[\s\S]*?)\x60\x60\x60/,
+  )?.[1];
+  assert.ok(fence && branch);
+  assert.doesNotMatch(branch, /stop_checked|writer-fence|wrangler|deploy:|rollback-fence/);
+  const run = (sends) =>
+    spawnSync(
+      "bash",
+      [
+        "-c",
+        `
+    set -euo pipefail
+    change_mode() { test "$*" = off && echo 1; }
+    inbox() {
+      printf '%s\\n' "$*" >&2
+      case "$*" in
+        drain-account) echo '{"inFlight":0,"sends":${JSON.stringify(sends)},"accountData":[],"downstream":[]}' ;;
+        'pusher off') echo '{"enabled":false}' ;;
+        *) return 41 ;;
+      esac
+    }
+    ${fence}
+  `,
+      ],
+      { encoding: "utf8" },
+    );
+  const drained = run([]);
+  assert.equal(drained.status, 0);
+  assert.equal(drained.stderr, "drain-account\npusher off\n");
+  const ambiguous = run(["fixture-send"]);
+  assert.equal(ambiguous.status, 1);
+  assert.equal(ambiguous.stderr, "drain-account\n");
+});
+
 test("runbook transition script checks the fresh generation and stops an ambiguous rollback", () => {
   const runbook = readFileSync(
     new URL("../../beeperd/SERVERLESS-RUNBOOK.md", import.meta.url),

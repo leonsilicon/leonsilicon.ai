@@ -77,7 +77,11 @@ function build(env: Env): (request: Request) => Promise<Response> {
       ...config,
       grokMarkerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN,
       grokRelayToken: env.SLACK_PUPPET_GROK_RELAY_TOKEN,
-      grokThreads: new Set(env.SLACK_PUPPET_GROK_THREAD_PINS?.split(",").map((pin) => pin.trim())),
+      grokThreads: new Set(
+        env.SLACK_PUPPET_GROK_THREAD_PINS?.split(",")
+          .map((pin) => pin.trim())
+          .filter(Boolean),
+      ),
     },
     service,
   );
@@ -88,12 +92,18 @@ export default {
     const page = await serveSite(request, env.ASSETS);
     if (page) return page;
     if (env.SLACK_PUPPET_CODEX_READ_TOKEN || env.SLACK_PUPPET_MARKER_READ_TOKEN) {
+      const legacyTokens = [
+        env.SLACK_AS_LEON_MCP_TOKEN,
+        env.SLACK_AS_LEON_GROK_TOKEN?.trim(),
+        env.SLACK_AS_LEON_CODEX_TOKEN?.trim(),
+      ];
+      const scoped = (token?: string) => (legacyTokens.includes(token) ? undefined : token);
       const reads = createPrivateSlackReads(
         {
           team: env.SLACK_PUPPET_CODEX_TEAM,
-          codexToken: env.SLACK_PUPPET_CODEX_READ_TOKEN,
+          codexToken: scoped(env.SLACK_PUPPET_CODEX_READ_TOKEN),
           codexAppUsers: env.SLACK_PUPPET_CODEX_APP_USERS,
-          markerToken: env.SLACK_PUPPET_MARKER_READ_TOKEN,
+          markerToken: scoped(env.SLACK_PUPPET_MARKER_READ_TOKEN),
           markerChannels: env.SLACK_PUPPET_MARKER_CHANNELS,
           markerWriters: env.SLACK_PUPPET_MARKER_WRITERS,
         },

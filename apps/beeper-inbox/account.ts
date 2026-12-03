@@ -39,6 +39,7 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   CryptoRequestParked,
+  closeCryptoDevice,
   openCryptoDevice,
 } from "@-/ai.leonsilicon.services.beeper-crypto-device";
 import {
@@ -719,12 +720,18 @@ export class BeeperAccount extends DurableObject<Settings> {
     );
   }
 
-  async device() {
-    const { client, session } = await this.#loadDevice();
-    return deviceKeys(client, session);
+  device() {
+    return this.#track(async () => {
+      const { client, session } = await this.#loadDevice();
+      return deviceKeys(client, session);
+    });
   }
 
-  async accountData(type: string) {
+  accountData(type: string) {
+    return this.#track(() => this.#readAccountData(type));
+  }
+
+  async #readAccountData(type: string) {
     const { client, userId } = await this.#loadDevice();
     const value = await client.request(
       "GET",
@@ -737,7 +744,11 @@ export class BeeperAccount extends DurableObject<Settings> {
     return value;
   }
 
-  async backupVersion() {
+  backupVersion() {
+    return this.#track(() => this.#readBackupVersion());
+  }
+
+  async #readBackupVersion() {
     const { client } = await this.#loadDevice();
     const version = await client.backupVersion();
     const publicKey = version.auth_data.public_key;
@@ -779,7 +790,7 @@ export class BeeperAccount extends DurableObject<Settings> {
     const setup = this.#setup();
     if (!setup?.signatureUploaded || (await this.mode()).mode === "live")
       throw new Error("Device setup unavailable");
-    const version = await this.backupVersion();
+    const version = await this.#readBackupVersion();
     if (version.version !== input.version) throw new Error("Matrix backup version changed");
     const { crypto } = await this.#loadDevice();
     await this.#controller().withCrypto(async () => {
@@ -860,16 +871,22 @@ export class BeeperAccount extends DurableObject<Settings> {
       kv.get("writer-transfer")
     )
       throw new Error("Shadow device retirement unavailable");
-    return this.ctx.blockConcurrencyWhile(async () => {
-      await this.ctx.storage.deleteAlarm();
-      await this.ctx.storage.deleteAll();
-      this.#account = undefined;
-      this.#runtime = undefined;
-      this.#componentsPromise = undefined;
-      this.#ledger = undefined;
-      this.#migrationState = undefined;
-      return { state: "empty" as const };
-    });
+    this.#changing = true;
+    try {
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        await closeCryptoDevice(this.ctx);
+        this.#account = undefined;
+        this.#runtime = undefined;
+        this.#componentsPromise = undefined;
+        this.#ledger = undefined;
+        this.#migrationState = undefined;
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+        return { state: "empty" as const };
+      });
+    } finally {
+      this.#changing = false;
+    }
   }
 
   recoverFirstLive(expectedGeneration: number) {
@@ -1068,9 +1085,13 @@ export class BeeperAccount extends DurableObject<Settings> {
       (consumer && (state.mode !== "live" || this.#gates()[consumer] !== true))
     )
       return offline();
-    if (input.refresh) await this.#controller().requestDirectoryRefresh(86_400_000);
-    const { inbox } = await this.#components();
-    return inbox.callInbox("list_conversations", { ...input, refresh: false });
+    return this.#track(async () => {
+      if (input.refresh) await this.#controller().requestDirectoryRefresh(86_400_000);
+      return (await this.#components()).inbox.callInbox("list_conversations", {
+        ...input,
+        refresh: false,
+      });
+    });
   }
 
   async media(request: Request, capability: string) {
@@ -1184,35 +1205,36 @@ export class BeeperAccount extends DurableObject<Settings> {
 
   async grokSendReceipt(input: GrokSendIntent) {
     if (!this.#setup()) return null;
-    const inbox = (await this.#components()).inbox;
-    return inbox.grokSendReceipt(input);
+    return this.#track(async () => (await this.#components()).inbox.grokSendReceipt(input));
   }
 
   async codexPolicy(roomId: string) {
     const gate = this.#writer("codex");
     if (!gate.enabled || !gate.verified) return { allowed: false, generation: gate.generation };
-    const { client, userId } = await this.#loadDevice();
-    const room = await this.#freshRoom(client, userId, roomId, true);
-    const current = this.#writer("codex");
-    return {
-      allowed: Boolean(
-        room &&
-        isDotNetwork(room.network) &&
-        current.enabled &&
-        gate.generation === current.generation,
-      ),
-      generation: current.generation,
-    };
+    return this.#track(async () => {
+      const { client, userId } = await this.#loadDevice();
+      const room = await this.#freshRoom(client, userId, roomId, true);
+      const current = this.#writer("codex");
+      return {
+        allowed: Boolean(
+          room &&
+          isDotNetwork(room.network) &&
+          current.enabled &&
+          gate.generation === current.generation,
+        ),
+        generation: current.generation,
+      };
+    });
   }
 
   async initialReceipt(input: CodexRouteRequest) {
     if ((await this.mode()).mode === "off") return null;
-    return (await this.#components()).inbox.initialCodexReceipt(input);
+    return this.#track(async () => (await this.#components()).inbox.initialCodexReceipt(input));
   }
 
   async followUpReceipt(input: CodexFollowUpRequest) {
     if (!this.#setup()) return { state: "unresolved" } as const;
-    return (await this.#components()).inbox.codexFollowUpReceipt(input);
+    return this.#track(async () => (await this.#components()).inbox.codexFollowUpReceipt(input));
   }
 
   async sendFollowUp(input: CodexFollowUpRequest) {
@@ -1222,7 +1244,7 @@ export class BeeperAccount extends DurableObject<Settings> {
 
   async readMetadata(input: Parameters<MetadataAccount["readMetadata"]>[0]) {
     if (!this.#writer("linear").enabled) return { state: "unavailable" } as const;
-    return (await this.#components()).metadata.readMetadata(input);
+    return this.#track(async () => (await this.#components()).metadata.readMetadata(input));
   }
 
   async publishMetadataChecked(input: Parameters<MetadataAccount["publishMetadataChecked"]>[0]) {
@@ -1236,14 +1258,24 @@ export class BeeperAccount extends DurableObject<Settings> {
     input: Parameters<NonNullable<MetadataAccount["abandonUnsentMetadata"]>>[0],
   ) {
     if (!this.#writer("linear").enabled) return false;
-    return (await this.#components()).metadata.abandonUnsentMetadata(input);
+    return this.#track(async () =>
+      (await this.#components()).metadata.abandonUnsentMetadata(input),
+    );
   }
 
   async resolveAbsentMetadata(
     input: Parameters<NonNullable<MetadataAccount["resolveAbsentMetadata"]>>[0],
   ) {
-    if (this.#mutations || this.#changing || this.#writer("linear").mode !== "off") return false;
-    return (await this.#components()).metadata.resolveAbsentMetadata(input);
+    if (
+      !this.#setup() ||
+      this.#mutations ||
+      this.#changing ||
+      this.#writer("linear").mode !== "off"
+    )
+      return false;
+    return this.#track(async () =>
+      (await this.#components()).metadata.resolveAbsentMetadata(input),
+    );
   }
 
   async requestSync(input: { reason: "grok" | "tool"; activeUntil?: number }) {
@@ -1270,10 +1302,10 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
 
   async beginImport(manifest: unknown) {
-    return this.#migration().begin(manifest);
+    return this.#track(() => this.#migration().begin(manifest));
   }
   async importChunk(id: string, index: number, bytes: ArrayBuffer) {
-    return this.#migration().chunk(id, index, bytes);
+    return this.#track(() => this.#migration().chunk(id, index, bytes));
   }
   async promoteImport(id: string, generation: number, shadowFenceAt?: number) {
     if (this.#changing || this.#exporting || this.#mutations) throw new Error("Account is busy");
@@ -1305,10 +1337,12 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
 
   retryCoverage(kind: "sync" | "directory") {
+    if (!this.#setup()) throw new Error("Account device unavailable");
     return this.#controller().retryBlockedCoverage(kind);
   }
 
   retryVerification(roomId: string, eventId: string) {
+    if (!this.#setup()) throw new Error("Account device unavailable");
     return this.#controller().reopenVerification(roomId, eventId);
   }
 
@@ -1451,16 +1485,27 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
 
   async maintainMigrationRetention() {
-    if (!this.#setup() || this.#changing || this.#exporting || this.#receives) return;
-    const now = Date.now();
-    this.#controller().pruneLocalRetention(now);
-    if (
-      this.ctx.storage.sql
-        .exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_manifest'")
-        .toArray().length
-    )
-      this.#migration().pruneRetention(now);
-    await this.#prune();
+    if (!this.#setup() || this.#changing || this.#exporting || this.#receives || this.#pruning)
+      return;
+    await this.#track(async () => {
+      const now = Date.now();
+      const controller = this.#controller();
+      controller.pruneLocalRetention(now);
+      if (
+        this.ctx.storage.sql
+          .exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_manifest'")
+          .toArray().length
+      )
+        this.#migration().pruneRetention(now);
+      try {
+        if (this.#setup()?.keysUploaded && (await this.mode()).mode === "off")
+          for (let batch = 0; batch < 8; batch++) {
+            if (!(await controller.pruneCryptoRetention(now))?.more) break;
+          }
+      } finally {
+        await this.#prune();
+      }
+    });
   }
 
   async rearm() {

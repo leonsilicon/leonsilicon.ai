@@ -34,10 +34,10 @@ that Jaws commit byte for byte.
 - Run `flushBackup(request)` in live mode through the account's bounded maintenance job. It checks that the installed
   key still matches the current server backup, then sends one SDK batch and acknowledges it. A true
   result allows another batch. Keep the job and its alarm durable if the attempt fails.
-- Call `prune(request, { protectedSession, deadlineAt })` under the same executor. Supply the
-  account's pending-key check. Continue bounded batches if `more` is true. Backoff and per-key
-  eligibility live in SQLite. `stats()` exposes counts, byte totals, adapter timings and the most
-  recent prune summary. Schedule normal maintenance even after a handled failure.
+- Call `prune({ pendingSince, deadlineAt })` under the same executor in shadow, live and off modes.
+  Supply the timestamp of the newest retained event waiting for that exact key. Continue in bounded
+  batches while `more` is true. `stats()` reports counts, byte totals, adapter timings and the most
+  recent prune summary.
 
 ## Outbound integration
 
@@ -68,22 +68,19 @@ tracked users from outbound rooms. Expect Olm and device records to accumulate a
 
 ## Retention and storage limits
 
-The seven-day hot window applies to the pinned schema 107 `inbound_group_sessions3` store. The
-adapter tracks records and age in the same SQLite transaction as each IndexedDB commit. It
-backfills older stores in small batches and advances age when a session is used. Pruning preserves
-pending keys and the current outbound session. Before removing an older key, it reads one session
-from the verified current backup and compares the decrypted index, ratchet bytes and sender keys
-with the audited local pickle. It retains keys whose backup is absent, unusable or uncertain. The
-SDK must remain at the pinned schema for this comparison. Recheck the
-[SDK's base64 serialization](https://github.com/matrix-org/matrix-rust-sdk/blob/0063d318286423a61cad28ac7839bb617a0e8006/crates/matrix-sdk-indexeddb/src/serializer/safe_encode/types.rs)
-and [vodozemac ratchet layout](https://github.com/matrix-org/vodozemac/blob/0.11.2/src/megolm/ratchet.rs)
-when upgrading.
+The adapter tracks inbound and outbound Megolm rows in pinned IndexedDB schema 107. Expiry runs
+without provider requests. An inbound session's deadline follows first receipt or its newest
+retained event. Reads of expired encrypted events cannot extend that deadline. A still-pending
+in-window event can protect an exact session until its own deadline. The maintenance pass
+invalidates and deletes idle outbound sessions, and the writer caps the SDK's outbound rotation
+period at seven days. A fresh event on a deleted session needs a newly delivered key or a usable
+provider backup. An unavailable backup never defers local expiry.
 
 Olm replay hashes, pairwise sessions, identity and device stores remain intact. Keep SQLite,
 recovery data and backups private. The production growth guard budgets 48 MiB of working space
 plus three times the live record bytes and the current wasm allocation. It stops new
 receive/encryption growth at an 88 MiB estimate and blocks cold hydration at 96 MiB. Watch
-`growthGuardReached`, counts of aged unbacked keys and observed isolate memory. Use a separately
+`growthGuardReached`, key expiry and observed isolate memory. Use a separately
 verified device for approved rotation if the nonprunable state keeps growing.
 
 ## Offline evidence

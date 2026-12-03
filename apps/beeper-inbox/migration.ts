@@ -1,5 +1,6 @@
 import type { DurableObjectStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
 import {
+  beeperDataRetention,
   feedNames,
   isDeadline,
   type ExportKind,
@@ -777,7 +778,7 @@ export class StateMigration {
     });
   }
 
-  private freezeTable(kind: ExportKind, table: LocalTable, deviceId: string) {
+  private freezeTable(kind: ExportKind, table: LocalTable, deviceId: string, cutoff: number) {
     const fields = columns[table].map(([name]) => [name, `${table}.${name}`]);
 
     const goKey = (key: string) => `CASE WHEN substr(${key},1,3)='k2:' THEN
@@ -811,17 +812,26 @@ export class StateMigration {
       if (derived) derived[1] = "sends.wire_derived";
       fields.push(["origin_device_id", "COALESCE(sends.device_id,?)"]);
     }
-    const json = fields.map(([name, value]) => `'${name}',${value}`).join(",");
     const params = table === "sends" ? [deviceId] : [];
+    if (table === "journal_meta")
+      fields[1] = [
+        "value",
+        `CASE WHEN journal_meta.key='floor' THEN MAX(journal_meta.value,
+        COALESCE((SELECT MAX(rev) FROM journal WHERE received_at<=?),0)) ELSE journal_meta.value END`,
+      ];
+    const row = fields.map(([name, value]) => `'${name}',${value}`).join(",");
     this.storage.sql.exec(
-      `${sendRows}INSERT INTO migration_frozen(kind,record) SELECT ?,json_object('type','row','table','${table}','row',json_object(${json}))
-       FROM ${relation} ORDER BY ${ordering[table]
+      `${sendRows}INSERT INTO migration_frozen(kind,record) SELECT ?,json_object('type','row','table','${table}','row',json_object(${row}))
+       FROM ${relation} ${table === "journal" ? "WHERE received_at>?" : ""} ORDER BY ${ordering[
+         table
+       ]
          .split(", ")
          .map((field) => table + "." + field)
          .join(",")}`,
       ...(table === "sends" ? [Date.now() - derivedWindowMs] : []),
       kind,
       ...params,
+      ...(table === "journal" || table === "journal_meta" ? [cutoff] : []),
     );
   }
 
@@ -858,7 +868,9 @@ export class StateMigration {
       }
     const current = await this.status();
     requireState(current.mode !== "live" && generation === current.generation);
-    const expiresAt = Date.now() + exportLifetimeMs;
+    const now = Date.now();
+    const expiresAt = now + exportLifetimeMs;
+    const cutoff = now - beeperDataRetention.journalMs;
     this.storage.transactionSync(() => {
       this.storage.sql.exec(
         "INSERT INTO migration_deadline(direction,dataset,expires_at) VALUES ('export',?,?)",
@@ -866,16 +878,21 @@ export class StateMigration {
         expiresAt,
       );
       this.storage.sql.exec("DELETE FROM migration_frozen");
-      this.freezeTable("journal", "journal", sourceDeviceId);
-      this.freezeTable("journal", "journal_meta", sourceDeviceId);
+      this.freezeTable("journal", "journal", sourceDeviceId, cutoff);
+      this.freezeTable("journal", "journal_meta", sourceDeviceId, cutoff);
       this.storage.sql.exec(
         `INSERT INTO migration_frozen SELECT 'journal',json_object(
-          'type','journal-eviction','eventId',event_id,'seq',seq,'rev',rev) FROM journal_eviction ORDER BY seq`,
+          'type','journal-eviction','eventId',event_id,'seq',seq,'rev',rev) FROM (
+          SELECT event_id,seq,rev FROM journal_eviction
+          UNION SELECT event_id,seq,rev FROM journal WHERE received_at<=?
+            AND seq<=(SELECT value FROM journal_meta WHERE key='transfer_head')
+        ) ORDER BY seq`,
+        cutoff,
       );
 
-      this.freezeTable("directory", "rooms", sourceDeviceId);
-      this.freezeTable("directory", "directory_meta", sourceDeviceId);
-      this.freezeTable("sends", "sends", sourceDeviceId);
+      this.freezeTable("directory", "rooms", sourceDeviceId, cutoff);
+      this.freezeTable("directory", "directory_meta", sourceDeviceId, cutoff);
+      this.freezeTable("sends", "sends", sourceDeviceId, cutoff);
       this.storage.sql.exec(
         `INSERT INTO migration_frozen SELECT 'sends',json_object('type','metadata-hold','path',path,'digest',digest)
           FROM inbox_metadata_attempt ORDER BY path`,

@@ -50,8 +50,9 @@ test("a scoped answer refuses a changed provider action behind identical Slack c
   });
   const cards = new Cards(api, { now: () => now, log: () => {} });
   const key = `${agentId}/${entryId}`;
-  const shown = normalizeGrokCard((await cards.list([key])).cards[0]);
+  const shown = normalizeGrokCard((await cards.list([key], true)).cards[0]);
   assert.ok(shown);
+  assert.ok(shown.actionVersion);
   const expectedAction = await grokApprovalDigest(shown);
 
   requestId = "request-b";
@@ -60,6 +61,8 @@ test("a scoped answer refuses a changed provider action behind identical Slack c
       await cards.answer({
         key,
         option: "approve",
+        scoped: true,
+        expectedVersion: shown.actionVersion,
         expectedAction,
         interactionId: "signed-action",
       });
