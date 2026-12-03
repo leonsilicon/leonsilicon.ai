@@ -26,11 +26,20 @@ export interface SyncCryptoInput {
 
 export interface RoomEncryptionContext {
   roomId: string;
+  /** The authenticated bridge recipient when the room is bridged. */
+  expectedBridgeUserId?: string;
   joinedUsers: readonly string[];
   algorithm: "m.megolm.v1.aes-sha2";
   historyVisibility: "invited" | "joined" | "shared" | "world_readable";
   rotationPeriodMs?: number;
   rotationPeriodMessages?: number;
+}
+
+export interface OutboundMessage {
+  room: RoomEncryptionContext;
+  content: JsonObject;
+  transport: MatrixTransport["request"];
+  refreshRoom?: () => Promise<RoomEncryptionContext>;
 }
 
 export interface MatrixCryptoDevice {
@@ -43,11 +52,14 @@ export interface MatrixCryptoDevice {
     sessionId: string,
     fetchSession: (version: string) => Promise<unknown>,
   ): Promise<boolean>;
-  encryptMessage(input: {
-    room: RoomEncryptionContext;
-    content: JsonObject;
-    transport: MatrixTransport["request"];
-  }): Promise<JsonObject>;
+  encryptMessage(input: OutboundMessage): Promise<JsonObject>;
+  /** Recheck the recipients and policy immediately before the first event PUT. */
+  assertOutboundCurrent(
+    room: RoomEncryptionContext,
+    sessionId: string,
+    transport: MatrixTransport["request"],
+    refreshRoom?: () => Promise<RoomEncryptionContext>,
+  ): Promise<void>;
 }
 
 declare const scopedEnvelope: unique symbol;

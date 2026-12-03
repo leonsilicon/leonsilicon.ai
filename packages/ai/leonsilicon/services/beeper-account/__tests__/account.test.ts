@@ -99,6 +99,9 @@ function setup() {
     async encryptMessage() {
       throw new Error("Unexpected send");
     },
+    async assertOutboundCurrent() {
+      throw new Error("Unexpected send");
+    },
   };
   const wakes: JournalWake[] = [];
   let dropWake = false;

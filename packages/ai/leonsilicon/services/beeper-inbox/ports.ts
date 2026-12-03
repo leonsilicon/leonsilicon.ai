@@ -1,7 +1,7 @@
 import type {
   AccountMode,
   Conversation,
-  CodexRouteRequest,
+  CodexFollowUpRequest,
   InboxStatus,
   JsonObject,
   MatrixBridgeReceipt,
@@ -23,10 +23,7 @@ export interface InboxDatabase {
   transactionSync<T>(fn: () => T): T;
 }
 
-export interface CodexFollowUp extends CodexRouteRequest {
-  text: string;
-  generation: number;
-}
+export type CodexFollowUp = CodexFollowUpRequest;
 
 export interface InboxWriter extends MatrixIdentity, AccountMode {
   verified: boolean;
@@ -44,7 +41,7 @@ export interface InboxAccount {
     },
   ): Promise<{ conversations: Conversation[]; total: number; refreshedAt: number | null }>;
   /** Reads may use a known room row or learn a missing one directly, without awaiting a sweep. */
-  conversation(roomId: string): Promise<(Conversation & { direct_user_id?: string }) | null>;
+  conversation(roomId: string): Promise<Conversation | null>;
   senderNames(userIds: string[]): Promise<Record<string, string>>;
   /** A fresh authenticated bridge/route lookup immediately before a send. Unknown rooms return null. */
   sendRoom(
@@ -53,13 +50,14 @@ export interface InboxAccount {
   /** Synchronous, local to the account DO. Read current mode, user/device, purpose and revision. */
   writer(purpose: "inbox" | "grok" | "codex" | "linear"): InboxWriter;
   /** Invalidate on relevant sync device-list changes. */
-  deviceRevision(roomId: string): number;
+  deviceRevision(roomId: string, joined: readonly string[]): number;
   /** Arm the account alarm at once and then at 1s cadence until the supplied deadline. */
   watchBridge(input: {
     roomId: string;
     eventId: string;
     bridgeSender: string;
     until: number;
+    generation: number;
   }): Promise<void>;
   /** A scoped observation. Optional request-bound wait releases the account's crypto/send executor. */
   bridgeStatus(input: {
@@ -72,27 +70,13 @@ export interface InboxAccount {
   backupOutbound(roomId: string): Promise<void>;
 }
 
-export interface InboxCrypto extends MatrixCryptoDevice {
-  encryptMessage(input: {
-    room: InboxEncryptionRoom;
-    content: JsonObject;
-    transport: MatrixTransport["request"];
-    refreshRoom?: () => Promise<InboxEncryptionRoom>;
-  }): Promise<JsonObject>;
-  assertOutboundCurrent(
-    room: InboxEncryptionRoom,
-    sessionId: string,
-    transport: MatrixTransport["request"],
-    refreshRoom?: () => Promise<InboxEncryptionRoom>,
-  ): Promise<void>;
-}
-
-export interface InboxEncryptionRoom extends RoomEncryptionContext {
-  expectedBridgeUserId?: string;
-}
+export type InboxCrypto = MatrixCryptoDevice;
+export type InboxEncryptionRoom = RoomEncryptionContext;
 
 export interface InboxMatrix extends MatrixTransport {
   event(roomId: string, eventId: string): Promise<JsonObject>;
+  /** Optional Beeper stream proof for servers whose event-by-ID reads omit replacements. */
+  eventsAfter?(roomId: string, eventId: string): Promise<unknown[]>;
   messages(input: {
     roomId: string;
     cursor: string;

@@ -37,8 +37,7 @@ async function bodyOf(request: Request) {
 }
 
 export function readBoxResponse(response: Response, maxBytes: number) {
-  // The bounded reader only uses the headers and streamed body common to Request and Response.
-  return readBoundedJson(response as unknown as Request, maxBytes);
+  return readBoundedJson(response, maxBytes);
 }
 
 export async function boxEnrollmentHttp(request: Request, core: Pick<GrokBoxRepairCore, "redeem">) {

@@ -4,13 +4,8 @@ export { BeeperInbox, type InboxOptions } from "#tools";
 export { createInboxMcp } from "#mcp";
 export { decodeMessage, formatMessage, type Message } from "#message";
 export { SendLedger, payloadHash, txnIdFor, type SendRecord } from "#ledger";
-export {
-  CheckedMetadataWriter,
-  type MetadataFence,
-  type MetadataRead,
-  type MetadataTarget,
-  type MetadataWriteOutcome,
-} from "#metadata";
+export { CheckedMetadataWriter } from "#metadata";
+export type { MetadataFence, MetadataRead, MetadataTarget, MetadataWriteOutcome } from "#metadata";
 export type {
   CodexFollowUp,
   InboxAccount,

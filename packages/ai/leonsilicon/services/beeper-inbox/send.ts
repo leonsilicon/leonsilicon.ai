@@ -33,6 +33,7 @@ type Delivery = {
   route: Route;
   encrypted: boolean;
   resent: boolean;
+  generation: number;
 };
 
 const grokRefusal =
@@ -113,7 +114,7 @@ export class InboxSend {
       String(route.isDirect),
       JSON.stringify(room),
       JSON.stringify(joined),
-      String(this.account.deviceRevision(intent.roomId)),
+      String(this.account.deviceRevision(intent.roomId, joined)),
     );
     return { route, room, digest };
   }
@@ -161,7 +162,13 @@ export class InboxSend {
       const encrypted = attempt?.event_type
         ? attempt.event_type === "m.room.encrypted"
         : kind !== "reaction" && Boolean(await this.matrix.encryption(roomId).catch(() => null));
-      return { base: { ...base, event_id: row.event_id }, route, encrypted, resent: false };
+      return {
+        base: { ...base, event_id: row.event_id },
+        route,
+        encrypted,
+        resent: false,
+        generation: writer.generation,
+      };
     }
 
     let wire: FrozenSend | null = null;
@@ -290,6 +297,7 @@ export class InboxSend {
       route: latestRoute,
       encrypted: wire.eventType === "m.room.encrypted",
       resent: firstPut != null,
+      generation: writer.generation,
     };
   }
 
@@ -335,7 +343,9 @@ export class InboxSend {
     const scope = { roomId: base.room_id, eventId: base.event_id, bridgeSender };
     const until = this.clock.now() + 8_000;
     if (!base.deduplicated) {
-      await this.account.watchBridge({ ...scope, until }).catch(() => undefined);
+      await this.account
+        .watchBridge({ ...scope, until, generation: delivery.generation })
+        .catch(() => undefined);
     }
     const receipt = await this.account
       .bridgeStatus({
@@ -366,7 +376,7 @@ export class InboxSend {
     }
     const [receipt, item] = await Promise.all([
       this.bridge(delivery),
-      this.history.read(base.room_id, base.event_id).catch(() => null),
+      this.history.read(base.room_id, base.event_id, true).catch(() => null),
     ]);
     const sentEncrypted = item?.raw.outerType === "m.room.encrypted";
     const userId = this.account.writer("inbox").userId;

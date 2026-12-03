@@ -4,6 +4,11 @@ import {
   type JsonValue,
   type MatrixTransport,
   type MetadataPublisher,
+  type MetadataAccount,
+  type MetadataFence,
+  type MetadataRead,
+  type MetadataTarget,
+  type MetadataWriteOutcome,
   type MetadataWrite,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { InboxToolError, roomIdOf } from "#args";
@@ -11,18 +16,12 @@ import { payloadHash } from "#ledger";
 import { httpStatus, matrixNotFound, matrixPath } from "#matrix";
 import type { InboxAccount, InboxDatabase, InboxWriter } from "#ports";
 
-export type MetadataTarget =
-  | { type: "ai.leonsilicon.linear.issue" | "ai.leonsilicon.linear.project"; roomId: string }
-  | { type: "ai.leonsilicon.linear.project_visibility"; roomId?: never };
-export interface MetadataFence {
-  expectedGeneration: number;
-  expectedDirectoryRevision: number;
-}
-export type MetadataRead =
-  | { state: "found"; record: JsonObject }
-  | { state: "missing" }
-  | { state: "unavailable" };
-export type MetadataWriteOutcome = "verified" | "not_attempted" | "unknown";
+export type {
+  MetadataFence,
+  MetadataRead,
+  MetadataTarget,
+  MetadataWriteOutcome,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
 
 function canonical(value: JsonValue): string {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
@@ -54,7 +53,7 @@ function pathFor(userId: string, input: MetadataTarget) {
 }
 
 /** Account-side PUT/GET and durable ambiguity resolution, shared by both publisher ports. */
-export class CheckedMetadataWriter implements MetadataPublisher {
+export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount {
   private readonly active = new Set<string>();
   private readonly db: InboxDatabase;
   private readonly matrix: MatrixTransport;

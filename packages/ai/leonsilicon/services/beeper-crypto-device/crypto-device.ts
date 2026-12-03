@@ -65,14 +65,6 @@ export interface CryptoDevice extends MatrixCryptoDevice {
   /** Use a bounded maintenance job; returns true while more backup work may be pending. */
   flushBackup(send: Send): Promise<boolean>;
   prune(send: Send, options?: KeyRetentionOptions): Promise<KeyRetentionStats>;
-  encryptMessage(input: OutboundMessage): ReturnType<MatrixCryptoDevice["encryptMessage"]>;
-  /** Call immediately before the first event PUT, after durably staging the ciphertext. */
-  assertOutboundCurrent(
-    room: OutboundRoom,
-    sessionId: string,
-    send: Send,
-    refreshRoom?: () => Promise<OutboundRoom>,
-  ): Promise<void>;
   stats(): CryptoDeviceStats;
 }
 

@@ -18,16 +18,22 @@ export function matrixNotFound(error: unknown) {
   return isRecord(error) && error.status === 404 && error.errcode === "M_NOT_FOUND";
 }
 
-export function createInboxMatrix(transport: MatrixTransport): InboxMatrix {
+export function createInboxMatrix(
+  transport: MatrixTransport,
+  options: { unbundledEdits?: boolean } = {},
+): InboxMatrix {
   async function get(path: string) {
     const response = await transport.request("GET", path);
     if (!isRecord(response)) throw new InboxToolError("unavailable", "invalid Matrix response");
     return response as JsonObject;
   }
 
-  return {
+  const matrix: InboxMatrix = {
     request: (method, path, body) => transport.request(method, path, body),
-    event: (roomId, eventId) => get(roomPath(roomId) + "/event/" + encodeURIComponent(eventId)),
+    async event(roomId, eventId) {
+      const event = await get(roomPath(roomId) + "/event/" + encodeURIComponent(eventId));
+      return event.room_id === undefined ? { ...event, room_id: roomId } : event;
+    },
     async messages({ roomId, cursor, direction, limit }) {
       const query = new URLSearchParams({
         dir: direction === "forward" ? "f" : "b",
@@ -102,4 +108,35 @@ export function createInboxMatrix(transport: MatrixTransport): InboxMatrix {
       return policy;
     },
   };
+  if (options.unbundledEdits)
+    matrix.eventsAfter = async (roomId, eventId) => {
+      const limit = 50;
+      const page = await get(
+        roomPath(roomId) + "/context/" + encodeURIComponent(eventId) + "?limit=" + limit,
+      );
+      if (
+        !isJsonObject(page.event) ||
+        page.event.event_id !== eventId ||
+        (page.event.room_id !== undefined && page.event.room_id !== roomId) ||
+        !Array.isArray(page.events_after) ||
+        page.events_after.length > limit
+      )
+        throw new InboxToolError("unavailable", "invalid Matrix edit stream context");
+      const events: unknown[] = [...page.events_after];
+      if (!events.length && page.end === undefined) return events;
+      if (typeof page.end !== "string" || !page.end || page.end.length > 8_192)
+        throw new InboxToolError("unavailable", "Matrix edit stream coverage is unknown");
+      let cursor = page.end;
+      const seen = new Set([cursor]);
+      for (let lap = 0; lap < 3; lap++) {
+        const next = await matrix.messages({ roomId, cursor, direction: "forward", limit });
+        events.push(...next.events);
+        if (!next.cursor || !next.events.length) return events;
+        if (seen.has(next.cursor)) break;
+        seen.add(next.cursor);
+        cursor = next.cursor;
+      }
+      throw new InboxToolError("unavailable", "Matrix edit stream exceeds the direct-read window");
+    };
+  return matrix;
 }

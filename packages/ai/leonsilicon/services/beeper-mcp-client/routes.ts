@@ -3,6 +3,8 @@ import {
   type BoxRepairRequest,
   type BoxRepairStatus,
   type CodexRoute,
+  type CodexRouteReceiptRequest,
+  type CodexSendReceipt,
   type CodexRouteRequest,
   type SendReceipt,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
@@ -11,7 +13,7 @@ import { RemoteEndpoint, RemoteError } from "#client";
 export function codexReceiptMatches(
   receipt: unknown,
   route: CodexRouteRequest,
-): receipt is SendReceipt & { slack_identifier: string; codex_session_title?: string } {
+): receipt is CodexSendReceipt {
   const identifier = "slack:" + route.channel + "/" + route.root;
   return (
     isRecord(receipt) &&
@@ -59,8 +61,9 @@ export class CodexRoutes {
     if (!codexReceiptMatches(receipt, route)) {
       throw new RemoteError("The send receipt does not match the reserved Codex route.");
     }
+    const body: CodexRouteReceiptRequest = { ...route, receipt };
     const ready = this.decode(
-      await this.endpoint.json("/routes/codex/receipt", { ...route, receipt }),
+      await this.endpoint.json("/routes/codex/receipt", { ...body }),
       route,
     );
     if (

@@ -114,6 +114,7 @@ export interface Conversation {
   member_count: number | null;
   encrypted: boolean;
   last_activity: string | null;
+  direct_user_id?: string;
   is_muted?: boolean;
   participants?: string[];
   tags?: string[];
@@ -151,6 +152,7 @@ export interface MediaInfo {
 }
 
 export interface DownloadReceipt extends MediaInfo, EventInput {
+  warnings?: string[];
   download_id: string;
   download_grant: string;
   grant_expires_at: number;
@@ -304,6 +306,12 @@ export interface GrokToolOutput {
     | { deleted: string }
     | { deleted: false; task_bot: string; kept: string; note: string }
   );
+}
+
+/** Private authentication scope supplied by the HTTP gateway. */
+export interface InboxCallOptions {
+  mediaCapability?: string;
+  idempotencyKey?: string;
 }
 
 export interface CallOptions {

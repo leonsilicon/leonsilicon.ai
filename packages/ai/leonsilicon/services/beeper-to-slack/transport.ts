@@ -214,7 +214,7 @@ export class FeedSlack {
   async findMarker(marker: SlackMarker): Promise<string | null> {
     const reader = this.#options.markerReader;
     if (reader) {
-      const result = await reader.findMarker(marker);
+      const result = await reader.findMarker({ ...marker, eventType: feedMarkerType });
       return "ts" in result && slackTimestamp.test(result.ts) ? result.ts : null;
     }
     const method = marker.threadTs ? "conversations.replies" : "conversations.history";

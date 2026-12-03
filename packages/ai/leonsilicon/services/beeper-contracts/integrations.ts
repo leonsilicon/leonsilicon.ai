@@ -18,6 +18,27 @@ export interface SlackThreadPage {
   archived: boolean;
 }
 
+export interface CodexSlackReply {
+  ts: string;
+  actor: string;
+  principal: "owner" | "workspace_bot" | "participant";
+  text: string;
+  files: string[];
+}
+
+export interface CodexSlackPage {
+  channel: string;
+  cursor: string;
+  dedicated: boolean;
+  archived: boolean;
+  more: boolean;
+  replies: CodexSlackReply[];
+}
+
+export interface CodexSlackReader {
+  thread(thread: SlackThread, after?: string): Promise<CodexSlackPage>;
+}
+
 export interface SlackMirrorPost {
   bot: string;
   eventId: string;
@@ -31,6 +52,8 @@ export interface SlackMarker {
   threadTs?: string;
   key: string;
   since: string;
+  appId?: string;
+  eventType?: "beeper_feed_delivery" | "grok_card_approval";
 }
 
 export interface SlackPuppet {
@@ -133,10 +156,10 @@ export interface BoxRepair {
 export type LinearIssueRecord = JsonObject & {
   channelId: string;
   identifier: string;
-  statusType: string;
-  statusName: string;
-  deleted?: boolean;
-};
+} & (
+    | { statusType: string; statusName: string; deleted?: false }
+    | { deleted: true; statusType?: never; statusName?: never }
+  );
 
 export interface LinearMetadataSnapshot {
   teamId: string;

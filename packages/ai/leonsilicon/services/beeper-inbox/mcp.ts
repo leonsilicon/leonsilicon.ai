@@ -3,6 +3,7 @@ import {
   isRecord,
   readBoundedJson,
   type InboxTool,
+  type InboxCallOptions,
   type ToolInput,
   type ToolOutput,
   type ToolResult,
@@ -15,7 +16,7 @@ type McpScope = { mediaCapability: string };
 type Call = (
   name: InboxTool,
   args: ToolInput[InboxTool],
-  scope: McpScope & { idempotencyKey?: string },
+  scope: McpScope & InboxCallOptions,
 ) => Promise<ToolResult<ToolOutput[InboxTool]>>;
 
 export function createInboxMcp(options: {

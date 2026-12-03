@@ -4,7 +4,7 @@ import {
   isRecord,
   readBoundedJson,
   type InboxAdmin,
-  type ExportKind,
+  type InboxAdminStatus,
   type JsonObject,
   type JsonValue,
   type BackupVersion,
@@ -42,17 +42,8 @@ export type SignedDeviceKeys = MatrixDeviceKeys & {
   signatures: NonNullable<MatrixDeviceKeys["signatures"]>;
 };
 
-export interface AdminClient extends InboxAdmin {
-  status(): Promise<SafeStatus>;
-  export(kind: ExportKind, datasetId?: string): ReturnType<InboxAdmin["export"]>;
-}
-
-export type SafeStatus = JsonObject & {
-  device: DeviceStatus & JsonObject;
-  mode: AccountMode["mode"];
-  generation: number;
-  pusherEnabled: boolean;
-};
+export type AdminClient = InboxAdmin;
+export type SafeStatus = InboxAdminStatus;
 
 const invalid = () => new CliError("The Worker returned an invalid admin response.");
 
@@ -94,7 +85,7 @@ function status(data: JsonObject): SafeStatus {
   // Only documented identifiers and numeric counters are printed. Never relay an arbitrary status.
   const clean: SafeStatus = {
     ...accountMode(data),
-    device: deviceStatus(data.device) as DeviceStatus & JsonObject,
+    device: deviceStatus(data.device),
     pusherEnabled: data.pusherEnabled,
   };
   for (const key of [
@@ -103,7 +94,7 @@ function status(data: JsonObject): SafeStatus {
     "coveredSince",
     "pendingKeys",
     "directoryRevision",
-  ]) {
+  ] as const) {
     const value = data[key];
     if (counter(value)) clean[key] = value;
   }

@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { isRecord } from "@-/ai.leonsilicon.services.beeper-contracts";
+import { inboxMediaHttp, isRecord } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { jsonResponse, RemoteEndpoint, RemoteError } from "#client";
 
 const maxUpload = 50 * 1024 * 1024;
@@ -139,13 +139,13 @@ export class BeeperFiles {
           headers: {
             "Content-Type": contentType,
             "Content-Length": String(info.size),
-            "X-Beeper-Filename": encodeURIComponent(filename),
+            [inboxMediaHttp.uploadFilenameHeader]: encodeURIComponent(filename),
           },
           body: Readable.toWeb(stream),
           duplex: "half",
         };
         const receipt = await jsonResponse(
-          await this.endpoint.request("/media/uploads", init as RequestInit, 90_000),
+          await this.endpoint.request(inboxMediaHttp.upload, init as RequestInit, 90_000),
         );
         if (
           typeof receipt.upload_id !== "string" ||
@@ -206,10 +206,10 @@ export class BeeperFiles {
       name = name.slice((name.codePointAt(0) ?? 0) > 0xffff ? 2 : 1);
     if (name === "." || name === "..") name = "attachment";
     const response = await this.endpoint.request(
-      "/media/downloads/" + id,
+      inboxMediaHttp.downloadPrefix + id,
       {
         method: "GET",
-        headers: { "X-Beeper-Download-Grant": grant },
+        headers: { [inboxMediaHttp.downloadGrantHeader]: grant },
       },
       90_000,
     );

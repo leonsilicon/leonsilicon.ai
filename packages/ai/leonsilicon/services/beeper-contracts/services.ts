@@ -122,6 +122,29 @@ export type MetadataWrite =
     }
   | { type: "ai.leonsilicon.linear.project_visibility"; roomId?: never; record: JsonObject };
 
+export type MetadataTarget =
+  | Pick<Extract<MetadataWrite, { roomId: string }>, "type" | "roomId">
+  | Pick<Extract<MetadataWrite, { roomId?: never }>, "type" | "roomId">;
+
+export interface MetadataFence {
+  expectedGeneration: number;
+  expectedDirectoryRevision: number;
+}
+
+export type MetadataRead =
+  | { state: "found"; record: JsonObject }
+  | { state: "missing" }
+  | { state: "unavailable" };
+
+export type MetadataWriteOutcome = "verified" | "not_attempted" | "unknown";
+
+/** Private, purpose-scoped account writer. Calls have finite deadlines. */
+export interface MetadataAccount {
+  readMetadata(input: MetadataTarget & { expectedGeneration: number }): Promise<MetadataRead>;
+  /** Check the live consumer gate, generation and directory revision at the account's PUT boundary. */
+  publishMetadataChecked(input: MetadataWrite & MetadataFence): Promise<MetadataWriteOutcome>;
+}
+
 export interface MetadataPublisher {
   publishMetadata(input: MetadataWrite): Promise<void>;
 }
@@ -163,9 +186,35 @@ export interface CodexRouteRequest extends SlackThread {
   idempotencyKey: string;
 }
 
+export interface CodexSendReceipt extends SendReceipt {
+  slack_identifier: string;
+  codex_session_title?: string;
+}
+
+export interface CodexFollowUpRequest extends CodexRouteRequest {
+  /** Full wire text, already formatted with the Go follow-up block. */
+  text: string;
+  /** The writer must atomically enforce this account generation at reservation. */
+  generation: number;
+}
+
+/** A purpose-scoped authority supplied by the inbox assembly. */
+export interface CodexInbox {
+  /** Verify the user's current membership, Dot network and live-mode generation. */
+  policy(roomId: string): Promise<{ allowed: boolean; generation: number }>;
+  /** Resolve an initial intent from the durable inbox ledger, with trusted route provenance. */
+  initialReceipt(input: CodexRouteRequest): Promise<CodexSendReceipt | null>;
+  /** Send the exact formatted text through the durable inbox ledger with the supplied key. */
+  sendFollowUp(input: CodexFollowUpRequest): Promise<ToolResult<CodexSendReceipt>>;
+}
+
+export interface CodexRouteReceiptRequest extends CodexRouteRequest {
+  receipt: SendReceipt;
+}
+
 export type CodexRoute =
   | { state: "pending"; routeId: string }
-  | { state: "ready"; routeId: string; receipt: SendReceipt };
+  | { state: "ready"; routeId: string; receipt: CodexSendReceipt };
 
 export interface CodexRouter extends SlackThreadWakeSink {
   reserveRoute(input: CodexRouteRequest): Promise<ToolResult<CodexRoute>>;

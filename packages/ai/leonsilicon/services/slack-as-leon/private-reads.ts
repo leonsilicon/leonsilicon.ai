@@ -42,14 +42,20 @@ function slackPage(page: Record<string, unknown>) {
   return { messages: list(page.messages), more: page.has_more === true || Boolean(next), next };
 }
 
-const markers = (message: Record<string, unknown>, key: string): boolean =>
-  message.client_msg_id === key ||
-  list(message.blocks).some(
-    (block) => block.block_id === key || block.block_id === `leonsilicon_agent_post/${key}`,
-  ) ||
-  (isRecord(message.metadata) &&
-    isRecord(message.metadata.event_payload) &&
-    message.metadata.event_payload.marker === key);
+function matchesMarker(message: Record<string, unknown>, marker: SlackMarker): boolean {
+  const { key, appId, eventType } = marker;
+  const metadata = isRecord(message.metadata) ? message.metadata : {};
+  const payload = isRecord(metadata.event_payload) ? metadata.event_payload : {};
+  if (appId && message.app_id !== appId) return false;
+  if (eventType) return metadata.event_type === eventType && payload.key === key;
+  return (
+    message.client_msg_id === key ||
+    list(message.blocks).some(
+      (block) => block.block_id === key || block.block_id === `leonsilicon_agent_post/${key}`,
+    ) ||
+    payload.marker === key
+  );
+}
 
 export function createPrivateSlackReads(
   settings: PrivateSlackReadSettings,
@@ -170,11 +176,22 @@ export function createPrivateSlackReads(
   }
 
   async function findMarker(slack: SlackCall, input: Record<string, unknown>) {
+    const { appId, eventType } = input;
+    if (
+      (appId !== undefined && (typeof appId !== "string" || !/^A[A-Z0-9]{1,63}$/.test(appId))) ||
+      (eventType !== undefined &&
+        eventType !== "beeper_feed_delivery" &&
+        eventType !== "grok_card_approval") ||
+      (eventType === "grok_card_approval" && (!appId || input.threadTs !== undefined))
+    )
+      throw refused();
     const marker: SlackMarker = {
       channel: text(input.channel),
       threadTs: input.threadTs === undefined ? undefined : text(input.threadTs),
       key: text(input.key),
       since: text(input.since),
+      appId,
+      eventType,
     };
     const { channel, threadTs, key, since } = marker;
     if (
@@ -211,7 +228,7 @@ export function createPrivateSlackReads(
               : Boolean(message.thread_ts)) ||
             later(since, ts) ||
             !markerWriters.has(text(message.bot_id ?? message.user)) ||
-            !markers(message, key)
+            !matchesMarker(message, marker)
           )
             continue;
           if (found && found !== ts) return { uncertain: true };

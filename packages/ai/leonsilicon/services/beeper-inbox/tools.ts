@@ -6,6 +6,7 @@ import {
   type CodexRouteRequest,
   type GrokSender,
   type InboxTool,
+  type InboxCallOptions,
   type JsonObject,
   type MatrixIdentity,
   type SendReceipt,
@@ -32,7 +33,7 @@ import { attachmentRefs, formatMessage } from "#message";
 import type { CodexFollowUp, InboxAccount, InboxCrypto, InboxDatabase, InboxMatrix } from "#ports";
 import { InboxSend, type SendPurpose } from "#send";
 
-type CallScope = { mediaCapability?: string; idempotencyKey?: string };
+type CallScope = InboxCallOptions;
 type TextInput = ToolInput["send_message"];
 type HistoryInput = ToolInput["list_messages"];
 type AttachmentInput = ToolInput["download_attachment"];
@@ -48,6 +49,7 @@ export interface InboxOptions {
   identity: MatrixIdentity;
   media: BeeperMedia;
   clock?: Clock;
+  redactText?: (text: string) => string;
   /** Use the account's shared serial executor for crypto and sync. */
   withCrypto: <T>(run: () => Promise<T>) => Promise<T>;
   /** Only the authenticated Codex route integration can authorize this provenance. */
@@ -90,7 +92,14 @@ export class BeeperInbox implements GrokSender {
       clock = systemClock,
     } = options;
     this.ledger = new SendLedger(database);
-    this.history = new InboxHistory(matrix, crypto, account, identity.userId, withCrypto);
+    this.history = new InboxHistory(
+      matrix,
+      crypto,
+      account,
+      identity.userId,
+      withCrypto,
+      options.redactText,
+    );
     this.send = new InboxSend(
       matrix,
       crypto,

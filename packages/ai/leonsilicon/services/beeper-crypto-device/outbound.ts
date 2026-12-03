@@ -5,6 +5,7 @@ import {
   type MatrixIdentity,
   type MatrixTransport,
   type RoomEncryptionContext,
+  type OutboundMessage,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { loadMatrixCrypto, type OlmMachine } from "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm";
 import type { SqlStorage, SqlStorageValue } from "@cloudflare/workers-types/index.ts";
@@ -24,18 +25,8 @@ import {
 type Send = MatrixTransport["request"];
 type Recipients = Map<string, Set<string>>;
 
-export interface OutboundRoom extends RoomEncryptionContext {
-  /** The authenticated bridge user resolved from the room's bridge state, when bridged. */
-  expectedBridgeUserId?: string;
-}
-
-export interface OutboundMessage {
-  room: OutboundRoom;
-  content: JsonObject;
-  transport: Send;
-  /** Supplies the same authenticated room state and membership policy used by the caller. */
-  refreshRoom?: () => Promise<OutboundRoom>;
-}
+export type OutboundRoom = RoomEncryptionContext;
+export type { OutboundMessage } from "@-/ai.leonsilicon.services.beeper-contracts";
 
 const megolm = "m.megolm.v1.aes-sha2";
 const olm = "m.olm.v1.curve25519-aes-sha2";

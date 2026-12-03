@@ -23,6 +23,7 @@ export class InboxHistory {
   private readonly account: InboxAccount;
   private readonly userId: string;
   private readonly withCrypto: <T>(run: () => Promise<T>) => Promise<T>;
+  private readonly redactText: (text: string) => string;
 
   constructor(
     matrix: InboxMatrix,
@@ -30,12 +31,24 @@ export class InboxHistory {
     account: InboxAccount,
     userId: string,
     withCrypto: <T>(run: () => Promise<T>) => Promise<T>,
+    redactText: (text: string) => string = (text) => text,
   ) {
     this.matrix = matrix;
     this.crypto = crypto;
     this.account = account;
     this.userId = userId;
     this.withCrypto = withCrypto;
+    this.redactText = redactText;
+  }
+
+  private preview(message: Message | null): Message | null {
+    return (
+      message && {
+        ...message,
+        text: this.redactText(message.text),
+        html: this.redactText(message.html),
+      }
+    );
   }
 
   async requireJoined(roomId: string): Promise<string[]> {
@@ -117,9 +130,42 @@ export class InboxHistory {
     }).catch(() => ({ raw, message: null, error: "crypto unavailable" }));
   }
 
-  async read(roomId: string, eventId: string): Promise<Converted> {
+  async read(roomId: string, eventId: string, rawReadback = false): Promise<Converted> {
     const item = await this.convert(await this.envelope(roomId, eventId));
-    return this.applyBundle(item);
+    if (rawReadback) return item;
+    const selected =
+      this.matrix.eventsAfter && item.message && !item.message.replacement
+        ? await this.applyStream(item, await this.matrix.eventsAfter(roomId, eventId))
+        : await this.applyBundle(item);
+    return { ...selected, message: this.preview(selected.message) };
+  }
+
+  private async applyStream(base: Converted, stream: unknown[]): Promise<Converted> {
+    let current = base;
+    let backupReads = 0;
+    for (const wire of stream) {
+      const raw =
+        isJsonObject(wire) &&
+        checkMatrixEnvelope(wire, {
+          source: "room_bucket",
+          roomId: base.raw.roomId,
+        });
+      if (!raw) throw new InboxToolError("unavailable", "invalid event in the edit stream");
+      if (
+        raw.sender !== base.raw.sender ||
+        raw.stateKey !== undefined ||
+        (raw.outerType !== "m.room.message" && raw.outerType !== "m.room.encrypted") ||
+        raw.originServerTs < base.raw.originServerTs
+      )
+        continue;
+      const edit = await this.convert(raw, () => backupReads++ < 8);
+      if (edit.error) return { raw: base.raw, message: null, error: "latest edit is unavailable" };
+      if (edit.message?.replacement === base.raw.eventId) current = edit;
+    }
+    return {
+      raw: base.raw,
+      message: current.message && { ...current.message, timestamp: base.raw.originServerTs },
+    };
   }
 
   private async applyBundle(
@@ -318,7 +364,10 @@ export class InboxHistory {
       messages: messages.map((message) => {
         const entries = reactions.get(message.eventId);
         return {
-          ...formatMessage(message, { maxText: 4_000, senderName: names[message.sender] }),
+          ...formatMessage(this.preview(message)!, {
+            maxText: 4_000,
+            senderName: names[message.sender],
+          }),
           ...(entries ? { reactions: entries } : {}),
         };
       }),

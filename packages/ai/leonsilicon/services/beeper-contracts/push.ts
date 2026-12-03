@@ -11,7 +11,10 @@ export class InvalidBody extends Error {
   }
 }
 
-export async function readBoundedJson(request: Request, maxBytes: number): Promise<unknown> {
+export async function readBoundedJson(
+  request: Pick<Request, "headers" | "body">,
+  maxBytes: number,
+): Promise<unknown> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RangeError("invalid body limit");
   const declared = request.headers.get("content-length");
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes)) {

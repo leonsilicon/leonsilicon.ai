@@ -55,6 +55,7 @@ export interface ImportManifest {
   kind: ExportKind;
   datasetId: string;
   sourceDeviceId: string;
+  /** The expected destination generation for a forward import. */
   generation: number;
   journalHead: JournalPosition;
   chunks: ImportChunk[];
@@ -66,27 +67,52 @@ export interface ImportStatus {
   state: "staged" | "validated" | "promoted";
 }
 
+export type InboxAdminStatus = AccountMode & {
+  device: DeviceStatus;
+  pusherEnabled: boolean;
+  lastSyncOk?: number;
+  journalHead?: number;
+  coveredSince?: number;
+  pendingKeys?: number;
+  directoryRevision?: number;
+};
+
 export interface InboxAdmin {
-  status(): Promise<JsonObject>;
+  status(): Promise<InboxAdminStatus>;
+  /** Replaying the same setup ID and session returns the current readiness. */
   handover(input: SessionHandover): Promise<DeviceStatus>;
+  /** Uploaded Matrix device_keys object. */
   device(): Promise<JsonObject>;
+  /** Unwrapped account data for the allowed verification records. */
   accountData(type: string): Promise<JsonObject>;
   backupVersion(): Promise<BackupVersion>;
   uploadSignatures(signatures: JsonObject): Promise<void>;
+  /** Report verified only after the signature and matching backup private key are confirmed. */
   installBackupKey(input: BackupKeyInstall): Promise<DeviceStatus>;
   mode(input: ModeChange): Promise<ModeChangeResult>;
   pusher(input: { enabled: boolean }): Promise<{ enabled: boolean }>;
   sweep(): Promise<JobReceipt>;
   refreshDirectory(): Promise<JobReceipt>;
+  /** Idempotent per dataset and kind. Empty manifests validate immediately. */
   beginImport(input: ImportManifest): Promise<ImportStatus>;
+  /** Verify the bounded NDJSON chunk and return all accepted indices. */
   importChunk(
     id: string,
     index: number,
     request: ReadableStream<Uint8Array>,
   ): Promise<ImportStatus>;
+  /** Atomically commit the complete dataset while fenced. Replay returns the promoted receipt. */
   promoteImport(id: string, expectedGeneration: number): Promise<ImportStatus>;
-  export(kind: ExportKind): Promise<ReadableStream<Uint8Array>>;
+  /** The journal chooses a frozen dataset. Subsequent kinds read it by ID. Manifest line precedes NDJSON. */
+  export(kind: ExportKind, datasetId?: string): Promise<ReadableStream<Uint8Array>>;
 }
+
+export const inboxMediaHttp = {
+  upload: "/media/uploads",
+  downloadPrefix: "/media/downloads/",
+  uploadFilenameHeader: "X-Beeper-Filename",
+  downloadGrantHeader: "X-Beeper-Download-Grant",
+} as const;
 
 export interface UploadReceipt extends MediaInfo {
   upload_id: string;
