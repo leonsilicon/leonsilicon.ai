@@ -1,0 +1,1 @@
+export { wechatFeed } from "#config";

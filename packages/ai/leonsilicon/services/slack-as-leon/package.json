@@ -10,9 +10,16 @@
     "#marker": "./marker.ts",
     "#mcp": "./mcp.ts",
     "#service": "./service.ts",
-    "#slack": "./slack.ts"
+    "#slack": "./slack.ts",
+    "#private-reads": "./private-reads.ts"
   },
   "exports": {
     ".": "./+server.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
   }
 }

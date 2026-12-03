@@ -1,8 +1,0 @@
-{
-  "name": "@-apps/slack22grokbot",
-  "private": true,
-  "type": "module",
-  "devDependencies": {
-    "@cloudflare/workers-types": "catalog:"
-  }
-}

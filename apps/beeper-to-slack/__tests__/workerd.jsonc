@@ -1,0 +1,16 @@
+{
+  "name": "beeper-feeds-test",
+  "main": "workerd-worker.ts",
+  "compatibility_date": "2026-11-11",
+  "durable_objects": {
+    "bindings": [{ "name": "SLACK_FEEDS", "class_name": "TestSlackFeed" }],
+  },
+  "services": [
+    {
+      "binding": "FIXTURE_INBOX",
+      "service": "beeper-feeds-test-inbox",
+      "entrypoint": "FixtureInbox",
+    },
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TestSlackFeed"] }],
+}

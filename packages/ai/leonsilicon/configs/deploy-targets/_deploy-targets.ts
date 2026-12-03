@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { affectedWorkers, readWorkspace } from "#deploy-targets";
+import { affectedWorkers, connectedBeeperApps, readWorkspace } from "#deploy-targets";
 
 // Prints the Workers to deploy as a JSON array: those affected by the files changed between --base
 // and --head (default HEAD), or every Worker when there's no usable base (first deploy, force-push)
@@ -58,6 +58,17 @@ if (args.includes("--all") || only === "all") {
     workers = affectedWorkers(workspace, changed);
     reason = `${changed.length} file(s) changed since ${base?.slice(0, 12)}`;
   }
+}
+const held = workers.filter(
+  (app) =>
+    connectedBeeperApps.has(app) &&
+    (process.env.BEEPER_CONNECTED_RELEASE !== "enabled" ||
+      (app === "slack22linear" && process.env.BEEPER_SLACK_INGRESS_RELEASE !== "enabled")),
+);
+if (held.length) {
+  console.error(`deploy-targets: held for Beeper rollout: ${held.join(", ")}`);
+  if (only && only !== "all") process.exit(2);
+  workers = workers.filter((app) => !held.includes(app));
 }
 console.error(`deploy-targets: ${workers.length ? workers.join(", ") : "nothing"} (${reason})`);
 process.stdout.write(`${JSON.stringify(workers)}\n`);

@@ -1,0 +1,19 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-mcp-client",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#client": "./client.ts",
+    "#media": "./media.ts",
+    "#routes": "./routes.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

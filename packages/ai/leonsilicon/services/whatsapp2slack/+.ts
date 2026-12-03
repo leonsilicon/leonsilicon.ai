@@ -1,0 +1,1 @@
+export { whatsappFeed } from "#config";

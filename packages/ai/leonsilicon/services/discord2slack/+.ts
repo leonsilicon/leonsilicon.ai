@@ -1,0 +1,1 @@
+export { discordFeed } from "#config";

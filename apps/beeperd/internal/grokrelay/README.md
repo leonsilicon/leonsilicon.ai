@@ -37,7 +37,7 @@ Leon's rule (2026-11-30): Hermes doesn't delete a task bot until the task of its
 
 ### Enable on Hermes Cloud
 
-Render `vpx _env-file slack22grokbot` into `/opt/data/beeperd/slack22grokbot/slack22grokbot.env` with mode 600. The settings use the Slack Puppet and Grok Bot admin tokens, and slack22linear's `LINEAR_ISSUE_METADATA_TOKEN`, without which no task bot is deleted. Hermes's MCP registration is `grok`: `command: /opt/data/beeperd/bin/beeperd`, `args: [mcp, slack22grokbot]`. Restart the daemon (`beeperd restart`) to load changed settings, and check `status.extensions.slack22grokbot`.
+Render `vpx _env-file slack22grokbot-legacy` into `/opt/data/beeperd/slack22grokbot/slack22grokbot.env` with mode 600. The settings use the Slack Puppet and Grok Bot admin tokens, and slack22linear's `LINEAR_ISSUE_METADATA_TOKEN`, without which no task bot is deleted. Hermes's MCP registration is `grok`: `command: /opt/data/beeperd/bin/beeperd`, `args: [mcp, slack22grokbot]`. Restart the daemon (`beeperd restart`) to load changed settings, and check `status.extensions.slack22grokbot`.
 
 ## Approvals in Slack
 

@@ -1,7 +1,7 @@
 import { GrokBotApiError, type GrokBotApi } from "#api";
-import { CardRefused, type Cards } from "#cards";
+import { CardReadUnavailable, CardRefused, type Cards } from "#cards";
 import type { RosterConfig } from "#config";
-import { Refused, type Roster } from "#roster";
+import { DeleteReadUnavailable, Refused, type Roster } from "#roster";
 
 export const VERSION = "2.3.0";
 
@@ -27,6 +27,8 @@ async function run(work: () => Promise<unknown>): Promise<ToolResult> {
   try {
     return result(await work());
   } catch (error) {
+    if (error instanceof DeleteReadUnavailable)
+      return result({ ok: false, error: error.message, notAttempted: true }, true);
     if (error instanceof Refused) return result({ ok: false, refused: error.message }, true);
     if (error instanceof GrokBotApiError && error.signedOut)
       return result(
@@ -105,8 +107,22 @@ interface RpcRequest {
 }
 
 /** `POST /cards` and `POST /cards/answer`, for slack22grokbot and grokbot22zami. Never logs a request. */
-async function serveCards(cards: Cards, path: string, raw: string): Promise<Response> {
-  let body: { track?: unknown; key?: unknown; option?: unknown; values?: unknown };
+async function serveCards(
+  cards: Cards,
+  path: string,
+  raw: string,
+  scoped: boolean,
+): Promise<Response> {
+  let body: {
+    track?: unknown;
+    exact?: unknown;
+    expectedVersion?: unknown;
+    key?: unknown;
+    option?: unknown;
+    values?: unknown;
+    expectedAction?: unknown;
+    interactionId?: unknown;
+  };
   try {
     body = (raw ? JSON.parse(raw) : {}) as typeof body;
   } catch {
@@ -117,17 +133,52 @@ async function serveCards(cards: Cards, path: string, raw: string): Promise<Resp
       const track = Array.isArray(body.track)
         ? body.track.filter((key): key is string => typeof key === "string").slice(0, 100)
         : [];
-      return reply(200, { ok: true, ...(await cards.list(track)) });
+      const exact = scoped && typeof body.exact === "string" ? body.exact : undefined;
+      if (
+        scoped &&
+        body.exact !== undefined &&
+        (!exact || exact.length > 512 || !exact.includes("/"))
+      )
+        return reply(400, { ok: false, error: "invalid_exact_card" });
+      const result = await cards.list(track, scoped, exact);
+      if (scoped) result.cards = result.cards.filter((card) => !card.onepassword);
+      return reply(200, { ok: true, ...result });
     }
-    const values: Record<string, string> = {};
+    const proof = scoped
+      ? {
+          scoped,
+          expectedAction: text(body.expectedAction),
+          interactionId: text(body.interactionId),
+          expectedVersion: text(body.expectedVersion),
+        }
+      : undefined;
+    if (proof) {
+      if (!/^[a-f0-9]{64}$/.test(proof.expectedVersion))
+        return reply(400, { ok: false, error: "invalid_action_version" });
+      if (
+        !/^[a-f0-9]{64}$/.test(proof.expectedAction) ||
+        !/^[a-zA-Z0-9_.:/-]{1,256}$/.test(proof.interactionId)
+      )
+        return reply(400, { ok: false, error: "invalid_action_proof" });
+    }
+    const values: Record<string, string> = scoped
+      ? (Object.create(null) as Record<string, string>)
+      : {};
     if (body.values && typeof body.values === "object")
       for (const [name, value] of Object.entries(body.values))
         if (typeof value === "string") values[name] = value;
     return reply(
       200,
-      await cards.answer({ key: text(body.key), option: text(body.option), values }),
+      await cards.answer({
+        key: text(body.key),
+        option: text(body.option),
+        values,
+        ...proof,
+      }),
     );
   } catch (error) {
+    if (scoped && error instanceof CardReadUnavailable)
+      return reply(200, { ok: false, error: error.message, notAttempted: true });
     if (error instanceof CardRefused) return reply(200, { ok: false, error: error.message });
     if (error instanceof GrokBotApiError && error.signedOut)
       return reply(502, {
@@ -144,7 +195,7 @@ async function serveCards(cards: Cards, path: string, raw: string): Promise<Resp
  * is open and answers 503 when the sign-in is gone.
  */
 export function createHandler(
-  config: Pick<RosterConfig, "token" | "publicOrigin">,
+  config: Pick<RosterConfig, "token" | "relayToken" | "publicOrigin">,
   roster: Roster,
   api: Pick<GrokBotApi, "sessionState" | "call">,
   cards?: Cards,
@@ -154,6 +205,8 @@ export function createHandler(
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/healthz" && request.method === "GET") {
+      if (config.relayToken && request.headers.get("authorization") !== `Bearer ${config.token}`)
+        return reply(200, { service: "grokbot-admin", version: VERSION, up: true });
       // One API call a minute at most per instance.
       if (!health || Date.now() - health.at > 60_000)
         health = { at: Date.now(), session: await api.sessionState() };
@@ -169,7 +222,12 @@ export function createHandler(
       return reply(404, { error: "not_found" });
     const authorization = request.headers.get("authorization") ?? "";
     const bearer = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-    if (!sameToken(bearer, config.token)) return reply(401, { error: "unauthorized" });
+    const scoped = Boolean(
+      config.relayToken &&
+      config.relayToken !== config.token &&
+      sameToken(bearer, config.relayToken),
+    );
+    if (!scoped && !sameToken(bearer, config.token)) return reply(401, { error: "unauthorized" });
     const origin = request.headers.get("origin");
     if (origin && origin !== config.publicOrigin) return reply(403, { error: "origin_denied" });
     if (path === "/sandbox/ensure") {
@@ -190,7 +248,7 @@ export function createHandler(
 
     const raw = await request.text();
     if (raw.length > 64 * 1024) return reply(413, { error: "request_too_large" });
-    if (forCards) return serveCards(cards, path, raw);
+    if (forCards) return serveCards(cards, path, raw, scoped);
     let rpc: RpcRequest;
     try {
       rpc = JSON.parse(raw) as RpcRequest;
@@ -228,6 +286,12 @@ export function createHandler(
         const args = (
           params?.arguments && typeof params.arguments === "object" ? params.arguments : {}
         ) as Args;
+        if (scoped && name === "grok_bot_delete") {
+          const expectedTaskName = text(args.expectedTaskName);
+          if (!/^Task slack:[CG][A-Z0-9]{1,31}\/\d{1,16}\.\d{1,9}$/.test(expectedTaskName))
+            return fail(-32602, "A pinned task name is required");
+          return answer(await run(() => roster.delete({ bot: text(args.bot), expectedTaskName })));
+        }
         const work = callTool(roster, name, args);
         return work ? answer(await work) : fail(-32602, `Unknown tool: ${name}`);
       }

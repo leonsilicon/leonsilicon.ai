@@ -27,6 +27,45 @@
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
+    "apps/beeper-inbox": {
+      "name": "@-apps/beeper-inbox",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-account": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-crypto-device": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-inbox": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-media": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-migration": "workspace:*",
+        "@-/ai.leonsilicon.services.linear-issue-metadata": "workspace:*",
+        "@-/ai.leonsilicon.services.slack22chatgpt": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
+    },
+    "apps/beeper-to-slack": {
+      "name": "@-apps/beeper-to-slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+        "@-/ai.leonsilicon.services.discord2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.instagram2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.linkedin2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.reddit2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.wechat2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.whatsapp2slack": "workspace:*",
+        "@-/ai.leonsilicon.services.x2slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.services.waker": "workspace:*",
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
+    },
     "apps/beeperd": {
       "name": "@-apps/beeperd",
       "bin": {
@@ -137,9 +176,12 @@
       "dependencies": {
         "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
         "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",
         "@-/com.npmjs.paperclipai__plugin-sdk": "workspace:*",
       },
       "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
         "@types/node": "catalog:",
         "vite-plus": "catalog:",
       },
@@ -149,6 +191,20 @@
       "dependencies": {
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
         "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
+      },
+    },
+    "apps/slack22grokbot": {
+      "name": "@-apps/slack22grokbot",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
+        "@-/ai.leonsilicon.services.grok-slack-approvals": "workspace:*",
+        "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
       },
     },
     "apps/slack22linear": {
@@ -257,11 +313,125 @@
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
+    "packages/ai/leonsilicon/services/beeper-account": {
+      "name": "@-/ai.leonsilicon.services.beeper-account",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-crypto-device": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-contracts": {
+      "name": "@-/ai.leonsilicon.services.beeper-contracts",
+    },
+    "packages/ai/leonsilicon/services/beeper-crypto-device": {
+      "name": "@-/ai.leonsilicon.services.beeper-crypto-device",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm": "workspace:*",
+        "@-/com.npmjs.react-native-indexeddb-sqlite": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-inbox": {
+      "name": "@-/ai.leonsilicon.services.beeper-inbox",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-account": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-crypto-device": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-media": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-inbox-cli": {
+      "name": "@-/ai.leonsilicon.services.beeper-inbox-cli",
+      "bin": {
+        "_beeper-inbox": "./_beeper-inbox.ts",
+        "beeper-inbox": "./_beeper-inbox.ts",
+      },
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-migration": "workspace:*",
+        "@-/com.npmjs.citty-universal": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-matrix": {
+      "name": "@-/ai.leonsilicon.services.beeper-matrix",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-mcp-client": {
+      "name": "@-/ai.leonsilicon.services.beeper-mcp-client",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-media": {
+      "name": "@-/ai.leonsilicon.services.beeper-media",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-migration": {
+      "name": "@-/ai.leonsilicon.services.beeper-migration",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/beeper-to-slack": {
+      "name": "@-/ai.leonsilicon.services.beeper-to-slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
     "packages/ai/leonsilicon/services/dailylinear": {
       "name": "@-/ai.leonsilicon.services.dailylinear",
       "version": "1.0.0",
       "dependencies": {
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/discord2slack": {
+      "name": "@-/ai.leonsilicon.services.discord2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
       },
     },
     "packages/ai/leonsilicon/services/feed-common": {
@@ -282,10 +452,64 @@
     "packages/ai/leonsilicon/services/grok-bot-roster": {
       "name": "@-/ai.leonsilicon.services.grok-bot-roster",
       "version": "2.3.0",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/grok-box-repair": {
+      "name": "@-/ai.leonsilicon.services.grok-box-repair",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
+    },
+    "packages/ai/leonsilicon/services/grok-slack-approvals": {
+      "name": "@-/ai.leonsilicon.services.grok-slack-approvals",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*",
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+        "@cloudflare/workers-types": "catalog:",
+      },
     },
     "packages/ai/leonsilicon/services/grokbot22zami": {
       "name": "@-/ai.leonsilicon.services.grokbot22zami",
       "version": "1.0.0",
+    },
+    "packages/ai/leonsilicon/services/instagram2slack": {
+      "name": "@-/ai.leonsilicon.services.instagram2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/linear-issue-metadata": {
+      "name": "@-/ai.leonsilicon.services.linear-issue-metadata",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/linkedin2slack": {
+      "name": "@-/ai.leonsilicon.services.linkedin2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
     },
     "packages/ai/leonsilicon/services/orca-bridge": {
       "name": "@-/ai.leonsilicon.services.orca-bridge",
@@ -304,17 +528,57 @@
         "@-/com.npmjs.modelcontextprotocol__sdk": "workspace:*",
       },
     },
+    "packages/ai/leonsilicon/services/reddit2slack": {
+      "name": "@-/ai.leonsilicon.services.reddit2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
     "packages/ai/leonsilicon/services/slack-as-leon": {
       "name": "@-/ai.leonsilicon.services.slack-as-leon",
       "version": "2.0.0",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/slack22chatgpt": {
+      "name": "@-/ai.leonsilicon.services.slack22chatgpt",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/slack22grokbot": {
+      "name": "@-/ai.leonsilicon.services.slack22grokbot",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
+        "@-/ai.leonsilicon.services.grok-slack-approvals": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
     },
     "packages/ai/leonsilicon/services/slack22linear": {
       "name": "@-/ai.leonsilicon.services.slack22linear",
       "version": "1.0.0",
       "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
         "@-/ai.leonsilicon.services.slack-as-leon": "workspace:*",
         "@-/com.npmjs.citty": "workspace:*",
         "@-/com.npmjs.yaml": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
       },
     },
     "packages/ai/leonsilicon/services/waker": {
@@ -324,10 +588,71 @@
         "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
       },
     },
+    "packages/ai/leonsilicon/services/wechat2slack": {
+      "name": "@-/ai.leonsilicon.services.wechat2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/whatsapp2slack": {
+      "name": "@-/ai.leonsilicon.services.whatsapp2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/x2slack": {
+      "name": "@-/ai.leonsilicon.services.x2slack",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/testing/beeper-integrations": {
+      "name": "@-/ai.leonsilicon.testing.beeper-integrations",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
+      "devDependencies": {
+        "vite-plus": "catalog:",
+      },
+    },
+    "packages/ai/leonsilicon/testing/matrix-homeserver": {
+      "name": "@-/ai.leonsilicon.testing.matrix-homeserver",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+        "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+      },
+    },
     "packages/com/npmjs/citty": {
       "name": "@-/com.npmjs.citty",
       "dependencies": {
         "citty": "catalog:",
+      },
+    },
+    "packages/com/npmjs/citty-universal": {
+      "name": "@-/com.npmjs.citty-universal",
+      "dependencies": {
+        "citty-universal": "catalog:",
+      },
+    },
+    "packages/com/npmjs/fake-indexeddb": {
+      "name": "@-/com.npmjs.fake-indexeddb",
+      "dependencies": {
+        "fake-indexeddb": "catalog:",
       },
     },
     "packages/com/npmjs/jose": {
@@ -340,6 +665,12 @@
       "name": "@-/com.npmjs.krzysztofkobra__orca-mcp",
       "dependencies": {
         "@krzysztofkobra/orca-mcp": "catalog:",
+      },
+    },
+    "packages/com/npmjs/matrix-org__matrix-sdk-crypto-wasm": {
+      "name": "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm",
+      "dependencies": {
+        "@matrix-org/matrix-sdk-crypto-wasm": "catalog:",
       },
     },
     "packages/com/npmjs/modelcontextprotocol__sdk": {
@@ -358,6 +689,12 @@
       "name": "@-/com.npmjs.paperclipai__plugin-sdk",
       "dependencies": {
         "@paperclipai/plugin-sdk": "catalog:",
+      },
+    },
+    "packages/com/npmjs/react-native-indexeddb-sqlite": {
+      "name": "@-/com.npmjs.react-native-indexeddb-sqlite",
+      "dependencies": {
+        "react-native-indexeddb-sqlite": "catalog:",
       },
     },
     "packages/com/npmjs/vscode-jsonrpc": {
@@ -383,6 +720,12 @@
     },
     "www/ai/leonsilicon/autolinear": {
       "name": "@-apps/ai.leonsilicon.autolinear",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
+    "www/ai/leonsilicon/beeper-inbox": {
+      "name": "@-apps/ai.leonsilicon.beeper-inbox",
       "dependencies": {
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
@@ -456,9 +799,20 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/slack22grokbot": {
+      "name": "@-apps/ai.leonsilicon.slack22grokbot",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
+  },
+  "patchedDependencies": {
+    "fake-indexeddb@6.2.7": "patches.gen/fake-indexeddb@6.2.7.patch",
   },
   "catalog": {
+    "@cloudflare/workers-types": "5.20261201.1",
     "@krzysztofkobra/orca-mcp": "0.1.1",
+    "@matrix-org/matrix-sdk-crypto-wasm": "19.1.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@paperclipai/plugin-sdk": "2026.1117.0",
     "@todoist/automations-cli": "2.2.0",
@@ -466,9 +820,12 @@
     "@varlock/cloudflare-integration": "1.6.3",
     "@varlock/infisical-plugin": "2.1.3",
     "citty": "0.1.6",
+    "citty-universal": "0.2.2",
     "eslint-plugin-flatcap": "0.1.0",
+    "fake-indexeddb": "6.2.7",
     "jose": "6.2.17",
     "openai": "7.45.1",
+    "react-native-indexeddb-sqlite": "0.2.0",
     "typescript": "7.0.2",
     "varlock": "1.24.0",
     "vite-plus": "1.5.0",
@@ -500,7 +857,29 @@
 
     "@-/ai.leonsilicon.services.autolinear": ["@-/ai.leonsilicon.services.autolinear@workspace:packages/ai/leonsilicon/services/autolinear"],
 
+    "@-/ai.leonsilicon.services.beeper-account": ["@-/ai.leonsilicon.services.beeper-account@workspace:packages/ai/leonsilicon/services/beeper-account"],
+
+    "@-/ai.leonsilicon.services.beeper-contracts": ["@-/ai.leonsilicon.services.beeper-contracts@workspace:packages/ai/leonsilicon/services/beeper-contracts"],
+
+    "@-/ai.leonsilicon.services.beeper-crypto-device": ["@-/ai.leonsilicon.services.beeper-crypto-device@workspace:packages/ai/leonsilicon/services/beeper-crypto-device"],
+
+    "@-/ai.leonsilicon.services.beeper-inbox": ["@-/ai.leonsilicon.services.beeper-inbox@workspace:packages/ai/leonsilicon/services/beeper-inbox"],
+
+    "@-/ai.leonsilicon.services.beeper-inbox-cli": ["@-/ai.leonsilicon.services.beeper-inbox-cli@workspace:packages/ai/leonsilicon/services/beeper-inbox-cli"],
+
+    "@-/ai.leonsilicon.services.beeper-matrix": ["@-/ai.leonsilicon.services.beeper-matrix@workspace:packages/ai/leonsilicon/services/beeper-matrix"],
+
+    "@-/ai.leonsilicon.services.beeper-mcp-client": ["@-/ai.leonsilicon.services.beeper-mcp-client@workspace:packages/ai/leonsilicon/services/beeper-mcp-client"],
+
+    "@-/ai.leonsilicon.services.beeper-media": ["@-/ai.leonsilicon.services.beeper-media@workspace:packages/ai/leonsilicon/services/beeper-media"],
+
+    "@-/ai.leonsilicon.services.beeper-migration": ["@-/ai.leonsilicon.services.beeper-migration@workspace:packages/ai/leonsilicon/services/beeper-migration"],
+
+    "@-/ai.leonsilicon.services.beeper-to-slack": ["@-/ai.leonsilicon.services.beeper-to-slack@workspace:packages/ai/leonsilicon/services/beeper-to-slack"],
+
     "@-/ai.leonsilicon.services.dailylinear": ["@-/ai.leonsilicon.services.dailylinear@workspace:packages/ai/leonsilicon/services/dailylinear"],
+
+    "@-/ai.leonsilicon.services.discord2slack": ["@-/ai.leonsilicon.services.discord2slack@workspace:packages/ai/leonsilicon/services/discord2slack"],
 
     "@-/ai.leonsilicon.services.feed-common": ["@-/ai.leonsilicon.services.feed-common@workspace:packages/ai/leonsilicon/services/feed-common"],
 
@@ -508,17 +887,43 @@
 
     "@-/ai.leonsilicon.services.grok-bot-roster": ["@-/ai.leonsilicon.services.grok-bot-roster@workspace:packages/ai/leonsilicon/services/grok-bot-roster"],
 
+    "@-/ai.leonsilicon.services.grok-box-repair": ["@-/ai.leonsilicon.services.grok-box-repair@workspace:packages/ai/leonsilicon/services/grok-box-repair"],
+
+    "@-/ai.leonsilicon.services.grok-slack-approvals": ["@-/ai.leonsilicon.services.grok-slack-approvals@workspace:packages/ai/leonsilicon/services/grok-slack-approvals"],
+
     "@-/ai.leonsilicon.services.grokbot22zami": ["@-/ai.leonsilicon.services.grokbot22zami@workspace:packages/ai/leonsilicon/services/grokbot22zami"],
+
+    "@-/ai.leonsilicon.services.instagram2slack": ["@-/ai.leonsilicon.services.instagram2slack@workspace:packages/ai/leonsilicon/services/instagram2slack"],
+
+    "@-/ai.leonsilicon.services.linear-issue-metadata": ["@-/ai.leonsilicon.services.linear-issue-metadata@workspace:packages/ai/leonsilicon/services/linear-issue-metadata"],
+
+    "@-/ai.leonsilicon.services.linkedin2slack": ["@-/ai.leonsilicon.services.linkedin2slack@workspace:packages/ai/leonsilicon/services/linkedin2slack"],
 
     "@-/ai.leonsilicon.services.orca-bridge": ["@-/ai.leonsilicon.services.orca-bridge@workspace:packages/ai/leonsilicon/services/orca-bridge"],
 
     "@-/ai.leonsilicon.services.orcahermes-device": ["@-/ai.leonsilicon.services.orcahermes-device@workspace:packages/ai/leonsilicon/services/orcahermes-device"],
 
+    "@-/ai.leonsilicon.services.reddit2slack": ["@-/ai.leonsilicon.services.reddit2slack@workspace:packages/ai/leonsilicon/services/reddit2slack"],
+
     "@-/ai.leonsilicon.services.slack-as-leon": ["@-/ai.leonsilicon.services.slack-as-leon@workspace:packages/ai/leonsilicon/services/slack-as-leon"],
+
+    "@-/ai.leonsilicon.services.slack22chatgpt": ["@-/ai.leonsilicon.services.slack22chatgpt@workspace:packages/ai/leonsilicon/services/slack22chatgpt"],
+
+    "@-/ai.leonsilicon.services.slack22grokbot": ["@-/ai.leonsilicon.services.slack22grokbot@workspace:packages/ai/leonsilicon/services/slack22grokbot"],
 
     "@-/ai.leonsilicon.services.slack22linear": ["@-/ai.leonsilicon.services.slack22linear@workspace:packages/ai/leonsilicon/services/slack22linear"],
 
     "@-/ai.leonsilicon.services.waker": ["@-/ai.leonsilicon.services.waker@workspace:packages/ai/leonsilicon/services/waker"],
+
+    "@-/ai.leonsilicon.services.wechat2slack": ["@-/ai.leonsilicon.services.wechat2slack@workspace:packages/ai/leonsilicon/services/wechat2slack"],
+
+    "@-/ai.leonsilicon.services.whatsapp2slack": ["@-/ai.leonsilicon.services.whatsapp2slack@workspace:packages/ai/leonsilicon/services/whatsapp2slack"],
+
+    "@-/ai.leonsilicon.services.x2slack": ["@-/ai.leonsilicon.services.x2slack@workspace:packages/ai/leonsilicon/services/x2slack"],
+
+    "@-/ai.leonsilicon.testing.beeper-integrations": ["@-/ai.leonsilicon.testing.beeper-integrations@workspace:packages/ai/leonsilicon/testing/beeper-integrations"],
+
+    "@-/ai.leonsilicon.testing.matrix-homeserver": ["@-/ai.leonsilicon.testing.matrix-homeserver@workspace:packages/ai/leonsilicon/testing/matrix-homeserver"],
 
     "@-/com.leonsilicon.hermes.plugins.autodeploy": ["@-/com.leonsilicon.hermes.plugins.autodeploy@workspace:apps/hermes-plugin-autodeploy"],
 
@@ -526,15 +931,23 @@
 
     "@-/com.npmjs.citty": ["@-/com.npmjs.citty@workspace:packages/com/npmjs/citty"],
 
+    "@-/com.npmjs.citty-universal": ["@-/com.npmjs.citty-universal@workspace:packages/com/npmjs/citty-universal"],
+
+    "@-/com.npmjs.fake-indexeddb": ["@-/com.npmjs.fake-indexeddb@workspace:packages/com/npmjs/fake-indexeddb"],
+
     "@-/com.npmjs.jose": ["@-/com.npmjs.jose@workspace:packages/com/npmjs/jose"],
 
     "@-/com.npmjs.krzysztofkobra__orca-mcp": ["@-/com.npmjs.krzysztofkobra__orca-mcp@workspace:packages/com/npmjs/krzysztofkobra__orca-mcp"],
+
+    "@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm": ["@-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm@workspace:packages/com/npmjs/matrix-org__matrix-sdk-crypto-wasm"],
 
     "@-/com.npmjs.modelcontextprotocol__sdk": ["@-/com.npmjs.modelcontextprotocol__sdk@workspace:packages/com/npmjs/modelcontextprotocol__sdk"],
 
     "@-/com.npmjs.openai": ["@-/com.npmjs.openai@workspace:packages/com/npmjs/openai"],
 
     "@-/com.npmjs.paperclipai__plugin-sdk": ["@-/com.npmjs.paperclipai__plugin-sdk@workspace:packages/com/npmjs/paperclipai__plugin-sdk"],
+
+    "@-/com.npmjs.react-native-indexeddb-sqlite": ["@-/com.npmjs.react-native-indexeddb-sqlite@workspace:packages/com/npmjs/react-native-indexeddb-sqlite"],
 
     "@-/com.npmjs.vscode-jsonrpc": ["@-/com.npmjs.vscode-jsonrpc@workspace:packages/com/npmjs/vscode-jsonrpc"],
 
@@ -545,6 +958,8 @@
     "@-apps/ai.leonsilicon": ["@-apps/ai.leonsilicon@workspace:www/ai/leonsilicon"],
 
     "@-apps/ai.leonsilicon.autolinear": ["@-apps/ai.leonsilicon.autolinear@workspace:www/ai/leonsilicon/autolinear"],
+
+    "@-apps/ai.leonsilicon.beeper-inbox": ["@-apps/ai.leonsilicon.beeper-inbox@workspace:www/ai/leonsilicon/beeper-inbox"],
 
     "@-apps/ai.leonsilicon.cronometer": ["@-apps/ai.leonsilicon.cronometer@workspace:www/ai/leonsilicon/cronometer"],
 
@@ -572,7 +987,13 @@
 
     "@-apps/ai.leonsilicon.slack-puppet": ["@-apps/ai.leonsilicon.slack-puppet@workspace:www/ai/leonsilicon/slack-puppet"],
 
+    "@-apps/ai.leonsilicon.slack22grokbot": ["@-apps/ai.leonsilicon.slack22grokbot@workspace:www/ai/leonsilicon/slack22grokbot"],
+
     "@-apps/autolinear": ["@-apps/autolinear@workspace:apps/autolinear"],
+
+    "@-apps/beeper-inbox": ["@-apps/beeper-inbox@workspace:apps/beeper-inbox"],
+
+    "@-apps/beeper-to-slack": ["@-apps/beeper-to-slack@workspace:apps/beeper-to-slack"],
 
     "@-apps/beeperd": ["@-apps/beeperd@workspace:apps/beeperd"],
 
@@ -604,6 +1025,8 @@
 
     "@-apps/slack-as-leon": ["@-apps/slack-as-leon@workspace:apps/slack-as-leon"],
 
+    "@-apps/slack22grokbot": ["@-apps/slack22grokbot@workspace:apps/slack22grokbot"],
+
     "@-apps/slack22linear": ["@-apps/slack22linear@workspace:apps/slack22linear"],
 
     "@ai-sdk/gateway": ["@ai-sdk/gateway@4.0.136", "", { "dependencies": { "@ai-sdk/provider": "4.0.36", "@ai-sdk/provider-utils": "5.0.75", "@vercel/oidc": "3.2.0" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-P851NL80P85Ee6MhblRuuCzNlQdOYU5rKmdt/Wuo5dMtkzvIHhyVZY9wtfKG3wBJUUoxHxWKsI2aR6O75o8diA=="],
@@ -633,6 +1056,8 @@
     "@cloudflare/workerd-linux-arm64": ["@cloudflare/workerd-linux-arm64@1.20261104.1", "", { "os": "linux", "cpu": "arm64" }, "sha512-uEBJJHh2SbeQauRGrad7tIFIrpUQ5LUqZX40l7IKwYd0yeemvsno8f57w34Bx/pPpaSsNYVcV5oNFVbv+v/BOw=="],
 
     "@cloudflare/workerd-windows-64": ["@cloudflare/workerd-windows-64@1.20261104.1", "", { "os": "win32", "cpu": "x64" }, "sha512-b/fnEU1leVm8UrI2EHQ4MSrK2vmnWdR1jefRyEUDZe3ucpKY0PWi4bVxWh5niZdlL0MIc4C5tXNXTlAMZpKDdA=="],
+
+    "@cloudflare/workers-types": ["@cloudflare/workers-types@5.20261201.1", "", {}, "sha512-L34Vr3QDacBmZY9nVxyqU/dj6XNgl/c+MduZDcxlwE9f4qH7uifcyIfDHmdekn6XFL0VMzpj6Z7QVnuFZ30pug=="],
 
     "@cspotcode/source-map-support": ["@cspotcode/source-map-support@0.8.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.9" } }, "sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw=="],
 
@@ -757,6 +1182,8 @@
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
     "@krzysztofkobra/orca-mcp": ["@krzysztofkobra/orca-mcp@0.1.1", "", { "dependencies": { "@modelcontextprotocol/sdk": "^1.32.1", "zod": "^4.6.6" }, "bin": { "orca-mcp": "dist/server.js" } }, "sha512-hd2i5qZywb2+sAoBy9N5W0GTw/6rZG14wyyVpCiHnJRviYNKiLDGP8ra06Fpyj/3ZH+YMKg61msHpy0in0Upog=="],
+
+    "@matrix-org/matrix-sdk-crypto-wasm": ["@matrix-org/matrix-sdk-crypto-wasm@19.1.0", "", {}, "sha512-MVK6KQN/Mk19KFGJYL7kjvwlikl0dfjf7GSHrFttgSDQiRXOsVtqk4avzW8VggNZhLTR5JskGHh3t6zLbMmqMw=="],
 
     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.32.2", "", { "dependencies": { "@hono/node-server": "^1.19.9 || ^2.0.5", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw=="],
 
@@ -1102,6 +1529,8 @@
 
     "citty": ["citty@0.1.6", "", { "dependencies": { "consola": "^3.2.3" } }, "sha512-tskPPKEs8D2KPafUypv2gxwJP8h/OaJmC82QQGGDQcHvXX43xF2VDACcJVmZ0EuSxkpO9Kc4MlrA3q0+FG58AQ=="],
 
+    "citty-universal": ["citty-universal@0.2.2", "", {}, "sha512-7EnbCINWG7mcKuOp2cFIHHbL05sCyAqZ9L3VARZUIcGem1s87pbHJX/iohhgAN9qwfi1GtAAh9WWRnnQrrFhwQ=="],
+
     "commander": ["commander@15.0.0", "", {}, "sha512-z67u4ZhzCL/Tydu1lJARtEZYWbWaN7oYLHbsuzocr6y4N6WZAagG3RQ4FW61V1/0+jImpj293XfrcYnd1qxtPg=="],
 
     "consola": ["consola@3.4.2", "", {}, "sha512-5IKcdX0nnYavi6G7TtOhwkYzyjfJlatbjMjuLSfE2kYT5pMDOilZ4OvMhi637CcDICTmz3wARPoyhqyX1Y+XvA=="],
@@ -1171,6 +1600,8 @@
     "express": ["express@5.3.0", "", { "dependencies": { "accepts": "^2.0.0", "body-parser": "^2.3.0", "content-disposition": "^2.0.1", "content-type": "^2.0.0", "cookie": "^0.7.1", "cookie-signature": "^1.2.1", "debug": "^4.4.0", "depd": "^2.0.0", "encodeurl": "^2.0.0", "escape-html": "^1.0.3", "etag": "^1.8.1", "finalhandler": "^2.1.0", "fresh": "^2.0.0", "http-errors": "^2.0.0", "merge-descriptors": "^2.0.0", "mime-types": "^3.0.0", "on-finished": "^2.4.1", "once": "^1.4.0", "parseurl": "^1.3.3", "proxy-addr": "^2.0.8", "qs": "^6.16.0", "range-parser": "^1.2.1", "router": "^2.2.0", "send": "^1.1.0", "serve-static": "^2.2.0", "statuses": "^2.0.1", "type-is": "^2.1.0", "vary": "^1.1.2" } }, "sha512-qCqy1xSoaugxOD4IVHb1ZWdkvCF2W3aE2okKouWj8VwJ+ztskSiXoBnCSJqfKT+cVPJhuJqe9YLbY425+Zh00g=="],
 
     "express-rate-limit": ["express-rate-limit@8.7.4", "", { "dependencies": { "debug": "^4.4.3", "ip-address": "^10.2.0" }, "peerDependencies": { "express": ">= 4.11" } }, "sha512-LKBXzX700wz3zAGNNmVnjRI5mEbYkLv7UbMI4+9Xa+JPcg2UZh6AgY/2CZh9RrJjFM5ttC/N1lD+KzyFoZITCw=="],
+
+    "fake-indexeddb": ["fake-indexeddb@6.2.7", "", {}, "sha512-g0ghQ+BmU3CSZaHup5FigEAAtCmtNyxkrmID7OAeK2qONHghw1aQ2l2T1RxmfhP1H1tEXVRWArUTGVCk5832ww=="],
 
     "fast-deep-equal": ["fast-deep-equal@3.1.3", "", {}, "sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q=="],
 
@@ -1339,6 +1770,8 @@
     "raw-body": ["raw-body@3.0.2", "", { "dependencies": { "bytes": "~3.1.2", "http-errors": "~2.0.1", "iconv-lite": "~0.7.0", "unpipe": "~1.0.0" } }, "sha512-K5zQjDllxWkf7Z5xJdV0/B0WTNqx6vxG70zJE4N0kBs4LovmEYWJzQGxC9bS9RAKu3bgM40lrd5zoLJ12MQ5BA=="],
 
     "react-is": ["react-is@17.0.2", "", {}, "sha512-w2GsyukL62IJnlaff/nRegPQR94C/XXamvMWmSHRJ4y7Ts/4ocGRmTHvOs8PSE6pB3dWOrD/nueuU5sduBsQ4w=="],
+
+    "react-native-indexeddb-sqlite": ["react-native-indexeddb-sqlite@0.2.0", "", { "dependencies": { "fake-indexeddb": "6.2.7" } }, "sha512-O7T/1PB/6GgKQcWoiVL/LFdDEn/K/INT5AWDRgpZlYwzfsCXoU+2oRXrTWbG5aR3sfu2O0SmJSGq+gSvwSk0cw=="],
 
     "require-from-string": ["require-from-string@2.0.2", "", {}, "sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw=="],
 

@@ -9,6 +9,7 @@ import {
   type CodexRelay,
 } from "#agent-threads";
 import { childEnv } from "#child-env";
+import { RemoteBeeperTools } from "#beeper-remote";
 import type { LeonPluginConfig } from "#config";
 import type { SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
@@ -21,6 +22,7 @@ export class BeeperAndGrokTools {
   private readonly codexRelay: CodexRelay | null;
   private readonly getActiveTurn: (runId?: string) => SlackTurnContext | undefined;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
+  private readonly remote?: RemoteBeeperTools;
 
   constructor(opts: {
     config: LeonPluginConfig;
@@ -34,6 +36,14 @@ export class BeeperAndGrokTools {
     this.codexRelay = opts.codexRelay;
     this.getActiveTurn = opts.getActiveTurn;
     this.log = opts.log;
+    if (opts.config.beeperRemote) {
+      this.remote = new RemoteBeeperTools(
+        opts.config.beeperRemote,
+        opts.config,
+        opts.slack,
+        opts.getActiveTurn,
+      );
+    }
   }
 
   private async runBeeper(args: string[]): Promise<unknown> {
@@ -134,6 +144,7 @@ export class BeeperAndGrokTools {
     params: Record<string, unknown>,
     runId?: string,
   ): Promise<unknown> {
+    if (this.remote) return this.remote.call("inbox", toolName, params, runId);
     let effectiveParams = params;
     const isCodexHandoff =
       toolName === "send_message" &&
@@ -164,6 +175,7 @@ export class BeeperAndGrokTools {
     params: Record<string, unknown>,
     runId?: string,
   ): Promise<unknown> {
+    if (this.remote) return this.remote.call("grok", toolName, params, runId);
     let effectiveParams = params;
     if (toolName === "grok_bot_send") {
       const routed = await this.routeAgentThread("Grok Bot", params, runId);

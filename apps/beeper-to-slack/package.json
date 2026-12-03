@@ -1,0 +1,34 @@
+{
+  "name": "@-apps/beeper-to-slack",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#worker": "./worker.ts",
+    "#runtime": "./runtime.ts",
+    "#networks": "./networks.ts",
+    "#test-feed-harness": "./__tests__/feed-harness.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-to-slack": "workspace:*",
+    "@-/ai.leonsilicon.services.discord2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.instagram2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.linkedin2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.reddit2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.wechat2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.whatsapp2slack": "workspace:*",
+    "@-/ai.leonsilicon.services.x2slack": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.services.waker": "workspace:*",
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@cloudflare/workers-types": "catalog:"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#beeper-to-slack"
+  }
+}

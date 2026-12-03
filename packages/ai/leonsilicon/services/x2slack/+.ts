@@ -1,0 +1,1 @@
+export { xFeed } from "#config";

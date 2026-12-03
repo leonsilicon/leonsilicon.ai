@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
-import { affectedWorkers, readWorkspace } from "#deploy-targets";
+import { affectedWorkers, connectedBeeperApps, readWorkspace } from "#deploy-targets";
 
 const root = fileURLToPath(new URL("../../../../../../", import.meta.url));
 const workspace = readWorkspace(root);
@@ -11,6 +13,8 @@ test("the Workers are the apps with a wrangler.jsonc, each with a deploy task", 
   const apps = workspace.workers.map((worker) => worker.app);
   assert.deepEqual(apps, [
     "autolinear",
+    "beeper-inbox",
+    "beeper-to-slack",
     "cronometer",
     "dailylinear",
     "feedwaker",
@@ -21,6 +25,7 @@ test("the Workers are the apps with a wrangler.jsonc, each with a deploy task", 
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
+    "slack22grokbot",
     "slack22linear",
   ]);
   const config = readFileSync(`${root}vite.config.ts`, "utf8");
@@ -33,12 +38,23 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
   // Its own app and service.
   assert.deepEqual(affected("apps/gmail2slack/worker.ts"), ["gmail2slack"]);
   assert.deepEqual(affected("apps/feedwaker/worker.ts"), ["feedwaker"]);
+  assert.deepEqual(affected("apps/beeper-inbox/worker.ts"), ["beeper-inbox"]);
+  assert.deepEqual(affected("apps/beeper-to-slack/worker.ts"), ["beeper-to-slack"]);
+  assert.deepEqual(affected("apps/slack22grokbot/worker.ts"), ["slack22grokbot"]);
+  assert.deepEqual(affected("packages/ai/leonsilicon/services/beeper-matrix/client.ts"), [
+    "beeper-inbox",
+  ]);
+  assert.deepEqual(affected("packages/ai/leonsilicon/services/grok-slack-approvals/approvals.ts"), [
+    "slack22grokbot",
+  ]);
+  assert.deepEqual(affected("beeper-sites.vite.config.mjs"), ["beeper-inbox", "slack22grokbot"]);
   assert.deepEqual(affected("apps/landing/wrangler.jsonc"), ["landing"]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grok-bot-roster/roster.ts"), [
     "grok-bot-roster",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grokbot22zami/watcher.ts"), [
     "grokbot22zami",
+    "slack22grokbot",
   ]);
   // A Python Worker: its entry, the upstream source it carries and its Python lockfile.
   assert.deepEqual(affected("apps/cronometer/src/serve.py"), ["cronometer"]);
@@ -53,6 +69,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
   // autolinear and dailylinear build on slack22linear's Linear client and helpers, so all go.
   assert.deepEqual(affected("packages/ai/leonsilicon/services/slack22linear/sync.ts"), [
     "autolinear",
+    "beeper-to-slack",
     "dailylinear",
     "feedwaker",
     "slack22linear",
@@ -60,6 +77,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
   // They all import slack-as-leon's session client.
   assert.deepEqual(affected("packages/ai/leonsilicon/services/slack-as-leon/slack.ts"), [
     "autolinear",
+    "beeper-to-slack",
     "dailylinear",
     "feedwaker",
     "slack-as-leon",
@@ -68,6 +86,8 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
   // Shared inputs reach every Worker: the pages, the lockfile, the env schema.
   assert.deepEqual(affected("www/ai/leonsilicon/cronometer/index.html"), [
     "autolinear",
+    "beeper-inbox",
+    "beeper-to-slack",
     "cronometer",
     "dailylinear",
     "feedwaker",
@@ -78,10 +98,13 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
+    "slack22grokbot",
     "slack22linear",
   ]);
   assert.deepEqual(affected("bun.lock"), [
     "autolinear",
+    "beeper-inbox",
+    "beeper-to-slack",
     "cronometer",
     "dailylinear",
     "feedwaker",
@@ -92,10 +115,13 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
+    "slack22grokbot",
     "slack22linear",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/configs/cloudflare/page.ts"), [
     "autolinear",
+    "beeper-inbox",
+    "beeper-to-slack",
     "cronometer",
     "dailylinear",
     "feedwaker",
@@ -106,24 +132,184 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "landing",
     "orcahermes-reference",
     "slack-as-leon",
+    "slack22grokbot",
     "slack22linear",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/feed-common/decisions.ts"), [
+    "beeper-to-slack",
     "feedwaker",
     "gmail2slack",
     "slack22linear",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/waker/waker.ts"), [
+    "beeper-to-slack",
     "feedwaker",
     "slack22linear",
   ]);
   // Things that don't run on Cloudflare: the mini, Hermes, docs and tests.
   assert.deepEqual(affected("apps/beeperd/main.go"), []);
   assert.deepEqual(affected("apps/beeperd/internal/inbox/inbox.go"), []);
+  assert.deepEqual(
+    affected("apps/beeper-inbox/__tests__/assembly.test.ts", "apps/beeperd/SERVERLESS.md"),
+    [],
+  );
   assert.deepEqual(affected("apps/hermes-plugin-leon/slack_as_leon_guard/__init__.py"), []);
   assert.deepEqual(affected("README.md", "apps/slack-as-leon/README.md"), []);
   assert.deepEqual(
     affected("packages/ai/leonsilicon/services/slack-as-leon/__tests__/service.test.ts"),
     [],
+  );
+});
+
+const planner = fileURLToPath(new URL("../_deploy-targets.ts", import.meta.url));
+
+test("CI holds connected Workers until bootstrap and the Slack receiver through shadow", () => {
+  const all = workspace.workers.map(({ app }) => app);
+  const released = [...connectedBeeperApps];
+  const before = all.filter((app) => !connectedBeeperApps.has(app));
+  const plan = (args: string[], release = "", ingress = "") =>
+    spawnSync(process.execPath, [planner, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        BEEPER_CONNECTED_RELEASE: release,
+        BEEPER_SLACK_INGRESS_RELEASE: ingress,
+      },
+    });
+  for (const args of [["--all"], ["--only", "all"], ["--base", "0"]]) {
+    const result = plan(args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), before);
+  }
+  const push = plan(["--base", "HEAD", "--head", "HEAD"]);
+  assert.equal(push.status, 0, push.stderr);
+  assert.ok(JSON.parse(push.stdout).every((app: string) => !connectedBeeperApps.has(app)));
+  const request = ["--only", released.join(",")];
+  assert.equal(plan(request).status, 2);
+  assert.equal(plan(request, "enabled").status, 2);
+  assert.equal(plan(request, "", "enabled").status, 2);
+  const shadow = released.filter((app) => app !== "slack22linear");
+  assert.deepEqual(JSON.parse(plan(["--only", shadow.join(",")], "enabled").stdout), shadow);
+  assert.deepEqual(
+    JSON.parse(plan(["--all"], "enabled").stdout),
+    all.filter((app) => app !== "slack22linear"),
+  );
+  assert.deepEqual(JSON.parse(plan(request, "enabled", "enabled").stdout), released);
+  assert.deepEqual(JSON.parse(plan(["--all"], "enabled", "enabled").stdout), all);
+});
+
+interface WranglerProfile {
+  name: string;
+  main: string;
+  workers_dev: boolean;
+  preview_urls: boolean;
+  routes?: unknown;
+  triggers?: unknown;
+  assets?: unknown;
+  services?: { service: string; entrypoint?: string }[];
+  queues?: unknown;
+  vars?: unknown;
+  secrets?: unknown;
+  durable_objects: unknown;
+  migrations: unknown;
+}
+
+const profile = (app: string, bootstrap = false): WranglerProfile =>
+  JSON.parse(
+    readFileSync(`${root}apps/${app}/wrangler${bootstrap ? ".bootstrap" : ""}.jsonc`, "utf8")
+      .replace(/^\s*\/\/[^\n]*/gm, "")
+      .replace(/,\s*([}\]])/g, "$1"),
+  ) as WranglerProfile;
+
+test("first uploads register real entrypoints and migrations without external dependencies", () => {
+  const available = new Map([
+    ["slack-as-leon", "slack-as-leon"],
+    ["grok-bot-roster", "grok-bot-roster"],
+    ["linear-slack-sync", "slack22linear"],
+  ]);
+  const bootstrap = ["beeper-inbox", "beeper-to-slack", "slack22grokbot"];
+  for (const app of bootstrap) {
+    const inert = profile(app, true);
+    const connected = profile(app);
+    for (const key of ["name", "main", "durable_objects", "migrations"] as const)
+      assert.deepEqual(inert[key], connected[key], `${app} ${key}`);
+    assert.equal(inert.workers_dev, false);
+    assert.equal(inert.preview_urls, false);
+    assert.deepEqual(inert.triggers, { crons: [] }, app);
+    for (const key of ["routes", "assets", "services", "queues", "vars", "secrets"] as const)
+      assert.equal(inert[key], undefined, `${app} ${key}`);
+    available.set(inert.name, app);
+  }
+  for (const app of connectedBeeperApps)
+    for (const service of profile(app).services ?? []) {
+      const target = available.get(service.service);
+      assert.ok(target, `${app} binds unavailable ${service.service}`);
+      if (service.entrypoint) {
+        const { main } = profile(target, bootstrap.includes(target));
+        const source = readFileSync(`${root}apps/${target}/${main}`, "utf8");
+        assert.match(
+          source,
+          new RegExp(
+            `export\\s+(?:class\\s+${service.entrypoint}\\b|\\{[^}]*\\b${service.entrypoint}\\b)`,
+          ),
+          `${app} binds unregistered ${service.service}.${service.entrypoint}`,
+        );
+      }
+    }
+});
+
+test("Grok's legacy env contains the full daemon configuration and the Worker uses separate scopes", () => {
+  const schema = readFileSync(`${root}.env.schema`, "utf8");
+  const tag = (name: string) =>
+    Object.keys(
+      parseEnv(
+        [...schema.matchAll(/^# @tag\(([^)]+)\)[^\n]*\n([A-Z0-9_]+)=.*$/gm)]
+          .filter(([, tags]) =>
+            tags
+              .split(",")
+              .map((tag) => tag.trim())
+              .includes(name),
+          )
+          .map(([, , key]) => `${key}=synthetic`)
+          .join("\n"),
+      ),
+    ).sort();
+  assert.deepEqual(tag("slack22grokbot-legacy"), [
+    "GROK_BOT_ROSTER_MCP_TOKEN",
+    "GROK_BOT_ROSTER_PUBLIC_ORIGIN",
+    "LINEAR_ISSUE_METADATA_TOKEN",
+    "SLACK22GROKBOT_SLACK_APP_TOKEN",
+    "SLACK22GROKBOT_SLACK_BOT_TOKEN",
+    "SLACK_AS_LEON_MCP_TOKEN",
+    "SLACK_AS_LEON_PUBLIC_ORIGIN",
+    "SLACK_HERMES_USER_ID",
+    "SLACK_LEON_USER_ID",
+  ]);
+  const worker = tag("slack22grokbot");
+  for (const key of [
+    "SLACK22GROKBOT_SLACK_APP_TOKEN",
+    "SLACK22GROKBOT_SLACK_BOT_TOKEN",
+    "SLACK_AS_LEON_MCP_TOKEN",
+    "GROK_BOT_ROSTER_MCP_TOKEN",
+  ])
+    assert.ok(!worker.includes(key), key);
+  for (const key of [
+    "SLACK_PUPPET_GROK_RELAY_TOKEN",
+    "GROK_ROSTER_RELAY_TOKEN",
+    "SLACK22GROKBOT_WORKER_BOT_TOKEN",
+  ])
+    assert.ok(worker.includes(key), key);
+  for (const key of ["SLACK_BOT_TOKEN", "OPENAI_API_KEY", "FEED_INVITE"])
+    assert.ok(!tag("beeper-to-slack").includes(key), key);
+  for (const app of ["slack22linear", "beeper-inbox", "slack22grokbot"])
+    assert.ok(tag(app).includes("LINEAR_ISSUE_METADATA_TOKEN"), app);
+  assert.ok(tag("slack22linear").includes("SLACK_RELAY_TEAM_ID"));
+  for (const name of ["beeper-inbox", "slack-as-leon", "slack22grokbot"])
+    assert.ok(!tag(name).includes("SLACK_RELAY_TEAM_ID"), name);
+  assert.ok(tag("beeper-inbox").includes("BEEPER_SLACK_TEAM_ID"));
+  assert.match(schema, /^SLACK_PUPPET_CODEX_TEAM=\$BEEPER_SLACK_TEAM_ID$/m);
+  assert.match(
+    schema,
+    /^SLACK_PUPPET_RELAY_TEAM=fallback\(infisical\(.*"SLACK_PUPPET_RELAY_TEAM", "\/slack-as-leon"/m,
   );
 });

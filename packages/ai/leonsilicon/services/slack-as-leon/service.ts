@@ -1,8 +1,10 @@
 import type { SlackAsLeonConfig } from "#config";
 import { createHash } from "node:crypto";
+import { isRecord } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { Directory, linkBotMentions, type SlackUser } from "#directory";
 import {
   agentOf,
+  AGENT_POST,
   CLIENT_MSG_ID_PREFIX,
   GROK_BOT_GROUP,
   GROK_BRIDGE_GROUP,
@@ -95,6 +97,7 @@ export interface ServiceOptions {
   codexRate?: RateStore;
   botWriters?: Partial<Record<Agent, SlackCall | undefined>>;
   hermesUserId?: string;
+  relayTeam?: string;
 }
 
 type Settings = Pick<SlackAsLeonConfig, "maxPerHour" | "blockedUsers" | "maxWaitSeconds"> &
@@ -119,10 +122,12 @@ export function memoryRateStore(): RateStore {
 }
 
 interface RawMessage {
+  channel?: string;
   ts?: string;
   thread_ts?: string;
   user?: string;
   bot_id?: string;
+  app_id?: string;
   subtype?: string;
   client_msg_id?: string;
   text?: string;
@@ -132,8 +137,6 @@ interface RawMessage {
   username?: string;
   files?: { name?: string; title?: string; permalink?: string }[];
 }
-
-const AGENT_POST = "leonsilicon_agent_post/";
 
 function messageMarker(message: RawMessage): string | undefined {
   if (isMarked(message.client_msg_id)) return message.client_msg_id;
@@ -174,13 +177,13 @@ const GATEWAY_NOTICE =
   /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:Interrupting current task|Queued for the next turn|Steered into current run|Redirected current run|Subagent working|Compressing context|Gateway (?:restarting|shutting down|is )|Working —|Agent is running|Another turn is still running|Turn setup stalled|Still starting this turn|This agent is draining)/u;
 
 /** A bot's post that is one of Hermes's gateway notices, never an answer. */
-const isGatewayNotice = (raw: RawMessage): boolean =>
+export const isGatewayNotice = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
   !raw.files?.length &&
   GATEWAY_NOTICE.test(raw.text ?? "");
 
 /** Hermes leaves these replies in Slack for Leon. They do not ask a delegated agent to act. */
-const isTaskProgressNote = (raw: RawMessage): boolean =>
+export const isTaskProgressNote = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
   (raw.blocks?.some((block) => block.block_id?.startsWith("hermes-task-progress-note/")) ?? false);
 
@@ -216,6 +219,7 @@ export class SlackAsLeon {
   readonly #agentRates: Record<Agent, RateStore>;
   readonly #botWriters: NonNullable<ServiceOptions["botWriters"]>;
   readonly #hermesMention: string;
+  readonly #relayTeam?: string;
   #leon?: Promise<string>;
 
   constructor(settings: Settings, slack: SlackCall, rate: RateStore, options: ServiceOptions = {}) {
@@ -228,6 +232,7 @@ export class SlackAsLeon {
     this.directory = new Directory(slack, this.#now);
     this.#rate = rate;
     this.#botWriters = options.botWriters ?? {};
+    this.#relayTeam = options.relayTeam;
     this.#hermesMention = /^[UW][A-Z0-9]+$/.test(options.hermesUserId ?? "")
       ? `<@${options.hermesUserId}>`
       : "";
@@ -411,10 +416,29 @@ export class SlackAsLeon {
    * also says whether the channel is archived: the bridge deletes a task bot only once its
    * issue's channel is (Leon's rule, 2026-11-30).
    */
-  async grokThread(args: { channel: string; threadTs: string; after?: string }) {
+  async grokThread(args: { channel: string; threadTs: string; after?: string; team?: string }) {
     const { channel } = await this.#grokTarget(args.channel, args.threadTs);
+    const scope = args.team ? await this.#grokScope(channel, args) : null;
     if (args.after !== undefined && !TS.test(args.after))
       throw new Refused("after must be a Slack timestamp");
+    if (scope) {
+      if (args.after !== undefined && scope.archived)
+        return { channel, cursor: args.after, replies: [], archived: true };
+      if (args.after === undefined) {
+        const dedicated = Boolean(
+          this.#hermesMention &&
+          `<@${scope.root.user}>` === this.#hermesMention &&
+          scope.root.blocks?.some((block) => block.block_id === "leonsilicon_agent_thread/grok"),
+        );
+        return {
+          channel,
+          cursor: args.threadTs,
+          replies: [],
+          ...(dedicated ? { dedicated } : {}),
+          ...(scope.archived ? { archived: true } : {}),
+        };
+      }
+    }
     const thread = this.#slack("conversations.replies", {
       channel,
       ts: args.threadTs,
@@ -444,6 +468,7 @@ export class SlackAsLeon {
         ...(archived ? { archived } : {}),
       };
     }
+    const writer = scope ? await this.#grokWriter(scope) : undefined;
     const raw = ((await thread).messages as RawMessage[] | undefined) ?? [];
     const leon = await this.leonId();
     const replies = [];
@@ -452,8 +477,12 @@ export class SlackAsLeon {
       if (!message.ts || message.thread_ts !== args.threadTs || !later(message.ts, args.after))
         continue;
       if (later(message.ts, cursor)) cursor = message.ts;
+      const trustedMarker =
+        !scope ||
+        this.#grokMessageBy(message, scope.owner) ||
+        (writer !== undefined && this.#grokMessageBy(message, writer.user, writer.bot));
       if (
-        agentOf(messageMarker(message)) === "grok" ||
+        (trustedMarker && agentOf(messageMarker(message)) === "grok") ||
         isGatewayNotice(message) ||
         isTaskProgressNote(message)
       )
@@ -463,7 +492,7 @@ export class SlackAsLeon {
         !["bot_message", "thread_broadcast", "file_share"].includes(message.subtype)
       )
         continue;
-      const shaped = await this.#shape(message, leon, false, "grok");
+      const shaped = await this.#shape(message, leon, false, "grok", trustedMarker);
       const files = (message.files ?? []).map(
         (file) => file.permalink ?? file.title ?? file.name ?? "file",
       );
@@ -481,8 +510,12 @@ export class SlackAsLeon {
     eventId: string;
     retrySince?: string;
     slackTs?: string;
+    team?: string;
   }) {
     const { channel } = await this.#grokTarget(args.channel, args.threadTs);
+    const scoped = Boolean(args.team);
+    const scope = scoped ? await this.#grokScope(channel, args) : null;
+    if (scope?.archived) throw new Refused("The task channel is archived");
     const bot = args.bot;
     const separator = bot.lastIndexOf("/");
     const sourceChannel = bot.slice("Task slack:".length, separator);
@@ -499,14 +532,16 @@ export class SlackAsLeon {
       args.text.length > 30_000
     )
       throw new Refused("The bridge needs a Matrix event ID and up to 30,000 characters of text");
-    const hash = createHash("sha256")
-      .update(JSON.stringify([channel, args.threadTs, args.eventId]))
-      .digest("hex");
-    const clientMsgId = `${CLIENT_MSG_ID_PREFIX}-${GROK_BOT_GROUP}-${GROK_BRIDGE_GROUP}-8${hash.slice(0, 3)}-${hash.slice(3, 15)}`;
+    const clientMsgId = this.#mirrorId(channel, args.threadTs, args.eventId);
     const text = `🤖 *${bot.replaceAll("*", "")}*: ${args.text.replace(/[&<>]/g, (value) =>
       value === "&" ? "&amp;" : value === "<" ? "&lt;" : "&gt;",
     )}`;
     let slackTs = args.slackTs;
+    if (!slackTs && args.retrySince !== undefined && scoped) {
+      const receipt = await this.grokMarker({ ...args, since: args.retrySince });
+      if ("ts" in receipt) slackTs = receipt.ts;
+      else throw new Refused("The previous Grok post needs receipt reconciliation");
+    }
     if (!slackTs && args.retrySince !== undefined) {
       if (!TS.test(args.retrySince)) throw new Refused("Invalid retry timestamp");
       let cursor: string | undefined;
@@ -528,12 +563,16 @@ export class SlackAsLeon {
     }
     if (slackTs) {
       if (!TS.test(slackTs)) throw new Refused("Invalid Slack message timestamp");
-      const record = await this.#lookup(channel, slackTs);
+      const record = scope
+        ? await this.#grokLookup(channel, args, slackTs, clientMsgId, scope)
+        : await this.#lookup(channel, slackTs);
       if (record?.threadTs !== args.threadTs || record.clientMsgId !== clientMsgId)
         throw new Refused("This Slack reply does not belong to the Grok message");
       const bot = record.botId && this.#botWriters.grok;
       if (record.botId && !bot)
         throw new Refused("The Grok Bot Slack token is required to update its message");
+      if (scoped && (await this.#grokScope(channel, args)).archived)
+        throw new Refused("The task channel is archived");
       await (bot || this.#slack)("chat.update", {
         channel,
         ts: slackTs,
@@ -544,6 +583,8 @@ export class SlackAsLeon {
       return { ts: slackTs };
     }
     const writer = this.#botWriters.grok;
+    if (scoped && (await this.#grokScope(channel, args)).archived)
+      throw new Refused("The task channel is archived");
     const posted = await (writer || this.#slack)("chat.postMessage", {
       channel,
       text,
@@ -557,6 +598,159 @@ export class SlackAsLeon {
     if (!TS.test(str(posted.ts)))
       throw new Error("Slack returned no timestamp for the mirrored reply");
     return { ts: str(posted.ts) };
+  }
+
+  #mirrorId(channel: string, root: string, eventId: string): string {
+    const hash = createHash("sha256")
+      .update(JSON.stringify([channel, root, eventId]))
+      .digest("hex");
+    return `${CLIENT_MSG_ID_PREFIX}-${GROK_BOT_GROUP}-${GROK_BRIDGE_GROUP}-8${hash.slice(0, 3)}-${hash.slice(3, 15)}`;
+  }
+
+  async #grokScope(channel: string, args: { threadTs: string; team?: string }) {
+    const [identity, info, history] = await Promise.all([
+      this.#slack("auth.test"),
+      this.#slack("conversations.info", { channel }),
+      this.#slack("conversations.replies", { channel, ts: args.threadTs, limit: 1 }),
+    ]);
+    const team = str(identity.team_id);
+    const owner = str(identity.user_id);
+    const found = info.channel;
+    const roots = (history.messages as RawMessage[] | undefined) ?? [];
+    const root = roots.find((message) => message.ts === args.threadTs);
+    if (
+      !/^T[A-Z0-9]+$/.test(team) ||
+      !USER_ID.test(owner) ||
+      (this.#relayTeam && this.#relayTeam !== team) ||
+      (args.team && args.team !== team) ||
+      !isRecord(found) ||
+      found.id !== channel ||
+      found.is_ext_shared ||
+      found.is_pending_ext_shared ||
+      found.is_shared ||
+      found.is_org_shared ||
+      (found.context_team_id !== undefined && found.context_team_id !== team) ||
+      !root ||
+      (root.channel && root.channel !== channel) ||
+      (root.thread_ts && root.thread_ts !== root.ts)
+    )
+      throw new Refused("Slack channel or thread is outside the local Grok relay");
+    return { team, owner, root, archived: found.is_archived === true };
+  }
+
+  async #grokWriter(scope: { team: string; owner: string }) {
+    const writer = this.#botWriters.grok;
+    if (!writer) return { user: scope.owner };
+    const identity = await writer("auth.test");
+    const bot = str(identity.bot_id);
+    const user = str(identity.user_id);
+    if (identity.team_id !== scope.team || !/^B[A-Z0-9]+$/.test(bot) || !USER_ID.test(user))
+      throw new Error("Grok Slack writer identity is unavailable");
+    return { user, bot };
+  }
+
+  #grokMessageBy(message: RawMessage, user: string, bot?: string): boolean {
+    return bot
+      ? message.bot_id === bot && (!message.user || message.user === user)
+      : message.user === user &&
+          !message.bot_id &&
+          !message.app_id &&
+          message.subtype !== "bot_message";
+  }
+
+  async #grokLookup(
+    channel: string,
+    args: { threadTs: string },
+    ts: string,
+    key: string,
+    scope: { team: string; owner: string },
+  ): Promise<SentRecord | undefined> {
+    const result = await this.#slack("conversations.replies", {
+      channel,
+      ts: args.threadTs,
+      oldest: ts,
+      latest: ts,
+      inclusive: true,
+      limit: 2,
+    });
+    const writer = await this.#grokWriter(scope);
+    const rows = ((result.messages as RawMessage[] | undefined) ?? []).filter(
+      (message) =>
+        message.ts === ts &&
+        message.thread_ts === args.threadTs &&
+        this.#grokMessageBy(message, writer.user, writer.bot) &&
+        messageMarker(message) === key,
+    );
+    if (
+      rows.length !== 1 ||
+      result.has_more === true ||
+      (isRecord(result.response_metadata) && result.response_metadata.next_cursor)
+    )
+      return;
+    return { channel, ts, threadTs: args.threadTs, clientMsgId: key, botId: writer.bot };
+  }
+
+  async grokMarker(args: {
+    channel: string;
+    threadTs: string;
+    eventId: string;
+    since: string;
+    team?: string;
+  }) {
+    const { channel } = await this.#grokTarget(args.channel, args.threadTs);
+    if (
+      !CONVERSATION_ID.test(args.channel) ||
+      !TS.test(args.since) ||
+      !args.eventId ||
+      args.eventId.length > 300
+    )
+      throw new Refused("Invalid Grok receipt coordinates");
+    const scope = await this.#grokScope(channel, args);
+    try {
+      const writer = await this.#grokWriter(scope);
+      const key = this.#mirrorId(channel, args.threadTs, args.eventId);
+      const seen = new Set<string>();
+      let found: string | undefined;
+      let cursor: string | undefined;
+      for (let page = 0; page < 4; page++) {
+        const history = await this.#slack("conversations.replies", {
+          channel,
+          ts: args.threadTs,
+          oldest: args.since,
+          inclusive: true,
+          limit: 40,
+          cursor,
+        });
+        if (!Array.isArray(history.messages)) return { uncertain: true };
+        for (const message of history.messages as RawMessage[]) {
+          if (!message.ts || !TS.test(message.ts)) return { uncertain: true };
+          if (
+            (message.channel && message.channel !== channel) ||
+            message.ts === args.threadTs ||
+            message.thread_ts !== args.threadTs ||
+            later(args.since, message.ts) ||
+            !this.#grokMessageBy(message, writer.user, writer.bot) ||
+            messageMarker(message) !== key
+          )
+            continue;
+          if (found) return { uncertain: true };
+          found = message.ts;
+        }
+        const next = isRecord(history.response_metadata)
+          ? history.response_metadata.next_cursor
+          : undefined;
+        if (typeof next === "string" && next && !seen.has(next)) {
+          seen.add(next);
+          cursor = next;
+          continue;
+        }
+        if (!next && history.has_more !== true) return found ? { ts: found } : { missing: true };
+        break;
+      }
+    } catch {
+      return { uncertain: true };
+    }
+    return { uncertain: true };
   }
 
   async #grokTarget(channel: string, threadTs: string): Promise<{ channel: string }> {
@@ -663,12 +857,18 @@ export class SlackAsLeon {
     return out.sort((a, b) => (later(a.ts, b.ts) ? 1 : -1));
   }
 
-  async #shape(raw: RawMessage, leon: string, topLevel: boolean, poster: Poster): Promise<Reply> {
+  async #shape(
+    raw: RawMessage,
+    leon: string,
+    topLevel: boolean,
+    poster: Poster,
+    trustedMarker = true,
+  ): Promise<Reply> {
     let from: Reply["from"];
     let author: string;
     let user: SlackUser | undefined;
     if (raw.user && !raw.bot_id) user = await this.directory.user(raw.user);
-    const marker = messageMarker(raw);
+    const marker = trustedMarker ? messageMarker(raw) : undefined;
     const kind: Poster | null = agentOf(marker) ?? (isMarked(marker) ? "hermes" : null);
     if (kind === poster) {
       from = "you";
@@ -682,7 +882,7 @@ export class SlackAsLeon {
     } else if (kind === "hermes") {
       from = "hermes";
       author = "Hermes (sent as Leon)";
-    } else if (raw.user === leon && !raw.bot_id) {
+    } else if (raw.user === leon && !raw.bot_id && (trustedMarker || !raw.app_id)) {
       from = "leon";
       author = "Leon";
     } else if (raw.bot_id || raw.subtype === "bot_message" || user?.isBot) {

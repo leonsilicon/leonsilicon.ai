@@ -10,22 +10,30 @@ import {
 import {
   botClient,
   commandLine,
+  deliverRelayWake,
   hermesCommandContent,
   wakerLine,
   IssueMetadata,
   LinearClient,
   loadConfig,
+  readRelayEventBody,
+  readRetirementInput,
+  relayWake,
   routineLink,
   Routines,
   Store,
   Sync,
+  verifyLegacySlack,
   verifyLinear,
   verifySlack,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import type {
   Adoption,
+  Relay,
   SlackCall,
   SlackMessageEvent,
+  SlackThreadWake,
+  SlackThreadWakeSink,
   Sql,
   SqlValue,
   SyncConfig,
@@ -50,6 +58,7 @@ interface DurableObjectState {
     };
     getAlarm(): Promise<number | null>;
     setAlarm(time: number): Promise<void>;
+    transactionSync<T>(run: () => T): T;
   };
 }
 interface ExecutionContext {
@@ -80,6 +89,12 @@ interface Env {
   /** Bot token and signing secret of the slack22linear Slack app. */
   LINEAR_SYNC_SLACK_BOT_TOKEN: string;
   LINEAR_SYNC_SLACK_SIGNING_SECRET?: string;
+  /** Relay delivery is gated by the configured Slack workspace and each private binding. */
+  SLACK_RELAY_TEAM_ID?: string;
+  SLACK_RELAY_ALLOW_CHALLENGE?: string;
+  SLACK_RELAY_ALLOW_RETIREMENT?: string;
+  SLACK22GROKBOT?: SlackThreadWakeSink;
+  BEEPER_SLACK_EVENTS?: SlackThreadWakeSink;
   /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
   AUTOLINEAR_SLACK_BOT_TOKEN?: string;
   /** Leon's Slack web session, for his sidebar sections. Optional: without it, sections are skipped. */
@@ -113,6 +128,21 @@ const slackArchiveEvents = new Set([
 ]);
 
 type SlackEventPayload = Record<string, unknown> & Partial<SlackMessageEvent>;
+
+function relaySink(env: Env, relay: Relay): SlackThreadWakeSink | undefined {
+  return relay === "grok" ? env.SLACK22GROKBOT : env.BEEPER_SLACK_EVENTS;
+}
+
+const relays = ["grok", "codex"] as const;
+const relayKind = (kind: string): Relay | undefined =>
+  kind === "relay-grok" ? "grok" : kind === "relay-codex" ? "codex" : undefined;
+
+function relayWorkspace(env: Env): string | undefined {
+  const team = env.SLACK_RELAY_TEAM_ID;
+  return team && /^T[A-Z0-9]{1,63}$/.test(team) && relays.some((relay) => relaySink(env, relay))
+    ? team
+    : undefined;
+}
 
 async function enqueue(env: Env, id: string, kind: string, payload: unknown): Promise<void> {
   const response = await stub(env).fetch(
@@ -177,41 +207,61 @@ function metadataAuthorized(request: Request, token?: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const page = await serveSite(request, env.ASSETS);
     if (page) return page;
     const url = new URL(request.url);
     const now = Date.now();
 
     if (request.method === "GET" && url.pathname === "/healthz") {
+      if (relayWorkspace(env) && !authorized(request, env))
+        return json({ ok: true, service: "linear-slack-sync" });
       const status = await (await stub(env).fetch(new Request("https://sync/health"))).json();
       return json(status, (status as { ok: boolean }).ok ? 200 : 503);
     }
 
     if (request.method === "POST" && url.pathname === "/slack/events") {
-      const body = await request.text();
-      const payload = JSON.parse(body) as {
-        type: string;
-        challenge?: string;
-        event_id?: string;
-        is_ext_shared_channel?: boolean;
-        event?: SlackEventPayload;
-      };
-      // Before the signing secret is set, answer only Slack's URL check, so the app can be created.
-      if (!env.LINEAR_SYNC_SLACK_SIGNING_SECRET) {
-        return payload.type === "url_verification"
-          ? json({ challenge: payload.challenge })
-          : json({ error: "not configured" }, 503);
+      const team = relayWorkspace(env);
+      const body = team
+        ? await readRelayEventBody(request).catch(() => undefined)
+        : await request.text();
+      if (body === undefined) return json({ error: "invalid event body" }, 400);
+      if (body === null) return json({ error: "invalid event size" }, 413);
+      const secret = env.LINEAR_SYNC_SLACK_SIGNING_SECRET;
+      const timestamp = request.headers.get("x-slack-request-timestamp");
+      const signed = () =>
+        (team ? verifySlack : verifyLegacySlack)(
+          secret ?? "",
+          timestamp,
+          request.headers.get("x-slack-signature"),
+          body,
+          now,
+        );
+      type Envelope = Record<string, unknown> & { event_id?: string; event?: SlackEventPayload };
+      let payload: Envelope;
+      if (team) {
+        if (!secret) return json({ error: "not configured" }, 503);
+        if (!(await signed())) return json({ error: "bad signature" }, 401);
+        try {
+          payload = JSON.parse(body) as Envelope;
+        } catch {
+          return json({ error: "invalid JSON" }, 400);
+        }
+        if (!payload || typeof payload !== "object" || Array.isArray(payload))
+          return json({ error: "invalid event" }, 400);
+        if (
+          payload.type === "url_verification" &&
+          (env.SLACK_RELAY_ALLOW_CHALLENGE !== "true" ||
+            typeof payload.challenge !== "string" ||
+            payload.challenge.length > 512)
+        )
+          return json({ error: "verification unavailable" }, 403);
+      } else {
+        payload = JSON.parse(body) as Envelope;
+        if (secret && !(await signed())) return json({ error: "bad signature" }, 401);
       }
-      const ok = await verifySlack(
-        env.LINEAR_SYNC_SLACK_SIGNING_SECRET,
-        request.headers.get("x-slack-request-timestamp"),
-        request.headers.get("x-slack-signature"),
-        body,
-        now,
-      );
-      if (!ok) return json({ error: "bad signature" }, 401);
       if (payload.type === "url_verification") return json({ challenge: payload.challenge });
+      if (!secret) return json({ error: "not configured" }, 503);
       const config = loadConfig(env as Record<string, string | undefined>);
       if (payload.type === "event_callback" && payload.event) {
         const { type, subtype } = payload.event;
@@ -222,6 +272,32 @@ export default {
           : wantedSlackEvent(payload.event, config)
             ? enqueue(env, `slack:${payload.event_id}`, "slack", payload.event)
             : undefined;
+        const hint = team ? relayWake(payload, event, team) : null;
+        if (hint) {
+          const optional = Promise.allSettled(
+            relays
+              .filter((relay) => relay !== hint.skip)
+              .map(async (relay) => {
+                try {
+                  if (await relaySink(env, relay)?.canReceiveSlack?.())
+                    await enqueue(
+                      env,
+                      `relay:${relay}:${hint.wake.eventId}`,
+                      `relay-${relay}`,
+                      hint.wake,
+                    );
+                } catch (error) {
+                  console.warn("Beeper Slack relay wake unavailable", {
+                    relay,
+                    eventId: hint.wake.eventId,
+                  });
+                  throw error;
+                }
+              }),
+          );
+          if (ctx) ctx.waitUntil(optional);
+          else await optional;
+        }
         await Promise.all([sync, feed ? enqueueWaker(env, event) : undefined]);
       }
       return json({ ok: true });
@@ -254,6 +330,17 @@ export default {
       if (kind !== "backfill" && kind !== "tick") return json({ error: "unknown action" }, 404);
       await enqueue(env, `${kind}:${now}`, kind, {});
       return json({ queued: kind });
+    }
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/matrix/issue-metadata/retirement" &&
+      relayWorkspace(env) &&
+      env.SLACK_RELAY_ALLOW_RETIREMENT === "true"
+    ) {
+      if (!metadataAuthorized(request, env.LINEAR_ISSUE_METADATA_TOKEN))
+        return json({ error: "unauthorized" }, 401);
+      return stub(env).fetch(new Request("https://sync/issue-metadata/retirement", request));
     }
 
     if (request.method === "GET" && url.pathname === "/matrix/issue-metadata") {
@@ -350,8 +437,13 @@ export class SyncObject {
     const url = new URL(request.url);
     if (url.pathname === "/enqueue") {
       const job = (await request.json()) as { id: string; kind: string; payload: unknown };
-      const queued = this.#store.enqueue(job.id, job.kind, job.payload, Date.now());
-      if (queued) await this.#schedule();
+      const relay = relayKind(job.kind);
+      if (relay && (!relayWorkspace(this.#env) || !relaySink(this.#env, relay)))
+        return json({ queued: false });
+      const save = () => this.#store.enqueue(job.id, job.kind, job.payload, Date.now());
+      const queued = relay ? this.#state.storage.transactionSync(save) : save();
+      // Slack may retry after the row committed but the alarm or response failed.
+      if (queued || relay) await this.#schedule();
       return json({ queued });
     }
     if (url.pathname === "/status") return json(this.#store.stats());
@@ -395,6 +487,30 @@ export class SyncObject {
       const { issueId } = (await request.json()) as { issueId: string };
       const issue = this.#store.issue(issueId);
       return json({ channel: issue && !issue.archived ? issue.channelId : null });
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname === "/issue-metadata/retirement" &&
+      relayWorkspace(this.#env) &&
+      this.#env.SLACK_RELAY_ALLOW_RETIREMENT === "true"
+    ) {
+      const body = await readRetirementInput(request);
+      if (!body) return json({ error: "invalid_channel" }, 400);
+      if (body.team !== this.#env.SLACK_RELAY_TEAM_ID)
+        return json({ error: "workspace_mismatch" }, 403);
+      const { team_id } = await botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN)("auth.test");
+      if (typeof team_id !== "string" || team_id !== body.team)
+        return json({ error: "workspace_mismatch" }, 403);
+      const mapped = this.#store.issueByChannel(body.channel);
+      if (!mapped) return json({ statusType: null });
+      const issue = await new LinearClient(this.#env.LINEAR_API_KEY).issue(mapped.issueId);
+      if (
+        !issue ||
+        issue.id !== mapped.issueId ||
+        this.#store.issueByChannel(body.channel)?.issueId !== mapped.issueId
+      )
+        return json({ statusType: null });
+      return json({ statusType: issue.state.type });
     }
     if (url.pathname === "/issue-metadata") {
       if (!this.#teamId) {
@@ -484,23 +600,54 @@ export class SyncObject {
     if (this.#draining) return;
     this.#draining = true;
     try {
-      const sync = this.#sync();
+      let sync = relayWorkspace(this.#env) ? undefined : this.#sync();
+      const enabled = Boolean(relayWorkspace(this.#env));
+      let relayCount = 0;
+      let relayDeadline: number | undefined;
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
-        const jobs = this.#store.dueJobs(Date.now(), 10);
+        const now = Date.now();
+        const legacy = enabled
+          ? this.#store.dueJobs(now, 10, "legacy")
+          : this.#store.dueJobs(now, 10);
+        const optional =
+          enabled && relayCount < 32 && (relayDeadline === undefined || now < relayDeadline)
+            ? this.#store.dueJobs(now, 1, "relay")
+            : [];
+        const jobs = [...legacy, ...optional];
         if (!jobs.length) break;
         for (const job of jobs) {
+          const relay = relayKind(job.kind);
+          if (relay) {
+            if (relayDeadline !== undefined && Date.now() >= relayDeadline) continue;
+            relayCount++;
+            if (relayDeadline === undefined) {
+              const alarm = await this.#state.storage.getAlarm();
+              if (alarm === null) await this.#state.storage.setAlarm(Date.now() + 60_000);
+              relayDeadline = Date.now() + 15_000;
+            }
+          }
           try {
-            await sync.run(job.kind, JSON.parse(job.payload));
+            if (relay) {
+              const team = relayWorkspace(this.#env);
+              const wake = JSON.parse(job.payload) as SlackThreadWake;
+              const sink =
+                team && wake.thread.team === team ? relaySink(this.#env, relay) : undefined;
+              if (sink) await deliverRelayWake(sink, wake);
+            } else {
+              sync ??= this.#sync();
+              await sync.run(job.kind, JSON.parse(job.payload));
+            }
             this.#store.finish(job.id);
           } catch (error) {
+            const reason = relay ? "relay delivery failed" : String(error);
             log("job_failed", {
               id: job.id,
               kind: job.kind,
               attempt: job.attempts + 1,
-              error: String(error),
+              error: reason,
             });
-            this.#store.fail(job, String(error), Date.now());
+            this.#store.fail(job, reason, Date.now());
           }
         }
       }

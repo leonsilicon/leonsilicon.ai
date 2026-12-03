@@ -1,0 +1,30 @@
+{
+  "name": "@-/ai.leonsilicon.services.slack22grokbot",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#backend": "./backend.ts",
+    "#legacy": "./legacy.ts",
+    "#mcp": "./mcp.ts",
+    "#policy": "./policy.ts",
+    "#ports": "./ports.ts",
+    "#relay": "./relay.ts",
+    "#routes": "./routes.ts",
+    "#runtime": "./runtime.ts",
+    "#store": "./store.ts",
+    "#tools": "./tools.ts",
+    "#upstreams": "./upstreams.ts",
+    "#catalog": "./@assets/tools.json"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-box-repair": "workspace:*",
+    "@-/ai.leonsilicon.services.grok-slack-approvals": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

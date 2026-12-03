@@ -1,0 +1,103 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "slack22grokbot",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "upload_source_maps": true,
+  "triggers": {
+    "crons": ["* * * * *"],
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GROK_RELAY",
+        "class_name": "GrokRelay",
+      },
+      {
+        "name": "APPROVAL_STATE",
+        "class_name": "GrokApprovalStateObject",
+      },
+      {
+        "name": "GROK_BOX_STATE",
+        "class_name": "GrokBoxRepair",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["GrokRelay", "GrokApprovalStateObject", "GrokBoxRepair"],
+    },
+  ],
+  "assets": {
+    "directory": "../../dist/beeper-www",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none",
+  },
+  "routes": [
+    {
+      "pattern": "slack22grokbot.leonsilicon.ai",
+      "custom_domain": true,
+    },
+  ],
+  "ratelimits": [
+    {
+      "name": "GROK_ENROLL_LIMIT",
+      "namespace_id": "22022026",
+      "simple": { "limit": 12, "period": 60 },
+    },
+  ],
+  "services": [
+    {
+      "binding": "BEEPER_INBOX",
+      "service": "beeper-inbox",
+      "entrypoint": "GrokInbox",
+    },
+    {
+      "binding": "BEEPER_GROK_SENDER",
+      "service": "beeper-inbox",
+      "entrypoint": "GrokSender",
+    },
+    {
+      "binding": "BEEPER_GROK_RESERVATIONS",
+      "service": "beeper-inbox",
+      "entrypoint": "GrokSendReservations",
+    },
+    {
+      "binding": "SLACK_PUPPET",
+      "service": "slack-as-leon",
+    },
+    {
+      "binding": "GROK_ROSTER",
+      "service": "grok-bot-roster",
+    },
+    {
+      "binding": "LINEAR_METADATA",
+      "service": "linear-slack-sync",
+    },
+    {
+      "binding": "GROK_APPROVALS",
+      "service": "slack22grokbot",
+      "entrypoint": "GrokApprovals",
+    },
+    {
+      "binding": "GROK_REPAIR_HOST",
+      "service": "slack22grokbot",
+      "entrypoint": "GrokRepairHost",
+    },
+    {
+      "binding": "GROK_REPAIR_GATE",
+      "service": "slack22grokbot",
+      "entrypoint": "GrokRepairGate",
+    },
+  ],
+}

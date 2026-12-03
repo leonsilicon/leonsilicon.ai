@@ -30,6 +30,7 @@ const usage = `beeperd: Hermes's Beeper inbox.
   beeperd mcp [service]               stdio MCP server for Hermes: the inbox's tools, or a service's
   beeperd status                      JSON health: device, encryption, sync, directory, services
   beeperd start | stop | restart      same device and stores
+  beeperd writer-fence engage | release | checkpoint    check or change the durable fence while stopped
   beeperd tool <name> [json]          run an inbox tool as Hermes would
   beeperd extension <service> <tool> [json]
   beeperd journal [json]              what sync delivered lately, without text
@@ -112,6 +113,24 @@ func run(args []string) int {
 		return runMCP(ctx, paths, target, args[1:])
 	case "status":
 		return call("status", nil, 120*time.Second)
+	case "writer-fence":
+		if len(args) != 2 {
+			return fail(errors.New("usage: beeperd writer-fence engage | release | checkpoint"))
+		}
+		var fence *inbox.WriterFence
+		var err error
+		switch args[1] {
+		case "checkpoint":
+			fence, err = paths.StoppedWriterFence()
+		case "engage", "release":
+			fence, err = paths.SetWriterFence(args[1] == "engage")
+		default:
+			return fail(errors.New("usage: beeperd writer-fence engage | release | checkpoint"))
+		}
+		if err != nil {
+			return fail(err)
+		}
+		return print(map[string]any{"writer_fence": fence})
 	case "start":
 		if err := ensure(); err != nil {
 			return fail(err)
@@ -168,13 +187,22 @@ func run(args []string) int {
 		}
 		return call("refresh_directory", nil, 200*time.Second)
 	case "login-start":
+		if err := paths.RequireWriter(); err != nil {
+			return fail(err)
+		}
 		return loginStart(ctx, paths)
 	case "login-finish":
+		if err := paths.RequireWriter(); err != nil {
+			return fail(err)
+		}
 		if len(args) < 2 {
 			return fail(errors.New("usage: beeperd login-finish <code>"))
 		}
 		return loginFinish(ctx, paths, args[1])
 	case "verify":
+		if err := paths.RequireWriter(); err != nil {
+			return fail(err)
+		}
 		return verify(ctx, paths)
 	}
 	fmt.Fprintln(os.Stderr, usage)

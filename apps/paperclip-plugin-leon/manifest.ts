@@ -63,6 +63,13 @@ const manifest: PaperclipPluginManifestV1 = {
         description:
           "Connect to Slack Socket Mode. Keep false until Hermes Cloud's Slack gateway is stopped to avoid splitting events.",
       },
+      beeperRemoteMcp: {
+        type: "boolean",
+        title: "Use remote Beeper and Grok tools",
+        default: false,
+        description:
+          "Use the configured Beeper and Grok Workers and their Codex and repair endpoints.",
+      },
       disabledFeatures: {
         type: "string",
         title: "Disabled Features (CSV)",
@@ -562,7 +569,7 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       name: TOOL_NAMES.beeperInboxStatus,
       displayName: "Beeper: Inbox Status",
-      description: "Health and sync status of the Beeper Matrix daemon (beeperd).",
+      description: "Health and sync status of the Beeper inbox.",
       parametersSchema: {
         type: "object",
         properties: {},
