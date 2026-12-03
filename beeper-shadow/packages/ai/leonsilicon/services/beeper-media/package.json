@@ -1,0 +1,22 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-media",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#names": "./names.ts",
+    "#media": "./media.ts",
+    "#streams": "./streams.ts",
+    "#http": "./http.ts",
+    "#matrix": "./matrix.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@-/ai.leonsilicon.services.linear-issue-metadata",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#publisher": "./publisher.ts",
+    "#snapshot": "./snapshot.ts",
+    "#store": "./store.ts",
+    "#ports": "./ports.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

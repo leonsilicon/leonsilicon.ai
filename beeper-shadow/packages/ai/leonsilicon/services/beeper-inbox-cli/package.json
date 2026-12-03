@@ -1,0 +1,24 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-inbox-cli",
+  "private": true,
+  "bin": {
+    "_beeper-inbox": "./_beeper-inbox.ts",
+    "beeper-inbox": "./_beeper-inbox.ts"
+  },
+  "type": "module",
+  "imports": {
+    "#*": "./*.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-migration": "workspace:*",
+    "@-/com.npmjs.citty-universal": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}

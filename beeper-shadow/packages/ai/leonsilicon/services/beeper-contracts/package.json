@@ -1,0 +1,19 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-contracts",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#approval": "./approval.ts",
+    "#admin": "./admin.ts",
+    "#integrations": "./integrations.ts",
+    "#json": "./json.ts",
+    "#matrix": "./matrix.ts",
+    "#push": "./push.ts",
+    "#scheduling": "./scheduling.ts",
+    "#services": "./services.ts",
+    "#tools": "./tools.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  }
+}

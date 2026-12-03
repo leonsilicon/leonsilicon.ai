@@ -1,0 +1,12 @@
+{
+  "name": "@-/com.npmjs.react-native-indexeddb-sqlite",
+  "private": true,
+  "type": "module",
+  "imports": {},
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "react-native-indexeddb-sqlite": "catalog:"
+  }
+}

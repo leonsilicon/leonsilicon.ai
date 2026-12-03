@@ -1,0 +1,6 @@
+{
+  "name": "beeper-matrix-transport-test",
+  "main": "workerd-matrix.ts",
+  // Latest date supported by the workspace's pinned workerd binary.
+  "compatibility_date": "2026-11-11",
+}

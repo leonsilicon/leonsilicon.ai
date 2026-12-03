@@ -1,0 +1,21 @@
+{
+  "name": "@-/ai.leonsilicon.testing.beeper-integrations",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#clock": "./clock.ts",
+    "#fake-http": "./fake-http.ts",
+    "#fixtures": "./fixtures.ts",
+    "#upstreams": "./upstreams.ts",
+    "#workerd": "./workerd.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "vite-plus": "catalog:"
+  }
+}

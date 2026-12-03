@@ -1,0 +1,25 @@
+{
+  "name": "@-/ai.leonsilicon.services.beeper-account",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#account": "./account.ts",
+    "#directory": "./directory.ts",
+    "#events": "./events.ts",
+    "#journal": "./journal.ts",
+    "#receive": "./receive.ts",
+    "#storage": "./storage.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-crypto-device": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*"
+  }
+}

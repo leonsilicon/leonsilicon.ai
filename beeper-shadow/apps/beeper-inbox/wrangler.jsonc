@@ -1,0 +1,60 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "beeper-inbox",
+  "main": "shadow-worker.ts",
+  "compatibility_date": "2026-11-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    "crons": ["* * * * *"],
+  },
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ACCOUNT",
+        "class_name": "BeeperAccount",
+      },
+      {
+        "name": "CODEX",
+        "class_name": "CodexRelay",
+      },
+      {
+        "name": "LINEAR",
+        "class_name": "LinearMetadata",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BeeperAccount", "CodexRelay", "LinearMetadata"],
+    },
+  ],
+  "routes": [
+    {
+      "pattern": "beeper-inbox.leonsilicon.ai",
+      "custom_domain": true,
+    },
+  ],
+  "ratelimits": [
+    {
+      "name": "BEEPER_MATRIX_PUSH_LIMIT",
+      "namespace_id": "22032026",
+      "simple": {
+        "limit": 120,
+        "period": 60,
+      },
+    },
+  ],
+  "vars": {
+    "BEEPER_SHADOW_ONLY": "1",
+    "BEEPER_MATRIX_ORIGIN": "https://matrix.beeper.com",
+    "BEEPER_INBOX_PUBLIC_ORIGIN": "https://beeper-inbox.leonsilicon.ai",
+  },
+}

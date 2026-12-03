@@ -1,0 +1,25 @@
+{
+  "name": "@-/ai.leonsilicon.testing.matrix-homeserver",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#backup": "./backup.ts",
+    "#homeserver": "./homeserver.ts",
+    "#keys": "./keys.ts",
+    "#media": "./media.ts",
+    "#power-levels": "./power-levels.ts",
+    "#protocol": "./protocol.ts",
+    "#rooms": "./rooms.ts",
+    "#stream": "./stream.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+  }
+}
