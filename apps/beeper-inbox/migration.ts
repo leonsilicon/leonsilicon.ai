@@ -364,7 +364,22 @@ export class StateMigration {
       .exec("SELECT 1 FROM sends WHERE status IN ('pending','unknown') LIMIT 1")
       .toArray();
     requireState(pendingWrites.length === 0);
-    requireState(!sql.exec("SELECT 1 FROM sync_round LIMIT 1").toArray()[0]);
+    const applying = "kind='sync' AND phase NOT IN ('capture','recapture')";
+    requireState(!sql.exec("SELECT 1 FROM sync_round WHERE " + applying + " LIMIT 1").toArray()[0]);
+    // Capture has no applied cursor effects. Directory state is private until snapshot commit.
+    for (const table of [
+      "sync_stage",
+      "round_room",
+      "room_gap",
+      "gap_cursor",
+      "gap_event",
+      "coverage_gap_job",
+    ])
+      sql.exec("DELETE FROM " + table + " WHERE round_id IN (SELECT id FROM sync_round)");
+    sql.exec(
+      "DELETE FROM sync_round; DELETE FROM room_snapshot; DELETE FROM snapshot_direct_chat; DELETE FROM snapshot_profile;",
+    );
+
     requireState(!sql.exec("SELECT 1 FROM room_gap LIMIT 1").toArray()[0]);
     requireState(!sql.exec("SELECT 1 FROM coverage_verification LIMIT 1").toArray()[0]);
     // A second dataset must be reconciled with the currently imported/account-ledger progress.

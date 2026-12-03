@@ -281,8 +281,12 @@ export class Receive {
           ...(cursor && !recovering ? { since: cursor } : {}),
           signal: ctx.signal,
         },
-        (record) => this.#stage(round, record, ++ordinal, kind === "directory"),
+        (record) => {
+          if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
+          this.#stage(round, record, ++ordinal, kind === "directory");
+        },
       );
+      if (ctx.signal.aborted) throw new RetryReceive("activation_deadline");
       if (kind === "sync" && capture.nextBatch === cursor)
         throw new RetryReceive("repeated_sync_cursor");
       this.storage.transactionSync(() => {

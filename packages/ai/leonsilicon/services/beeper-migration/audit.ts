@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import {
   feedNames,
   isJsonObject,
   type JsonValue,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { readBundle, readChunks } from "#bundle";
-import { encodeLine, position, requireMigration, sha256 } from "#format";
+import { encodeLine, position, requireMigration } from "#format";
 import { ambiguousSend, applyFileRecord, checkRow, rowKey } from "#state";
+
+const digest = (value: JsonValue) => createHash("sha256").update(encodeLine(value)).digest("hex");
 
 export async function inspectBundle(directory: string, targetDeviceId?: string) {
   const manifests = await readBundle(directory);
@@ -51,7 +54,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
         const row = checkRow(table, record.row);
         const key = `${table}:${rowKey(table, row)}`;
         requireMigration(!hashes.has(key), "Duplicate migration row.");
-        hashes.set(key, { kind: manifest.kind, digest: await sha256(encodeLine(row)) });
+        hashes.set(key, { kind: manifest.kind, digest: digest(row) });
         counts[table] = (counts[table] ?? 0) + 1;
         if (table === "journal") {
           const { seq, rev, event_id: eventId } = row;
@@ -74,7 +77,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
             received_at: _receivedAt,
             ...payload
           } = row;
-          journalPayloads.set(eventId, await sha256(encodeLine(payload)));
+          journalPayloads.set(eventId, digest(payload));
         }
         if (table === "journal_meta" && row.key === "head") {
           requireMigration(position(row.value), "Invalid journal head.");
@@ -176,7 +179,7 @@ export async function inspectBundle(directory: string, targetDeviceId?: string) 
   for (const [name, value] of files) {
     hashes.set(name, {
       kind: name.startsWith("slack22grokbot/") ? "grok" : "feed",
-      digest: await sha256(encodeLine(value)),
+      digest: digest(value),
     });
   }
   return {
