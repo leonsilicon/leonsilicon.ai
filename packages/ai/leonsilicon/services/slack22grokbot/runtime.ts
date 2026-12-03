@@ -31,7 +31,6 @@ interface MatrixIntent {
   generation: number;
   room: string;
   digest: string;
-  text?: string;
   eventId?: string;
   error?: string;
   at: number;
@@ -214,8 +213,6 @@ export class RelayRuntime {
       }
       if (existing.state === "failed" || existing.state === "parked")
         throw new Refusal(existing.error);
-      if (existing.text !== input.text)
-        throw new Refusal("Grok send intent changed before reconciliation");
       if (this.now() - existing.at >= 29 * 60_000 || existing.attempts >= 8) {
         this.store.atomic(() => {
           const error = "Grok send receipt is unresolved. Reconcile it before sending again.";
@@ -257,7 +254,6 @@ export class RelayRuntime {
             generation: input.generation,
             room: input.room,
             digest,
-            text: input.text,
             at: existing?.at ?? now,
             attempts: (existing?.attempts ?? 0) + 1,
           } satisfies MatrixIntent,
@@ -266,14 +262,14 @@ export class RelayRuntime {
         );
       });
       try {
-        const eventId = matchReceipt(
-          await this.ports.sender.sendGrok({
-            roomId: input.room,
-            text: input.text,
-            idempotencyKey: input.key,
-          }),
-          input.room,
-        );
+        const send = {
+          roomId: input.room,
+          text: input.text,
+          idempotencyKey: input.key,
+          expectedGeneration: input.generation,
+        };
+        await this.ports.reserveSend?.(send);
+        const eventId = matchReceipt(await this.ports.sender.sendGrok(send), input.room);
         this.store.atomic(() => {
           this.store.put(
             "operation",

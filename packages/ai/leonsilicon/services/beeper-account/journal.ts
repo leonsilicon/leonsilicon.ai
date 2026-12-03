@@ -439,30 +439,70 @@ export class Journal {
   changes(
     input: { after: number; roomId?: string; limit?: number },
     coveredSince: number,
+    network?: string,
   ): JournalPage {
     if (!Number.isSafeInteger(input.after) || input.after < 0)
       throw new RangeError("Invalid journal position");
     const limit = clampCount(input.limit, 200, 1_000);
     const room = input.roomId ? " AND room_id = ?" : "";
+    const partition = network
+      ? " AND COALESCE((SELECT network FROM rooms WHERE room_id=journal.room_id),'unknown') IN (?,'unknown','')"
+      : "";
     const rows = this.storage.sql.exec<Row>(
       "SELECT " +
         columns +
         " FROM journal WHERE pending=0 AND rev>?" +
         room +
+        partition +
         " ORDER BY rev LIMIT ?",
       input.after,
       ...(input.roomId ? [input.roomId] : []),
+      ...(network ? [network] : []),
       limit + 1,
     );
     const { entries, more } = boundedEntries(rows, limit);
+    const head = this.position("head");
+    const cursor = entries.at(-1)?.rev ?? input.after;
     return {
       entries,
       more,
-      cursor: entries.at(-1)?.rev ?? input.after,
-      head: this.position("head"),
+      cursor,
+      head,
       floor: this.position("floor"),
+      ...(input.roomId
+        ? {
+            roomFloor: Math.max(
+              this.position("room_floor_unknown"),
+              selectOne(
+                this.storage.sql.exec<{ rev: number }>(
+                  "SELECT rev FROM journal_room_floor WHERE room_id=?",
+                  input.roomId,
+                ),
+              )?.rev ?? 0,
+            ),
+          }
+        : {}),
+      ...(network && !input.roomId
+        ? {
+            roomFloor: Math.max(
+              this.position("room_floor_unknown"),
+              selectOne(
+                this.storage.sql.exec<{ rev: number }>(
+                  `SELECT COALESCE(MAX(f.rev),0) AS rev
+          FROM journal_room_floor f LEFT JOIN rooms r USING(room_id) WHERE COALESCE(r.network,'unknown') IN (?,'unknown','')`,
+                  network,
+                ),
+              )?.rev ?? 0,
+            ),
+          }
+        : {}),
+      scannedThrough: more ? cursor : Math.max(cursor, head),
       coveredSince,
     };
+  }
+
+  retentionFloor(): number {
+    return this.position("floor");
   }
 
   latest(
@@ -491,8 +531,8 @@ export class Journal {
         ),
       )?.seq ?? 0;
     const rows = [
-      ...this.storage.sql.exec<{ seq: number; rev: number; event_id: string }>(
-        "SELECT seq,rev,event_id FROM journal WHERE received_at<? OR seq<=? LIMIT 500",
+      ...this.storage.sql.exec<{ seq: number; rev: number; event_id: string; room_id: string }>(
+        "SELECT seq,rev,event_id,room_id FROM journal WHERE received_at<? OR seq<=? LIMIT 500",
         cutoff,
         spill,
       ),
@@ -500,6 +540,12 @@ export class Journal {
     let floor = this.position("floor");
     const transferHead = this.position("transfer_head");
     for (const row of rows) {
+      this.storage.sql.exec(
+        `INSERT INTO journal_room_floor VALUES (?,?) ON CONFLICT(room_id)
+        DO UPDATE SET rev=MAX(rev,excluded.rev)`,
+        row.room_id,
+        row.rev,
+      );
       this.storage.sql.exec("DELETE FROM pending_key WHERE event_id=?", row.event_id);
       if (row.seq <= transferHead)
         this.storage.sql.exec(

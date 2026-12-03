@@ -189,7 +189,7 @@ export class CodexRelay implements CodexRouter {
     return { team };
   }
 
-  importLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
+  checkLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
     if (
       this.#settings.enabled() ||
       this.#running ||
@@ -200,6 +200,7 @@ export class CodexRelay implements CodexRouter {
     const coords = (thread: SlackThread) =>
       JSON.stringify([thread.team, thread.channel, thread.root]);
     const imported = new Set<string>();
+    const seenReplies = new Set<string>();
     const rows = routes.map((route) => {
       const key = coords(route);
       if (
@@ -213,16 +214,33 @@ export class CodexRelay implements CodexRouter {
       return { ...route, routeId: createHash("sha256").update(key).digest("hex") };
     });
     if (
-      replies.some(
-        (reply) =>
+      replies.some((reply) => {
+        const recordKey = JSON.stringify([coords(reply), reply.ts]);
+        const duplicate = seenReplies.has(recordKey);
+        seenReplies.add(recordKey);
+        return (
+          duplicate ||
           !imported.has(coords(reply)) ||
           !isSlackTimestamp(reply.ts) ||
           !later(reply.ts, reply.root) ||
-          (reply.text !== null && typeof reply.text !== "string"),
-      )
+          (reply.text !== null && typeof reply.text !== "string")
+        );
+      })
     )
       throw new Error("Invalid Codex reply import");
+    this.#store.checkLegacy(dataset);
+    return rows;
+  }
+
+  importLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
+    const rows = this.checkLegacy(dataset, routes, replies);
     this.#store.importLegacy(dataset, rows, replies, this.#clock.now());
+  }
+
+  abortLegacy(dataset: string) {
+    if (this.#settings.enabled() || this.#running)
+      throw new Error("Codex must be fenced before abort");
+    this.#store.abortLegacy(dataset);
   }
 
   exportLegacy() {

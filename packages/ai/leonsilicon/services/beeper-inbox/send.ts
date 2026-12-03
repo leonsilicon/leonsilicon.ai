@@ -25,6 +25,7 @@ export type SendIntent = {
   mediaRef?: string;
   recheck?: () => Promise<void>;
   expectedGeneration?: number;
+  requireEncryption?: boolean;
   content(encrypted: boolean): Promise<JsonObject>;
 };
 
@@ -103,6 +104,8 @@ export class InboxSend {
     }
     const encryption =
       intent.kind === "reaction" ? null : await this.matrix.encryption(intent.roomId);
+    if (intent.requireEncryption && !encryption)
+      throw new InboxToolError("refused", "this operation requires verified room encryption");
     if (
       intent.kind !== "reaction" &&
       route.encrypted !== undefined &&
@@ -145,7 +148,7 @@ export class InboxSend {
       intent.expectedGeneration !== undefined &&
       writer.generation !== intent.expectedGeneration
     ) {
-      throw new InboxToolError("refused", "Codex route generation changed");
+      throw new InboxToolError("refused", "writer generation changed");
     }
     const route = await this.route(roomId, kind, purpose);
     if (route.network !== intent.expectedNetwork)

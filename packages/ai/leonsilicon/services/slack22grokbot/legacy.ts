@@ -69,6 +69,7 @@ export function importLegacy(
   team: string,
   head: number,
   now: number,
+  validateOnly = false,
 ) {
   if (store.get("relay_meta", "legacyDataset") === dataset) return;
   check(!store.get("relay_meta", "start") && !store.rows("operation", { limit: 1 }).length);
@@ -78,112 +79,118 @@ export function importLegacy(
   check(
     isDeadline(started) && isDeadline(journalStart) && journalStart <= head && routes.length <= 256,
   );
-  store.atomic(() => {
-    store.put("relay_meta", "start", { head: journalStart, at: started });
-    for (const [rosterId, record] of routes) {
-      const value = object(record);
-      const routeThread = thread(value.thread, team);
-      const { fromMs, beeperCursor, slackCursor } = value;
-      check(
-        isDeadline(fromMs) &&
-          isDeadline(beeperCursor) &&
-          beeperCursor <= head &&
-          typeof slackCursor === "string" &&
-          validSlackTs(slackCursor) &&
-          (value.closing === undefined || typeof value.closing === "boolean"),
-      );
-      const route: Route = {
-        rosterId: text(rosterId),
-        name: text(value.name),
-        roomId: room(value.chatID),
-        thread: routeThread,
-        fromMs,
-        beeperCursor,
-        slackCursor,
-        closing: value.closing === true,
-      };
-      check(route.name === "Task slack:" + routeThread.channel + "/" + routeThread.root);
-      store.put("route", rosterId, route, route.roomId);
-      for (const [eventId, raw] of Object.entries(object(value.mirrors))) {
-        const { started, ts, digest } = object(raw);
+  const validated = Symbol("legacy relay validated");
+  try {
+    store.atomic(() => {
+      store.put("relay_meta", "start", { head: journalStart, at: started });
+      for (const [rosterId, record] of routes) {
+        const value = object(record);
+        const routeThread = thread(value.thread, team);
+        const { fromMs, beeperCursor, slackCursor } = value;
         check(
-          eventId.startsWith("$") &&
-            typeof started === "string" &&
-            validSlackTs(started) &&
-            typeof ts === "string" &&
-            validSlackTs(ts) &&
-            typeof digest === "string" &&
-            /^[a-f0-9]{64}$/.test(digest),
+          isDeadline(fromMs) &&
+            isDeadline(beeperCursor) &&
+            beeperCursor <= head &&
+            typeof slackCursor === "string" &&
+            validSlackTs(slackCursor) &&
+            (value.closing === undefined || typeof value.closing === "boolean"),
         );
+        const route: Route = {
+          rosterId: text(rosterId),
+          name: text(value.name),
+          roomId: room(value.chatID),
+          thread: routeThread,
+          fromMs,
+          beeperCursor,
+          slackCursor,
+          closing: value.closing === true,
+        };
+        check(route.name === "Task slack:" + routeThread.channel + "/" + routeThread.root);
+        store.put("route", rosterId, route, route.roomId);
+        for (const [eventId, raw] of Object.entries(object(value.mirrors))) {
+          const { started, ts, digest } = object(raw);
+          check(
+            eventId.startsWith("$") &&
+              typeof started === "string" &&
+              validSlackTs(started) &&
+              typeof ts === "string" &&
+              validSlackTs(ts) &&
+              typeof digest === "string" &&
+              /^[a-f0-9]{64}$/.test(digest),
+          );
+          store.put(
+            "mirror",
+            JSON.stringify([rosterId, eventId]),
+            { started, slackTs: ts, digest },
+            rosterId,
+          );
+        }
+      }
+      for (const retired of list(bridge.retired))
+        store.put("retired", room(retired), { rosterId: null }, "", now);
+      for (const entry of list(files[sentFile])) {
+        const { chatID, id, at: stamp } = object(entry);
+        check(typeof id === "string" && id.startsWith("$"));
+        const roomId = room(chatID);
+        const millis = at(stamp);
+        store.put("hermes_sent", JSON.stringify([roomId, id]), { at: millis }, roomId, millis);
+      }
+      const budget = object(files[budgetFile]);
+      const remainingUrgent = list(budget.urgent).map(at);
+      for (const [index, stamp] of list(budget.sends).entries()) {
+        const millis = at(stamp);
+        const urgent = remainingUrgent.indexOf(millis);
+        if (urgent >= 0) remainingUrgent.splice(urgent, 1);
         store.put(
-          "mirror",
-          JSON.stringify([rosterId, eventId]),
-          { started, slackTs: ts, digest },
-          rosterId,
+          "budget_send",
+          idFor(["budget", index, millis]),
+          { urgentOver: urgent >= 0 },
+          "sent",
+          millis,
         );
       }
-    }
-    for (const retired of list(bridge.retired))
-      store.put("retired", room(retired), { rosterId: null }, "", now);
-    for (const entry of list(files[sentFile])) {
-      const { chatID, id, at: stamp } = object(entry);
-      check(typeof id === "string" && id.startsWith("$"));
-      const roomId = room(chatID);
-      const millis = at(stamp);
-      store.put("hermes_sent", JSON.stringify([roomId, id]), { at: millis }, roomId, millis);
-    }
-    const budget = object(files[budgetFile]);
-    const remainingUrgent = list(budget.urgent).map(at);
-    for (const [index, stamp] of list(budget.sends).entries()) {
-      const millis = at(stamp);
-      const urgent = remainingUrgent.indexOf(millis);
-      if (urgent >= 0) remainingUrgent.splice(urgent, 1);
-      store.put(
-        "budget_send",
-        idFor(["budget", index, millis]),
-        { urgentOver: urgent >= 0 },
-        "sent",
-        millis,
-      );
-    }
-    check(!remainingUrgent.length);
-    for (const [index, value] of list(budget.extensions).entries()) {
-      const entry = object(value);
-      const millis = at(entry.at);
-      store.put(
-        "budget_extension",
-        idFor(["extension", index, millis]),
-        { quote: text(entry.quote, 500) },
-        "",
-        millis,
-      );
-    }
-    for (const [roomId, raw] of Object.entries(object(files[outboxFile]))) {
-      const box = object(raw);
-      const bot: Bot = { name: text(box.bot), chatID: room(roomId), lastActivity: null };
-      const items = list(box.items);
-      check(items.length <= 100);
-      for (const [index, raw] of items.entries()) {
-        const item = object(raw);
-        const stamp = text(item.at, 64);
+      check(!remainingUrgent.length);
+      for (const [index, value] of list(budget.extensions).entries()) {
+        const entry = object(value);
+        const millis = at(entry.at);
         store.put(
-          "outbox",
-          idFor([roomId, index, stamp]),
-          {
-            text: text(item.text, 20_000),
-            at: stamp,
-            thread: thread(item.thread, team),
-            followUp: item.followUp === true,
-            bot,
-            generation: -1,
-          } satisfies SavedQueue,
-          roomId,
-          at(stamp),
+          "budget_extension",
+          idFor(["extension", index, millis]),
+          { quote: text(entry.quote, 500) },
+          "",
+          millis,
         );
       }
-    }
-    store.put("relay_meta", "legacyDataset", dataset);
-  });
+      for (const [roomId, raw] of Object.entries(object(files[outboxFile]))) {
+        const box = object(raw);
+        const bot: Bot = { name: text(box.bot), chatID: room(roomId), lastActivity: null };
+        const items = list(box.items);
+        check(items.length <= 100);
+        for (const [index, raw] of items.entries()) {
+          const item = object(raw);
+          const stamp = text(item.at, 64);
+          store.put(
+            "outbox",
+            idFor([roomId, index, stamp]),
+            {
+              text: text(item.text, 20_000),
+              at: stamp,
+              thread: thread(item.thread, team),
+              followUp: item.followUp === true,
+              bot,
+              generation: -1,
+            } satisfies SavedQueue,
+            roomId,
+            at(stamp),
+          );
+        }
+      }
+      if (validateOnly) throw validated;
+      store.put("relay_meta", "legacyDataset", dataset);
+    });
+  } catch (error) {
+    if (error !== validated) throw error;
+  }
 }
 
 function rows<T>(store: RelayStore, table: Parameters<RelayStore["rows"]>[0], scope?: string) {

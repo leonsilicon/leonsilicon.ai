@@ -137,7 +137,7 @@ export class GrokBoxRepairCore implements RelayBox {
     return Promise.resolve(this.#status());
   }
 
-  importLegacy(dataset: string, input: unknown) {
+  importLegacy(dataset: string, input: unknown, validateOnly = false) {
     if (this.#running) throw new Error("Box state is busy");
     if (!isRecord(input)) throw new LegacyMigrationHold("Invalid legacy box state");
     const prior = this.#store.get<string>("legacyDataset");
@@ -156,6 +156,7 @@ export class GrokBoxRepairCore implements RelayBox {
       throw new LegacyMigrationHold("Unresolved legacy box result");
     if (result === "sent" && (!isDeadline(verifyAt) || !verifyAt))
       throw new LegacyMigrationHold("Missing legacy box verification deadline");
+    if (validateOnly) return;
     this.#store.storage.transactionSync(() => {
       const sent = isDeadline(repairAt) && repairAt > 0 ? repairAt : null;
       this.#store.put("status", {
@@ -193,7 +194,17 @@ export class GrokBoxRepairCore implements RelayBox {
     };
   }
 
+  async abortLegacy(dataset: string) {
+    if (this.#running) throw new Error("Box state is busy");
+    if (this.#store.get<string>("legacyDataset") !== dataset) return;
+    this.#store.storage.transactionSync(() => {
+      for (const key of ["status", "upkeepAt", "episode", "legacyDataset"]) this.#store.remove(key);
+    });
+    await this.#arm();
+  }
+
   #nextAt() {
+    if (this.#store.get<boolean>("relayPaused")) return null;
     const episode = this.#episode();
     return episode && episode.phase !== "parked" ? episode.dueAt : null;
   }
@@ -214,12 +225,24 @@ export class GrokBoxRepairCore implements RelayBox {
   }
 
   async #canWrite() {
+    if (this.#store.get<boolean>("relayPaused")) return false;
     try {
       return await this.#options.canWrite();
     } catch {
       this.#options.report?.("grok-box-write-gate-unavailable", {});
       return false;
     }
+  }
+
+  async setPaused(paused: boolean) {
+    this.#store.put("relayPaused", paused);
+    await this.#arm();
+    const episode = this.#episode();
+    return {
+      unresolved: Boolean(
+        this.#running || episode?.phase === "send" || episode?.phase === "parked",
+      ),
+    };
   }
 
   async request(input: BoxRepairRequest) {
@@ -360,7 +383,8 @@ export class GrokBoxRepairCore implements RelayBox {
   async beforeSend(operationId: string) {
     if (!operationId || operationId.length > 512) throw new TypeError("Invalid relay operation ID");
     const grant = this.#store.lookup<Enrollment | null>("upkeep", operationId);
-    if (grant !== undefined) return grant ? upkeepBlock(await this.#command(grant)) : "";
+    if (grant !== undefined)
+      return grant && grant.expiresAt > this.#now() ? upkeepBlock(await this.#command(grant)) : "";
     if (!(await this.#canWrite())) return "";
     const selected = this.#store.storage.transactionSync(() => {
       const raced = this.#store.lookup<Enrollment | null>("upkeep", operationId);

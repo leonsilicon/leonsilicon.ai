@@ -111,7 +111,7 @@ export interface GrokCard {
 
 export interface GrokAdmin {
   list(): Promise<GrokRosterBot[]>;
-  remove(id: string): Promise<void>;
+  remove(id: string, expectedTaskName: string): Promise<void>;
   cards(
     track: string[],
   ): Promise<

@@ -33,7 +33,7 @@ import { attachmentRefs, formatMessage } from "#message";
 import type { CodexFollowUp, InboxAccount, InboxCrypto, InboxDatabase, InboxMatrix } from "#ports";
 import { InboxSend, type SendPurpose } from "#send";
 
-type CallScope = InboxCallOptions;
+type CallScope = InboxCallOptions & { expectedGeneration?: number; requireEncryption?: boolean };
 type TextInput = ToolInput["send_message"];
 type HistoryInput = ToolInput["list_messages"];
 type AttachmentInput = ToolInput["download_attachment"];
@@ -162,10 +162,17 @@ export class BeeperInbox implements GrokSender {
     }
   }
 
-  sendGrok(input: { roomId: string; text: string; idempotencyKey: string }) {
+  sendGrok(input: {
+    roomId: string;
+    text: string;
+    idempotencyKey: string;
+    expectedGeneration?: number;
+    requireEncryption?: boolean;
+  }) {
     return this.sendText(
       { room_id: input.roomId, text: input.text, idempotency_key: input.idempotencyKey },
       "grok",
+      { expectedGeneration: input.expectedGeneration, requireEncryption: input.requireEncryption },
     );
   }
 
@@ -483,6 +490,8 @@ export class BeeperInbox implements GrokSender {
       kind: "text",
       purpose: handoff ? "codex" : purpose,
       expectedNetwork: network,
+      expectedGeneration: scope.expectedGeneration,
+      requireEncryption: scope.requireEncryption,
       explicit,
       hash,
       target: replyTo,

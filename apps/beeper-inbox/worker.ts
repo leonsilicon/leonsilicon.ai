@@ -13,6 +13,8 @@ import {
   type CodexRouteReceiptRequest,
   type CodexRouteRequest,
   type ConsumerName,
+  type FeedName,
+  type GrokSendIntent,
   type InboxJournal,
   type InboxTool,
   type JournalWake,
@@ -21,7 +23,7 @@ import {
   type SlackThreadWake,
   type ToolInput,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
-import { createInboxMcp, type BeeperInbox } from "@-/ai.leonsilicon.services.beeper-inbox";
+import { createInboxMcp } from "@-/ai.leonsilicon.services.beeper-inbox";
 import {
   maxChunkBytes,
   maxHeaderBytes,
@@ -197,7 +199,27 @@ async function admin(request: Request, url: URL, env: Settings): Promise<Respons
       return refused();
     return reply(await account.promoteImport(promote[1], expectedGeneration, shadowFenceAt));
   }
+  const abort = /^\/admin\/import\/([a-zA-Z0-9_.-]{1,140})\/abort$/.exec(url.pathname);
+  if (request.method === "POST" && abort) {
+    if (!integer(value.expectedGeneration)) return refused();
+    return reply(await account.abortImport(abort[1], value.expectedGeneration));
+  }
   switch (key) {
+    case "POST /admin/feed/deliveries": {
+      const feed = feedNames.find((name) => name === value.feed);
+      const controls = env.FEED_CONTROLS;
+      if (!feed || !controls) return refused();
+      if (value.action === "inspect") return reply(await controls.status(feed));
+      if (
+        value.action !== "resolve" ||
+        typeof value.eventId !== "string" ||
+        (value.ts !== null && typeof value.ts !== "string") ||
+        (await account.consumerMode(feed)).mode === "live"
+      )
+        return refused();
+      await controls.resolve(feed, value.eventId, value.ts);
+      return reply({ resolved: true });
+    }
     case "POST /admin/import":
       return reply(await account.beginImport(value));
     case "PUT /admin/session":
@@ -339,15 +361,63 @@ export class GrokInbox extends InboxService {
   override mode() {
     return accountObject(this.env).consumerMode("slack22grokbot");
   }
+  override changes(input: Parameters<InboxJournal["changes"]>[0]) {
+    if (!input.roomId) throw new Error("Use an exact Grok journal room");
+    return super.changes(input);
+  }
+}
+
+export class BeeperFeedReader extends WorkerEntrypoint<Settings> {
+  get #account() {
+    return accountObject(this.env);
+  }
+  mode() {
+    return this.#account.mode();
+  }
+  consumerMode(feed: FeedName) {
+    if (!feedNames.includes(feed)) throw new Error("Use a named feed scope");
+    return this.#account.consumerMode(feed);
+  }
+  journalHead() {
+    return this.#account.journalHead();
+  }
+  feedChanges(feed: FeedName, input: Parameters<InboxJournal["changes"]>[0]) {
+    return this.#account.feedChanges(feed, input);
+  }
+  journalRetentionFloor() {
+    return this.#account.journalRetentionFloor();
+  }
+  rooms(ids: string[]) {
+    return this.#account.rooms(ids);
+  }
+  senderNames(ids: string[]) {
+    return this.#account.senderNames(ids);
+  }
+  callInbox<N extends InboxTool>(name: N, input: ToolInput[N]) {
+    if (name !== "list_conversations")
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: "refused", message: "Tool is outside this capability" },
+      });
+    return this.#account.listConversations(input as ToolInput["list_conversations"]);
+  }
 }
 
 export class GrokSender extends WorkerEntrypoint<Settings> {
-  sendGrok(input: Parameters<BeeperInbox["sendGrok"]>[0]) {
+  sendGrok(input: GrokSendIntent) {
     return accountObject(this.env).sendGrok(input);
+  }
+}
+export class GrokSendReservations extends WorkerEntrypoint<Settings> {
+  reserveGrok(input: GrokSendIntent) {
+    return accountObject(this.env).reserveGrok(input);
   }
 }
 
 export class BeeperSlackEvents extends WorkerEntrypoint<Settings> {
+  async canReceiveSlack() {
+    return (await accountObject(this.env).consumerMode("slack22chatgpt")).mode === "live";
+  }
   async slackThreadChanged(wake: SlackThreadWake) {
     const { mode } = await accountObject(this.env).consumerMode("slack22chatgpt");
     return mode === "live" ? codexObject(this.env).slackThreadChanged(wake) : ("disabled" as const);

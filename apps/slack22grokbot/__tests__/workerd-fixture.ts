@@ -79,6 +79,7 @@ export class Inbox extends WorkerEntrypoint<FakeEnv> implements InboxService {
 }
 
 export class Sender extends WorkerEntrypoint<FakeEnv> implements GrokSender {
+  async reserveGrok() {}
   async sendGrok(input: Parameters<GrokSender["sendGrok"]>[0]) {
     const response = await local(this.env.FAKE_ORIGIN, "/matrix/send", {
       method: "POST",

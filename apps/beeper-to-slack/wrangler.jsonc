@@ -32,7 +32,7 @@
     {
       "binding": "BEEPER_INBOX",
       "service": "beeper-inbox",
-      "entrypoint": "InboxService",
+      "entrypoint": "BeeperFeedReader",
     },
     {
       "binding": "SLACK_MARKER_READER",

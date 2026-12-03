@@ -311,6 +311,14 @@ export function createInboxCommand(runtime = runtimeDefaults()) {
             args: { source },
             run: ({ args }) => invoke(args, async () => stageImport(await admin(), args.source)),
           }),
+          abort: defineCommand({
+            meta: { name: "abort", description: "Restore an unfinished fenced migration" },
+            args: { dataset: { type: "string", required: true }, generation },
+            run: ({ args }) =>
+              invoke(args, async () =>
+                (await admin()).abortImport(args.dataset, readGeneration(args.generation)),
+              ),
+          }),
           promote: defineCommand({
             meta: {
               name: "promote",

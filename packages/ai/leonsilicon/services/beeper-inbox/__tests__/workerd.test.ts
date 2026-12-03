@@ -70,7 +70,10 @@ async function json<T>(instance: WorkerdInstance, route: string, body?: unknown)
     instance.origin + route,
     body === undefined ? undefined : args(body),
   );
-  if (!response.ok) assert.fail("Fixture " + route + " failed: " + (await response.text()));
+  if (!response.ok)
+    assert.fail(
+      "Fixture " + route + " failed: " + (await response.text()) + "\n" + instance.diagnostics(),
+    );
   return (await response.json()) as T;
 }
 
@@ -98,6 +101,93 @@ async function upload(instance: WorkerdInstance, length: number) {
   if (response.status !== 201) assert.fail("Upload failed: " + (await response.text()));
   return (await response.json()) as UploadReceipt;
 }
+
+test(
+  "workerd repeats a reserved metadata PUT only for the exact current payload",
+  { timeout: 70_000 },
+  async (t) => {
+    const firstPut = Promise.withResolvers<void>();
+    const secondPut = Promise.withResolvers<void>();
+    let attempts = 0;
+    let record: JsonObject | undefined;
+    const loopback = await listenLocal(async (request) => {
+      if (!new URL(request.url).pathname.includes("/account_data/"))
+        return new Response(null, { status: 404 });
+      if (request.method === "GET")
+        return record
+          ? Response.json(record)
+          : Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
+      const value = (await request.json()) as JsonObject;
+      attempts++;
+      if (attempts === 1) {
+        firstPut.resolve();
+        return waitForAbort(request);
+      }
+      record = value;
+      if (attempts === 2) {
+        secondPut.resolve();
+        return waitForAbort(request);
+      }
+      return Response.json({});
+    });
+    const harness = await createWorkerdHarness();
+    const config = await createProfileConfig();
+    t.after(async () => {
+      await harness.close();
+      await loopback.close();
+      await config.close();
+    });
+    const options = {
+      configs: [config.path],
+      vars: { MATRIX_ORIGIN: loopback.origin },
+      readyTimeoutMs: 35_000,
+    };
+    const target = {
+      type: "ai.leonsilicon.linear.issue",
+      roomId: plainRoom,
+      expectedGeneration: 1,
+      expectedDirectoryRevision: 2,
+    };
+    const update = { ...target, record: { state: "Done" } };
+    let runtime = await harness.start(options);
+    const before = json(runtime, "/metadata/write", update).catch(() => null);
+    await Promise.race([
+      firstPut.promise,
+      before.then(() => assert.fail("Expected metadata dispatch")),
+    ]);
+    await runtime.stop();
+    await before;
+    runtime = await harness.start(options);
+    assert.deepEqual(await json(runtime, "/metadata/read", target), {
+      state: "missing",
+      reservation: "present",
+    });
+    assert.equal(
+      await json(runtime, "/metadata/write", { ...update, record: { state: "Stale" } }),
+      "unknown",
+    );
+    assert.equal(
+      await json(runtime, "/metadata/write", { ...update, expectedDirectoryRevision: 1 }),
+      "unknown",
+    );
+    assert.equal(attempts, 1);
+    const after = json(runtime, "/metadata/write", update).catch(() => null);
+    await Promise.race([
+      secondPut.promise,
+      after.then(() => assert.fail("Expected exact PUT replay")),
+    ]);
+    await runtime.stop();
+    await after;
+    runtime = await harness.start(options);
+    assert.equal(await json(runtime, "/metadata/write", update), "verified");
+    assert.deepEqual(await json(runtime, "/metadata/read", target), {
+      state: "found",
+      record: { state: "Done" },
+      reservation: "missing",
+    });
+    assert.equal(attempts, 2);
+  },
+);
 
 test(
   "real workerd uses persistent crypto, freezes an ambiguous send, and streams full-sized R2 media",

@@ -211,7 +211,11 @@ const profile = (app: string, bootstrap = false): WranglerProfile =>
   ) as WranglerProfile;
 
 test("first uploads register real entrypoints and migrations without external dependencies", () => {
-  const available = new Set(["slack-as-leon", "grok-bot-roster", "linear-slack-sync"]);
+  const available = new Map([
+    ["slack-as-leon", "slack-as-leon"],
+    ["grok-bot-roster", "grok-bot-roster"],
+    ["linear-slack-sync", "slack22linear"],
+  ]);
   const bootstrap = ["beeper-inbox", "beeper-to-slack", "slack22grokbot"];
   for (const app of bootstrap) {
     const inert = profile(app, true);
@@ -230,11 +234,24 @@ test("first uploads register real entrypoints and migrations without external de
       "secrets",
     ] as const)
       assert.equal(inert[key], undefined, `${app} ${key}`);
-    available.add(inert.name);
+    available.set(inert.name, app);
   }
   for (const app of connectedBeeperApps)
-    for (const service of profile(app).services ?? [])
-      assert.ok(available.has(service.service), `${app} binds unavailable ${service.service}`);
+    for (const service of profile(app).services ?? []) {
+      const target = available.get(service.service);
+      assert.ok(target, `${app} binds unavailable ${service.service}`);
+      if (service.entrypoint) {
+        const { main } = profile(target, bootstrap.includes(target));
+        const source = readFileSync(`${root}apps/${target}/${main}`, "utf8");
+        assert.match(
+          source,
+          new RegExp(
+            `export\\s+(?:class\\s+${service.entrypoint}\\b|\\{[^}]*\\b${service.entrypoint}\\b)`,
+          ),
+          `${app} binds unregistered ${service.service}.${service.entrypoint}`,
+        );
+      }
+    }
 });
 
 test("Grok's legacy env contains the full daemon configuration and the Worker uses separate scopes", () => {

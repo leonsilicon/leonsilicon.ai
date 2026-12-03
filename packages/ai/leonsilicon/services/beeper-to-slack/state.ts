@@ -482,12 +482,49 @@ export class FeedStore {
     this.exec("INSERT OR REPLACE INTO slack_thread VALUES (?,?,?)", room, root.channel, root.ts);
   }
 
-  importLegacy(state: LegacyFeedState, head: number, floor: number, digest: string): void {
+  validateLegacy(state: LegacyFeedState, head: number, floor: number, digest: string): void {
+    const feed = this.feed();
+    if (!feed.enabled && feed.imported_digest === digest) return;
+    if (
+      feed.enabled ||
+      feed.since_ms !== null ||
+      state.cursor > head ||
+      state.cursor < floor ||
+      feed.posted !== 0 ||
+      feed.expired !== 0 ||
+      this.first("SELECT 1 FROM pending LIMIT 1") ||
+      this.first("SELECT 1 FROM slack_thread LIMIT 1")
+    )
+      throw new Error("feed import requires a fresh paused consumer and a covered cursor");
+  }
+
+  abortLegacy(dataset: string): void {
     this.#db.transactionSync(() => {
       const feed = this.feed();
+      this.exec("CREATE TABLE IF NOT EXISTS feed_import_owner (dataset TEXT PRIMARY KEY)");
+      if (!this.first("SELECT 1 FROM feed_import_owner WHERE dataset=?", dataset)) return;
+      if (feed.enabled) throw new Error("Disable the feed before aborting migration");
+      this.exec(
+        "DELETE FROM pending; DELETE FROM slack_thread; DELETE FROM feed_import_owner; UPDATE feed SET since_ms=NULL,cursor=0,posted=0,expired=0,imported_digest=NULL",
+      );
+    });
+  }
+
+  importLegacy(
+    state: LegacyFeedState,
+    head: number,
+    floor: number,
+    digest: string,
+    dataset?: string,
+  ): void {
+    this.#db.transactionSync(() => {
+      const feed = this.feed();
+      this.validateLegacy(state, head, floor, digest);
       if (!feed.enabled && feed.imported_digest === digest) return;
-      if (feed.enabled || feed.since_ms !== null || state.cursor > head || state.cursor < floor)
-        throw new Error("feed import requires a fresh paused consumer and a covered cursor");
+      if (dataset) {
+        this.exec("CREATE TABLE IF NOT EXISTS feed_import_owner (dataset TEXT PRIMARY KEY)");
+        this.exec("INSERT INTO feed_import_owner VALUES (?)", dataset);
+      }
       for (const item of Object.values(state.pending))
         this.put({ ...item, screenAttempts: 0, shortRetry: false });
       for (const [room, root] of Object.entries(state.threads ?? {})) this.saveRoot(room, root);

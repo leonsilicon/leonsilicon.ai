@@ -68,6 +68,11 @@
       "entrypoint": "GrokSender",
     },
     {
+      "binding": "BEEPER_GROK_RESERVATIONS",
+      "service": "beeper-inbox",
+      "entrypoint": "GrokSendReservations",
+    },
+    {
       "binding": "SLACK_PUPPET",
       "service": "slack-as-leon",
     },

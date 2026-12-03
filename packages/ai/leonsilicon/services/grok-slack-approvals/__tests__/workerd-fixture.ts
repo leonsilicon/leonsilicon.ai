@@ -117,6 +117,25 @@ export default {
         return new Response(null, { status: 204 });
       case "/state":
         return Response.json(await env.STATE.getByName("approvals").inspect());
+      case "/capabilities": {
+        const state = env.STATE.getByName("approvals");
+        const probe = state as unknown as {
+          state?: unknown;
+          readLegacy(input: unknown): Promise<unknown>;
+        };
+        const denied = await Promise.all([
+          Promise.resolve()
+            .then(async () => (await probe.state) == null)
+            .catch(() => true),
+          Promise.resolve()
+            .then(async () => {
+              await probe.readLegacy({});
+              return false;
+            })
+            .catch(() => true),
+        ]);
+        return Response.json({ denied, waiting: (await state.status()).waiting });
+      }
       case "/slack/interactivity":
         return env.APPROVALS.interactivity(request);
       default:

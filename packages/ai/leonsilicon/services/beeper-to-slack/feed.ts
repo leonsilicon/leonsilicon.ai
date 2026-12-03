@@ -44,7 +44,7 @@ const pageSize = 100;
 export type FeedInbox = Pick<
   InboxService,
   "journalHead" | "changes" | "rooms" | "senderNames" | "mode" | "callInbox"
->;
+> & { journalRetentionFloor?(): Promise<number> };
 interface EngineOptions {
   config: NetworkFeed;
   settings: FeedSettings | null;
@@ -240,15 +240,23 @@ export class FeedEngine implements JournalWakeSink {
     };
   }
 
-  async importLegacy(value: unknown): Promise<void> {
+  async importLegacy(
+    value: unknown,
+    staged?: { head: number; floor: number; dataset: string },
+  ): Promise<void> {
     const state = parseLegacyState(value);
     const fingerprint = await digest(JSON.stringify(state));
     const { inbox } = this.#options;
     const mode = await inbox.mode();
     if (mode.mode === "live") throw new Error("feed state import requires fenced account");
     const head = await inbox.journalHead();
-    const page = await inbox.changes({ after: 0, limit: 1 });
-    validatePage(page, 0, 1);
+    const floor =
+      staged?.floor ??
+      (inbox.journalRetentionFloor
+        ? await inbox.journalRetentionFloor()
+        : (await inbox.changes({ after: 0, limit: 1 })).floor);
+    const targetHead = staged?.head ?? head.head;
+    if (!isDeadline(floor) || floor > targetHead) throw new Error("invalid retention floor");
     const current = await inbox.mode();
     if (
       current.mode === "live" ||
@@ -256,7 +264,21 @@ export class FeedEngine implements JournalWakeSink {
       head.generation !== mode.generation
     )
       throw new Error("feed import generation changed");
-    this.#store.importLegacy(state, head.head, page.floor, fingerprint);
+    this.#store.importLegacy(state, targetHead, floor, fingerprint, staged?.dataset);
+  }
+
+  async checkLegacy(value: unknown, head: number, floor: number) {
+    const state = parseLegacyState(value);
+    const fingerprint = await digest(JSON.stringify(state));
+    if ((await this.#options.inbox.mode()).mode === "live")
+      throw new Error("Feed import requires fenced account");
+    this.#store.validateLegacy(state, head, floor, fingerprint);
+  }
+
+  async abortLegacy(dataset: string) {
+    if ((await this.#options.inbox.mode()).mode === "live")
+      throw new Error("Feed abort requires fenced account");
+    this.#store.abortLegacy(dataset);
   }
 
   exportLegacy() {
@@ -372,15 +394,25 @@ export class FeedEngine implements JournalWakeSink {
     if (head.head < seen.cursor) throw new Error("journal cursor ahead of head");
     const page = await inbox.changes({ after: seen.cursor, limit: pageSize });
     validatePage(page, seen.cursor, pageSize);
-    if (page.cursor === seen.cursor && (page.more || page.head > page.cursor))
+    const floor = page.roomFloor ?? page.floor;
+    const scanned = page.scannedThrough ?? page.cursor;
+    if (
+      ![floor, scanned].every(isDeadline) ||
+      floor > page.head ||
+      scanned < page.cursor ||
+      scanned > page.head ||
+      (page.more && scanned !== page.cursor)
+    )
+      throw new Error("invalid feed scope checkpoint");
+    if (scanned === seen.cursor && (page.more || page.head > scanned))
       throw new Error("journal cursor made no progress");
     if (epoch !== this.#epoch || !this.#active() || this.#store.feed().generation !== generation)
       return;
-    if (page.floor > seen.cursor) {
+    if (floor > seen.cursor) {
       this.#store.exec(
         "UPDATE feed SET gap_from = coalesce(gap_from, ?), gap_floor = ?",
         seen.cursor,
-        page.floor,
+        floor,
       );
       this.#log("retention_gap");
     }
@@ -399,8 +431,8 @@ export class FeedEngine implements JournalWakeSink {
       const room = rooms.get(entry.roomId);
       return entry.redacted || !room || room.network === config.network;
     });
-    this.#store.collect(entries, page.cursor, this.#now());
-    if (page.more || page.cursor < Math.max(page.head, this.#store.feed().head))
+    this.#store.collect(entries, scanned, this.#now());
+    if (page.more || scanned < Math.max(page.head, this.#store.feed().head))
       this.#store.exec("UPDATE feed SET wake_at = ?", this.#now());
   }
 

@@ -8,6 +8,7 @@ import {
   type JsonObject,
   type JsonValue,
   type InboxAdminStatus,
+  type LegacyImportResult,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   applyFileRecord,
@@ -78,6 +79,9 @@ export class StateMigration {
       CREATE TABLE IF NOT EXISTS migration_deadline (
         direction TEXT NOT NULL, dataset TEXT NOT NULL, expires_at INTEGER NOT NULL,
         complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(direction, dataset)
+      );
+      CREATE TABLE IF NOT EXISTS migration_sink (
+        dataset TEXT NOT NULL, name TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(dataset,name)
       );
       CREATE TABLE IF NOT EXISTS migration_manifest (
         id TEXT PRIMARY KEY, dataset TEXT NOT NULL, kind TEXT NOT NULL, manifest TEXT NOT NULL, promoted INTEGER NOT NULL DEFAULT 0,
@@ -304,6 +308,99 @@ export class StateMigration {
     for (const { record } of rows) yield JSON.parse(record) as StateRecord;
   }
 
+  progress() {
+    const dataset =
+      this.storage.kv.get<string>("migration-active") ??
+      this.storage.kv.get<string>("migration-imported");
+    return dataset
+      ? {
+          dataset,
+          active: this.storage.kv.get<string>("migration-active") === dataset,
+          sinks: this.storage.sql
+            .exec<{ name: string; phase: string }>(
+              "SELECT name,phase FROM migration_sink WHERE dataset=? ORDER BY name",
+              dataset,
+            )
+            .toArray(),
+        }
+      : null;
+  }
+
+  private async deliver(
+    dataset: string,
+    name: string,
+    run: () => Promise<void | LegacyImportResult>,
+  ) {
+    const sql = this.storage.sql;
+    const prior = sql
+      .exec<{ phase: string }>(
+        "SELECT phase FROM migration_sink WHERE dataset=? AND name=?",
+        dataset,
+        name,
+      )
+      .toArray()[0]?.phase;
+    if (prior === "applied" || prior === "held") return prior;
+    sql.exec("INSERT OR REPLACE INTO migration_sink VALUES (?,?,'started')", dataset, name);
+    const phase = (await run()) === "held" ? "held" : "applied";
+    sql.exec("UPDATE migration_sink SET phase=? WHERE dataset=? AND name=?", phase, dataset, name);
+    return phase;
+  }
+
+  async abort(dataset: string, expectedGeneration: number) {
+    const current = await this.status();
+    const kv = this.storage.kv;
+    requireState(current.mode === "off" && current.generation === expectedGeneration);
+    const aborted = kv.get<{ dataset: string; generation: number }>("migration-aborted");
+    if (
+      !kv.get("migration-active") &&
+      aborted?.dataset === dataset &&
+      aborted.generation === expectedGeneration
+    )
+      return { dataset, restored: true };
+    requireState(kv.get("migration-active") === dataset);
+    for (const { name, phase } of this.storage.sql
+      .exec<{ name: string; phase: string }>(
+        "SELECT name,phase FROM migration_sink WHERE dataset=? ORDER BY name",
+        dataset,
+      )
+      .toArray()) {
+      if (phase === "restored") continue;
+      if (name === "codex") await codexObject(this.env).abortLegacy(dataset);
+      else if (name === "grok") {
+        requireState(this.env.GROK_CONTROLS);
+        await this.env.GROK_CONTROLS.abortLegacy(dataset);
+      } else {
+        const feed = feedNames.find((candidate) => candidate === name);
+        requireState(feed && this.env.FEED_CONTROLS);
+        await this.env.FEED_CONTROLS.abortLegacy(feed, dataset);
+      }
+      this.storage.sql.exec(
+        "UPDATE migration_sink SET phase='restored' WHERE dataset=? AND name=?",
+        dataset,
+        name,
+      );
+    }
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec(
+        "DELETE FROM migration_record WHERE id IN (SELECT id FROM migration_manifest WHERE dataset=?)",
+        dataset,
+      );
+      this.storage.sql.exec(
+        "DELETE FROM migration_chunk WHERE id IN (SELECT id FROM migration_manifest WHERE dataset=?)",
+        dataset,
+      );
+      this.storage.sql.exec("DELETE FROM migration_manifest WHERE dataset=?", dataset);
+      this.storage.sql.exec("DELETE FROM migration_sink WHERE dataset=?", dataset);
+      this.storage.sql.exec(
+        "DELETE FROM migration_deadline WHERE direction='import' AND dataset=?",
+        dataset,
+      );
+      kv.delete("migration-active");
+      kv.put("migration-aborted", { dataset, generation: expectedGeneration });
+    });
+    return { dataset, restored: true };
+  }
+
   private insertRow(table: LocalTable, row: JsonObject) {
     const names = columns[table].map(([name]) => name);
     const args = names.map((name) => row[name] as SqlStorageValue);
@@ -516,6 +613,10 @@ export class StateMigration {
     requireState(head.head === journalHead && head.largest <= journalHead);
     const finalHead = this.applyShadow(journalHead, shadowFenceAt);
     sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('transfer_head',?)", journalHead);
+    // Shadow positions and old global pruning cannot prove exact per-room losses after rebasing.
+    sql.exec(`DELETE FROM journal_room_floor;
+      INSERT OR REPLACE INTO journal_meta SELECT 'room_floor_unknown',
+      COALESCE((SELECT value FROM journal_meta WHERE key='floor'),0);`);
 
     sql.exec(`INSERT OR IGNORE INTO event_seen(room_id,event_id,ts,disposition)
         SELECT room_id,event_id,ts,'imported' FROM journal WHERE pending=0;
@@ -568,8 +669,13 @@ export class StateMigration {
     const active = kv.get<string>("migration-active");
     requireState(!active || active === dataset);
     const files = new Map<string, JsonValue>();
+    let feedBytes = 0;
     for (const record of this.records(dataset + ".feed"))
-      if (record.type === "file") applyFileRecord(files, record);
+      if (record.type === "file") {
+        feedBytes += encodeLine(record).byteLength;
+        requireState(feedBytes <= 12 * 1024 * 1024);
+        applyFileRecord(files, record);
+      }
     requireState(
       this.env.FEED_CONTROLS || !feedNames.some((name) => files.has(name + "/state.json")),
     );
@@ -592,25 +698,64 @@ export class StateMigration {
     const grokFiles = legacyGrok.size && !grokHeld ? Object.fromEntries(legacyGrok) : undefined;
     if (grokFiles) requireState(encodeLine(grokFiles).length <= 4 * 1024 * 1024);
 
-    if (!active)
-      this.storage.transactionSync(() => {
-        if (kv.get<string>("migration-active") === dataset) return;
-        this.applyLocal(dataset, manifest.journalHead, fence?.fencedAt ?? shadowFenceAt);
-        kv.put("migration-active", dataset);
-      });
+    const stagedFloor = this.storage.sql
+      .exec<{ floor: number }>(
+        `SELECT COALESCE(MAX(json_extract(record,'$.row.value')),0) AS floor
+      FROM migration_record WHERE id=? AND json_extract(record,'$.table')='journal_meta'
+      AND json_extract(record,'$.row.key')='floor'`,
+        id,
+      )
+      .one().floor;
+    const boundary = { head: manifest.journalHead, floor: stagedFloor, dataset };
+    if (!active) {
+      for (const name of feedNames) {
+        const value = files.get(name + "/state.json");
+        if (value !== undefined)
+          await this.env.FEED_CONTROLS!.checkLegacy(name, value, boundary.head, boundary.floor);
+      }
+      if (routes.length || replies.length)
+        await codexObject(this.env).checkLegacy(dataset, routes, replies);
+      if (grokFiles && this.env.GROK_CONTROLS)
+        grokHeld =
+          (await this.env.GROK_CONTROLS.importLegacy(
+            dataset,
+            grokFiles,
+            manifest.journalHead,
+            true,
+          )) === "held";
+      // Probe the exact replacement using SQLite rollback. Account data stays untouched until each sink is durable.
+      const valid = Symbol("validated replacement");
+      try {
+        this.storage.transactionSync(() => {
+          this.applyLocal(dataset, manifest.journalHead, fence?.fencedAt ?? shadowFenceAt);
+          throw valid;
+        });
+      } catch (error) {
+        if (error !== valid) throw error;
+      }
+      kv.put("migration-active", dataset);
+    }
     for (const name of feedNames) {
       const value = files.get(name + "/state.json");
-      if (value !== undefined) await this.env.FEED_CONTROLS!.importLegacy(name, value);
+      if (value !== undefined)
+        await this.deliver(dataset, name, () =>
+          this.env.FEED_CONTROLS!.importLegacy(name, value, boundary),
+        );
     }
     if (routes.length || replies.length)
-      await codexObject(this.env).importLegacy(dataset, routes, replies);
-    if (grokFiles)
-      grokHeld =
-        (await this.env.GROK_CONTROLS?.importLegacy(dataset, grokFiles, manifest.journalHead)) !==
-        "imported";
+      await this.deliver(dataset, "codex", () =>
+        codexObject(this.env).importLegacy(dataset, routes, replies),
+      );
+    if (grokFiles && !grokHeld)
+      grokHeld = this.env.GROK_CONTROLS
+        ? (await this.deliver(dataset, "grok", () =>
+            this.env.GROK_CONTROLS!.importLegacy(dataset, grokFiles, manifest.journalHead),
+          )) === "held"
+        : true;
     return this.storage.transactionSync(() => {
       if (this.load(id).promoted) return this.receipt(id, manifest.chunks.length, true);
       requireState(kv.get<string>("migration-active") === dataset);
+      this.applyLocal(dataset, manifest.journalHead, fence?.fencedAt ?? shadowFenceAt);
       this.storage.sql.exec("UPDATE migration_manifest SET promoted=1 WHERE dataset=?", dataset);
       this.storage.sql.exec(
         "UPDATE account SET generation=generation+1 WHERE generation=? AND mode='off'",

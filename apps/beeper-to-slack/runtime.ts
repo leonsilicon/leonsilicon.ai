@@ -17,7 +17,13 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-to-slack";
 
 export interface FeedRuntime extends FeedVariables {
-  BEEPER_INBOX: FeedInbox & { consumerMode?(feed: FeedName): Promise<AccountMode> };
+  BEEPER_INBOX: FeedInbox & {
+    consumerMode?(feed: FeedName): Promise<AccountMode>;
+    feedChanges?(
+      feed: FeedName,
+      input: Parameters<FeedInbox["changes"]>[0],
+    ): ReturnType<FeedInbox["changes"]>;
+  };
   SLACK_MARKERS?: Pick<SlackPuppet, "findMarker">;
   SLACK_MARKER_READER?: { fetch(request: Request): Promise<Response> };
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
@@ -71,7 +77,10 @@ export function feedEngine(
     inbox: {
       mode: () => inbox.consumerMode?.(config.name) ?? inbox.mode(),
       journalHead: () => inbox.journalHead(),
-      changes: (input) => inbox.changes(input),
+      changes: (input) => inbox.feedChanges?.(config.name, input) ?? inbox.changes(input),
+      journalRetentionFloor: inbox.journalRetentionFloor
+        ? () => inbox.journalRetentionFloor!()
+        : undefined,
       rooms: (ids) => inbox.rooms(ids),
       senderNames: (ids) => inbox.senderNames(ids),
       callInbox: (name, input) => inbox.callInbox(name, input),

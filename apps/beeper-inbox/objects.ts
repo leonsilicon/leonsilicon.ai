@@ -68,6 +68,12 @@ export class CodexRelay extends DurableObject<Settings> {
     this.#controller().importLegacy(dataset, routes, replies);
     this.ctx.storage.kv.put("codex-history", true);
   }
+  async checkLegacy(dataset: string, routes: LegacyCodexRoute[], replies: LegacyCodexReply[]) {
+    this.#controller().checkLegacy(dataset, routes, replies);
+  }
+  async abortLegacy(dataset: string) {
+    this.#controller().abortLegacy(dataset);
+  }
 
   async exportLegacy() {
     if (!this.ctx.storage.kv.get("codex-history")) return { routes: [], replies: [] };

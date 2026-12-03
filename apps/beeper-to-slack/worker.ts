@@ -58,8 +58,17 @@ export class SlackFeed extends DurableObject<Env> {
     return this.#feed.status();
   }
 
-  importLegacy(state: unknown): Promise<void> {
-    return this.#feed.importLegacy(state);
+  importLegacy(
+    state: unknown,
+    staged?: { head: number; floor: number; dataset: string },
+  ): Promise<void> {
+    return this.#feed.importLegacy(state, staged);
+  }
+  checkLegacy(state: unknown, head: number, floor: number) {
+    return this.#feed.checkLegacy(state, head, floor);
+  }
+  abortLegacy(dataset: string) {
+    return this.#feed.abortLegacy(dataset);
   }
 
   exportLegacy() {
@@ -113,8 +122,18 @@ export class FeedControls extends WorkerEntrypoint<Env> {
     return this.#feed(name).status();
   }
 
-  importLegacy(name: FeedName, state: unknown) {
-    return this.#feed(name).importLegacy(state);
+  importLegacy(
+    name: FeedName,
+    state: unknown,
+    staged?: { head: number; floor: number; dataset: string },
+  ) {
+    return this.#feed(name).importLegacy(state, staged);
+  }
+  checkLegacy(name: FeedName, state: unknown, head: number, floor: number) {
+    return this.#feed(name).checkLegacy(state, head, floor);
+  }
+  abortLegacy(name: FeedName, dataset: string) {
+    return this.#feed(name).abortLegacy(dataset);
   }
 
   exportLegacy(name: FeedName) {

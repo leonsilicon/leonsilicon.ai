@@ -196,8 +196,8 @@ void test("shadow bootstrap covers every message after its recorded cutoff", asy
 void test("a redaction target lookup failure leaves another room ingesting", async () => {
   const f = setup();
   try {
-    f.server.addRoom(room);
-    f.server.addRoom(other);
+    f.server.addRoom(room, { bridge: { protocol: { id: "discord" } } });
+    f.server.addRoom(other, { bridge: { protocol: { id: "whatsapp" } } });
     await f.open("shadow");
     f.say("$original", "original");
     await f.account.requestSync({ reason: "tool" });
@@ -217,6 +217,13 @@ void test("a redaction target lookup failure leaves another room ingesting", asy
       (await f.account.changes({ after: 0, roomId: other })).entries.map((entry) => entry.eventId),
       ["$other-room"],
     );
+    await assert.rejects(f.account.changes({ after: 0 }, "discord"), /coverage_gap/);
+    const healthy = await f.account.changes({ after: 0 }, "whatsapp");
+    assert.deepEqual(
+      healthy.entries.map((entry) => entry.eventId),
+      ["$other-room"],
+    );
+    assert.equal(healthy.scannedThrough, healthy.head);
   } finally {
     f.database.close();
   }
@@ -767,11 +774,16 @@ void test("retention records exact evictions for rows in the transferred journal
   f.say("$aged-cutover", "expires after seven days");
   await f.account.requestSync({ reason: "tool" });
   f.database.prepare("INSERT INTO journal_meta VALUES ('transfer_head',1)").run();
+  await f.account.setMode("off", (await f.account.mode()).generation);
+  const requests = f.trace.length;
   f.clock.advance(8 * 86_400_000);
-  await f.run();
+  assert.equal(f.account.pruneLocalRetention(f.clock.now()), false);
+  assert.equal(f.trace.length, requests);
   const row = f.database.prepare("SELECT event_id,seq,rev FROM journal_eviction").get();
   assert.deepEqual({ ...row }, { event_id: "$aged-cutover", seq: 1, rev: 1 });
   assert.equal((await f.account.changes({ after: 0 })).floor, 1);
+  assert.equal((await f.account.changes({ after: 0, roomId: room })).roomFloor, 1);
+  assert.equal((await f.account.changes({ after: 0, roomId: other })).roomFloor, 0);
 });
 
 void test("a failed backup upload cannot skip independently verified pruning", async (t) => {

@@ -13,60 +13,64 @@ import { ApprovalState, type Action, type CardRecord, type Finish } from "#state
 
 /** Private SQLite binding. Application code passes a named stub as the approval state port. */
 export class GrokApprovalStateObject extends DurableObject<unknown> {
-  private readonly state: ApprovalState;
+  readonly #state: ApprovalState;
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
-    this.state = new ApprovalState({
+    this.#state = new ApprovalState({
       exec: (sql, ...values) => ctx.storage.sql.exec(sql, ...values),
       transaction: (callback) => ctx.storage.transactionSync(callback),
     });
   }
 
   claimSweep(id: string, now: number) {
-    return this.state.claimSweep(id, now);
+    return this.#state.claimSweep(id, now);
   }
   releaseSweep(id: string) {
-    this.state.releaseSweep(id);
+    this.#state.releaseSweep(id);
   }
   snapshot(now: number) {
-    return this.state.snapshot(now);
+    return this.#state.snapshot(now);
   }
   getDm() {
-    return this.state.getDm();
+    return this.#state.getDm();
   }
   setDm(channel: string) {
-    this.state.setDm(channel);
+    this.#state.setDm(channel);
   }
   replace(row: CardRecord) {
-    return this.state.replace(row);
+    return this.#state.replace(row);
   }
   reserve(id: string, key: string, action: Action, now: number) {
-    return this.state.reserve(id, key, action, now);
+    return this.#state.reserve(id, key, action, now);
   }
   finish(id: string, result: Finish, now: number) {
-    this.state.finish(id, result, now);
+    this.#state.finish(id, result, now);
   }
   readyAnswers(now: number) {
-    return this.state.readyAnswers(now);
+    return this.#state.readyAnswers(now);
   }
   beginAnswer(id: string, now: number) {
-    return this.state.beginAnswer(id, now);
+    return this.#state.beginAnswer(id, now);
   }
   mayAct(id: string, now: number) {
-    return this.state.mayAct(id, now);
+    return this.#state.mayAct(id, now);
   }
   status(now?: number) {
-    return this.state.status(now);
+    return this.#state.status(now);
   }
 
-  importLegacy(dataset: string, input: JsonValue) {
-    return importLegacyState(() => this.readLegacy(dataset, input));
+  importLegacy(dataset: string, input: JsonValue, validateOnly = false) {
+    return importLegacyState(() => {
+      const rows = this.#readLegacy(input);
+      if (validateOnly) this.#state.checkLegacy(dataset, rows);
+      else this.#state.importLegacy(dataset, rows);
+    });
   }
 
-  private readLegacy(dataset: string, input: JsonValue) {
+  #readLegacy(input: JsonValue) {
     if (!isJsonObject(input) || !isJsonObject(input.cards))
       throw new LegacyMigrationHold("Invalid legacy approvals");
-    const rows = Object.entries(input.cards).map(([key, value]): CardRecord => {
+    return Object.entries(input.cards).map(([key, value]): CardRecord => {
       if (!validKey(key) || !isJsonObject(value))
         throw new LegacyMigrationHold("Invalid legacy approval");
       const { state, channel, ts, digest, at, doneAt, expiresAt } = value;
@@ -96,10 +100,12 @@ export class GrokApprovalStateObject extends DurableObject<unknown> {
         dirty: !closed,
       };
     });
-    this.state.importLegacy(dataset, rows);
   }
 
   exportLegacy() {
-    return { cards: this.state.exportLegacy() };
+    return { cards: this.#state.exportLegacy() };
+  }
+  abortLegacy(dataset: string) {
+    this.#state.abortLegacy(dataset);
   }
 }

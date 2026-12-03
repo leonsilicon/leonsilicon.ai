@@ -8,6 +8,7 @@
  * the card's outcome in sibling fields (`respondedValue`, `credentialResolution`, …) or in the
  * card's own `status`. Shapes and calls are from Grok Bot 1.3.0 (2026-11-30).
  */
+import { grokApprovalDigest, normalizeGrokCard } from "@-/ai.leonsilicon.services.beeper-contracts";
 import { GrokBotApiError, type GrokBotApi } from "#api";
 import type { ApiBot } from "#roster";
 
@@ -961,6 +962,8 @@ export interface AnswerArgs {
   key: string;
   option: string;
   values?: Record<string, string>;
+  expectedAction?: string;
+  interactionId?: string;
 }
 
 export interface Answered {
@@ -1055,7 +1058,13 @@ export class Cards {
   }
 
   /** Answers one card the way the app would: `option` is a button's ID, or `submit` with `values`. */
-  async answer({ key, option, values = {} }: AnswerArgs): Promise<Answered> {
+  async answer({
+    key,
+    option,
+    values = {},
+    expectedAction,
+    interactionId,
+  }: AnswerArgs): Promise<Answered> {
     const [agentId, entryId] = split(key);
     const bot = (await this.bots()).find((candidate) => candidate.agentId === agentId);
     if (!bot || !entryId) throw new CardRefused("That bot is gone, and its card with it.");
@@ -1068,6 +1077,16 @@ export class Cards {
       throw new CardRefused(found.card.unsupported ?? "That card can't be answered here.");
     const step = found.act(option, values);
     const taken = { agent_id: agentId, entry_id: entryId, type: found.card.type, option };
+    if (expectedAction !== undefined || interactionId !== undefined) {
+      const normalized = normalizeGrokCard(found.card);
+      if (
+        !expectedAction ||
+        !interactionId ||
+        !normalized ||
+        (await grokApprovalDigest(normalized)) !== expectedAction
+      )
+        throw new CardRefused("The pending card changed. Refresh the Slack approval.");
+    }
     for (const call of step.calls) {
       let response: Json;
       try {

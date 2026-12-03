@@ -23,13 +23,26 @@ export interface Settings {
       generation: number,
     ): Promise<{ unresolved: number; inFlight: number; processing: boolean }>;
     status(): Promise<unknown>;
-    importLegacy(dataset: string, files: JsonObject, head: number): Promise<LegacyImportResult>;
+    importLegacy(
+      dataset: string,
+      files: JsonObject,
+      head: number,
+      validateOnly?: boolean,
+    ): Promise<LegacyImportResult>;
+    abortLegacy(dataset: string): Promise<void>;
     exportLegacy(): Promise<JsonObject>;
   };
   FEED_CONTROLS?: {
     setEnabled(name: FeedName, enabled: boolean): Promise<{ unresolved: unknown[] }>;
     status(name: FeedName): Promise<unknown>;
-    importLegacy(name: FeedName, state: unknown): Promise<void>;
+    resolve(name: FeedName, eventId: string, ts: string | null): Promise<void>;
+    importLegacy(
+      name: FeedName,
+      state: unknown,
+      staged?: { head: number; floor: number; dataset: string },
+    ): Promise<void>;
+    checkLegacy(name: FeedName, state: unknown, head: number, floor: number): Promise<void>;
+    abortLegacy(name: FeedName, dataset: string): Promise<void>;
     exportLegacy(name: FeedName): Promise<unknown>;
   };
   SLACK_PUPPET?: { fetch(request: Request): Promise<Response> };

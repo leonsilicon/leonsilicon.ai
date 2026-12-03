@@ -4,6 +4,9 @@ import type { SlackThreadWake } from "@-/ai.leonsilicon.services.slack22linear";
 type Env = Parameters<typeof worker.fetch>[1] & { RELAY_TEST_UPSTREAM: string };
 
 const binding = (env: Env, relay: "codex" | "grok") => ({
+  async canReceiveSlack() {
+    return true;
+  },
   async slackThreadChanged(wake: SlackThreadWake): Promise<"accepted"> {
     const upstream = new URL(env.RELAY_TEST_UPSTREAM);
     if (upstream.protocol !== "http:" || upstream.hostname !== "127.0.0.1" || !upstream.port)
@@ -37,7 +40,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/healthz") return new Response("ready");
-    if (path === "/legacy") {
+    if (path === "/legacy" || path === "/relays-off" || path === "/relay-unavailable") {
       const actions: { path: string; body: unknown }[] = [];
       const legacyEnv = {
         ...env,
@@ -53,7 +56,24 @@ export default {
       };
       const response = await worker.fetch(
         new Request(new URL("/slack/events", request.url), request),
-        legacyEnv,
+        path === "/legacy"
+          ? legacyEnv
+          : {
+              ...legacyEnv,
+              SLACK22GROKBOT: {
+                ...binding(env, "grok"),
+                async canReceiveSlack() {
+                  if (path === "/relay-unavailable") throw new Error("Offline relay gate");
+                  return false;
+                },
+              },
+              BEEPER_SLACK_EVENTS: {
+                ...binding(env, "codex"),
+                async canReceiveSlack() {
+                  return false;
+                },
+              },
+            },
       );
       return Response.json({ status: response.status, actions });
     }

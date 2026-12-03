@@ -43,6 +43,7 @@ export type SignedDeviceKeys = MatrixDeviceKeys & {
 };
 
 export type AdminClient = InboxAdmin & {
+  abortImport(dataset: string, generation: number): Promise<JsonObject>;
   retryCoverage(kind: "sync" | "directory"): Promise<JsonObject>;
   drainAccount(): Promise<JsonObject>;
   reconcileCrypto(
@@ -195,9 +196,22 @@ export function createAdminClient(options: {
   return {
     status: async () => {
       const wire = await json("GET", "/admin/status");
-      const { coverage, effects, writerTransfer, cryptoEffects } = wire;
-      return { ...status(wire), coverage, effects, writerTransfer, cryptoEffects };
+      const { coverage, effects, writerTransfer, cryptoEffects, receiveRounds, migrationProgress } =
+        wire;
+      return {
+        ...status(wire),
+        coverage,
+        effects,
+        writerTransfer,
+        cryptoEffects,
+        receiveRounds,
+        migrationProgress,
+      };
     },
+    abortImport: (dataset, generation) =>
+      json("POST", `/admin/import/${encodeURIComponent(dataset)}/abort`, {
+        expectedGeneration: generation,
+      }),
     retryCoverage: (kind: "sync" | "directory") => json("POST", "/admin/coverage/retry", { kind }),
     reconcileCrypto: (deviceId, claim) =>
       json("POST", "/admin/crypto/reconcile", { deviceId, ...(claim ? { claim } : {}) }),

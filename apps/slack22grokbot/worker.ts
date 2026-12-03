@@ -9,6 +9,7 @@ import {
   type BoxRepairRequest,
   type BrokerHeartbeat,
   type GrokSender,
+  type GrokSendIntent,
   type GrokTool,
   type GrokToolInput,
   type InboxService,
@@ -48,13 +49,19 @@ interface ServiceFetcher {
   fetch(request: Request): Promise<Response>;
 }
 type ApprovalAdmin = ApprovalStatePort & {
-  importLegacy(dataset: string, data: JsonValue): Promise<LegacyImportResult>;
+  importLegacy(
+    dataset: string,
+    data: JsonValue,
+    validateOnly?: boolean,
+  ): Promise<LegacyImportResult>;
+  abortLegacy(dataset: string): Promise<void>;
   exportLegacy(): Promise<JsonObject>;
 };
 interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   ASSETS?: Assets;
   BEEPER_INBOX?: InboxService;
   BEEPER_GROK_SENDER?: GrokSender;
+  BEEPER_GROK_RESERVATIONS?: { reserveGrok(input: GrokSendIntent): Promise<void> };
   SLACK_PUPPET?: ServiceFetcher;
   GROK_ROSTER?: ServiceFetcher;
   LINEAR_METADATA?: ServiceFetcher;
@@ -154,6 +161,11 @@ export class GrokRelay extends DurableObject<RelayEnv> {
         clock: systemClock,
         inbox: env.BEEPER_INBOX,
         sender: env.BEEPER_GROK_SENDER,
+        reserveSend: (input) => {
+          if (!env.BEEPER_GROK_RESERVATIONS)
+            throw new Error("Grok reservation binding unavailable");
+          return env.BEEPER_GROK_RESERVATIONS.reserveGrok(input);
+        },
         slack: slackPuppet({ ...slack, markerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN }),
         roster: grokAdmin(roster),
         issues: env.LINEAR_ISSUE_METADATA_TOKEN ? () => linearIssues(linear) : undefined,
@@ -209,11 +221,14 @@ export class GrokRelay extends DurableObject<RelayEnv> {
     if (!this.#core) throw new Error("Grok relay is unavailable");
     return this.#core.enable(enabled, generation);
   }
-  async importLegacy(dataset: string, files: JsonObject, head: number) {
-    return this.#core?.importLegacy(dataset, files, head) ?? "held";
+  async importLegacy(dataset: string, files: JsonObject, head: number, validateOnly = false) {
+    return this.#core?.importLegacy(dataset, files, head, validateOnly) ?? "held";
   }
   async exportLegacy() {
     return this.#core?.exportLegacy() ?? {};
+  }
+  async abortLegacy(dataset: string) {
+    this.#core?.abortLegacy(dataset);
   }
   async start<N extends GrokTool>(name: N, args: GrokToolInput[N], key?: string) {
     if (!this.#core)
@@ -268,6 +283,9 @@ export class GrokJournalWakes extends WorkerEntrypoint<RelayEnv> implements Jour
 }
 
 export class GrokService extends WorkerEntrypoint<RelayEnv> implements SlackThreadWakeSink {
+  async canReceiveSlack() {
+    return (await accountLive(this.env)) && (await relay(this.env).canWrite());
+  }
   async slackThreadChanged(wake: SlackThreadWake) {
     if (!(await accountLive(this.env))) return "disabled" as const;
     return relay(this.env).slackThreadChanged(wake);
@@ -287,10 +305,17 @@ export class GrokRepairHost extends WorkerEntrypoint<RelayEnv> {
 }
 
 export class GrokControls extends WorkerEntrypoint<RelayEnv> {
+  async abortLegacy(dataset: string) {
+    if (await relay(this.env).canWrite()) throw new Error("Grok must be fenced before abort");
+    await this.env.APPROVAL_STATE?.getByName("approvals").abortLegacy(dataset);
+    await this.env.GROK_BOX_STATE?.getByName("repair").abortLegacy(dataset);
+    await relay(this.env).abortLegacy(dataset);
+  }
   async importLegacy(
     dataset: string,
     files: JsonObject,
     head: number,
+    validateOnly = false,
   ): Promise<LegacyImportResult> {
     const env = this.env;
     if (await relay(env).canWrite()) throw new Error("Grok must be fenced before import");
@@ -299,13 +324,15 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
     if (files["slack22grokbot/state/repair-request.json"]) return "held";
     if (approvals) {
       const state = env.APPROVAL_STATE?.getByName("approvals");
-      if (!state || (await state.importLegacy(dataset, approvals)) === "held") return "held";
+      if (!state || (await state.importLegacy(dataset, approvals, validateOnly)) === "held")
+        return "held";
     }
     if (box) {
       const state = env.GROK_BOX_STATE?.getByName("repair");
-      if (!state || (await state.importLegacy(dataset, box)) === "held") return "held";
+      if (!state || (await state.importLegacy(dataset, box, validateOnly)) === "held")
+        return "held";
     }
-    return relay(env).importLegacy(dataset, files, head);
+    return relay(env).importLegacy(dataset, files, head, validateOnly);
   }
   async exportLegacy(): Promise<JsonObject> {
     const env = this.env;
@@ -329,10 +356,15 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
   async setEnabled(enabled: boolean, generation: number) {
     const status = await relay(this.env).enable(enabled, generation);
     const cards = await this.#approvals();
+    const box = await this.env.GROK_BOX_STATE?.getByName("repair").setPaused(!enabled);
     return {
       ...status,
       approvals: cards,
-      unresolved: status.unresolved + (cards?.unresolved ?? 0),
+      unresolved:
+        status.unresolved +
+        (cards?.unresolved ?? 0) +
+        (cards?.inFlight ?? 0) +
+        Number(box?.unresolved ?? false),
     };
   }
 }

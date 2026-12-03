@@ -453,6 +453,9 @@
     "packages/ai/leonsilicon/services/grok-bot-roster": {
       "name": "@-/ai.leonsilicon.services.grok-bot-roster",
       "version": "2.3.0",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+      },
     },
     "packages/ai/leonsilicon/services/grok-box-repair": {
       "name": "@-/ai.leonsilicon.services.grok-box-repair",

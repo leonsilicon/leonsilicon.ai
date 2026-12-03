@@ -305,6 +305,7 @@ function streamed(id: RpcRequest["id"], work: Promise<ToolResult>): Response {
 export function createHandler(
   config: Pick<SlackAsLeonConfig, "token" | "publicOrigin" | "grokToken" | "codexToken"> & {
     grokMarkerToken?: string;
+    grokRelayToken?: string;
   },
   service: SlackAsLeon,
   base = "",
@@ -316,6 +317,11 @@ export function createHandler(
       return reply(404, { error: "not_found" });
     const path = url.pathname.slice(base.length) || "/";
     if (path === "/healthz" && request.method === "GET") {
+      if (
+        config.grokRelayToken &&
+        request.headers.get("authorization") !== `Bearer ${config.token}`
+      )
+        return reply(200, { service: "slack-puppet", version: VERSION, up: true });
       // auth.test at most once a minute per instance; 503 says the session needs replacing.
       if (!health || Date.now() - health.at > 60_000)
         health = { at: Date.now(), session: await service.sessionState() };
@@ -343,7 +349,13 @@ export function createHandler(
           : null;
     const markerOnly =
       bridgeMarker && config.grokMarkerToken && sameToken(bearer, config.grokMarkerToken);
-    if (!poster && !markerOnly) return reply(401, { error: "unauthorized" });
+    const relayOnly =
+      (bridgeRead || bridgeWrite) &&
+      config.grokRelayToken &&
+      !poster &&
+      config.grokRelayToken !== config.grokMarkerToken &&
+      sameToken(bearer, config.grokRelayToken);
+    if (!poster && !markerOnly && !relayOnly) return reply(401, { error: "unauthorized" });
     const origin = request.headers.get("origin");
     if (origin && origin !== config.publicOrigin) return reply(403, { error: "origin_denied" });
     if (request.method !== "POST") return reply(405, { error: "Use stateless MCP POST requests" });
@@ -368,25 +380,22 @@ export function createHandler(
         return reply(error instanceof Refused ? 403 : 502, { error: "receipt_unavailable" });
       }
     }
-    const raw = await request.text();
-    if (raw.length > 256 * 1024) return reply(413, { error: "request_too_large" });
-    if (!poster) return reply(403, { error: "forbidden" });
+    let payload: unknown;
+    try {
+      payload = await readBoundedJson(request, 256 * 1024);
+    } catch {
+      return reply(400, { error: "invalid_or_oversized_json" });
+    }
     if (bridgeRead || bridgeWrite) {
-      if (poster !== "hermes") return reply(403, { error: "forbidden" });
-      let args: Args;
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-          return reply(400, { error: "invalid_json" });
-        args = parsed as Args;
-      } catch {
-        return reply(400, { error: "invalid_json" });
-      }
+      if (poster !== "hermes" && !relayOnly) return reply(403, { error: "forbidden" });
+      if (!isRecord(payload)) return reply(400, { error: "invalid_json" });
+      const args = payload;
       const target = {
         channel: text(args.channel),
         threadTs: text(args.threadTs),
         team: optionalText(args.team),
       };
+      if (relayOnly && !target.team) return reply(403, { error: "workspace_required" });
       try {
         const value = bridgeRead
           ? await service.grokThread({ ...target, after: optionalText(args.after) })
@@ -405,12 +414,8 @@ export function createHandler(
         });
       }
     }
-    let rpc: RpcRequest;
-    try {
-      rpc = JSON.parse(raw) as RpcRequest;
-    } catch {
-      return reply(400, { error: "invalid_json" });
-    }
+    if (!poster) return reply(403, { error: "forbidden" });
+    const rpc = payload as RpcRequest;
     if (Array.isArray(rpc) || typeof rpc?.method !== "string")
       return reply(400, {
         jsonrpc: "2.0",

@@ -4,11 +4,15 @@ import {
   type MatrixSession,
   type SyncCryptoInput,
   type ToolInput,
+  type MetadataTarget,
+  type MetadataWrite,
+  type MetadataFence,
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   openCryptoDevice,
   type CryptoContext,
 } from "@-/ai.leonsilicon.services.beeper-crypto-device";
+import { CheckedMetadataWriter } from "#metadata";
 import {
   createBridgeDevice,
   type BridgeDevice,
@@ -103,7 +107,8 @@ export class InboxTestObject {
         return queued;
       },
     });
-    return { matrix, crypto, inbox, media, handler, writer };
+    const metadata = new CheckedMetadataWriter(this.ctx.storage, matrix, account);
+    return { matrix, crypto, inbox, media, handler, writer, metadata };
   }
 
   private async peer(path: string, request: Request) {
@@ -130,7 +135,20 @@ export class InboxTestObject {
     try {
       const path = new URL(request.url).pathname;
       if (path.startsWith("/peer/")) return await this.peer(path, request);
-      const { matrix, crypto, inbox, media, handler, writer } = await (this.loaded ??= this.open());
+      const { matrix, crypto, inbox, media, handler, writer, metadata } = await (this.loaded ??=
+        this.open());
+      if (path === "/metadata/read")
+        return Response.json(
+          await metadata.readMetadata(
+            (await request.json()) as MetadataTarget & { expectedGeneration: number },
+          ),
+        );
+      if (path === "/metadata/write")
+        return Response.json(
+          await metadata.publishMetadataChecked(
+            (await request.json()) as MetadataWrite & MetadataFence,
+          ),
+        );
       if (path.startsWith("/media/")) return await handler(request);
       if (path === "/flush") {
         await crypto.flush(matrix.request);

@@ -1,5 +1,6 @@
 import {
   boundedRetryAt,
+  grokApprovalDigest,
   isRecord,
   type Clock,
   type GrokCard,
@@ -62,10 +63,7 @@ export function shownAfterTyping(current: GrokCard, latest: GrokCard): GrokCard 
   };
 }
 
-export async function shownDigest(card: GrokCard): Promise<string> {
-  const { state: _state, outcome: _outcome, asked_at: _askedAt, ...shown } = card;
-  return digest(shown);
-}
+export { grokApprovalDigest as shownDigest };
 
 function retryAt(now: number, error?: unknown, fallbackMs = 4_000): number {
   return boundedRetryAt({
@@ -159,7 +157,7 @@ export class CardSweep {
           revision: 0,
           channel: card.slack?.channel ?? "",
           ts: "",
-          digest: await shownDigest(card),
+          digest: await grokApprovalDigest(card),
           phase: "ready",
           startedAt: 0,
           expiresAt: card.expires_at,
@@ -210,7 +208,7 @@ export class CardSweep {
     if (latest?.state !== "pending")
       return row.phase === "ready" || (row.phase === "posted" && row.dirty) ? null : row;
     const next = row.typed ? shownAfterTyping(row.card, latest) : latest;
-    const nextDigest = await shownDigest(next);
+    const nextDigest = await grokApprovalDigest(next);
     const changed = row.digest !== nextDigest;
     const unlocked = row.lock?.refresh && row.lock.until <= requestedAt;
     const rerender = row.phase === "posted" && (changed || row.renderedDigest !== nextDigest);

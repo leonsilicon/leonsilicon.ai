@@ -114,6 +114,10 @@ test(
     const send = (worker: WorkerdInstance, event: object) =>
       worker.fetch(signed(event, now + Date.now() - start, worker.origin));
     const first = await harness.start(options);
+    assert.deepEqual(await (await first.fetch(first.origin + "/capabilities")).json(), {
+      denied: [true, true],
+      waiting: 0,
+    });
     assert.equal((await first.fetch(first.origin + "/arm", { method: "POST" })).status, 204);
     await eventually(
       () => inspect(first),

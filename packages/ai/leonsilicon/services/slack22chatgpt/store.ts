@@ -119,8 +119,7 @@ export class CodexStore {
     this.#sql.transaction(() => {
       this.#sql.exec("CREATE TABLE IF NOT EXISTS codex_migration (id TEXT PRIMARY KEY)");
       if (this.#sql.exec("SELECT 1 FROM codex_migration WHERE id=?", dataset).length) return;
-      if (this.#sql.exec("SELECT 1 FROM routes LIMIT 1").length)
-        throw new Error("Existing Codex routes need reconciliation");
+      this.checkLegacy(dataset);
       for (const route of routes)
         this.#sql.exec(
           "INSERT INTO routes(team,channel,root,room,initial_key,route_id,cursor,read_due,legacy_ready,archived) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -144,6 +143,31 @@ export class CodexStore {
           reply.text === null ? null : "legacy_effect",
         );
       this.#sql.exec("INSERT INTO codex_migration VALUES (?)", dataset);
+    });
+  }
+
+  checkLegacy(dataset: string) {
+    const known =
+      this.#sql.exec("SELECT 1 FROM sqlite_master WHERE name='codex_migration'").length &&
+      this.#sql.exec("SELECT 1 FROM codex_migration WHERE id=?", dataset).length;
+    if (
+      !known &&
+      (this.#sql.exec("SELECT 1 FROM routes LIMIT 1").length ||
+        this.#sql.exec("SELECT 1 FROM replies LIMIT 1").length)
+    )
+      throw new Error("Existing Codex routes need reconciliation");
+  }
+
+  abortLegacy(dataset: string) {
+    this.#sql.transaction(() => {
+      if (
+        !this.#sql.exec("SELECT 1 FROM sqlite_master WHERE name='codex_migration'").length ||
+        !this.#sql.exec("SELECT 1 FROM codex_migration WHERE id=?", dataset).length
+      )
+        return;
+      this.#sql.exec("DELETE FROM replies");
+      this.#sql.exec("DELETE FROM routes");
+      this.#sql.exec("DELETE FROM codex_migration WHERE id=?", dataset);
     });
   }
 

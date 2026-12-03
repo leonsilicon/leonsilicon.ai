@@ -1,3 +1,11 @@
+export {
+  normalizeGrokCard,
+  grokApprovalDigest,
+  grokCardSlackChannel,
+  grokCardSlackTs,
+  validGrokCardKey,
+  clipGrokCardText,
+} from "#approval";
 export { inboxMediaHttp, LegacyMigrationHold, importLegacyState } from "#admin";
 export type {
   BackupKeyInstall,
@@ -100,6 +108,7 @@ export {
   type Connection,
   type FeedName,
   type GrokSender,
+  type GrokSendIntent,
   type GrokService,
   type GrokTools,
   type InboxJournal,

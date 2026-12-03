@@ -98,6 +98,9 @@ export const schema = `
   CREATE INDEX IF NOT EXISTS journal_active_edit ON journal(room_id,edit_id)
     WHERE redacted=0 AND edit_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS journal_room_floor (room_id TEXT PRIMARY KEY, rev INTEGER NOT NULL);
+  INSERT OR IGNORE INTO journal_meta
+    SELECT 'room_floor_unknown', COALESCE((SELECT value FROM journal_meta WHERE key='floor'),0);
   CREATE TABLE IF NOT EXISTS journal_message_source (
     room_id TEXT NOT NULL, original_id TEXT NOT NULL, source_id TEXT NOT NULL,
     ts INTEGER NOT NULL, edited INTEGER NOT NULL, payload TEXT NOT NULL,

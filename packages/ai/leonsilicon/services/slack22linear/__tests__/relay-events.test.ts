@@ -101,6 +101,15 @@ test(
         { path: "/waker", body: JSON.parse(JSON.stringify(legacyEvent)) },
       ],
     );
+    for (const path of ["/relays-off", "/relay-unavailable"]) {
+      const response = await signed(first, { ...envelope, event: legacyEvent }, path);
+      const observed = (await response.json()) as typeof result;
+      assert.equal(observed.status, 200);
+      assert.deepEqual(
+        observed.actions.sort((a, b) => a.path.localeCompare(b.path)),
+        result.actions,
+      );
+    }
     assert.equal((await signed(first, envelope, "/slack/events", "forged")).status, 401);
     assert.equal(
       (await signed(first, envelope, "/slack/events", "signed-slack-fixture", -360)).status,

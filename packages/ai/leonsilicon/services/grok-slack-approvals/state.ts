@@ -203,18 +203,32 @@ export class ApprovalState {
     });
   }
 
+  checkLegacy(id: string, rows: CardRecord[]) {
+    const prior = this.read<string>("SELECT value FROM approval_meta WHERE key='legacyDataset'");
+    if (
+      prior !== id &&
+      (prior ||
+        this.sql.exec("SELECT 1 FROM approval LIMIT 1").toArray().length ||
+        rows.length > maxOpen)
+    )
+      throw new LegacyMigrationHold("Existing or oversized approval state must be reconciled");
+    return prior === id;
+  }
+
   importLegacy(id: string, rows: CardRecord[]) {
     this.sql.transaction(() => {
-      const prior = this.read<string>("SELECT value FROM approval_meta WHERE key='legacyDataset'");
-      if (prior === id) return;
-      if (
-        prior ||
-        this.sql.exec("SELECT 1 FROM approval LIMIT 1").toArray().length ||
-        rows.length > maxOpen
-      )
-        throw new LegacyMigrationHold("Existing or oversized approval state must be reconciled");
+      if (this.checkLegacy(id, rows)) return;
       for (const row of rows) this.writeCard(row);
       this.sql.exec("INSERT INTO approval_meta VALUES ('legacyDataset',?)", JSON.stringify(id));
+    });
+  }
+
+  abortLegacy(id: string) {
+    this.sql.transaction(() => {
+      if (this.read<string>("SELECT value FROM approval_meta WHERE key='legacyDataset'") !== id)
+        return;
+      this.sql.exec("DELETE FROM approval");
+      this.sql.exec("DELETE FROM approval_meta WHERE key='legacyDataset'");
     });
   }
 

@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "imports": {
+    "#approval": "./approval.ts",
     "#admin": "./admin.ts",
     "#integrations": "./integrations.ts",
     "#json": "./json.ts",

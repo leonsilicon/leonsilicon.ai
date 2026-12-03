@@ -8,6 +8,8 @@ Run from the repository root in Bash 4+ with Node 24+, Vite+, and this checkout'
 vp install
 vp check
 vp test
+vpr -w test:beeperd
+vpr -w vet:beeperd
 node --test apps/beeper-inbox/__tests__/review-safety.mjs apps/beeper-inbox/__tests__/assembly.test.ts
 node --test packages/ai/leonsilicon/services/beeper-migration/__tests__/*.test.ts
 node --test --test-name-pattern='profiles real account directory' packages/ai/leonsilicon/services/beeper-account/__tests__/workerd.test.ts
@@ -44,7 +46,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    done
    ```
 
-4. On a separate authorized release, verify that all three inert versions and the three supporting Workers are active. Verify the narrow RPC and HTTP capabilities, exact secret filters, bucket and queues, domains and trigger ownership. Set `BEEPER_CONNECTED_RELEASE=enabled` in the GitHub repository variables and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot,slack22linear`. This explicit dispatch also picks up changes that were held during successful CI runs. All required peer script names and entrypoints now exist before any connected upload. Inspect the four version IDs and confirm normal Slack/Linear traffic while the Beeper account is off. Use the repository deployment tasks for ongoing vars and secrets. The tasks use Varlock's `--secrets-file` upload.
+4. On a separate authorized release, verify all three inert versions are active. Publish the reviewed scoped HTTP endpoints on the existing `slack-as-leon` and `grok-bot-roster` scripts before enabling their new credentials. Verify the narrow RPC and HTTP capabilities, exact secret filters, bucket and queues, domains and trigger ownership. Set `BEEPER_CONNECTED_RELEASE=enabled` in the GitHub repository variables and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot,slack22linear`. This explicit dispatch also picks up changes that were held during successful CI runs. All required peer script names and entrypoints now exist before any connected upload. Inspect the four version IDs and confirm normal Slack/Linear traffic while the Beeper account is off. Use the repository deployment tasks for ongoing vars and secrets. The tasks use Varlock's `--secrets-file` upload.
 5. Leave the optional `SLACK_RELAY_TEAM_ID` in `/linear-slack-sync` unset through bootstrap and shadow. It enables Beeper callbacks on the existing Slack Events receiver. The inbox and Slack Puppet use the separate `BEEPER_SLACK_TEAM_ID` scope for Codex reads. Give the new Grok Worker only `SLACK_PUPPET_GROK_RELAY_TOKEN` and `GROK_ROSTER_RELAY_TOKEN` once their scoped server routes are deployed and verified. Provision separate inbox admin, agent, Codex route, wrap and pusher keys, and separate Grok MCP, mode, repair and heartbeat credentials. Keep the xapp token and broad legacy daemon bearers in the legacy tag, and preserve the old Slack manifest and install. Keep box enrollment disabled until the broker and Tailscale scopes are verified.
 6. If the connected release fails before a device is created, clear the repository variable first. Restore `linear-slack-sync` from the recorded pre-Beeper source commit and config using that checkout's `vpr -w deploy:slack22linear`. Verify its prior trigger and two new bindings' removal. Redeploy the new Workers' inert profiles with the original migration tags and confirm routes, crons and queue consumers are removed in the account. Keep the bucket and queue resources private.
 
@@ -132,17 +134,34 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
 ## Transfer the writer
 
-1. **Leon in person** authorizes the switch. Record all old producers and process supervisors, including both stdio watchdogs, Paperclip and Hermes gateway settings, the old Socket Mode process and any direct CLI clients. Quiesce extensions and both local agent clients. Use the old daemon's persistent receive-only fence if it has been installed and tested across restart. Otherwise stop the old daemon and suppress every restart owner before continuing. Verify the process and socket absence directly using the daemon's resolved paths. Avoid invoking any tool or adapter that auto-starts it. Prove the old writer fence before recording UTC epoch milliseconds as `FENCE_AT`. Preserve the old device, session, crypto store and pickling key. Drain known in-flight writes and reconcile their external receipts.
+1. **Leon in person** authorizes installing the fence-aware daemon and transferring writer ownership. From the reviewed clean commit, the coordinator builds the Linux/amd64 release and records its SHA-256 and source revision.
 
-   If using the stopped-daemon fence, set `OLD_SOCKET` from the installed daemon's resolved state. Run this on the old host after suppressing its restart owners. Carry the timestamp into the operator shell only after independently confirming the process is gone.
+   ```sh
+   vpr -w build:beeperd
+   shasum -a 256 dist/beeperd.tgz
+   git rev-parse HEAD
+   ```
+
+   Securely transfer the archive to the approved old host. Set `BEEPERD_RELEASE` to its absolute path and `BEEPERD_RELEASE_SHA256` to the recorded digest. Inventory every output producer and supervisor, including both MCP watchdogs, Paperclip and Hermes gateways, Socket Mode, and direct CLI callers. Quiesce them and settle known in-flight effects. Keep the Worker in shadow. On the old host set `OLD_SOCKET` to the old daemon's resolved socket. With its existing binary stop it and confirm the process is gone before installing. Preserve the same `GO_HOME`, session, crypto database and pickle key. The release installer retains the previous binary as `bin/beeperd.prev`.
 
    ```sh
    BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop
    test ! -S "$OLD_SOCKET" || exit 1
-   FENCE_AT=$(node -p 'Date.now()')
+   printf '%s  %s\n' "$BEEPERD_RELEASE_SHA256" "$BEEPERD_RELEASE" | sha256sum -c - || exit 1
+   mkdir -p "$GO_HOME/releases"
+   OLD_INSTALL=$(mktemp -d "$GO_HOME/releases/fenced.XXXXXXXX")
+   tar -xzf "$BEEPERD_RELEASE" -C "$OLD_INSTALL"
+   BEEPERD_HOME="$GO_HOME" sh "$OLD_INSTALL/beeperd/install.sh"
+   BEEPERD_BIN="$GO_HOME/bin/beeperd"
+   "$BEEPERD_BIN" version
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence engage
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" start
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" status
    ```
 
-2. Keep the Worker in shadow until the final receive round commits. Use authenticated status and journal comparison to prove the boundary. If promotion reports unfinished sync or directory state, keep the old fence, resume shadow, wait for both rounds to finish and fence again. Recapture the current generation and the reconciled snapshot before restaging. The original `FENCE_AT` still describes the old writer's fence.
+   Compare `writer_fence.id`, `deviceId`, `userId` and `fencedAt` from engage and status. Verify the host clock is synchronized and confirm the recovered inbox is receiving. Update each watchdog to use this exact binary and home. Exercise its restart path and check that the fence survives, the extensions stay disabled, and the approved old-device text, file, reaction and account-data probes refuse before any PUT. The old export must contain this exact fence record. A stopped daemon or a handwritten timestamp cannot authorize Worker live mode.
+
+2. Keep the Worker in shadow until the final receive round commits. Check `receiveRounds.sync` and `receiveRounds.directory` in authenticated status. The importer accepts an uncommitted capture only when it can discard it without losing completed work. A partially applied round, pending event verification or unresolved gap requires continued shadow. Keep the old fence, resume shadow, wait for the work to finish and fence the Worker again. Capture its new generation before restaging.
 3. Run the following after confirming the old fence. Export on the old host or against its securely copied data. Set `CODEX_DBS` to the comma-separated old Codex DB paths and `REPAIR_DIR` to the old Grok repair directory when those inputs exist. Transfer the entire owner-only bundle to the operator's `$PRIVATE_RUN/final-go`. Run audit, staging and promotion only after reviewing unknown Matrix and Slack receipts, comparing the old journal tail and confirming each consumer's import preflight.
 
    ```bash
@@ -150,11 +169,16 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    export_go final-go "$IMPORT_GEN"
    inbox migration audit --source "$PRIVATE_RUN/final-go" --baseline "$PRIVATE_RUN/shadow" --device "$WORKER_DEVICE"
    inbox migration stage --source "$PRIVATE_RUN/final-go"
-   inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN" --shadow-fence-at "$FENCE_AT"
+   inbox migration promote --source "$PRIVATE_RUN/final-go" --generation "$IMPORT_GEN"
    inbox status
    ```
 
-   Promotion replaces durable journal and consumer state. Compare the new generation, exact journal head, staged dataset and downstream receipts. After an ambiguous promotion response, keep both writers fenced and retry the identical bundle if its payloads are still valid. On a deterministic rejection, stop at the preflight or restore the fenced state through the verified abort path. Until an abort/restore is available for a committed partial import, keep both writers fenced and reconcile the accounts manually with Leon. A new bundle, old writer restart or new output could make the two histories irreconcilable.
+   Compare the generation, exact journal head, `writerTransfer.fence`, and `migrationProgress.sinks` to the expected dataset. After an ambiguous response, keep both writers fenced and retry the identical bundle within its staging lifetime. If the import remains active after a deterministic rejection, obtain `PARTIAL_DATASET` and `IMPORT_GEN` from status and run the command below. Abort restores the owned feed, Codex and Grok state and leaves the pre-promotion account journal intact. After a completed promotion, use the reverse export and rollback procedure.
+
+   ```sh
+   inbox migration abort --dataset "$PARTIAL_DATASET" --generation "$IMPORT_GEN"
+   inbox status
+   ```
 
 4. **Leon in person** authorizes switching the Grok app from Socket Mode to HTTPS interactivity. Keep the previous manifest. Verify Paperclip's effective saved `beeperRemoteMcp` and env file, then restart its gateway with the remote tool settings. Verify Hermes's gateway environment and the inherited environment of both existing MCP server processes. Keep their server names and set the `inbox` and `grok` commands to the installed `remote_stdio.py` adapter. Confirm that the new remote URLs, scoped credentials and tool catalogs resolve without starting either old watchdog.
 5. **Leon in person** authorizes the first live send and Slack card answer. Verify the promoted generation before opening any output. Enable one approved consumer at a time. Verify the exact Matrix ID and bridge verdict, delivery to a second authorized device, and each matching external receipt. Once both Slack receiver protections and the intended live consumer have been verified, provision `SLACK_RELAY_TEAM_ID` on `linear-slack-sync` and deploy that setting. Confirm signed events produce only the expected new jobs and that legacy Linear processing and Slack ACKs are healthy. Clear the ingress setting and redeploy to reverse that activation. Check the three Linear account-data scopes and a full daily refresh before expanding other consumers.
@@ -164,15 +188,18 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    inbox status
    ```
 
+   Supply `BEEPER_INBOX_BRIDGE_ROOMS` as a JSON map from approved room IDs to the normalized `network`, joined `bridge` user, trusted state `sender`, `stateKey` and `type`. Confirm these values independently. Supply `BEEPER_FEED_SLACK_TEAM` and a destination map in `BEEPER_FEED_SLACK_DESTINATIONS_JSON` with the exact `channel` ID and `private` flag for each enabled feed. The authenticated inbox `POST /admin/feed/deliveries` uses the private feed binding. Use `{"feed":"whatsapp2slack","action":"inspect"}` or `{"feed":"whatsapp2slack","action":"resolve","eventId":"$…","ts":"…"}` while fenced. Use a null timestamp only after confirming no post and draining in-flight effects. Configure the matching marker-only bearer on Slack Puppet and the relay. Keep any ambiguous Slack card answer parked. Pin the reviewed box broker artifact and confirm that the parent room supports verified encryption before enabling its enrollment path.
+
 ## Roll back and retire
 
 1. **Leon in person** authorizes rollback and any Slack app or credential change. Ahead of device handover, reconcile the login checkpoint and device inventory. During shadow, use the fence below and remove the Worker pusher. Verify its exact device and pusher absence before revoking only the new device. The legacy writer can continue if its output approvals and app are unchanged. After the old fence, follow the full writer rollback before restarting any old process.
-2. Disable Slack relay ingress and clear `SLACK_RELAY_TEAM_ID` on its deploy. Stop the Grok box heartbeat and revoke the separate broker, enrollment and heartbeat credentials when closing that path. Fence the Worker using an explicit consumer disable list. Repeat the same checked off transition with a fresh generation after a lost response, and include every previously enabled consumer again.
+2. Disable Slack relay ingress and clear `SLACK_RELAY_TEAM_ID` on its deploy. Stop the Grok box heartbeat and revoke the separate broker, enrollment and heartbeat credentials when closing that path. Fence the Worker using an explicit consumer disable list. Repeat the same checked off transition with a fresh generation after a lost response, and include every previously enabled consumer again. If the command reports an ambiguous account-data write, leave the Worker off, use `inbox drain-account` and check exact readback before retrying the fence.
 
    ```bash
    # Checked rollback fence
    ALL_CONSUMERS=discord2slack,instagram2slack,linkedin2slack,reddit2slack,wechat2slack,whatsapp2slack,x2slack,slack22chatgpt,slack22grokbot,linear-issue-metadata
    OFF_GEN=$(change_mode off --disable "$ALL_CONSUMERS") || exit 1
+   inbox drain-account
    inbox pusher off | node -e '
      const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
      if (s.enabled !== false) process.exit(1);
@@ -198,4 +225,15 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
    vpx _env-file slack22grokbot-legacy > "$PRIVATE_RUN/slack22grokbot.env"
    ```
 
-5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in both agent gateways and verify Hermes's two subprocesses inherit it. Re-enable just the reconciled old outputs with the approved old binary. Confirm one writer and match exact provider receipts. **Leon in person** authorizes retiring either device when the agreed rollback period has ended. Confirm the surviving device, cleanup of private exports, and expiry or removal of Worker copies and retired credentials.
+5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in both agent gateways and verify Hermes's two subprocesses inherit it. Require the Worker off, empty `effects.downstream`, and resolved receipts before releasing the old fence. With old clients still quiesced, stop the receive-only daemon and release its fence using the same installed binary and home.
+
+   ```sh
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" stop
+   test ! -S "$OLD_SOCKET" || exit 1
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" writer-fence release
+   test ! -e "$GO_HOME/state/writer-fence.json" || exit 1
+   BEEPERD_HOME="$GO_HOME" BEEPERD_SERVICES=none "$BEEPERD_BIN" start
+   BEEPERD_HOME="$GO_HOME" "$BEEPERD_BIN" status
+   ```
+
+   Re-enable just the reconciled old outputs and confirm a single writer with exact provider receipts. **Leon in person** authorizes retiring either device when the agreed rollback period has ended. Confirm the surviving device, cleanup of private exports, and expiry or removal of Worker copies and retired credentials.

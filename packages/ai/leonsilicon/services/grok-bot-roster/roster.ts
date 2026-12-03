@@ -25,6 +25,7 @@ export interface Bot {
 export interface DeleteArgs {
   /** The bot's ID or agent ID (UUID). */
   bot: string;
+  expectedTaskName?: string;
 }
 
 /** A refused request, with a message written for the bot that asked. */
@@ -62,7 +63,13 @@ export class Roster {
   async delete(args: DeleteArgs): Promise<{ ok: true; deleted: Bot }> {
     const wanted = args.bot.trim();
     if (!wanted) throw new Refused("Say which bot: its ID or agent ID (grok_bots_list has both).");
-    const bot = (await this.apiBots()).find((b) => b.id === wanted || b.agentId === wanted);
+    const candidates = (await this.apiBots()).filter((b) =>
+      args.expectedTaskName === undefined
+        ? b.id === wanted || b.agentId === wanted
+        : b.id === wanted && b.name === args.expectedTaskName && b.viewerIsOwner !== false,
+    );
+    const bot =
+      args.expectedTaskName === undefined || candidates.length === 1 ? candidates[0] : undefined;
     if (!bot)
       throw new Refused(
         `No bot has the ID ${JSON.stringify(wanted)}. Call grok_bots_list for the current IDs.`,

@@ -19,7 +19,7 @@ interface BoxEnv {
   GROK_REPAIR_GATE?: { canWrite(): Promise<boolean> };
   GROK_ROSTER?: { fetch(request: Request): Promise<Response> };
   GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
-  GROK_BOT_ROSTER_MCP_TOKEN?: string;
+  GROK_ROSTER_RELAY_TOKEN?: string;
   GROK_BOX_RELEASE_JSON?: string;
   SLACK22GROKBOT_PUBLIC_ORIGIN?: string;
   SLACK22GROKBOT_HEARTBEAT_TOKEN?: string;
@@ -39,7 +39,7 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
     super(ctx, env);
     const roster = env.GROK_ROSTER;
     const origin = env.GROK_BOT_ROSTER_PUBLIC_ORIGIN;
-    const token = env.GROK_BOT_ROSTER_MCP_TOKEN;
+    const token = env.GROK_ROSTER_RELAY_TOKEN;
     const gate = env.GROK_REPAIR_GATE;
     const host = env.GROK_REPAIR_HOST;
     if (
@@ -118,14 +118,20 @@ export class GrokBoxRepair extends DurableObject<BoxEnv> implements RelayBox {
     );
   }
 
-  async importLegacy(dataset: string, input: unknown) {
+  async importLegacy(dataset: string, input: unknown, validateOnly = false) {
     const core = this.#core;
     if (!core) return "held" as const;
-    return importLegacyState(() => core.importLegacy(dataset, input));
+    return importLegacyState(() => core.importLegacy(dataset, input, validateOnly));
   }
 
   async exportLegacy() {
     return this.#core?.exportLegacy() ?? null;
+  }
+  async abortLegacy(dataset: string) {
+    await this.#core?.abortLegacy(dataset);
+  }
+  async setPaused(paused: boolean) {
+    return this.#core?.setPaused(paused) ?? { unresolved: false };
   }
 
   heartbeat(input: BrokerHeartbeat) {

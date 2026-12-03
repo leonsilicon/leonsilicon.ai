@@ -21,6 +21,11 @@
       "service": "slack22grokbot-workerd",
       "entrypoint": "Sender",
     },
+    {
+      "binding": "BEEPER_GROK_RESERVATIONS",
+      "service": "slack22grokbot-workerd",
+      "entrypoint": "Sender",
+    },
     { "binding": "SLACK_PUPPET", "service": "slack22grokbot-workerd", "entrypoint": "Upstreams" },
     { "binding": "GROK_ROSTER", "service": "slack22grokbot-workerd", "entrypoint": "Upstreams" },
   ],

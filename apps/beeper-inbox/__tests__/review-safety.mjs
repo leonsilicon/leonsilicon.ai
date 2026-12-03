@@ -165,6 +165,7 @@ test("runbook transition script checks the fresh generation and stops an ambiguo
         status) printf '%s\\n' '{"mode":"live","generation":18}' ;;
         "mode off --generation 18 --disable "*) printf '%s\\n' '{"mode":"off","generation":19,"fenced":${!ambiguous},"ambiguousOperations":${ambiguous ? '["grok"]' : "[]"}}' ;;
         "pusher off") printf '{"enabled":false}\\n' ;;
+        "drain-account") return 0 ;;
         "migration export-go "*) node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" ;;
         *) return 41 ;;
       esac

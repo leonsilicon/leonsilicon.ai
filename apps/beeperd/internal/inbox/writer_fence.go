@@ -59,10 +59,13 @@ func (p Paths) SetWriterFence(engaged bool) (*WriterFence, error) {
 		if current == nil {
 			return nil, nil
 		}
-		return nil, os.Remove(p.writerFencePath())
+		if err := os.Remove(p.writerFencePath()); err != nil {
+			return nil, err
+		}
+		return nil, p.syncWriterFenceDirectory()
 	}
 	if current != nil {
-		return current, nil
+		return current, p.syncWriterFenceDirectory()
 	}
 	session, err := LoadSession(p.Session)
 	if err != nil {
@@ -79,7 +82,16 @@ func (p Paths) SetWriterFence(engaged bool) (*WriterFence, error) {
 	if err := host.WriteJSONAtomic(p.writerFencePath(), fence); err != nil {
 		return nil, err
 	}
-	return fence, nil
+	return fence, p.syncWriterFenceDirectory()
+}
+
+func (p Paths) syncWriterFenceDirectory() error {
+	directory, err := os.Open(filepath.Dir(p.writerFencePath()))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
 }
 
 func (p Paths) RequireWriter() error {

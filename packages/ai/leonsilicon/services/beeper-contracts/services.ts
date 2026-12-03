@@ -109,8 +109,14 @@ export interface MatrixPushReceiver {
 }
 
 /** Bind separately from InboxService. Public tool callers cannot acquire this capability. */
+export interface GrokSendIntent {
+  roomId: string;
+  text: string;
+  idempotencyKey: string;
+  expectedGeneration: number;
+}
 export interface GrokSender {
-  sendGrok(input: { roomId: string; text: string; idempotencyKey: string }): Promise<SendReceipt>;
+  sendGrok(input: GrokSendIntent): Promise<SendReceipt>;
 }
 
 export type MetadataType =
@@ -171,6 +177,7 @@ export interface SlackThreadWake {
 }
 
 export interface SlackThreadWakeSink {
+  canReceiveSlack?(): Promise<boolean>;
   slackThreadChanged(wake: SlackThreadWake): Promise<"accepted" | "disabled">;
 }
 

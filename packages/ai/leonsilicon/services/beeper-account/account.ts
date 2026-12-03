@@ -464,35 +464,63 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     };
   }
 
-  #readBoundary(roomId?: string): number {
+  #readBoundary(roomId?: string, network?: string): number {
     const round = this.#receive.round("sync");
     const phase = round?.phase;
     if (
       (phase === "gap_replay" || phase === "timeline" || phase === "commit") &&
-      (!roomId ||
+      ((!roomId && !network) ||
         selectOne(
           this.storage.sql.exec(
-            "SELECT 1 FROM round_room WHERE round_id=? AND room_id=?",
+            `SELECT 1 FROM round_room rr LEFT JOIN rooms r USING(room_id) WHERE round_id=?
+              AND (? IS NULL OR room_id=?) AND (? IS NULL OR COALESCE(r.network,'unknown') IN (?,'unknown','')) LIMIT 1`,
             round?.id ?? -1,
-            roomId,
+            roomId ?? null,
+            roomId ?? null,
+            network ?? null,
+            network ?? null,
           ),
         ))
     )
       throw new RetryReceive("sync_applying");
     const state = this.#state();
-    if (state.recovery || this.#coverageGap(roomId)) throw new RetryReceive("coverage_gap");
+    if (state.recovery || this.#coverageGap(roomId, network))
+      throw new RetryReceive("coverage_gap");
     return state.coverage_anchor ?? 0;
   }
 
-  async changes(input: Parameters<InboxJournal["changes"]>[0]) {
-    return this.#journal.changes(input, this.#readBoundary(input.roomId));
+  async changes(input: Parameters<InboxJournal["changes"]>[0], network?: string) {
+    return this.storage.transactionSync(() =>
+      this.#journal.changes(input, this.#readBoundary(input.roomId, network), network),
+    );
+  }
+
+  journalRetentionFloor() {
+    return this.#journal.retentionFloor();
+  }
+
+  receiveRounds() {
+    return {
+      sync: this.#receive.round("sync")?.phase ?? null,
+      directory: this.#receive.round("directory")?.phase ?? null,
+    };
+  }
+
+  pruneLocalRetention(now: number): boolean {
+    return this.storage.transactionSync(() => {
+      const more = this.#journal.prune(now);
+      this.storage.sql.exec("DELETE FROM sent_watch WHERE until_at<?", now - 7 * 86_400_000);
+      this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
+      this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
+      return more;
+    });
   }
 
   async latest(input: Parameters<InboxJournal["latest"]>[0]) {
     return this.#journal.latest(input, this.#readBoundary(input.roomId));
   }
 
-  #coverageGap(roomId?: string) {
+  #coverageGap(roomId?: string, network?: string) {
     return selectOne(
       this.storage.sql.exec<OldestGap>(
         `
@@ -503,9 +531,13 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         WHERE (j.detached=1 OR (r.phase<>'capture' AND r.kind='sync' AND g.state<>'closed'))
         UNION ALL
         SELECT room_id,event_id,opened_at,'unresolved_event_verification','blocked' FROM coverage_verification
-      ) WHERE (? IS NULL OR room_id=?) ORDER BY opened_at,room_id LIMIT 1`,
+      ) gaps WHERE (? IS NULL OR room_id=?)
+        AND (? IS NULL OR COALESCE((SELECT network FROM rooms WHERE room_id=gaps.room_id),'unknown') IN (?,'unknown',''))
+        ORDER BY opened_at,room_id LIMIT 1`,
         roomId ?? null,
         roomId ?? null,
+        network ?? null,
+        network ?? null,
       ),
     );
   }
@@ -704,13 +736,8 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
       return;
     }
     if (job.kind === "maintenance") {
-      this.storage.transactionSync(() => {
-        const more = this.#journal.prune(now);
-        this.storage.sql.exec("DELETE FROM sent_watch WHERE until_at<?", now - 7 * 86_400_000);
-        this.storage.sql.exec("DELETE FROM bridge_receipt WHERE at<?", now - 7 * 86_400_000);
-        this.storage.sql.exec("DELETE FROM bridge_candidate WHERE expires_at<=?", now);
-        this.#setJob("maintenance", now + (more ? continuation : minute), 0);
-      });
+      const more = this.pruneLocalRetention(now);
+      this.#setJob("maintenance", now + (more ? continuation : minute), 0);
       if (state.mode === "live") await this.options.maintain?.();
       return;
     }

@@ -107,7 +107,19 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     const writer = this.account.writer("linear");
     if (!writer.userId || writer.generation !== input.expectedGeneration || !writer.verified)
       return { state: "unavailable" };
-    return this.read(pathFor(writer.userId, input));
+    const path = pathFor(writer.userId, input);
+    const read = await this.read(path);
+    const current = this.account.writer("linear");
+    if (
+      !current.verified ||
+      current.userId !== writer.userId ||
+      current.deviceId !== writer.deviceId ||
+      current.generation !== writer.generation ||
+      current.directoryRevision !== writer.directoryRevision ||
+      read.state === "unavailable"
+    )
+      return { state: "unavailable" };
+    return { ...read, reservation: this.reservation(path) ? "present" : "missing" };
   }
 
   async publishMetadata(input: MetadataWrite) {
@@ -138,29 +150,38 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     const digest = payloadHash(wire);
     this.active.add(path);
     try {
-      const [pending] = this.db.sql.exec<{ digest: string }>(
-        "SELECT digest FROM inbox_metadata_attempt WHERE path = ?",
-        path,
-      );
+      const pending = this.reservation(path);
+      let replay = false;
       if (pending) {
         const back = await this.read(path);
-        if (!this.matches(back, pending.digest)) return "unknown";
-        this.clear(path);
-        if (pending.digest === digest) return "verified";
+        if (this.matches(back, pending.digest)) {
+          this.clear(path);
+          if (pending.digest === digest) return "verified";
+        } else {
+          if (
+            pending.digest !== digest ||
+            back.state === "unavailable" ||
+            !this.mayWrite(writer, input)
+          )
+            return "unknown";
+          replay = true;
+        }
       }
       if (!this.mayWrite(writer, input)) return "not_attempted";
-      const before = await this.read(path);
-      if (!this.mayWrite(writer, input) || before.state === "unavailable") return "not_attempted";
-      if (this.matches(before, digest)) return "verified";
-      this.db.sql.exec(
-        "INSERT INTO inbox_metadata_attempt (path, digest) VALUES (?, ?)",
-        path,
-        digest,
-      );
+      if (!replay) {
+        const before = await this.read(path);
+        if (!this.mayWrite(writer, input) || before.state === "unavailable") return "not_attempted";
+        if (this.matches(before, digest)) return "verified";
+        this.db.sql.exec(
+          "INSERT INTO inbox_metadata_attempt (path, digest) VALUES (?, ?)",
+          path,
+          digest,
+        );
+      }
       let refused = false;
       try {
         // The DO output gate makes the reservation durable before this fetch leaves.
-        await this.matrix.request("PUT", path, input.record);
+        await this.matrix.request("PUT", path, JSON.parse(wire) as JsonObject);
       } catch (error) {
         const status = httpStatus(error);
         refused = status >= 400 && status < 500 && status !== 429;
@@ -170,7 +191,7 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
         this.clear(path);
         return "verified";
       }
-      if (refused) {
+      if (refused && !replay) {
         this.clear(path);
         return "not_attempted";
       }
@@ -178,6 +199,15 @@ export class CheckedMetadataWriter implements MetadataPublisher, MetadataAccount
     } finally {
       this.active.delete(path);
     }
+  }
+
+  private reservation(path: string) {
+    return Array.from(
+      this.db.sql.exec<{ digest: string }>(
+        "SELECT digest FROM inbox_metadata_attempt WHERE path = ?",
+        path,
+      ),
+    )[0];
   }
 
   private mayWrite(expected: InboxWriter, input: MetadataFence) {

@@ -36,12 +36,32 @@ export class GrokRelayCore {
     return this.runtime.now();
   }
 
-  importLegacy(dataset: string, files: JsonObject, head: number) {
+  importLegacy(dataset: string, files: JsonObject, head: number, validateOnly = false) {
     if (this.runtime.enabled || this.processing || this.runtime.running.size)
       throw new Error("Grok relay must be fenced before migration");
     return importLegacyState(() =>
-      importLegacy(this.store, dataset, files, this.ports.team, head, this.now()),
+      importLegacy(this.store, dataset, files, this.ports.team, head, this.now(), validateOnly),
     );
+  }
+
+  abortLegacy(dataset: string) {
+    if (this.runtime.enabled || this.processing || this.runtime.running.size)
+      throw new Error("Grok must be fenced before aborting migration");
+    if (this.store.get("relay_meta", "legacyDataset") !== dataset) return;
+    this.store.atomic(() => {
+      for (const table of [
+        "route",
+        "retired",
+        "mirror",
+        "outbox",
+        "budget_send",
+        "budget_extension",
+        "hermes_sent",
+      ])
+        this.store.storage.exec("DELETE FROM " + table);
+      this.store.delete("relay_meta", "start");
+      this.store.delete("relay_meta", "legacyDataset");
+    });
   }
 
   exportLegacy() {

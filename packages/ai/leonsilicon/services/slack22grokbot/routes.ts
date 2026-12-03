@@ -540,7 +540,7 @@ export class RelayRoutes {
       throw new Refusal("Grok relay was fenced during retirement");
     this.store.put("operation", id, { generation }, "roster-pending", this.runtime.now());
     try {
-      await this.ports.roster.remove(route.rosterId);
+      await this.ports.roster.remove(route.rosterId, route.name);
     } catch {
       if ((await this.ports.roster.list()).some((item) => item.id === route.rosterId))
         return "its deletion receipt is unresolved";

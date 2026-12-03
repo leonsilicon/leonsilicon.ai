@@ -73,8 +73,10 @@ export function relayWake(
 }
 
 /** Preserve the signed bytes through UTF-8 decoding and bound the opt-in event path. */
-export async function readRelayEventBody(request: Request): Promise<string | null> {
-  const max = 256 * 1024;
+export async function readRelayEventBody(
+  request: Request,
+  max = 256 * 1024,
+): Promise<string | null> {
   const reader = request.body?.getReader();
   if (!reader) return null;
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

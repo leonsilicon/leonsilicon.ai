@@ -40,6 +40,7 @@ interface Env {
   SLACK_PUPPET_CODEX_APP_USERS?: string;
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
   SLACK_PUPPET_GROK_MARKER_TOKEN?: string;
+  SLACK_PUPPET_GROK_RELAY_TOKEN?: string;
   SLACK_PUPPET_MARKER_CHANNELS?: string;
   SLACK_PUPPET_MARKER_WRITERS?: string;
 }
@@ -69,7 +70,14 @@ function build(env: Env): (request: Request) => Promise<Response> {
     hermesUserId: env.SLACK_HERMES_USER_ID,
     relayTeam: env.SLACK_PUPPET_RELAY_TEAM,
   });
-  return createHandler({ ...config, grokMarkerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN }, service);
+  return createHandler(
+    {
+      ...config,
+      grokMarkerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN,
+      grokRelayToken: env.SLACK_PUPPET_GROK_RELAY_TOKEN,
+    },
+    service,
+  );
 }
 
 export default {

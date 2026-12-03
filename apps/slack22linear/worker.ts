@@ -90,6 +90,7 @@ interface Env {
   LINEAR_SYNC_SLACK_SIGNING_SECRET?: string;
   /** Relay delivery is gated by the configured Slack workspace and each private binding. */
   SLACK_RELAY_TEAM_ID?: string;
+  SLACK_RELAY_ALLOW_CHALLENGE?: string;
   SLACK22GROKBOT?: SlackThreadWakeSink;
   BEEPER_SLACK_EVENTS?: SlackThreadWakeSink;
   /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
@@ -204,22 +205,22 @@ function metadataAuthorized(request: Request, token?: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const page = await serveSite(request, env.ASSETS);
     if (page) return page;
     const url = new URL(request.url);
     const now = Date.now();
 
     if (request.method === "GET" && url.pathname === "/healthz") {
+      if (relayWorkspace(env) && !authorized(request, env))
+        return json({ ok: true, service: "linear-slack-sync" });
       const status = await (await stub(env).fetch(new Request("https://sync/health"))).json();
       return json(status, (status as { ok: boolean }).ok ? 200 : 503);
     }
 
     if (request.method === "POST" && url.pathname === "/slack/events") {
       const team = relayWorkspace(env);
-      const body = team
-        ? await readRelayEventBody(request).catch(() => undefined)
-        : await request.text();
+      const body = await readRelayEventBody(request).catch(() => undefined);
       if (body === undefined) return json({ error: "invalid event body" }, 400);
       if (body === null) return json({ error: "invalid event size" }, 413);
       const secret = env.LINEAR_SYNC_SLACK_SIGNING_SECRET;
@@ -234,20 +235,24 @@ export default {
       if (team && secret && !(await signed())) return json({ error: "bad signature" }, 401);
       type Envelope = Record<string, unknown> & { event_id?: string; event?: SlackEventPayload };
       let payload: Envelope;
-      if (team) {
-        try {
-          payload = JSON.parse(body) as Envelope;
-        } catch {
-          return json({ error: "invalid JSON" }, 400);
-        }
-        if (!payload || typeof payload !== "object" || Array.isArray(payload))
-          return json({ error: "invalid event" }, 400);
-      } else {
+      try {
         payload = JSON.parse(body) as Envelope;
+      } catch {
+        return json({ error: "invalid JSON" }, 400);
       }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload))
+        return json({ error: "invalid event" }, 400);
       // Keep the unsigned URL verification used while creating the existing Slack app.
       if (secret && !team && !(await signed())) return json({ error: "bad signature" }, 401);
-      if (payload.type === "url_verification") return json({ challenge: payload.challenge });
+      if (payload.type === "url_verification") {
+        if (
+          (team && env.SLACK_RELAY_ALLOW_CHALLENGE !== "true") ||
+          typeof payload.challenge !== "string" ||
+          payload.challenge.length > 512
+        )
+          return json({ error: "verification unavailable" }, 403);
+        return json({ challenge: payload.challenge });
+      }
       if (!secret) return json({ error: "not configured" }, 503);
       const config = loadConfig(env as Record<string, string | undefined>);
       if (payload.type === "event_callback" && payload.event) {
@@ -260,20 +265,32 @@ export default {
             ? enqueue(env, `slack:${payload.event_id}`, "slack", payload.event)
             : undefined;
         const hint = team ? relayWake(payload, event, team) : null;
-        const fanout = hint
-          ? relays
-              .filter((relay) => relay !== hint.skip && relaySink(env, relay))
-              .map((relay) =>
-                enqueue(env, `relay:${relay}:${hint.wake.eventId}`, `relay-${relay}`, hint.wake),
-              )
-          : [];
-        await Promise.all([sync, feed ? enqueueWaker(env, event) : undefined, ...fanout]);
+        if (hint) {
+          const optional = Promise.allSettled(
+            relays
+              .filter((relay) => relay !== hint.skip)
+              .map(async (relay) => {
+                if (await relaySink(env, relay)?.canReceiveSlack?.())
+                  await enqueue(
+                    env,
+                    `relay:${relay}:${hint.wake.eventId}`,
+                    `relay-${relay}`,
+                    hint.wake,
+                  );
+              }),
+          );
+          if (ctx) ctx.waitUntil(optional);
+          else await optional;
+        }
+        await Promise.all([sync, feed ? enqueueWaker(env, event) : undefined]);
       }
       return json({ ok: true });
     }
 
     if (request.method === "POST" && url.pathname === "/linear/webhook") {
-      const body = await request.text();
+      const body = await readRelayEventBody(request, 1024 * 1024).catch(() => undefined);
+      if (body === undefined) return json({ error: "invalid event body" }, 400);
+      if (body === null) return json({ error: "invalid event size" }, 413);
       if (
         !(await verifyLinear(
           env.LINEAR_WEBHOOK_SECRET,

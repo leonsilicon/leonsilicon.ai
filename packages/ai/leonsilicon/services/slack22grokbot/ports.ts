@@ -3,6 +3,7 @@ import type {
   Clock,
   GrokAdmin,
   GrokSender,
+  GrokSendIntent,
   InboxService,
   JsonObject,
   LinearMetadataSnapshot,
@@ -31,6 +32,7 @@ export interface RepairHost {
 export interface RelayPorts {
   inbox: InboxService;
   sender: GrokSender;
+  reserveSend?(input: GrokSendIntent): Promise<void>;
   slack: SlackPuppet;
   roster: GrokAdmin;
   issues?: () => Promise<LinearMetadataSnapshot>;

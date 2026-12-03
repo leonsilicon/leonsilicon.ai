@@ -143,8 +143,8 @@ export function grokAdmin(upstream: Upstream): GrokAdmin {
       }
       return answer.bots as GrokRosterBot[];
     },
-    async remove(id) {
-      await rosterCall(upstream, "grok_bot_delete", { bot: id });
+    async remove(id, expectedTaskName) {
+      await rosterCall(upstream, "grok_bot_delete", { bot: id, expectedTaskName });
     },
     cards: (track) => request(upstream, "/cards", { track }),
     answer: (input) => request(upstream, "/cards/answer", input),

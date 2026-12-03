@@ -72,6 +72,12 @@ void test(
     const local = await listenLocal(async (request) => {
       const path = new URL(request.url).pathname;
       if (path.startsWith("/_matrix/")) return matrix.handle(request);
+      if (path === "/linear/matrix/issue-metadata/retirement") {
+        const target = (await request.json()) as JsonObject;
+        assert.equal(target.team, ws);
+        const issue = fakes.linear.snapshot.records.find((row) => row.channelId === target.channel);
+        return Response.json({ statusType: issue?.statusType ?? null });
+      }
       if (path === "/slack/api/chat.postMessage") {
         const post = (await request.clone().json()) as JsonObject;
         if (isRecord(post.metadata) && post.metadata.event_type === "grok_card_approval")
@@ -288,6 +294,16 @@ void test(
       await runtime.stop();
       runtime = await harness.start(options);
       const ts = String(Math.floor(Date.now() / 1000));
+      const blocks = cards[0]?.blocks;
+      assert.ok(Array.isArray(blocks));
+      const button = blocks
+        .flatMap((block) =>
+          isRecord(block) && Array.isArray(block.elements) ? block.elements : [],
+        )
+        .find(
+          (element: unknown) => isRecord(element) && element.action_id === "grok_bot_card_option_0",
+        );
+      assert.ok(isRecord(button) && typeof button.value === "string");
       const callback = {
         type: "block_actions",
         team: { id: ws },
@@ -300,7 +316,7 @@ void test(
         actions: [
           {
             action_id: "grok_bot_card_option_0",
-            value: JSON.stringify({ k: cardKey, o: "go" }),
+            value: button.value,
             action_ts: ts + ".000100",
           },
         ],
@@ -428,7 +444,7 @@ function migrationAdmin(
 
 void test(
   "assembled admin stages and fences a Go fixture, compares shadow and reverse-exports progress across restart",
-  { timeout: 120_000 },
+  { timeout: 175_000 },
   async () => {
     let matrix: FakeHomeserver;
     const local = await listenLocal((req) => matrix.handle(req));
@@ -445,7 +461,10 @@ void test(
     const rollback = join(dir, "rollback");
     const oldDevice = "OLD-FIXTURE-DEVICE";
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = {
+        configs: await configs(local.origin, dir, {}, true),
+        readyTimeoutMs: 50_000,
+      };
       let runtime = await harness.start(options);
       const control = migrationAdmin(() => runtime);
       const state = () => json<InboxAdminStatus>(runtime, "/admin/status");
@@ -613,6 +632,29 @@ void test(
       runtime = await harness.start(options);
       await assert.rejects(promoteBundle(control, old, generation, fenceAt - 1));
       assert.equal((await state()).journalHead, 5);
+      await assert.rejects(promoteBundle(control, old, generation, fenceAt));
+      const interrupted = (await state()) as InboxAdminStatus & {
+        migrationProgress?: {
+          dataset: string;
+          active: boolean;
+          sinks: { name: string; phase: string }[];
+        };
+      };
+      assert.equal(interrupted.journalHead, 5);
+      assert.equal(interrupted.migrationProgress?.active, true);
+      const dataset = interrupted.migrationProgress!.dataset;
+      assert.deepEqual(interrupted.migrationProgress?.sinks, [
+        { name: "discord2slack", phase: "applied" },
+        { name: "instagram2slack", phase: "started" },
+      ]);
+      await runtime.stop();
+      options.configs = await configs(local.origin, dir);
+      runtime = await harness.start(options);
+      const abort = () =>
+        json(runtime, `/admin/import/${dataset}/abort`, "POST", { expectedGeneration: generation });
+      assert.deepEqual(await abort(), { dataset, restored: true });
+      assert.deepEqual(await abort(), { dataset, restored: true });
+      assert.equal((await state()).journalHead, 5);
       const promoted = await promoteBundle(control, old, generation, fenceAt);
       assert.equal(promoted.state, "promoted");
       assert.deepEqual(await promoteBundle(control, old, generation, fenceAt), promoted);
@@ -774,7 +816,7 @@ async function completeTransfer(
   return generation + 1;
 }
 
-async function configs(origin: string, dir: string, pins: JsonObject = {}) {
+async function configs(origin: string, dir: string, pins: JsonObject = {}, failImport = false) {
   const inbox = {
     ...worker("beeper-inbox", app("./entry.ts")),
     ...objects({ ACCOUNT: "BeeperAccount", CODEX: "CodexRelay", LINEAR: "LinearMetadata" }),
@@ -811,11 +853,14 @@ async function configs(origin: string, dir: string, pins: JsonObject = {}) {
     ],
   };
   const feeds = {
-    ...worker("beeper-to-slack", app("../../beeper-to-slack/worker.ts")),
+    ...worker(
+      "beeper-to-slack",
+      app(failImport ? "./feed-peer.ts" : "../../beeper-to-slack/worker.ts"),
+    ),
     ...objects({ SLACK_FEEDS: "SlackFeed" }),
     vars: { SLACK_BOT_TOKEN: "offline-slack", OPENAI_API_KEY: "offline-decisions" },
     services: [
-      service("BEEPER_INBOX", "beeper-inbox", "InboxService"),
+      service("BEEPER_INBOX", "beeper-inbox", "BeeperFeedReader"),
       service("FEED_UPSTREAM", "assembly-fakes"),
     ],
   };
@@ -843,6 +888,7 @@ async function configs(origin: string, dir: string, pins: JsonObject = {}) {
     services: [
       service("BEEPER_INBOX", "beeper-inbox", "GrokInbox"),
       service("BEEPER_GROK_SENDER", "beeper-inbox", "GrokSender"),
+      service("BEEPER_GROK_RESERVATIONS", "beeper-inbox", "GrokSendReservations"),
       service("SLACK_PUPPET", "assembly-fakes"),
       service("GROK_ROSTER", "assembly-fakes"),
       service("LINEAR_METADATA", "assembly-fakes"),

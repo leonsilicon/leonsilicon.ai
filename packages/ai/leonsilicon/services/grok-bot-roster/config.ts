@@ -1,6 +1,7 @@
 export interface RosterConfig {
   /** Bearer token MCP clients must send (at least 40 characters). */
   token: string;
+  relayToken?: string;
   /** The public origin; a browser request from any other Origin is refused. */
   publicOrigin: string;
 }
@@ -12,6 +13,10 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): R
     throw new Error("GROK_BOT_ROSTER_MCP_TOKEN must be a strong token (40+ characters)");
   return {
     token,
+    relayToken:
+      env.GROK_ROSTER_RELAY_TOKEN !== token && (env.GROK_ROSTER_RELAY_TOKEN?.length ?? 0) >= 40
+        ? env.GROK_ROSTER_RELAY_TOKEN
+        : undefined,
     publicOrigin: new URL(
       env.GROK_BOT_ROSTER_PUBLIC_ORIGIN ?? "https://grokbot-admin.leonsilicon.ai",
     ).origin,
