@@ -2,7 +2,7 @@ import { readBoundedJson, type SlackThreadWake } from "@-/ai.leonsilicon.service
 import worker from "#worker";
 import { BeeperSlackEvents } from "#worker";
 import type { BeeperFeedReader, GrokInbox } from "#worker";
-import type { Settings } from "#config";
+import { codexObject, type Settings } from "#config";
 export {
   BeeperAccount,
   CodexRelay,
@@ -48,6 +48,22 @@ export default {
           (await readBoundedJson(request, 4_096)) as SlackThreadWake,
         ),
       );
+    if (url.pathname === "/fixture/aged-codex" && request.method === "POST") {
+      const relay = codexObject(env);
+      const at = Math.floor((Date.now() - 8 * 86_400_000) / 1000);
+      const thread = {
+        team: env.BEEPER_SLACK_TEAM_ID!,
+        channel: "C00000001",
+        root: at + ".000001",
+      };
+      const ts = at + ".000002";
+      await relay.importLegacy(
+        "fixture-aged-codex",
+        [{ ...thread, room: "!fixture:example.test", ready: 1 }],
+        [{ ...thread, ts, text: "Private expired reply fixture", due: Date.now() }],
+      );
+      return Response.json({ ...thread, ts });
+    }
     if (url.pathname === "/fixture/watchdog" && request.method === "POST") {
       await worker.scheduled({}, env);
       return new Response(null, { status: 204 });

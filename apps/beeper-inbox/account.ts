@@ -1451,7 +1451,7 @@ export class BeeperAccount extends DurableObject<Settings> {
   }
 
   async maintainMigrationRetention() {
-    if (!this.#setup() || this.#changing || this.#exporting) return;
+    if (!this.#setup() || this.#changing || this.#exporting || this.#receives) return;
     const now = Date.now();
     this.#controller().pruneLocalRetention(now);
     if (

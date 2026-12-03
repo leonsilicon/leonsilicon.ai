@@ -672,7 +672,11 @@ export default {
     await Promise.all([
       account.maintainMigrationRetention(),
       (async () => {
-        if ((await account.mode()).mode === "off") return;
+        const { mode, generation } = await account.mode();
+        if (mode === "off") {
+          if (generation > 0) await codexObject(env).rearm();
+          return;
+        }
         await Promise.all([account.rearm(), codexObject(env).rearm(), linearObject(env).rearm()]);
       })(),
     ]);

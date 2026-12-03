@@ -1829,6 +1829,71 @@ void test(
 );
 
 void test(
+  "assembled off watchdog expires a parked Codex body across restart",
+  { timeout: 100_000 },
+  async () => {
+    let matrix: FakeHomeserver;
+    let calls = 0;
+    const local = await listenLocal((request) => {
+      calls++;
+      return matrix.handle(request);
+    });
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-codex-expiry-"));
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      await verify(runtime, matrix);
+      const shadow = await json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", {
+        mode: "shadow",
+        expectedGeneration: 0,
+      });
+      const off = await json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", {
+        mode: "off",
+        expectedGeneration: shadow.generation,
+      });
+      const scope = await json<JsonObject>(runtime, "/fixture/aged-codex", "POST", {});
+      await runtime.stop();
+      runtime = await harness.start(options);
+      const replies = async () =>
+        (
+          await json<{
+            consumers: {
+              slack22chatgpt: {
+                pendingReplies: number;
+                parkedReplies: number;
+                parked: { ts: string; reason: string }[];
+              };
+            };
+          }>(runtime, "/admin/status")
+        ).consumers.slack22chatgpt;
+      assert.equal((await replies()).pendingReplies, 1);
+      const before = calls;
+      assert.equal((await http(runtime, "/fixture/watchdog", "POST", {})).status, 204);
+      const after = await replies();
+      assert.equal(after.pendingReplies, 0);
+      assert.equal(after.parkedReplies, 1);
+      assert.equal(after.parked[0].ts, scope.ts);
+      assert.equal(after.parked[0].reason, "payload_expired");
+      const resolve = (input: JsonObject) =>
+        json<{ resolved: boolean }>(runtime, "/admin/codex/resolve-expired", "POST", {
+          ...input,
+          expectedGeneration: off.generation,
+        });
+      assert.deepEqual(await resolve({ ...scope, ts: "1800000000.000009" }), { resolved: false });
+      assert.deepEqual(await resolve(scope), { resolved: true });
+      assert.equal((await replies()).parkedReplies, 0);
+      assert.equal(calls, before);
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+void test(
   "assembled workerd measures retained journal promotion",
   { timeout: 180_000 },
   async (t) => {
