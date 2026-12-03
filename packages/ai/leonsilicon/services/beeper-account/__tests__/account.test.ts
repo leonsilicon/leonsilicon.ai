@@ -1260,6 +1260,44 @@ void test("a delayed shadow capture keeps its original plaintext retention deadl
   );
 });
 
+void test("review reproduction: a late edit brings an expired plaintext original back into shadow storage", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+
+  const original = "$expired-original";
+  const edit = "$late-edit";
+  const originalText = "expired placeholder";
+  f.say(original, originalText);
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(
+    (await f.account.changes({ after: 0, roomId: room })).entries[0]?.text,
+    originalText,
+  );
+
+  f.clock.advance(7 * 86_400_000 + 1);
+  f.account.pruneLocalRetention(f.clock.now());
+  const basePayload = () =>
+    f.database
+      .prepare("SELECT payload FROM journal_message_source WHERE original_id=? AND source_id=?")
+      .get(original, original)?.payload;
+  assert.equal(basePayload(), undefined);
+
+  f.say(edit, "late edit placeholder", room, sender, {
+    "m.relates_to": { rel_type: "m.replace", event_id: original },
+    "m.new_content": { msgtype: "m.text", body: "late edit placeholder" },
+  });
+  await f.account.requestSync({ reason: "tool" });
+  assert.match(String(basePayload()), /expired placeholder/);
+
+  const client = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+  await client.redact(room, edit, "redact-late-edit");
+  await f.account.requestSync({ reason: "tool" });
+  const entries = (await f.account.changes({ after: 0, roomId: room })).entries;
+  assert.equal(entries.find(({ eventId }) => eventId === original)?.text, originalText);
+});
+
 for (const detached of [false, true]) {
   void test(`${detached ? "detached" : "in-round"} gap replay preserves receipt time and expires lost coverage`, async (t) => {
     const f = setup();
