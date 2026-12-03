@@ -260,7 +260,7 @@ export class Journal {
   }
 
   /** Called in the same transaction as source deduplication and the staged-event checkpoint. */
-  record(message: JournalMessage, receivedAt: number): void {
+  record(message: JournalMessage, receivedAt: number, now: number): void {
     const {
       eventId,
       roomId,
@@ -276,9 +276,15 @@ export class Journal {
     } = message;
     const text = this.redactText(originalText);
     const html = originalHtml === null ? null : this.redactText(originalHtml);
-    const old = this.#find(eventId);
+    let old = this.#find(eventId);
     if (old && (old.roomId !== roomId || old.sender !== sender || old.redacted)) return;
     if (!replaces && this.#expiredOrigin(roomId, eventId)) return;
+    if (replaces && old && old.receivedAt <= now - beeperDataRetention.journalMs) {
+      // A new edit has its own receipt time even when maintenance has yet to retire its original.
+      this.#evict(old, true, this.position("transfer_head"));
+      this.#advanceFloor(old.rev);
+      old = undefined;
+    }
     if (!this.rememberSource(message)) return;
     if (old && receivedAt < old.receivedAt)
       this.storage.sql.exec(
@@ -615,6 +621,45 @@ export class Journal {
     return boundedEntries(rows, limit).entries.reverse();
   }
 
+  #advanceFloor(rev: number) {
+    this.storage.sql.exec(
+      "INSERT INTO journal_meta VALUES ('floor',?) ON CONFLICT (key) DO UPDATE SET value=MAX(value,excluded.value)",
+      rev,
+    );
+  }
+
+  #evict(
+    row: Pick<Row, "seq" | "rev" | "eventId" | "roomId" | "receivedAt">,
+    expired: boolean,
+    transferHead: number,
+  ) {
+    const { sql } = this.storage;
+    if (expired)
+      sql.exec(
+        "INSERT OR IGNORE INTO journal_expired_origin VALUES (?,?,?)",
+        row.roomId,
+        row.eventId,
+        row.receivedAt,
+      );
+    sql.exec(
+      `INSERT INTO journal_room_floor VALUES (?,?) ON CONFLICT(room_id)
+       DO UPDATE SET rev=MAX(rev,excluded.rev)`,
+      row.roomId,
+      row.rev,
+    );
+    sql.exec("DELETE FROM pending_key WHERE event_id=?", row.eventId);
+    if (row.seq <= transferHead)
+      sql.exec(
+        "INSERT OR REPLACE INTO journal_eviction VALUES (?,?,?)",
+        row.eventId,
+        row.seq,
+        row.rev,
+      );
+    sql.exec("DELETE FROM journal_message_source WHERE original_id=?", row.eventId);
+    sql.exec("DELETE FROM journal_source_truncated WHERE original_id=?", row.eventId);
+    sql.exec("DELETE FROM journal WHERE seq=?", row.seq);
+  }
+
   prune(now: number): boolean {
     const cutoff = now - beeperDataRetention.journalMs;
     const spill =
@@ -625,14 +670,9 @@ export class Journal {
         ),
       )?.seq ?? 0;
     const rows = [
-      ...this.storage.sql.exec<{
-        seq: number;
-        rev: number;
-        event_id: string;
-        room_id: string;
-        received_at: number;
-      }>(
-        "SELECT seq,rev,event_id,room_id,received_at FROM journal WHERE received_at<=? OR seq<=? LIMIT 500",
+      ...this.storage.sql.exec<Pick<Row, "seq" | "rev" | "eventId" | "roomId" | "receivedAt">>(
+        `SELECT seq,rev,event_id AS eventId,room_id AS roomId,received_at AS receivedAt
+         FROM journal WHERE received_at<=? OR seq<=? LIMIT 500`,
         cutoff,
         spill,
       ),
@@ -640,36 +680,10 @@ export class Journal {
     let floor = this.position("floor");
     const transferHead = this.position("transfer_head");
     for (const row of rows) {
-      if (row.received_at <= cutoff)
-        this.storage.sql.exec(
-          "INSERT OR IGNORE INTO journal_expired_origin VALUES (?,?,?)",
-          row.room_id,
-          row.event_id,
-          row.received_at,
-        );
-      this.storage.sql.exec(
-        `INSERT INTO journal_room_floor VALUES (?,?) ON CONFLICT(room_id)
-        DO UPDATE SET rev=MAX(rev,excluded.rev)`,
-        row.room_id,
-        row.rev,
-      );
-      this.storage.sql.exec("DELETE FROM pending_key WHERE event_id=?", row.event_id);
-      if (row.seq <= transferHead)
-        this.storage.sql.exec(
-          "INSERT OR REPLACE INTO journal_eviction VALUES (?,?,?)",
-          row.event_id,
-          row.seq,
-          row.rev,
-        );
-      this.storage.sql.exec("DELETE FROM journal_message_source WHERE original_id=?", row.event_id);
-      this.storage.sql.exec(
-        "DELETE FROM journal_source_truncated WHERE original_id=?",
-        row.event_id,
-      );
-      this.storage.sql.exec("DELETE FROM journal WHERE seq=?", row.seq);
+      this.#evict(row, row.receivedAt <= cutoff, transferHead);
       floor = Math.max(floor, row.rev);
     }
-    this.storage.sql.exec("INSERT OR REPLACE INTO journal_meta VALUES ('floor',?)", floor);
+    this.#advanceFloor(floor);
     this.storage.sql.exec(
       "DELETE FROM event_seen WHERE rowid IN (SELECT rowid FROM event_seen WHERE ts<? LIMIT 1000)",
       cutoff,

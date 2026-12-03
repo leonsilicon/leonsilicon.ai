@@ -49,7 +49,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 
 ## Checked admin and migration helpers
 
-Load these helpers in the operator shell in the Stage 2 checkout before transferring the writer. Keep the shadow comparison and approved operator export from Stage 1 available in `PRIVATE_RUN` for audit.
+Load these helpers in the operator shell in the Stage 2 checkout before transferring the writer. Keep the shadow comparison and approved operator export from Stage 1 available in `PRIVATE_RUN` for audit. A Worker export expires at its oldest included journal row’s seven-day deadline or after one hour, whichever comes first. Retry an expired export into a fresh private destination and audit that snapshot.
 
 ```bash
 # Checked mode commands

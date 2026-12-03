@@ -25,9 +25,20 @@ export class BeeperAccount extends Account {
     };
   }
 
-  async retentionFixture(age: boolean) {
+  async snapshotFixture(dataset: string) {
+    return this.ctx.storage.sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM migration_snapshot WHERE dataset=?",
+        dataset,
+      )
+      .one().count;
+  }
+
+  async retentionFixture(age: boolean, receivedAt?: number) {
     const { sql } = this.ctx.storage;
-    if (age) {
+    if (receivedAt !== undefined) {
+      sql.exec("UPDATE journal SET received_at=? WHERE event_id='$shadow-member'", receivedAt);
+    } else if (age) {
       const at = Date.now() - 8 * 86_400_000;
       sql.exec("UPDATE journal SET received_at=? WHERE event_id='$shadow-member'", at);
       sql.exec("UPDATE room_key_age SET first_seen_at=?,last_used_at=?", at, at);
@@ -58,10 +69,23 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/fixture/shadow-storage")
       return Response.json(await env.ACCOUNT.getByName("account").storageFixture());
-    if (url.pathname === "/fixture/shadow-retention")
+    if (url.pathname === "/fixture/shadow-snapshot")
       return Response.json(
-        await env.ACCOUNT.getByName("account").retentionFixture(request.method === "POST"),
+        await env.ACCOUNT.getByName("account").snapshotFixture(
+          url.searchParams.get("dataset") ?? "",
+        ),
       );
+    if (url.pathname === "/fixture/shadow-storage")
+      return Response.json(await env.ACCOUNT.getByName("account").storageFixture());
+    if (url.pathname === "/fixture/shadow-retention") {
+      const receivedAt = url.searchParams.get("receivedAt");
+      return Response.json(
+        await env.ACCOUNT.getByName("account").retentionFixture(
+          request.method === "POST",
+          receivedAt === null ? undefined : Number(receivedAt),
+        ),
+      );
+    }
     if (url.pathname === "/fixture/shadow-capabilities") {
       const attempts = await Promise.allSettled([
         env.FIXTURE_FEED_READ.feedChanges("discord2slack", { after: 0 }),
