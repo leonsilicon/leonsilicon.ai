@@ -1,0 +1,1180 @@
+import assert from "node:assert/strict";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  feedNames,
+  isRecord,
+  type InboxAdminStatus,
+  type InboxAdmin,
+  type JsonObject,
+  type JsonValue,
+  type MatrixSession,
+} from "@-/ai.leonsilicon.services.beeper-contracts";
+import {
+  createFakeUpstreams,
+  createWorkerdHarness,
+  waitForAbort,
+  listenLocal,
+  type WorkerdInstance,
+} from "@-/ai.leonsilicon.testing.beeper-integrations";
+import {
+  createFakeHomeserver,
+  type FakeHomeserver,
+} from "@-/ai.leonsilicon.testing.matrix-homeserver";
+import {
+  auditBundle,
+  exportGo,
+  exportWorker,
+  prepareRollback,
+  promoteBundle,
+  stageImport,
+} from "@-/ai.leonsilicon.services.beeper-migration";
+import { columns } from "@-/ai.leonsilicon.services.beeper-migration/wire";
+
+const adminToken = "offline-admin";
+const agentToken = "offline-agent";
+const ws = "T00000001";
+const grokApp = "A0GROK00001";
+const slackOwner = "U0LEON00001";
+const signingSecret = "offline-slack-signature";
+const routeToken = "offline-route-token";
+const accountOrigin = "https://beeper-inbox.invalid";
+const networks = ["discord", "instagram", "linkedin", "reddit", "wechat", "whatsapp", "x"];
+const app = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+
+void test(
+  "assembled Grok handoff, signed card and retirement plus Codex wake recover across workerd restart",
+  { timeout: 140_000 },
+  async () => {
+    const fakes = createFakeUpstreams();
+    let matrix: FakeHomeserver;
+    const grokChannel = fakes.slack.addChannel("grok-task");
+    const grokRoot = fakes.slack.post(grokChannel.id, "Grok task root");
+    const codexChannel = fakes.slack.addChannel("codex-task");
+    const codexRoot = fakes.slack.post(codexChannel.id, "Codex task root");
+    const grokThread = { team: ws, channel: grokChannel.id, root: grokRoot.ts };
+    const codexThread = { team: ws, channel: codexChannel.id, root: codexRoot.ts };
+    const codexReplies: {
+      ts: string;
+      actor: string;
+      principal: string;
+      text: string;
+      files: string[];
+    }[] = [];
+    const cards: JsonObject[] = [];
+    const local = await listenLocal(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path.startsWith("/_matrix/")) return matrix.handle(request);
+      if (path === "/slack/api/chat.postMessage") {
+        const post = (await request.clone().json()) as JsonObject;
+        if (isRecord(post.metadata) && post.metadata.event_type === "grok_card_approval")
+          cards.push(post);
+      }
+      if (path === "/grok/mcp") {
+        const wire = (await request.json()) as { params: { name: string } };
+        if (wire.params.name === "grok_bots_list") wire.params.name = "grok_bots";
+        return fakes.grok.handle(
+          new Request("https://grok.invalid/mcp", { method: "POST", body: JSON.stringify(wire) }),
+        );
+      }
+      if (path === "/slack/internal/beeper/codex-thread") {
+        const { thread, after } = (await request.json()) as {
+          thread: typeof codexThread;
+          after?: string;
+        };
+        assert.deepEqual(thread, codexThread);
+        const replies = after ? codexReplies.filter((reply) => reply.ts > after) : [];
+        return Response.json({
+          channel: thread.channel,
+          cursor: replies.at(-1)?.ts ?? thread.root,
+          dedicated: true,
+          archived: false,
+          more: false,
+          replies,
+        });
+      }
+      if (path === "/slack/slack22grokbot/thread" || path === "/slack/slack22grokbot/message") {
+        const input = (await request.json()) as JsonObject;
+        const reply = await fakes.slack.handle(
+          new Request("https://slack.invalid" + path.slice("/slack".length), {
+            method: "POST",
+            body: JSON.stringify({ ...input, thread_ts: input.threadTs }),
+          }),
+        );
+        if (path.endsWith("/thread")) {
+          const page = (await reply.json()) as object;
+          return Response.json({ ...page, cursor: grokRoot.ts });
+        }
+        return reply;
+      }
+      return fakes.handle(request);
+    });
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const parent = "!grok-parent:example.test";
+    const task = "!grok-task:example.test";
+    const dot = "!dot:example.test";
+    const bridge = "@grok-bridge:example.test";
+    const dotBridge = "@dot-bridge:example.test";
+    const taskName = "Task slack:" + grokChannel.id + "/" + grokRoot.ts;
+    const addGrok = (id: string, name: string) =>
+      matrix.addRoom(id, {
+        name,
+        members: [bridge],
+        bridgeBot: bridge,
+        bridge: { protocol: { id: "grok" }, bridgebot: bridge, "com.beeper.room_type": "dm" },
+        sendStatus: "SUCCESS",
+      });
+    addGrok(parent, "Grok Bot");
+    matrix.addRoom(dot, {
+      name: "Silicon Dot",
+      members: [dotBridge],
+      bridgeBot: dotBridge,
+      bridge: { protocol: { id: "chatgpt" }, bridgebot: dotBridge, "com.beeper.room_type": "dm" },
+      sendStatus: "SUCCESS",
+    });
+    fakes.grok.bots.set("parent-id", { id: "parent-id", name: "Grok Bot", created_at: null });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-grok-codex-"));
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      const status = () =>
+        json<
+          InboxAdminStatus & {
+            consumers?: Record<string, { active: number; approvals?: { waiting: number } }>;
+          }
+        >(runtime, "/admin/status");
+      const call = (path: string, name: string, input: unknown, key: string) =>
+        runtime
+          .fetch(runtime.origin + path, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer " + agentToken,
+              "content-type": "application/json",
+              "idempotency-key": key,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name, arguments: input },
+            }),
+          })
+          .then(async (response) => {
+            assert.ok(response.ok, await response.clone().text());
+            const wire = (await response.json()) as {
+              result: {
+                isError?: boolean;
+                content: { text: string }[];
+                structuredContent?: unknown;
+              };
+            };
+            assert.notEqual(wire.result.isError, true, JSON.stringify(wire.result));
+            return (
+              wire.result.structuredContent ?? (JSON.parse(wire.result.content[0].text) as unknown)
+            );
+          });
+      await verify(runtime, matrix);
+      await json(runtime, "/admin/mode", "PUT", {
+        mode: "live",
+        expectedGeneration: 0,
+        consumers: { slack22grokbot: true, slack22chatgpt: true },
+      });
+      await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      const args = {
+        bot: "Grok Bot",
+        text: "Please check the page in the browser.",
+        wait_seconds: 0,
+        slack_channel: grokThread.channel,
+        slack_thread_ts: grokThread.root,
+      };
+      await call("/fixture/grok/mcp", "grok_bot_send", args, "grok-initial");
+      assert.equal(matrix.sends.length, 1);
+      assert.match(String(matrix.sends[0].content.body), /named exactly "Task slack:/);
+      addGrok(task, taskName);
+      fakes.grok.bots.set("task-id", {
+        id: "task-id",
+        name: taskName,
+        created_at: new Date().toISOString(),
+      });
+
+      const codexRoute = { ...codexThread, roomId: dot, idempotencyKey: "codex-initial" };
+      const reservation = await json<{ ok: boolean; value: { state: string } }>(
+        runtime,
+        "/routes/codex",
+        "POST",
+        codexRoute,
+        routeToken,
+      );
+      assert.equal(reservation.value.state, "pending");
+      const codexReceipt = await call(
+        "/mcp",
+        "send_message",
+        {
+          room_id: dot,
+          text: "Review the fixture.",
+          slack_channel: codexThread.channel,
+          slack_thread_ts: codexThread.root,
+          idempotency_key: codexRoute.idempotencyKey,
+        },
+        codexRoute.idempotencyKey,
+      );
+      const confirmed = await json<{ ok: boolean; value: { state: string } }>(
+        runtime,
+        "/routes/codex/receipt",
+        "POST",
+        { ...codexRoute, receipt: codexReceipt },
+        routeToken,
+      );
+      assert.equal(confirmed.value.state, "ready");
+
+      await waitFor(status, (snapshot) => Boolean(snapshot.consumers?.slack22grokbot.active));
+      const testReply = "The browser check is ready.";
+      matrix.injectTimelineEvent(task, {
+        type: "m.room.message",
+        sender: bridge,
+        event_id: "$grok-result",
+        origin_server_ts: Date.now(),
+        content: { msgtype: "m.text", body: testReply },
+      });
+      await waitFor(
+        async () =>
+          fakes.slack.messages.find(
+            (item) => item.thread_ts === grokRoot.ts && item.text === testReply,
+          ),
+        Boolean,
+      );
+      const cardKey = "task-id/fixture-card";
+      fakes.grok.cards.set(cardKey, {
+        key: cardKey,
+        bot: taskName,
+        type: "widget",
+        state: "pending",
+        title: "Choose the browser tab",
+        options: [
+          { id: "go", label: "Continue" },
+          { id: "skip", label: "Skip" },
+        ],
+        asked_at: Date.now() - 100,
+        slack: { channel: grokThread.channel, thread_ts: grokThread.root },
+      });
+      const posted = await waitFor(
+        async () =>
+          fakes.slack.messages.find((item) => item.text.includes("Choose the browser tab")),
+        Boolean,
+      );
+      assert.ok(posted);
+      assert.equal(cards.length, 1);
+      await waitFor(
+        status,
+        (current) => current.consumers?.slack22grokbot.approvals?.waiting === 1,
+      );
+
+      await runtime.stop();
+      runtime = await harness.start(options);
+      const ts = String(Math.floor(Date.now() / 1000));
+      const callback = {
+        type: "block_actions",
+        team: { id: ws },
+        api_app_id: grokApp,
+        user: { id: slackOwner },
+        channel: { id: posted.channel },
+        trigger_id: "123.456.fixture",
+        message: { ts: posted.ts },
+        container: { type: "message", channel_id: posted.channel, message_ts: posted.ts },
+        actions: [
+          {
+            action_id: "grok_bot_card_option_0",
+            value: JSON.stringify({ k: cardKey, o: "go" }),
+            action_ts: ts + ".000100",
+          },
+        ],
+      };
+      const body = new URLSearchParams({ payload: JSON.stringify(callback) }).toString();
+      const signature =
+        "v0=" +
+        createHmac("sha256", signingSecret)
+          .update("v0:" + ts + ":" + body)
+          .digest("hex");
+      const interact = () =>
+        runtime.fetch(runtime.origin + "/fixture/grok/slack/interactivity", {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            "x-slack-request-timestamp": ts,
+            "x-slack-signature": signature,
+          },
+          body,
+        });
+      for (let replay = 0; replay < 2; replay++) assert.equal((await interact()).status, 200);
+      await waitFor(
+        async () => fakes.grok.answered.length,
+        (n) => n === 1,
+      );
+      assert.deepEqual(fakes.grok.answered, [cardKey]);
+
+      const replyTs = "1800000001.000001";
+      codexReplies.push({
+        ts: replyTs,
+        actor: slackOwner,
+        principal: "owner",
+        text: "The owner's Slack reply.",
+        files: [],
+      });
+      const wake = { eventId: "EvFixture", thread: codexThread, ts: replyTs };
+      await json(runtime, "/fixture/codex-wake", "POST", wake);
+      await json(runtime, "/fixture/codex-wake", "POST", wake);
+      await waitFor(
+        async () =>
+          matrix.sends.filter(
+            (send) =>
+              send.roomId === dot &&
+              typeof send.content.body === "string" &&
+              send.content.body.includes("The owner's Slack reply."),
+          ).length,
+        (n) => n === 1,
+      );
+      assert.equal(matrix.sends.filter((send) => send.roomId === dot).length, 2);
+
+      fakes.linear.snapshot.records.push({
+        channelId: grokChannel.id,
+        identifier: "TEST-8",
+        statusName: "Done",
+        statusType: "completed",
+      });
+      grokChannel.is_archived = true;
+      await call(
+        "/fixture/grok/mcp",
+        "grok_task_complete",
+        { slack_channel: grokThread.channel, slack_thread_ts: grokThread.root },
+        "grok-retire",
+      );
+      await waitFor(
+        async () => fakes.grok.removed.length,
+        (n) => n === 1,
+      );
+      assert.deepEqual(fakes.grok.removed, ["task-id"]);
+      assert.equal(fakes.grok.bots.has("parent-id"), true);
+      assert.equal(
+        fakes.slack.messages.filter(
+          (item) => item.thread_ts === grokRoot.ts && item.text === testReply,
+        ).length,
+        1,
+      );
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+const worker = (name: string, main: string) => ({
+  name,
+  main,
+  compatibility_date: "2026-11-11",
+  compatibility_flags: ["nodejs_compat"],
+});
+
+function migrationAdmin(
+  runtime: () => WorkerdInstance,
+): Pick<InboxAdmin, "beginImport" | "importChunk" | "promoteImport" | "export"> {
+  return {
+    beginImport: (manifest) => json(runtime(), "/admin/import", "POST", manifest),
+    async importChunk(id, index, stream) {
+      const response = await runtime().fetch(
+        runtime().origin + "/admin/import/" + id + "/chunks/" + index,
+        {
+          method: "PUT",
+          headers: {
+            authorization: "Bearer " + adminToken,
+            "content-type": "application/x-ndjson",
+          },
+          body: await new Response(stream).arrayBuffer(),
+        },
+      );
+      assert.ok(response.ok, "Import chunk returned " + response.status);
+      return response.json() as ReturnType<InboxAdmin["importChunk"]>;
+    },
+    promoteImport: (id, expectedGeneration) =>
+      json(runtime(), "/admin/import/" + id + "/promote", "POST", { expectedGeneration }),
+    async export(kind, datasetId) {
+      const response = await http(
+        runtime(),
+        "/admin/export/" + kind + (datasetId ? "?datasetId=" + datasetId : ""),
+      );
+      assert.ok(response.ok && response.body, "Export returned " + response.status);
+      return response.body;
+    },
+  };
+}
+
+void test(
+  "assembled admin stages and fences a Go fixture, compares shadow and reverse-exports progress across restart",
+  { timeout: 120_000 },
+  async () => {
+    let matrix: FakeHomeserver;
+    const local = await listenLocal((req) => matrix.handle(req));
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const room = "!migration:example.test";
+    const peer = "@person:example.test";
+    matrix.addRoom(room, { name: "Migration fixture", members: [peer] });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-cutover-"));
+    const go = join(dir, "go");
+    const old = join(dir, "baseline");
+    const shadow = join(dir, "shadow");
+    const reverse = join(dir, "reverse");
+    const rollback = join(dir, "rollback");
+    const oldDevice = "OLD-FIXTURE-DEVICE";
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      const control = migrationAdmin(() => runtime);
+      const state = () => json<InboxAdminStatus>(runtime, "/admin/status");
+      const mode = (mode: InboxAdminStatus["mode"], expectedGeneration: number) =>
+        json<{ generation: number; fenced: boolean }>(runtime, "/admin/mode", "PUT", {
+          mode,
+          expectedGeneration,
+        });
+      await verify(runtime, matrix);
+      let generation = (await mode("shadow", 0)).generation;
+      await waitFor(state, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      const timestamp = Date.now();
+      matrix.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$covered",
+        sender: peer,
+        origin_server_ts: timestamp,
+        content: { msgtype: "m.text", body: "Same canonical message" },
+      });
+      await waitFor(state, ({ journalHead }) => journalHead === 1);
+      const shadowManifest = await exportWorker(control, shadow);
+      assert.equal(shadowManifest.journalHead, 1);
+      assert.equal(matrix.sends.length, 0);
+      generation = (await mode("off", generation)).generation;
+
+      await mkdir(join(go, "state"), { recursive: true });
+      await writeFile(join(go, "state", "session.json"), JSON.stringify({ deviceId: oldDevice }), {
+        mode: 0o600,
+      });
+      using fixture = new DatabaseSync(join(go, "state", "inbox.db"));
+      for (const table of [
+        "journal",
+        "journal_meta",
+        "rooms",
+        "directory_meta",
+        "sends",
+      ] as const) {
+        fixture.exec(
+          "CREATE TABLE " +
+            table +
+            " (" +
+            columns[table].map(([name, type]) => name + " " + type).join(",") +
+            ")",
+        );
+      }
+      fixture
+        .prepare("INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(
+          1,
+          1,
+          room,
+          "$covered",
+          peer,
+          0,
+          "m.text",
+          "Same canonical message",
+          null,
+          timestamp,
+          timestamp,
+          0,
+          0,
+          0,
+          0,
+          null,
+          0,
+        );
+      fixture.prepare("INSERT INTO journal_meta VALUES (?, ?)").run("head", 1);
+      fixture.prepare("INSERT INTO journal_meta VALUES (?, ?)").run("covered_since", timestamp);
+      const codex = join(dir, "legacy-codex.db");
+      using legacyCodex = new DatabaseSync(codex);
+      for (const table of ["routes", "replies"] as const) {
+        legacyCodex.exec(
+          "CREATE TABLE " +
+            table +
+            " (" +
+            columns[table].map(([name, type]) => name + " " + type).join(",") +
+            ")",
+        );
+      }
+      legacyCodex
+        .prepare("INSERT INTO routes VALUES (?, ?, ?, ?, ?)")
+        .run(ws, "C00000077", "1800000000.000077", room, 1);
+      legacyCodex
+        .prepare("INSERT INTO replies VALUES (?, ?, ?, ?, ?, ?)")
+        .run(ws, "C00000077", "1800000000.000077", "1800000001.000077", null, 0);
+      const before = await exportGo({ source: go, output: old, generation, codex: [codex] });
+      assert.equal(before.journalHead, 1);
+      const comparison = await auditBundle({ candidate: shadow, baseline: old });
+      assert.deepEqual(comparison.canonicalJournal, { added: 0, removed: 0, changed: 0 });
+      await stageImport(control, old);
+      await runtime.stop();
+      runtime = await harness.start(options);
+      const promoted = await promoteBundle(control, old, generation);
+      assert.equal(promoted.state, "promoted");
+      assert.deepEqual(await promoteBundle(control, old, generation), promoted);
+
+      const afterPromote = await state();
+      assert.equal(afterPromote.generation, generation + 1);
+      assert.equal(afterPromote.mode, "off");
+      generation = (await mode("live", afterPromote.generation)).generation;
+      const sent = await json<{ result: { structuredContent?: { event_id: string } } }>(
+        runtime,
+        "/mcp",
+        "POST",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "send_message",
+            arguments: {
+              room_id: room,
+              text: "New owner sends once",
+              idempotency_key: "migration-rehearsal",
+            },
+          },
+        },
+        agentToken,
+      );
+      assert.ok(sent.result.structuredContent?.event_id);
+      assert.equal(matrix.sends.length, 1);
+      await waitFor(state, ({ journalHead }) => (journalHead ?? 0) > 1);
+      assert.equal((await mode("off", generation)).fenced, true);
+      const exported = await exportWorker(control, reverse);
+      assert.ok(exported.journalHead > before.journalHead);
+      const plan = {
+        candidate: reverse,
+        baseline: old,
+        output: rollback,
+        targetDeviceId: oldDevice,
+      };
+      const dry = await prepareRollback({ ...plan, dryRun: true });
+      assert.deepEqual(await prepareRollback(plan), dry);
+      using restored = new DatabaseSync(join(rollback, "state", "inbox.db"), { readOnly: true });
+      assert.equal(
+        restored.prepare("SELECT event_id FROM sends WHERE status='sent'").get()?.event_id,
+        sent.result.structuredContent?.event_id,
+      );
+      assert.equal(matrix.sends.length, 1);
+      assert.equal((await state()).mode, "off");
+      using restoredCodex = new DatabaseSync(join(rollback, "agent-threads", "codex.db"), {
+        readOnly: true,
+      });
+      assert.equal(restoredCodex.prepare("SELECT ready FROM routes").get()?.ready, 1);
+      assert.equal(restoredCodex.prepare("SELECT text FROM replies").get()?.text, null);
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+const service = (binding: string, service: string, entrypoint?: string) => ({
+  binding,
+  service,
+  entrypoint,
+});
+const objects = (classes: Record<string, string>) => ({
+  durable_objects: {
+    bindings: Object.entries(classes).map(([name, class_name]) => ({ name, class_name })),
+  },
+  migrations: [{ tag: "v1", new_sqlite_classes: Object.values(classes) }],
+});
+
+async function configs(origin: string, dir: string) {
+  const inbox = {
+    ...worker("beeper-inbox", app("./entry.ts")),
+    ...objects({ ACCOUNT: "BeeperAccount", CODEX: "CodexRelay", LINEAR: "LinearMetadata" }),
+    vars: {
+      BEEPER_MATRIX_ORIGIN: origin,
+      BEEPER_INBOX_PUBLIC_ORIGIN: accountOrigin,
+      BEEPER_INBOX_ADMIN_TOKEN: adminToken,
+      BEEPER_INBOX_MCP_TOKEN: agentToken,
+      BEEPER_CODEX_ROUTE_TOKEN: routeToken,
+      SLACK_RELAY_TEAM_ID: ws,
+      SLACK_PUPPET_CODEX_READ_TOKEN: "offline-codex",
+      BEEPER_INBOX_PUSH_KEY: "offline-pusher",
+      BEEPER_INBOX_SESSION_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
+      BEEPER_SWEEP_MS: "1200",
+      LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
+      SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+    },
+    r2_buckets: [{ binding: "BEEPER_ATTACHMENTS", bucket_name: "assembly-attachments" }],
+    queues: {
+      producers: [{ binding: "BEEPER_JOURNAL_WAKE", queue: "assembly-wakes" }],
+      consumers: [{ queue: "assembly-wakes", max_batch_timeout: 1 }],
+    },
+    services: [
+      service("BEEPER_TO_SLACK", "beeper-to-slack", "FeedWakes"),
+      service("FEED_CONTROLS", "beeper-to-slack", "FeedControls"),
+      service("SLACK22GROKBOT", "slack22grokbot", "GrokService"),
+      service("GROK_CONTROLS", "slack22grokbot", "GrokControls"),
+      service("LINEAR_SNAPSHOT", "assembly-fakes"),
+      service("SLACK_PUPPET", "assembly-fakes"),
+      service("FIXTURE_PEERS", "assembly-fakes", "FixturePeers"),
+      service("FIXTURE_GROK", "slack22grokbot"),
+      service("FIXTURE_SLACK_WAKE", "beeper-inbox", "BeeperSlackEvents"),
+    ],
+  };
+  const feeds = {
+    ...worker("beeper-to-slack", app("../../beeper-to-slack/worker.ts")),
+    ...objects({ SLACK_FEEDS: "SlackFeed" }),
+    vars: { SLACK_BOT_TOKEN: "offline-slack", OPENAI_API_KEY: "offline-decisions" },
+    services: [
+      service("BEEPER_INBOX", "beeper-inbox", "InboxService"),
+      service("FEED_UPSTREAM", "assembly-fakes"),
+    ],
+  };
+  const grok = {
+    ...worker("slack22grokbot", app("../../slack22grokbot/worker.ts")),
+    ...objects({
+      GROK_RELAY: "GrokRelay",
+      APPROVAL_STATE: "GrokApprovalStateObject",
+      GROK_BOX_STATE: "GrokBoxRepair",
+    }),
+    vars: {
+      SLACK22GROKBOT_TEAM_ID: ws,
+      SLACK_AS_LEON_MCP_TOKEN: "offline-slack",
+      GROK_BOT_ROSTER_MCP_TOKEN: "offline-grok",
+      SLACK_AS_LEON_PUBLIC_ORIGIN: "https://slack.invalid",
+      GROK_BOT_ROSTER_PUBLIC_ORIGIN: "https://grok.invalid",
+      SLACK22GROKBOT_MCP_TOKEN: agentToken,
+      SLACK22GROKBOT_APP_ID: grokApp,
+      SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
+      SLACK22GROKBOT_SLACK_BOT_TOKEN: "offline-approvals",
+      SLACK_LEON_USER_ID: slackOwner,
+      LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
+      SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+    },
+    services: [
+      service("BEEPER_INBOX", "beeper-inbox", "GrokInbox"),
+      service("BEEPER_GROK_SENDER", "beeper-inbox", "GrokSender"),
+      service("SLACK_PUPPET", "assembly-fakes"),
+      service("GROK_ROSTER", "assembly-fakes"),
+      service("LINEAR_METADATA", "assembly-fakes"),
+      service("GROK_APPROVALS", "slack22grokbot", "GrokApprovals"),
+      service("APPROVAL_SLACK", "assembly-fakes"),
+    ],
+  };
+  const fake = {
+    ...worker("assembly-fakes", app("./peers.ts")),
+    vars: { FIXTURE_ORIGIN: origin },
+  };
+  return Promise.all(
+    [inbox, feeds, grok, fake].map(async (item) => {
+      const config = join(dir, item.name + ".json");
+      await writeFile(config, JSON.stringify(item));
+      return config;
+    }),
+  );
+}
+
+async function http(
+  runtime: WorkerdInstance,
+  path: string,
+  method = "GET",
+  input?: unknown,
+  token = adminToken,
+) {
+  return runtime.fetch(runtime.origin + path, {
+    method,
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    ...(input === undefined ? {} : { body: JSON.stringify(input) }),
+  });
+}
+async function json<T>(
+  runtime: WorkerdInstance,
+  path: string,
+  method = "GET",
+  input?: unknown,
+  token?: string,
+): Promise<T> {
+  const response = await http(runtime, path, method, input, token);
+  const detail = await response.text();
+  assert.ok(response.ok, method + " " + path + " returned " + response.status + " " + detail);
+  return detail ? (JSON.parse(detail) as T) : (undefined as T);
+}
+async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean) {
+  const deadline = Date.now() + 30_000;
+  let result: T;
+  do {
+    result = await read();
+    if (ready(result)) return result;
+    await setTimeout(100);
+  } while (Date.now() < deadline);
+  assert.fail("Timed out waiting for fixture state " + JSON.stringify(result));
+}
+
+function canonical(value: JsonValue): string {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  return (
+    "{" +
+    Object.keys(value)
+      .sort()
+      .map((key) => JSON.stringify(key) + ":" + canonical(value[key]))
+      .join(",") +
+    "}"
+  );
+}
+const b64 = (item: string) => Buffer.from(item, "base64url").toString("base64").replace(/=+$/, "");
+
+async function verify(runtime: WorkerdInstance, matrix: FakeHomeserver) {
+  const { userId, deviceId, accessToken, homeserver } = matrix.session;
+  const signing = generateKeyPairSync("ed25519");
+  const publicKey = b64(signing.publicKey.export({ format: "jwk" }).x!);
+  const keyId = "ed25519:" + publicKey;
+  const upload = await matrix.fetch(homeserver + "/_matrix/client/v3/keys/device_signing/upload", {
+    method: "POST",
+    headers: { authorization: "Bearer " + accessToken, "content-type": "application/json" },
+    body: JSON.stringify({
+      self_signing_key: { user_id: userId, usage: ["self_signing"], keys: { [keyId]: publicKey } },
+    }),
+  });
+  assert.equal(upload.status, 200);
+  const backup = generateKeyPairSync("x25519");
+  const backupPublic = b64(backup.publicKey.export({ format: "jwk" }).x!);
+  const base64 = b64(backup.privateKey.export({ format: "jwk" }).d!);
+  matrix.setBackupVersion({
+    version: "1",
+    algorithm: "m.megolm_backup.v1.curve25519-aes-sha2",
+    auth_data: { public_key: backupPublic },
+    count: 0,
+    etag: "0",
+  });
+  const handover = await json<{ state: string; stage: string }>(runtime, "/admin/session", "PUT", {
+    setupId: "offline-setup",
+    session: matrix.session,
+  });
+  assert.deepEqual([handover.state, handover.stage], ["pending", "verification"]);
+  const device = await json<JsonObject>(runtime, "/admin/device");
+  delete device.signatures;
+  delete device.unsigned;
+  const encoded = sign(null, Buffer.from(canonical(device)), signing.privateKey)
+    .toString("base64")
+    .replace(/=+$/, "");
+  await json(runtime, "/admin/signatures", "POST", {
+    [userId]: {
+      [deviceId]: {
+        ...device,
+        signatures: { [userId]: { [keyId]: encoded } },
+      },
+    },
+  });
+  const installed = await json<{ state: string }>(runtime, "/admin/backup-key", "PUT", {
+    version: "1",
+    base64,
+  });
+  assert.equal(installed.state, "verified");
+}
+
+void test(
+  "assembled inbox survives an ambiguous encrypted send and delivers file and reaction to independent devices",
+  { timeout: 125_000 },
+  async () => {
+    let matrix: FakeHomeserver;
+    const accepted = Promise.withResolvers<void>();
+    const observed: { path: string; ciphertext: string }[] = [];
+    const local = await listenLocal(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path.includes("/send/m.room.encrypted/")) {
+        observed.push({ path, ciphertext: await request.clone().text() });
+        const result = await matrix.handle(request);
+        if (observed.length === 1 && result.ok) {
+          await result.body?.cancel();
+          accepted.resolve();
+          return waitForAbort(request);
+        }
+        return result;
+      }
+      return matrix.handle(request);
+    });
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const bridgeUser = "@matrix-bridge:example.test";
+    const room = "!encrypted:example.test";
+    matrix.addRoom(room, {
+      name: "Encrypted fixture",
+      encrypted: true,
+      members: [bridgeUser],
+      bridge: { protocol: { id: "whatsapp" }, bridgebot: bridgeUser },
+      bridgeBot: bridgeUser,
+      sendStatus: "SUCCESS",
+    });
+    const peers = [
+      matrix.addDevice({ userId: bridgeUser, deviceId: "BRIDGE" }),
+      matrix.addDevice({ userId: matrix.session.userId, deviceId: "OWNER-OTHER" }),
+    ];
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-assembled-crypto-"));
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      const call = async <T>(name: string, input: unknown) => {
+        const result = await json<{
+          result: { structuredContent?: T; isError?: boolean; content?: unknown };
+        }>(
+          runtime,
+          "/mcp",
+          "POST",
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: input },
+          },
+          agentToken,
+        );
+        assert.ok(result.result.structuredContent, JSON.stringify(result.result));
+        return result.result.structuredContent;
+      };
+      const flush = (who: MatrixSession) =>
+        json(runtime, "/fixture/crypto", "POST", { who, action: "flush" });
+      const decrypt = async (who: MatrixSession, index: number) => {
+        const { type, roomId, eventId, sender, content } = matrix.sends[index];
+        const result = await json<{ kind: string; message?: { body: JsonObject } }>(
+          runtime,
+          "/fixture/crypto",
+          "POST",
+          {
+            action: "decrypt",
+            who,
+            event: {
+              type,
+              room_id: roomId,
+              event_id: eventId,
+              sender,
+              content,
+              origin_server_ts: Date.now(),
+            },
+          },
+        );
+        assert.equal(result.kind, "message");
+        return result.message?.body;
+      };
+      await verify(runtime, matrix);
+      for (const peer of peers) await flush(peer);
+      await json(runtime, "/admin/mode", "PUT", { mode: "live", expectedGeneration: 0 });
+      await waitFor(
+        () => json<InboxAdminStatus>(runtime, "/admin/status"),
+        ({ lastSyncOk }) => Boolean(lastSyncOk),
+      );
+      const input = {
+        room_id: room,
+        text: "A private fixture message",
+        idempotency_key: "one-effect",
+      };
+      const pending = call("send_message", input).then(
+        () => "settled",
+        () => "interrupted",
+      );
+      await Promise.race([
+        accepted.promise,
+        pending.then(() => assert.fail("The fixture PUT did not land")),
+      ]);
+      for (const peer of peers) assert.equal((await decrypt(peer, 0))?.body, input.text);
+      await runtime.stop();
+      assert.equal(await pending, "interrupted");
+      runtime = await harness.start(options);
+      const results = await Promise.all([
+        call<{ event_id: string }>("send_message", input),
+        call<{ event_id: string }>("send_message", input),
+      ]);
+      assert.equal(results[0].event_id, results[1].event_id);
+      assert.equal(matrix.sends.length, 1);
+      assert.deepEqual(observed, [observed[0], observed[0]]);
+
+      const newPeers = [
+        matrix.addDevice({ userId: bridgeUser, deviceId: "BRIDGE-NEW" }),
+        matrix.addDevice({ userId: matrix.session.userId, deviceId: "OWNER-NEW" }),
+      ];
+      for (const peer of newPeers) await flush(peer);
+      await json(runtime, "/admin/sweep", "POST", {});
+      const upload = await runtime.fetch(runtime.origin + "/media/uploads", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + agentToken,
+          "content-type": "text/plain",
+          "x-beeper-filename": "fixture.txt",
+          "content-length": "11",
+        },
+        body: "fixture PDF",
+      });
+      assert.equal(upload.status, 201, await upload.clone().text());
+      const { upload_id } = (await upload.json()) as { upload_id: string };
+      await call("send_file", {
+        room_id: room,
+        upload_id,
+        caption: "An encrypted file",
+        idempotency_key: "one-file",
+      });
+      for (const peer of newPeers) {
+        const file = await decrypt(peer, 1);
+        assert.equal(file?.msgtype, "m.file");
+        assert.ok(file?.file);
+      }
+      await call("send_reaction", {
+        room_id: room,
+        event_id: results[0].event_id,
+        key: "👍",
+        idempotency_key: "one-reaction",
+      });
+      assert.deepEqual(
+        matrix.sends.map((item) => item.type),
+        ["m.room.encrypted", "m.room.encrypted", "m.reaction"],
+      );
+      assert.deepEqual(matrix.sends[2].content["m.relates_to"], {
+        rel_type: "m.annotation",
+        event_id: results[0].event_id,
+        key: "👍",
+      });
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+void test(
+  "assembled workerd admits only signed capabilities and survives push, sweep and restart through all feeds",
+  { timeout: 130_000 },
+  async () => {
+    const fakes = createFakeUpstreams();
+    const counters: string[] = [];
+    let matrix: FakeHomeserver;
+    const local = await listenLocal((request) => {
+      const path = new URL(request.url).pathname;
+      counters.push(request.method + " " + path);
+      return path.startsWith("/_matrix/") ? matrix.handle(request) : fakes.handle(request);
+    });
+    matrix = createFakeHomeserver({ session: { homeserver: local.origin } });
+    const harness = await createWorkerdHarness();
+    const dir = await mkdtemp(join(tmpdir(), "beeper-assembly-"));
+    const sourceSender = "@bridge:example.test";
+    const metadataRoom = "!linear:example.test";
+    const metadataChannel = "C00000999";
+    fakes.linear.snapshot.records.push({
+      channelId: metadataChannel,
+      identifier: "TEST-17",
+      statusType: "started",
+      statusName: "In Progress",
+    });
+    fakes.linear.snapshot.projectAppearances.push({
+      channelId: metadataChannel,
+      color: "#ff0000",
+      icon: "Link",
+    });
+    matrix.addRoom(metadataRoom, {
+      name: "TEST-17-fixture",
+      bridge: {
+        protocol: { id: "slack" },
+        network: { id: ws },
+        channel: { id: metadataChannel },
+      },
+    });
+    const rooms = networks.map((network, i) => {
+      const id = "!feed" + i + ":example.test";
+      fakes.slack.addChannel("feed-" + network);
+      matrix.addRoom(id, {
+        name: "Fixture " + network,
+        members: [sourceSender],
+        bridge: {
+          protocol: { id: network },
+        },
+      });
+      return id;
+    });
+    try {
+      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      let runtime = await harness.start(options);
+      const status = () => json<InboxAdminStatus>(runtime, "/admin/status");
+      assert.equal((await status()).device.state, "empty");
+      assert.equal(
+        (await http(runtime, "/admin/status", "GET", undefined, agentToken)).status,
+        401,
+      );
+      assert.equal((await http(runtime, "/mcp", "GET", undefined, adminToken)).status, 401);
+      assert.equal(counters.length, 0);
+
+      await verify(runtime, matrix);
+      let state = await json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", {
+        mode: "shadow",
+        expectedGeneration: 0,
+      });
+      await json(runtime, "/admin/pusher", "PUT", { enabled: true });
+      await waitFor(status, ({ lastSyncOk }) => Boolean(lastSyncOk));
+      assert.equal(fakes.slack.messages.length, 0);
+      state = await json(runtime, "/admin/mode", "PUT", {
+        mode: "live",
+        expectedGeneration: state.generation,
+        consumers: {
+          ...Object.fromEntries(feedNames.map((name) => [name, true])),
+          "linear-issue-metadata": true,
+        },
+      });
+      await waitFor(
+        () =>
+          json<{ consumers: Record<string, { startAt: number | null }> }>(runtime, "/admin/status"),
+        (snapshot) => feedNames.every((name) => snapshot.consumers[name]?.startAt),
+      );
+      const inject = (index: number, id: string, text: string, sender: string) =>
+        matrix.injectTimelineEvent(rooms[index], {
+          type: "m.room.message",
+          event_id: id,
+          sender,
+          origin_server_ts: Date.now(),
+          content: { msgtype: "m.text", body: text },
+        });
+      for (const [index, network] of networks.entries()) {
+        const id = "$pushed-" + network;
+        inject(index, id, "Pushed " + network, sourceSender);
+        const result = await json<{ rejected: string[] }>(
+          runtime,
+          "/_matrix/push/v1/notify",
+          "POST",
+          {
+            notification: {
+              event_id: id,
+              room_id: rooms[index],
+              devices: [{ app_id: "ai.leonsilicon.beeper-inbox", pushkey: "offline-pusher" }],
+            },
+          },
+        );
+        assert.deepEqual(result.rejected, []);
+      }
+      await waitFor(
+        async () => fakes.slack.messages.length,
+        (n) => n === 7,
+      ).catch(async (error: unknown) => {
+        const state = await status();
+        throw new Error(
+          JSON.stringify({
+            state,
+            requests: [...new Set(counters)],
+            worker: runtime.diagnostics(),
+          }),
+          { cause: error },
+        );
+      });
+      const first = (await status()).journalHead;
+      await runtime.stop();
+      for (const [index, network] of networks.entries()) {
+        matrix.muteRoom(rooms[index]);
+        inject(index, "$sweep-" + network, "Unannounced " + network, matrix.session.userId);
+      }
+      runtime = await harness.start(options);
+      await json(runtime, "/fixture/watchdog", "POST", {});
+      await waitFor(
+        async () => fakes.slack.messages.length,
+        (n) => n === 14,
+      ).catch(async (error: unknown) => {
+        throw new Error(
+          JSON.stringify({
+            state: await status(),
+            requests: [...new Set(counters)],
+            worker: runtime.diagnostics(),
+          }),
+          { cause: error },
+        );
+      });
+      const end = await status();
+      assert.equal(end.journalHead, (first ?? 0) + 7);
+      assert.equal(end.generation, state.generation);
+      const metadataWrites = () =>
+        counters.filter(
+          (entry) =>
+            entry.startsWith("PUT ") && entry.includes("/account_data/ai.leonsilicon.linear."),
+        );
+      await waitFor(
+        async () => metadataWrites().length,
+        (n) => n >= 3,
+      );
+      assert.equal(new Set(metadataWrites()).size, 3);
+      assert.equal(metadataWrites().length, 3);
+      for (const network of networks) {
+        const parent = fakes.slack.messages.find((item) =>
+          item.text.includes("$pushed-" + network),
+        );
+        const child = fakes.slack.messages.find((item) => item.text.includes("$sweep-" + network));
+        assert.ok(parent && child);
+        assert.equal(child.thread_ts, parent.ts);
+        assert.equal(child.channel, parent.channel);
+      }
+      const mcp = await json<{ result: { structuredContent?: { messages?: unknown[] } } }>(
+        runtime,
+        "/mcp",
+        "POST",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "list_messages", arguments: { room_id: rooms[0] } },
+        },
+        agentToken,
+      );
+      assert.equal(mcp.result.structuredContent?.messages?.length, 2);
+      matrix.injectTimelineEvent(rooms[0], {
+        type: "m.room.message",
+        event_id: "$edit-discord",
+        sender: sourceSender,
+        origin_server_ts: Date.now(),
+        content: {
+          msgtype: "m.text",
+          body: "* Updated",
+          "m.new_content": { msgtype: "m.text", body: "Updated" },
+          "m.relates_to": { rel_type: "m.replace", event_id: "$pushed-discord" },
+        },
+      });
+      const edited = await json<{ result: { structuredContent?: { text?: string } } }>(
+        runtime,
+        "/mcp",
+        "POST",
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "get_message",
+            arguments: { room_id: rooms[0], event_id: "$pushed-discord" },
+          },
+        },
+        agentToken,
+      );
+      assert.equal(edited.result.structuredContent?.text, "Updated");
+      assert.equal(
+        counters.some((entry) => /\/(relations|threads)\//.test(entry)),
+        false,
+      );
+      await json(runtime, "/admin/mode", "PUT", {
+        mode: "off",
+        expectedGeneration: state.generation,
+      });
+      const offHead = (await status()).journalHead;
+      inject(0, "$off", "No new output", sourceSender);
+      await setTimeout(1800);
+      assert.equal(fakes.slack.messages.length, 14);
+      assert.equal((await status()).journalHead, offHead);
+    } finally {
+      await harness.close();
+      await local.close();
+      await rm(dir, { force: true, recursive: true });
+    }
+  },
+);

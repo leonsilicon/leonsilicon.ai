@@ -405,3 +405,41 @@ Each worker starts with this document, [the contracts README](../../packages/ai/
 | Slack exact delivery across an ambiguous response           | Verify marker availability for bot posts, private thread replies and approval cards. If scoped history cannot resolve acceptance, keep parked operations and provide explicit operator resolution. The test fake must model ambiguity rather than treating a timeout as proof of rejection.                                                                                                                                                 |
 | Grok sandbox health, enrollment and longer approval answers | Leon authorizes the required sandbox/credential changes and a repair rehearsal. Verify outbound heartbeat, awake versus missing broker, off-tailnet detection, one-use join access and pinned boot scripts. Check real modal open/answer deadlines and card status after a lost response; keep typed submission values ephemeral even when a request must be retried manually.                                                              |
 | Data ownership and rollback                                 | Obtain Leon's authorization to provision the device, test live sends, flip the sole writer, and eventually retire the old device. Rehearse both directions and agree on rollback retention and privacy handling of exports. Keep unresolved old device transactions and unconfirmed external effects quarantined.                                                                                                                           |
+
+## 10. Assembly record
+
+The integration branch joins tasks 2–13 and hosts the account, Codex and Linear objects in `beeper-inbox`. The feeds Worker has its private wake and control entrypoints. The Grok Worker has SQLite state for the relay, approvals and repair. Its interactivity handler goes directly to the signature-verifying approval entrypoint. The two status pages, deployment tasks, Wrangler bindings and Infisical tags are checked in. The connected topology still requires an inert bootstrap and a separately authorized release. See the [operations and rehearsal runbook](SERVERLESS-RUNBOOK.md).
+
+### Reconciled contracts
+
+- `RoomEncryptionContext` carries the joined bridge recipient. `OutboundMessage` permits a fresh room lookup and `MatrixCryptoDevice.assertOutboundCurrent` checks the final pre-PUT policy.
+- `Conversation.direct_user_id` and `DownloadReceipt.warnings` preserve Go's output fields. `InboxCallOptions` carries the authenticated media principal and idempotency header outside the catalog.
+- `MetadataTarget`, `MetadataFence`, `MetadataRead`, `MetadataWriteOutcome` and `MetadataAccount` define checked publisher reads, PUTs and readback. The earlier void method remains available.
+- `LinearIssueRecord` distinguishes an issue record from a deletion tombstone. Tombstones omit both status fields.
+- `CodexSlackReply`, `CodexSlackPage` and `CodexSlackReader` carry trusted attribution and an explicit paging cursor.
+- `CodexSendReceipt`, `CodexFollowUpRequest` and `CodexInbox` carry trusted provenance and a generation-fenced follow-up. `CodexRouteReceiptRequest` confirms a route against its durable initial receipt.
+- `InboxAdminStatus` carries device readiness, pusher bit and sync counters. Session replay and backup verification preserve staged identity.
+- `InboxAdmin.export(kind, datasetId?)` reads pinned exports. The import manifest declares the target generation, and the journal's promotion commits all six validated kinds. Migration column and row schemas remain on the versioned migration wire boundary.
+- `inboxMediaHttp` defines the shared headers and paths. `readBoundedJson` accepts the headers and body common to requests and responses.
+- `SlackMarker` optionally binds the posting app and metadata event type. Legacy generic lookup still uses its existing `marker`, client-message and block markers. Feed and approval lookups require their exact metadata event type and `event_payload.key`. Approval lookup also requires the pinned app and a top-level message.
+
+### Integration decisions
+
+- Beeper event reads can omit room identity, which is supplied only from the authenticated room-scoped request. An explicit mismatch is refused.
+- Hungryserv does not return edit bundles on event reads or serve the relations and threads routes to members. A single-message read uses a bounded forward room-event stream and refuses an unproven edit boundary. The original send readback checks the exact accepted event.
+- Successful sweeps do not invalidate frozen sends. The account advances device-policy revisions only for users in an actual sync device-list change. The send checks its current joined users and the SDK checks current shares before its first PUT.
+- Feed and Grok marker payload fields differ across earlier branches. A typed metadata query selects the appropriate form while preserving the existing generic Slack Puppet scope and behavior.
+- A bridge watch carries the original writer generation. Account output gates close before downstream RPC, and the queue treats duplicate watermarks as hints. Linear publication receives the committed directory revision separately.
+- The old Hermes repair files and host credential fallback still work with `BEEPER_REMOTE_MCP` disabled. Enabled mode uses the scoped repair API and requires its credentials.
+- An imported ready Codex route can forward from verified thread history using its earlier durable ready marker. It carries no invented Matrix receipt and rejects new initial sends to the same coordinates. Null-text delivered rows deduplicate, and pending legacy reply rows stay parked.
+- The assembled transition copies exact journal positions, directory, send receipts, feed state and eligible Codex state. It refuses divergent shadow data. The standalone overlay and rollback tools can translate a verified post-fence tail, but the assembled promotion does not automatically consume it. Legacy Grok records remain recoverable in the dataset and that consumer stays fenced. Reverse export refuses a Worker that has run the Grok output because native Grok state cannot yet be translated back to the old files.
+
+### Live-only observations, ordered by risk
+
+1. **Ownership, transfer and rollback.** Confirm actual old daemon paths, consumers and client route owners. Confirm one output writer through the authorized switch, receipt and cursor comparison, and reverse transition. Leon controls cutover, live sends and device retirement.
+2. **Device trust and outbound delivery.** Leon's emailed sign-in and recovery key must produce a verified separate device on the real account. Representative approved sends must reach the correct bridge and decrypt on the second owner device without sharing with unrelated devices. Record real backup restoration, authenticated media support and bridge verdicts.
+3. **Coverage.** Observe seven days of pushed, muted, own and sweep-only traffic. Reconcile stable IDs and latest edits against the daemon. Verify real gap anchors, stale-cursor recovery, pusher coexistence and catch-up after an outage. Report p50/p95/p99 and the oldest open gap.
+4. **Slack ingress and readback.** Verify signed private-thread callbacks after the approved manifest switch and exact marker history access in public, private and approval DM scopes. Confirm real trigger/ACK time and roster readback after a lost card response.
+5. **Grok repair.** Verify real sandbox wake and heartbeat egress, the approved release fingerprints and restricted Tailscale read and join scopes. Confirm first enrollment, idle-parent delivery and later verification from the real caller.
+6. **Linear and agent deployment.** Verify the three account-data scopes in the real Beeper client and the actual Paperclip/Hermes installed tool and route settings. Confirm actual Slack Bot roster and issue visibility.
+7. **Runtime cost and limits.** Measure native isolate overhead, production latency, alarm delay, billed work and nonprunable device/key growth. The local 2,400-room run sampled 33.13 MiB across V8 heap and WASM, excluding native allocations.

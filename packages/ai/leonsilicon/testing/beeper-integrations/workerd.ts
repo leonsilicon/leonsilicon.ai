@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout } from "node:timers/promises";
@@ -19,6 +19,7 @@ export interface WorkerdInstance {
   origin: string;
   fetch: typeof fetch;
   stop(): Promise<void>;
+  diagnostics(): string;
 }
 
 export interface WorkerdHarness {
@@ -44,6 +45,12 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
         const origin = probe.origin;
         const { port } = new URL(origin);
         await probe.close();
+        const profiles = await Promise.all(
+          configs.map((config) => readFile(resolve(workspace, config), "utf8")),
+        );
+        const inspector = profiles.some((config) => /["']inspector_port["']\s*:/.test(config))
+          ? []
+          : ["--inspector-port", "0"];
         const args = [
           "dev",
           "--local",
@@ -51,6 +58,7 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
           "127.0.0.1",
           "--port",
           port,
+          ...inspector,
           "--persist-to",
           state,
           "--show-interactive-dev-session",
@@ -86,6 +94,7 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
         const instance: WorkerdInstance = {
           origin,
           fetch: guardedFetch,
+          diagnostics: () => output,
           async stop() {
             child.kill("SIGTERM");
             const graceful = await Promise.race([exited, setTimeout(1_000, null, { ref: false })]);

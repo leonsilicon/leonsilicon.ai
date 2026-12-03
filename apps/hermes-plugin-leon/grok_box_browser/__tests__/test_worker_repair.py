@@ -9,6 +9,7 @@ from test_grok_box_browser import FakeOpener, NoForwarder, plugin
 class WorkerRepairTests(unittest.TestCase):
     def config(self, **extra):
         with patch.dict(os.environ, {
+            "BEEPER_REMOTE_MCP": "true",
             "SLACK22GROKBOT_REPAIR_URL": "https://relay.example/repair/request",
             "SLACK22GROKBOT_REPAIR_TOKEN": "repair-only",
             "GROK_BOX_SHARED_DIR": "/legacy-repair-files",
