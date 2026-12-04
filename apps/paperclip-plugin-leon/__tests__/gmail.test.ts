@@ -21,8 +21,8 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
     snippet: "The lease &amp; proof are attached.",
   };
   const attachmentBytes = Buffer.from("document");
-  const cursorAfterMatches = "17843215678912345678";
-  const cursorAfterEmptyPage = "17843215678912345679";
+  const tokenAfterMatches = "17843215678912345678";
+  const tokenAfterEmptyPage = "ghp_syntheticpaginationvalue1234";
   const fetch = t.mock.method(
     globalThis,
     "fetch",
@@ -40,16 +40,16 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
           assert.equal(url.searchParams.get("q"), "has:attachment");
           assert.equal(url.searchParams.get("maxResults"), "2");
           assert.equal(url.searchParams.get("includeSpamTrash"), "true");
-          if (url.searchParams.get("pageToken") === cursorAfterMatches) {
-            return Response.json({ nextPageToken: cursorAfterEmptyPage });
+          if (url.searchParams.get("pageToken") === tokenAfterMatches) {
+            return Response.json({ nextPageToken: tokenAfterEmptyPage });
           }
-          if (url.searchParams.get("pageToken") === cursorAfterEmptyPage) {
+          if (url.searchParams.get("pageToken") === tokenAfterEmptyPage) {
             return Response.json({ messages: [{ id: "m2", threadId: "t1" }] });
           }
           assert.equal(url.searchParams.get("pageToken"), "previous");
           return Response.json({
             messages: [message, { id: "removed", threadId: "t2" }],
-            nextPageToken: cursorAfterMatches,
+            nextPageToken: tokenAfterMatches,
           });
         case "/gmail/v1/users/me/profile":
           return Response.json({ emailAddress: "leon@example.test", historyId: "1" });
@@ -108,13 +108,14 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
     },
   );
 
-  const gmail = new GmailTools({
+  const config = {
     companyId: run.companyId,
     agentId: run.agentId,
     dataDir,
     disabledFeatures: new Set(),
     gmail: { clientId: "client", clientSecret: "secret", refreshToken: "refresh" },
-  });
+  } satisfies ConstructorParameters<typeof GmailTools>[0];
+  const gmail = new GmailTools(config);
   assert.equal(gmail.available(), true);
 
   await assert.rejects(
@@ -133,7 +134,9 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
 
   const search = { query: "has:attachment", page_size: 2, include_spam_trash: true };
   const found = await gmail.search({ ...search, page_token: "previous" }, run);
-  assert.equal(found.next_cursor, cursorAfterMatches);
+  assert.ok(found.next_cursor);
+  assert.match(found.next_cursor, /^gmail-page-[a-f0-9-]+$/);
+  assert.ok(!JSON.stringify(found).includes(tokenAfterMatches));
   assert.deepEqual(found.unavailable_message_ids, ["removed"]);
   assert.equal(found.messages.length, 1);
   assert.equal(found.messages[0].subject, "Proof of address");
@@ -143,14 +146,33 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
   assert.equal(found.messages[0].snippet, "The lease & proof are attached.");
   assert.match(found.messages[0].gmail_url, /authuser=leon%40example\.test#all\/t1$/);
 
+  const requestsBeforeInvalidCursors = fetch.mock.callCount();
+  await assert.rejects(
+    gmail.search({ ...search, cursor: "***REDACTED***" }, run),
+    /redacted.*Restart the search without a cursor/,
+  );
+  await assert.rejects(
+    gmail.search({ ...search, page_size: 3, cursor: found.next_cursor }, run),
+    /Use the same query, page_size and include_spam_trash/,
+  );
+  await assert.rejects(
+    new GmailTools(config).search({ ...search, cursor: found.next_cursor }, run),
+    /expired.*Restart the search without a cursor/,
+  );
+  assert.equal(fetch.mock.callCount(), requestsBeforeInvalidCursors);
+
   const emptyPage = await gmail.search({ ...search, cursor: found.next_cursor }, run);
-  assert.deepEqual(emptyPage, { messages: [], next_cursor: cursorAfterEmptyPage });
+  assert.deepEqual(emptyPage.messages, []);
+  assert.ok(emptyPage.next_cursor);
+  assert.match(emptyPage.next_cursor, /^gmail-page-[a-f0-9-]+$/);
+  assert.ok(!JSON.stringify(emptyPage).includes(tokenAfterEmptyPage));
   const lastPage = await gmail.search({ ...search, cursor: emptyPage.next_cursor }, run);
   assert.deepEqual(
     lastPage.messages.map((message) => message.message_id),
     ["m2"],
   );
   assert.equal(lastPage.next_cursor, null);
+  assert.deepEqual(await gmail.search({ ...search, cursor: emptyPage.next_cursor }, run), lastPage);
 
   const thread = await gmail.getThread({ thread_id: "t1" }, run);
   assert.equal(thread.thread_id, "t1");

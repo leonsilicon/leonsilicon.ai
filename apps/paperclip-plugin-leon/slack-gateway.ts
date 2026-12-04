@@ -1003,7 +1003,7 @@ export class SlackGateway {
 
       if (this.config.gmail && !this.isDisabled("gmail")) {
         contextBlocks.push(
-          `For an exhaustive Gmail search, use ${TOOL_NAMES.gmailSearch} with query variants that cover the requested scope. Include spam and trash unless the user limits the scope. Follow next_cursor as cursor with identical search options until it is null, including on empty pages. If a cursor fails, retry the search in nonoverlapping date ranges and deduplicate by message ID. Read all relevant body pages with ${TOOL_NAMES.gmailGetMessage}, then use ${TOOL_NAMES.gmailDownloadAttachment} and inspect the local files for relevant attachments. Continue through recoverable failures. Report the queries and coverage, including any messages or attachments you could not review.`,
+          `For an exhaustive Gmail search, use ${TOOL_NAMES.gmailSearch} with query variants that cover the requested scope. Include spam and trash unless the user limits the scope. Follow next_cursor as cursor with identical search options until it is null, including on empty pages. If a cursor was redacted or expired, restart that query without a cursor and deduplicate by message ID. If pagination still fails, retry the search in nonoverlapping date ranges. Read all relevant body pages with ${TOOL_NAMES.gmailGetMessage}, then use ${TOOL_NAMES.gmailDownloadAttachment} and inspect the local files for relevant attachments. Continue through recoverable failures. Report the queries and coverage, including any messages or attachments you could not review.`,
         );
       }
 

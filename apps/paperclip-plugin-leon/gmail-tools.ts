@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -14,6 +15,8 @@ import type { LeonPluginConfig } from "#config";
 
 const BODY_PAGE_SIZE = 32_000;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const SEARCH_CURSOR_PREFIX = "gmail-page-";
+const MAX_SEARCH_CURSORS = 1024;
 type GmailConfig = Pick<
   LeonPluginConfig,
   "companyId" | "agentId" | "disabledFeatures" | "dataDir" | "gmail"
@@ -67,6 +70,7 @@ function summary(email: Email, mailbox: string, includePreview = false) {
 export class GmailTools {
   readonly #config: GmailConfig;
   readonly #client?: GmailClient;
+  readonly #searchCursors = new Map<string, { searchKey: string; pageToken: string }>();
   #mailbox: string | undefined;
 
   constructor(config: GmailConfig) {
@@ -96,20 +100,49 @@ export class GmailTools {
     return this.#client;
   }
 
+  #resolveSearchCursor(value: unknown, searchKey: string): string | undefined {
+    if (value === undefined) return undefined;
+    const cursor = requiredString(value, "cursor");
+    if (cursor === "***REDACTED***") {
+      throw new Error("The Gmail cursor was redacted. Restart the search without a cursor.");
+    }
+    // Accept raw cursors issued by older versions of the plugin.
+    if (!cursor.startsWith(SEARCH_CURSOR_PREFIX)) return cursor;
+    const saved = this.#searchCursors.get(cursor);
+    if (!saved) {
+      throw new Error("The Gmail cursor expired. Restart the search without a cursor.");
+    }
+    if (saved.searchKey !== searchKey) {
+      throw new Error(
+        "Use the same query, page_size and include_spam_trash with this Gmail cursor.",
+      );
+    }
+    return saved.pageToken;
+  }
+
+  #saveSearchCursor(searchKey: string, pageToken?: string): string | null {
+    if (!pageToken) return null;
+    if (this.#searchCursors.size >= MAX_SEARCH_CURSORS) {
+      const oldest = this.#searchCursors.keys().next();
+      if (!oldest.done) this.#searchCursors.delete(oldest.value);
+    }
+    // Keep the upstream token inside the worker, including when the gateway logs the result.
+    const cursor = `${SEARCH_CURSOR_PREFIX}${randomUUID()}`;
+    this.#searchCursors.set(cursor, { searchKey, pageToken });
+    return cursor;
+  }
+
   async search(params: Record<string, unknown>, run: ToolRunContext) {
     const client = this.#authorizedClient(run);
     const query = requiredString(params.query, "query");
     const pageSize = boundedInteger(params.page_size ?? 10, "page_size", 1, 20);
-    const cursor = params.cursor ?? params.page_token;
-    const page = await client.searchMessages(
-      query,
-      pageSize,
-      cursor === undefined ? undefined : requiredString(cursor, "cursor"),
-      params.include_spam_trash === true,
-    );
-    // Paperclip's Tool Gateway masks fields named *token in tool results.
-    const nextCursor = page.nextPageToken ?? null;
-    if (!page.messages.length) return { messages: [], next_cursor: nextCursor };
+    const includeSpamTrash = params.include_spam_trash === true;
+    const searchKey = JSON.stringify([query, pageSize, includeSpamTrash]);
+    const pageToken = this.#resolveSearchCursor(params.cursor ?? params.page_token, searchKey);
+    const page = await client.searchMessages(query, pageSize, pageToken, includeSpamTrash);
+    if (!page.messages.length) {
+      return { messages: [], next_cursor: this.#saveSearchCursor(searchKey, page.nextPageToken) };
+    }
     this.#mailbox ??= (await client.profile()).emailAddress;
     const mailbox = this.#mailbox;
     const messages = await Promise.all(
@@ -127,7 +160,7 @@ export class GmailTools {
     const unavailable = messages.flatMap(({ missing }) => (missing ? [missing] : []));
     return {
       messages: messages.flatMap(({ message }) => (message ? [message] : [])),
-      next_cursor: nextCursor,
+      next_cursor: this.#saveSearchCursor(searchKey, page.nextPageToken),
       ...(unavailable.length ? { unavailable_message_ids: unavailable } : {}),
     };
   }
