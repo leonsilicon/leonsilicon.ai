@@ -928,6 +928,12 @@ export class SlackGateway {
         contextBlocks.push(slackAsLeonGuard.reportPrompt(reportRoute, threadTs));
       }
 
+      if (this.config.gmail && !this.isDisabled("gmail")) {
+        contextBlocks.push(
+          `For an exhaustive Gmail search, use ${TOOL_NAMES.gmailSearch} with query variants that cover the requested scope. Include spam and trash unless the user limits the scope. Follow next_cursor as cursor with identical search options until it is null, including on empty pages. If a cursor fails, retry the search in nonoverlapping date ranges and deduplicate by message ID. Read all relevant body pages with ${TOOL_NAMES.gmailGetMessage}, then use ${TOOL_NAMES.gmailDownloadAttachment} and inspect the local files for relevant attachments. Continue through recoverable failures. Report the queries and coverage, including any messages or attachments you could not review.`,
+        );
+      }
+
       if (!this.isDisabled("grok_box_browser")) {
         contextBlocks.push(
           `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. Use ${TOOL_NAMES.grokBotSend} for a dedicated Grok task bot when sign-in assistance is needed. After Grok Bot saves the login, use a fresh task name such as paperclip-leon-532-after-sign-in on each browser call to use the new profile.`,

@@ -21,6 +21,8 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
     snippet: "The lease &amp; proof are attached.",
   };
   const attachmentBytes = Buffer.from("document");
+  const cursorAfterMatches = "17843215678912345678";
+  const cursorAfterEmptyPage = "17843215678912345679";
   const fetch = t.mock.method(
     globalThis,
     "fetch",
@@ -36,12 +38,18 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
       switch (url.pathname) {
         case "/gmail/v1/users/me/messages":
           assert.equal(url.searchParams.get("q"), "has:attachment");
-          assert.equal(url.searchParams.get("pageToken"), "previous");
           assert.equal(url.searchParams.get("maxResults"), "2");
-          assert.equal(url.searchParams.get("includeSpamTrash"), "false");
+          assert.equal(url.searchParams.get("includeSpamTrash"), "true");
+          if (url.searchParams.get("pageToken") === cursorAfterMatches) {
+            return Response.json({ nextPageToken: cursorAfterEmptyPage });
+          }
+          if (url.searchParams.get("pageToken") === cursorAfterEmptyPage) {
+            return Response.json({ messages: [{ id: "m2", threadId: "t1" }] });
+          }
+          assert.equal(url.searchParams.get("pageToken"), "previous");
           return Response.json({
             messages: [message, { id: "removed", threadId: "t2" }],
-            nextPageToken: "next",
+            nextPageToken: cursorAfterMatches,
           });
         case "/gmail/v1/users/me/profile":
           return Response.json({ emailAddress: "leon@example.test", historyId: "1" });
@@ -91,6 +99,9 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
           return Response.json({ data: attachmentBytes.toString("base64url") });
         case "/gmail/v1/users/me/messages/removed":
           return Response.json({ error: { errors: [{ reason: "notFound" }] } }, { status: 404 });
+        case "/gmail/v1/users/me/messages/m2":
+          assert.equal(url.searchParams.get("format"), "metadata");
+          return Response.json({ ...message, id: "m2", payload: { headers } });
         default:
           assert.fail(`Unexpected Gmail path ${url.pathname}`);
       }
@@ -120,11 +131,10 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
   );
   assert.equal(fetch.mock.callCount(), 0);
 
-  const found = await gmail.search(
-    { query: "has:attachment", page_size: 2, page_token: "previous" },
-    run,
-  );
-  assert.equal(found.next_page_token, "next");
+  const search = { query: "has:attachment", page_size: 2, include_spam_trash: true };
+  const found = await gmail.search({ ...search, page_token: "previous" }, run);
+  assert.equal(found.next_cursor, cursorAfterMatches);
+  assert.deepEqual(found.unavailable_message_ids, ["removed"]);
   assert.equal(found.messages.length, 1);
   assert.equal(found.messages[0].subject, "Proof of address");
   assert.equal(found.messages[0].message_id, "m1");
@@ -132,6 +142,15 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
   assert.deepEqual(found.messages[0].labels, ["INBOX"]);
   assert.equal(found.messages[0].snippet, "The lease & proof are attached.");
   assert.match(found.messages[0].gmail_url, /authuser=leon%40example\.test#all\/t1$/);
+
+  const emptyPage = await gmail.search({ ...search, cursor: found.next_cursor }, run);
+  assert.deepEqual(emptyPage, { messages: [], next_cursor: cursorAfterEmptyPage });
+  const lastPage = await gmail.search({ ...search, cursor: emptyPage.next_cursor }, run);
+  assert.deepEqual(
+    lastPage.messages.map((message) => message.message_id),
+    ["m2"],
+  );
+  assert.equal(lastPage.next_cursor, null);
 
   const thread = await gmail.getThread({ thread_id: "t1" }, run);
   assert.equal(thread.thread_id, "t1");

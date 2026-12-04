@@ -100,31 +100,35 @@ export class GmailTools {
     const client = this.#authorizedClient(run);
     const query = requiredString(params.query, "query");
     const pageSize = boundedInteger(params.page_size ?? 10, "page_size", 1, 20);
-    const pageToken = typeof params.page_token === "string" ? params.page_token : undefined;
+    const cursor = params.cursor ?? params.page_token;
     const page = await client.searchMessages(
       query,
       pageSize,
-      pageToken,
+      cursor === undefined ? undefined : requiredString(cursor, "cursor"),
       params.include_spam_trash === true,
     );
-    if (!page.messages.length) return { messages: [], next_page_token: page.nextPageToken };
+    // Paperclip's Tool Gateway masks fields named *token in tool results.
+    const nextCursor = page.nextPageToken ?? null;
+    if (!page.messages.length) return { messages: [], next_cursor: nextCursor };
     this.#mailbox ??= (await client.profile()).emailAddress;
     const mailbox = this.#mailbox;
     const messages = await Promise.all(
       page.messages.map(async (item) => {
         try {
           const message = await client.message(item.id, "metadata");
-          return summary(parseEmail(message), mailbox, true);
+          return { message: summary(parseEmail(message), mailbox, true) };
         } catch (err) {
           // A message can disappear between the search and the metadata read.
-          if (err instanceof GmailError && err.status === 404) return null;
+          if (err instanceof GmailError && err.status === 404) return { missing: item.id };
           throw err;
         }
       }),
     );
+    const unavailable = messages.flatMap(({ missing }) => (missing ? [missing] : []));
     return {
-      messages: messages.filter((message) => message !== null),
-      next_page_token: page.nextPageToken,
+      messages: messages.flatMap(({ message }) => (message ? [message] : [])),
+      next_cursor: nextCursor,
+      ...(unavailable.length ? { unavailable_message_ids: unavailable } : {}),
     };
   }
 

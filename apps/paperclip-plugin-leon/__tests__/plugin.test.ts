@@ -46,6 +46,7 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
     autolinearToken: "autolinear-test-token",
     slackBotToken: "slack-test-token",
     disabledFeatures: new Set(["agent_threads"]),
+    gmail: { clientId: "client", clientSecret: "secret", refreshToken: "refresh" },
   };
   const image = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+JM7sAAAAASUVORK5CYII=",
@@ -141,6 +142,8 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
   assert.equal(imageRequests, 1);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /Source: slack channel=CDEST \(#leon-1-test\)/);
+  assert.match(prompts[0], /Follow next_cursor as cursor/);
+  assert.match(prompts[0], /gmail_download_attachment and inspect the local files/);
   assert.match(prompts[0], /Inspect them with the image-viewing tool before answering/);
   assert.match(prompts[0], /How do I do this\?$/);
   assert.deepEqual(receivedImages, [image]);

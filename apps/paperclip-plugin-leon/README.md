@@ -43,7 +43,11 @@ The Slack bot needs `files:read` for uploaded images. The gateway downloads imag
 
 The Gmail tools use the Gmail REST API with the same `gmail.readonly` grant Hermes and Gmail2Slack use. Supply `GMAIL_FEED_GOOGLE_CLIENT_ID`, `GMAIL_FEED_GOOGLE_CLIENT_SECRET`, and `GMAIL_FEED_GOOGLE_REFRESH_TOKEN` from Infisical's `/gmail-feed` in the private plugin env file. The tool handlers require the configured company and primary agent to match the calling run.
 
-Enable the four Gmail tools (`gmail_search`, `gmail_get_thread`, `gmail_get_message`, `gmail_download_attachment`) for the primary agent in the Paperclip Tool Gateway, document them in the agent's `AGENTS.md` / `MEMORY.md` (replacing any legacy `$GAPI` or "Gmail isn't connected" note), and verify with a search, thread lookup, and message read. Search accepts standard Gmail queries and returns snippets, labels, and a page token for continuation. Downloads up to 25 MiB are written to private directories under `<dataDir>/gmail-downloads`. The agent needs access to that filesystem to inspect them.
+Enable the four Gmail tools (`gmail_search`, `gmail_get_thread`, `gmail_get_message`, `gmail_download_attachment`) for the primary agent in the Paperclip Tool Gateway, document them in the agent's `AGENTS.md` / `MEMORY.md` (replacing any legacy `$GAPI` or "Gmail isn't connected" note), and verify with a search, thread lookup, and message read. Search accepts standard Gmail queries and returns snippets, labels, and `next_cursor`. Pass it unchanged as the string `cursor` with the same query, page size, and spam/trash setting. Continue until `next_cursor` is null, including when a page is empty. The response lists messages that disappeared during the metadata lookup in `unavailable_message_ids`.
+
+For exhaustive searches, review all pages for each query, deduplicate message IDs, and inspect relevant message bodies and attachments. Downloads up to 25 MiB are written to private directories under `<dataDir>/gmail-downloads`. The agent needs access to that filesystem to inspect them.
+
+Enable `gmail_attach_to_slack` for the primary agent in the Tool Gateway and grant the Paperclip Slack bot `files:write`. When Leon asks for a Gmail attachment in Slack, pass the message ID and attachment number from `gmail_get_message`. The file is shared in the original request thread, including when AutoLinear moves the task. If the tool returns `pending`, call it again with the same arguments to check delivery.
 
 ## Grok Bot browser
 
