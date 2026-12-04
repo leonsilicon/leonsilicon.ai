@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -766,6 +766,148 @@ test("slack-gateway sqlite schema supports lost-turn boot settlement", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Muse scheduling returns the same handoff on concurrent requests and bounded waits", async (t) => {
+  const dir = makeTempDir();
+  const dataDir = path.join(dir, "hermes22muse");
+  mkdirSync(dataDir);
+  writeFileSync(path.join(dataDir, "muse-login.json"), "{}");
+  const script = path.join(dir, "museweb.py");
+  writeFileSync(script, "");
+  const config = {
+    ...baseConfig(dir),
+    museMcpSecret: "x".repeat(32),
+    musePythonBin: process.execPath,
+    museWebScript: script,
+  };
+  const turn: SlackTurnContext = {
+    platform: "slack",
+    user_id: config.slackOwnerUserId,
+    scope_id: "T1",
+    chat_id: "C1234567",
+    channel_name: "leon-reminder",
+    message_id: "1796404427.210569",
+    is_dm: false,
+    is_issue_channel: true,
+    is_agent_report: false,
+  };
+  const slack = new SlackWebClient("test");
+  const post = t.mock.method(slack, "postMessage", async () => {
+    await delay(10);
+    return { ok: true, channel: turn.chat_id, ts: "1796404448.998309" };
+  });
+  t.mock.method(globalThis, "fetch", async () => Response.json({}, { status: 503 }));
+  const muse = new MuseService({ config, slack, getActiveTurn: () => turn, log: () => {} });
+  const db = new DatabaseSync(path.join(dataDir, "relay.db"), { readOnly: true });
+  t.after(() => {
+    db.close();
+    muse.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const args = { title: "Pay the credit card", when: "once at 18:00 America/Toronto" };
+  const [first, second] = await Promise.all([muse.schedule(args), muse.schedule(args)]);
+  assert.deepEqual(first, second);
+  assert.equal(post.mock.callCount(), 2); // One Slack root and one handoff note.
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM inbound").get()?.count, 1);
+  assert.equal((first as { status: string }).status, "not_delivered");
+  const { handoff } = first as { handoff: string };
+  assert.ok(isMuseChatId(handoff));
+
+  // More than the Paperclip wait limit but less than the requested 20 seconds.
+  let checks = 0;
+  t.mock.method(performance, "now", () => (checks++ === 0 ? 0 : 7_000));
+  assert.deepEqual(await muse.schedule({ ...args, wait_seconds: 20 }), first);
+  assert.equal(post.mock.callCount(), 2);
+});
+
+test("Muse's schedule response drives the reminder outbox and Linear routine snapshot", async (t) => {
+  const dir = makeTempDir();
+  const dataDir = path.join(dir, "hermes22muse");
+  mkdirSync(dataDir);
+  writeFileSync(path.join(dataDir, "muse-login.json"), "{}");
+  const script = path.join(dir, "museweb.py");
+  writeFileSync(
+    script,
+    [
+      "import json",
+      "class MuseWeb:",
+      "    def __init__(self, data_dir): self.data_dir = data_dir",
+      "    def call(self, method, params):",
+      "        return json.loads((self.data_dir / 'responses.json').read_text())[method]",
+    ].join("\n"),
+  );
+  const config = {
+    ...baseConfig(dir),
+    musePythonBin: "/usr/bin/python3",
+    museWebScript: script,
+    autolinearToken: "test-token",
+  };
+  const slack = new SlackWebClient("test");
+  t.mock.method(slack, "call", async () => ({
+    ok: true,
+    channels: [{ name: "feed-muse", id: "CFEED" }],
+  }));
+  const post = t.mock.method(
+    slack,
+    "postMessage",
+    async (_params: Parameters<SlackWebClient["postMessage"]>[0]) => ({
+      ok: true,
+      ts: "1796425201.000001",
+    }),
+  );
+  const push = t.mock.method(globalThis, "fetch", async (_url: string, _options: RequestInit) =>
+    Response.json({ queued: true }),
+  );
+  const muse = new MuseService({ config, slack, getActiveTurn: () => undefined, log: () => {} });
+  const db = new DatabaseSync(path.join(dataDir, "relay.db"), { readOnly: true });
+  t.after(() => {
+    db.close();
+    muse.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const schedule = {
+    id: "pay-credit-card",
+    title: "Hermes handoff: Pay the credit card",
+    schedule_key: "runonce@2026-12-04T18:00:00",
+  };
+  const invalid = [{ id: "unreadable-routine" }];
+  const fixture = (runs: unknown[]) =>
+    writeFileSync(
+      path.join(dataDir, "responses.json"),
+      JSON.stringify({
+        "tasks.list": { status: 200, body: { schedules: [schedule], invalid } },
+        "tasks.runs": { status: 200, body: { runs } },
+      }),
+    );
+  fixture([]);
+  await muse["pollSchedules"]();
+  const row = db.prepare("SELECT kind, since FROM muse_schedules WHERE id = ?").get(schedule.id);
+  assert.equal(row?.kind, "reminder");
+  fixture([
+    {
+      job_id: schedule.id,
+      run_id: "run-1",
+      scheduled_for_utc: row?.since,
+      trigger_reason: "scheduled",
+    },
+  ]);
+  await Promise.all([muse["pollSchedules"](), muse["pollSchedules"]()]);
+  await muse["pollSchedules"]();
+  assert.equal(post.mock.callCount(), 1);
+  assert.deepEqual(post.mock.calls[0]?.arguments[0], {
+    channel: "CFEED",
+    text: "Muse reminder due: Pay the credit card\nMuse schedule: pay-credit-card\nMuse run: run-1",
+    client_msg_id: operationId("schedule", schedule.id, "run-1"),
+  });
+  await muse["syncRoutinesToAutolinear"]();
+  assert.equal(push.mock.callCount(), 1);
+  const body = push.mock.calls[0]?.arguments[1]?.body;
+  assert.ok(typeof body === "string");
+  const snapshot = JSON.parse(body);
+  assert.equal(typeof snapshot.at, "number");
+  assert.deepEqual(snapshot.schedules, [schedule]);
+  assert.deepEqual(snapshot.invalid, invalid);
 });
 
 test("hermes22muse handoff IDs are UUIDs Muse accepts, matching Hermes's uuid5 scheme", () => {

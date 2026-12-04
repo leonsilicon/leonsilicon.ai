@@ -20,6 +20,13 @@ const TRIGGER_PROMPT =
   "Acknowledge this scheduled trigger with the exact text 'Hermes handoff due'. Use no tools and take no other action.";
 const SCHEDULE_ID_RE = /^[A-Za-z0-9_.-]{1,200}$/;
 const RUN_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
+// Paperclip's Tool Gateway times out after 10 seconds by default. Leave time
+// for dispatch and Slack calls, and let the relay continue between tool calls.
+const MAX_TOOL_WAIT_SECONDS = 5;
+
+function toolWaitSeconds(seconds = MAX_TOOL_WAIT_SECONDS): number {
+  return Math.min(MAX_TOOL_WAIT_SECONDS, Math.max(0, seconds));
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -220,6 +227,8 @@ export class MuseService {
   private scheduleTimer: ReturnType<typeof setInterval> | null = null;
   private routineSyncTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  private pollingSchedules = false;
+  private readonly startingSchedules = new Map<string, Promise<string>>();
   private rekeyed: { id: string; channel: string; root: string | null }[] = [];
   private routesCache: { method: string; http: string; path: string }[] | null = null;
 
@@ -1003,7 +1012,7 @@ elif action == "file":
       { task: params.task },
       session,
       this.config.slackOwnerUserId,
-      Math.min(180, Math.max(0, params.wait_seconds ?? 60)),
+      toolWaitSeconds(params.wait_seconds),
       this.hasMuseApp(),
     );
   }
@@ -1021,15 +1030,41 @@ elif action == "file":
   ): Promise<unknown> {
     try {
       const task = scheduleRequestText(params.title, params.when, params.schedule_id);
-      return this.handoff(
-        {
-          task,
-          channel: params.channel,
-          message_ts: params.message_ts,
-          wait_seconds: params.wait_seconds ?? 60,
-        },
-        runId,
-      );
+      const owner = this.config.slackOwnerUserId;
+      const turn = hermes22muse.slackTurn(await this.resolveTurnForTool(params, runId), owner);
+      if (!turn) return { error: "muse_schedule only accepts Leon's own Slack requests." };
+      if (!this.mcp.available() || !this.hasMuseApp()) {
+        return {
+          error: "Muse scheduling needs both the Muse relay and the signed-in app gateway.",
+        };
+      }
+
+      const { scope_id: team, chat_id: channel, message_id: message } = turn;
+      const id = operationId("schedule", team, channel, message, task);
+      let starting = this.startingSchedules.get(id);
+      if (!starting && !this.lookupHandoff(id)) {
+        const host = this.toolHost();
+        const texts = hermes22muse.handoffTexts(task, channel, message, id);
+        starting = host
+          .create(
+            team,
+            channel,
+            message,
+            turn.thread_id ?? message,
+            owner,
+            texts.muse,
+            texts.thread,
+            id,
+          )
+          .then((handoff) => {
+            host.logHandoff(channel, message, handoff);
+            return handoff;
+          })
+          .finally(() => this.startingSchedules.delete(id));
+        this.startingSchedules.set(id, starting);
+      }
+      await starting;
+      return await this.wait({ handoff: id, wait_seconds: params.wait_seconds ?? 0 }, runId);
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
@@ -1046,7 +1081,7 @@ elif action == "file":
       { text: params.text, handoff: params.handoff },
       session,
       this.config.slackOwnerUserId,
-      Math.min(180, Math.max(0, params.wait_seconds ?? 60)),
+      toolWaitSeconds(params.wait_seconds),
       this.hasMuseApp(),
     );
   }
@@ -1062,7 +1097,7 @@ elif action == "file":
       { handoff: params.handoff },
       session,
       this.config.slackOwnerUserId,
-      Math.min(180, Math.max(0, params.wait_seconds ?? 60)),
+      toolWaitSeconds(params.wait_seconds),
       this.hasMuseApp(),
     );
   }
@@ -1283,25 +1318,37 @@ elif action == "file":
     }
   }
 
+  private async listSchedules() {
+    type ScheduleList = {
+      schedules?: Record<string, unknown>[];
+      jobs?: Record<string, unknown>[];
+      tasks?: Record<string, unknown>[];
+      invalid?: unknown[];
+    };
+    const raw = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as
+      | (ScheduleList & { body?: ScheduleList })
+      | null;
+    const body = raw?.body ?? raw;
+    const schedules = body?.schedules ?? body?.jobs ?? body?.tasks;
+    if (!Array.isArray(schedules)) throw new Error("Muse's tasks.list returned no schedule list");
+    return { schedules, invalid: Array.isArray(body?.invalid) ? body.invalid : [] };
+  }
+
   private async pollSchedules(): Promise<void> {
-    if (!this.hasMuseApp()) return;
+    if (this.pollingSchedules || !this.hasMuseApp()) return;
+    this.pollingSchedules = true;
     try {
-      const listRaw = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
-        body?: { jobs?: Record<string, unknown>[]; tasks?: Record<string, unknown>[] };
-        jobs?: Record<string, unknown>[];
-        tasks?: Record<string, unknown>[];
-      };
-      const listRes = listRaw.body ?? listRaw;
+      const { schedules } = await this.listSchedules();
       const runsRaw = (await this.callMuseWeb("call", {
         method: "tasks.runs",
-        params: { limit: 40 },
+        params: { limit: 100 },
       })) as { body?: { runs?: Record<string, unknown>[] }; runs?: Record<string, unknown>[] };
-      const runsRes = runsRaw.body ?? runsRaw;
-      const schedules = listRes.jobs ?? listRes.tasks ?? [];
-      const runs = runsRes.runs ?? [];
+      const runs = (runsRaw.body ?? runsRaw).runs;
+      if (!Array.isArray(runs)) throw new Error("Muse's tasks.runs returned no run list");
       const now = Date.now() / 1000;
 
       for (const s of schedules) {
+        if (!s || typeof s !== "object") continue;
         const job = typeof s.id === "string" ? s.id : "";
         if (!SCHEDULE_ID_RE.test(job)) continue;
         const rawTitle = typeof s.title === "string" ? s.title : "";
@@ -1339,6 +1386,7 @@ elif action == "file":
       }
 
       for (const run of runs) {
+        if (!run || typeof run !== "object") continue;
         const jobId = typeof run.job_id === "string" ? run.job_id : "";
         const sched = known.get(jobId);
         const runId = typeof run.run_id === "string" ? run.run_id : "";
@@ -1373,7 +1421,11 @@ elif action == "file":
         const feedCh = await this.findChannelByName("feed-muse");
         if (feedCh) {
           for (const run of pending) {
-            const res = await this.slack.postMessage({ channel: feedCh, text: run.text });
+            const res = await this.slack.postMessage({
+              channel: feedCh,
+              text: run.text,
+              client_msg_id: operationId("schedule", run.schedule_id, run.run_id),
+            });
             if (res.ok && typeof res.ts === "string") {
               this.db
                 .prepare(
@@ -1418,18 +1470,15 @@ elif action == "file":
       }
     } catch {
       // retry next minute
+    } finally {
+      this.pollingSchedules = false;
     }
   }
 
   private async syncRoutinesToAutolinear(): Promise<void> {
     if (!this.hasMuseApp() || !this.config.autolinearToken) return;
     try {
-      const listRaw = (await this.callMuseWeb("call", { method: "tasks.list", params: {} })) as {
-        body?: { jobs?: Record<string, unknown>[]; tasks?: Record<string, unknown>[] };
-        jobs?: Record<string, unknown>[];
-        tasks?: Record<string, unknown>[];
-      };
-      const listRes = listRaw.body ?? listRaw;
+      const snapshot = { at: Date.now(), ...(await this.listSchedules()) };
       const base = this.config.autolinearUrl.replace(/\/intake\/?$/, "");
       await fetch(`${base}/routines`, {
         method: "POST",
@@ -1437,7 +1486,7 @@ elif action == "file":
           Authorization: `Bearer ${this.config.autolinearToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ routines: listRes.jobs ?? listRes.tasks ?? [] }),
+        body: JSON.stringify(snapshot),
         signal: AbortSignal.timeout(15_000),
       });
     } catch {

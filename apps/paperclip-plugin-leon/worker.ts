@@ -227,7 +227,7 @@ function registerTools(ctx: PluginContext): void {
   );
 
   // Muse + Task Progress (10)
-  reg(TOOL_NAMES.museHandoff, "Start Muse side chat", (p, run) =>
+  reg(TOOL_NAMES.museHandoff, null, (p, run) =>
     runtime!.muse.handoff(
       {
         task: String(p.task ?? ""),
@@ -239,7 +239,7 @@ function registerTools(ctx: PluginContext): void {
       run.runId,
     ),
   );
-  reg(TOOL_NAMES.museSchedule, "Create/update trigger-only Muse schedule", (p, run) =>
+  reg(TOOL_NAMES.museSchedule, null, (p, run) =>
     runtime!.muse.schedule(
       {
         title: String(p.title ?? ""),
@@ -252,7 +252,7 @@ function registerTools(ctx: PluginContext): void {
       run.runId,
     ),
   );
-  reg(TOOL_NAMES.museReply, "Follow up in Muse handoff", (p, run) =>
+  reg(TOOL_NAMES.museReply, null, (p, run) =>
     runtime!.muse.reply(
       {
         text: String(p.text ?? ""),
@@ -262,7 +262,7 @@ function registerTools(ctx: PluginContext): void {
       run.runId,
     ),
   );
-  reg(TOOL_NAMES.museWait, "Wait for Muse answer", (p, run) =>
+  reg(TOOL_NAMES.museWait, null, (p, run) =>
     runtime!.muse.wait(
       {
         handoff: typeof p.handoff === "string" ? p.handoff : undefined,

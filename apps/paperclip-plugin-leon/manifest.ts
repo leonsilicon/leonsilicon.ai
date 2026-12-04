@@ -272,7 +272,8 @@ const manifest: PaperclipPluginManifestV1 = {
           thread_ts: { type: "string", description: "Optional Slack thread ts override." },
           wait_seconds: {
             type: "number",
-            description: "Seconds to wait for Muse's reply (0 to return immediately).",
+            description:
+              "Seconds to wait for Muse's reply, capped at 5. Use muse_wait to continue.",
           },
         },
         required: ["task"],
@@ -283,7 +284,7 @@ const manifest: PaperclipPluginManifestV1 = {
       name: TOOL_NAMES.museSchedule,
       displayName: "Muse: Schedule",
       description:
-        "Create or update a trigger-only Muse reminder or routine schedule (Muse only fires the trigger; work runs in Linear Watcher/Routine projects).",
+        "Queue a trigger-only Muse reminder or routine schedule. Keep the returned handoff ID and call muse_wait while it is pending. Confirm the schedule ID and timing with muse_app (tasks.list) after Muse replies.",
       parametersSchema: {
         type: "object",
         properties: {
@@ -299,7 +300,10 @@ const manifest: PaperclipPluginManifestV1 = {
           },
           channel: { type: "string" },
           message_ts: { type: "string" },
-          wait_seconds: { type: "number" },
+          wait_seconds: {
+            type: "number",
+            description: "Optional wait for a reply, capped at 5 seconds. Defaults to 0.",
+          },
         },
         required: ["title"],
         additionalProperties: false,
@@ -315,7 +319,7 @@ const manifest: PaperclipPluginManifestV1 = {
         properties: {
           text: { type: "string", description: "Follow-up text written as Leon." },
           handoff: { type: "string", description: "Handoff ID returned by muse_handoff." },
-          wait_seconds: { type: "number" },
+          wait_seconds: { type: "number", description: "Seconds to wait, capped at 5." },
         },
         required: ["text"],
         additionalProperties: false,
@@ -324,12 +328,13 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       name: TOOL_NAMES.museWait,
       displayName: "Muse: Wait",
-      description: "Wait for Muse's answer or pending approvals on an active handoff.",
+      description:
+        "Check a Muse handoff for an answer or pending approval. Use the same handoff ID again while it is working or queued for delivery.",
       parametersSchema: {
         type: "object",
         properties: {
           handoff: { type: "string", description: "Handoff ID returned by muse_handoff." },
-          wait_seconds: { type: "number" },
+          wait_seconds: { type: "number", description: "Seconds to wait, capped at 5." },
         },
         additionalProperties: false,
       },
