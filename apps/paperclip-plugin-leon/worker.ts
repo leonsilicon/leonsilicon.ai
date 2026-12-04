@@ -192,6 +192,7 @@ function registerTools(ctx: PluginContext): void {
   };
 
   reg(TOOL_NAMES.gmailSearch, null, (p, run) => runtime!.gmail.search(p, run));
+  reg(TOOL_NAMES.gmailGetThread, null, (p, run) => runtime!.gmail.getThread(p, run));
   reg(TOOL_NAMES.gmailGetMessage, null, (p, run) => runtime!.gmail.getMessage(p, run));
   reg(TOOL_NAMES.gmailDownloadAttachment, null, (p, run) =>
     runtime!.gmail.downloadAttachment(p, run),
@@ -435,6 +436,7 @@ const plugin = definePlugin({
       details: {
         gateway: runtime.gateway.status(),
         dropboxConfigured: runtime.dropbox.available(),
+        gmailConfigured: runtime.gmail.available(),
         disabledFeatures: [...runtime.config.disabledFeatures],
       },
     };
@@ -456,6 +458,7 @@ const plugin = definePlugin({
           version: PLUGIN_VERSION,
           gateway: runtime.gateway.status(),
           dropboxConfigured: runtime.dropbox.available(),
+          gmailConfigured: runtime.gmail.available(),
           grokBox: await runtime.grokBox.status(),
           orca: await runtime.orca.guide(),
           disabledFeatures: [...runtime.config.disabledFeatures],

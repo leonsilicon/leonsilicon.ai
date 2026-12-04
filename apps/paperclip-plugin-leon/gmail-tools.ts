@@ -50,13 +50,16 @@ function attachmentInfo(part: GmailPart, index: number) {
   };
 }
 
-function summary(email: Email, mailbox: string) {
+function summary(email: Email, mailbox: string, includePreview = false) {
   return {
     message_id: email.id,
     thread_id: email.threadId,
     subject: email.subject,
     from: email.from,
+    ...(includePreview ? { to: email.to } : {}),
     received_at: new Date(email.receivedAt).toISOString(),
+    labels: email.labelIds,
+    ...(includePreview && email.text ? { snippet: email.text } : {}),
     gmail_url: gmailLink(email, mailbox),
   };
 }
@@ -71,6 +74,10 @@ export class GmailTools {
     if (config.gmail && !config.disabledFeatures.has("gmail")) {
       this.#client = new GmailClient(config.gmail);
     }
+  }
+
+  available(): boolean {
+    return Boolean(this.#client);
   }
 
   #authorizedClient(run: ToolRunContext): GmailClient {
@@ -107,7 +114,7 @@ export class GmailTools {
       page.messages.map(async (item) => {
         try {
           const message = await client.message(item.id, "metadata");
-          return summary(parseEmail(message), mailbox);
+          return summary(parseEmail(message), mailbox, true);
         } catch (err) {
           // A message can disappear between the search and the metadata read.
           if (err instanceof GmailError && err.status === 404) return null;
@@ -118,6 +125,22 @@ export class GmailTools {
     return {
       messages: messages.filter((message) => message !== null),
       next_page_token: page.nextPageToken,
+    };
+  }
+
+  async getThread(params: Record<string, unknown>, run: ToolRunContext) {
+    const client = this.#authorizedClient(run);
+    const threadId = requiredString(params.thread_id, "thread_id");
+    const thread = await client.thread(threadId, "metadata");
+    this.#mailbox ??= (await client.profile()).emailAddress;
+    const mailbox = this.#mailbox;
+    const messages = (thread.messages ?? []).map((message) =>
+      summary(parseEmail(message), mailbox, true),
+    );
+    return {
+      thread_id: thread.id,
+      gmail_url: `https://mail.google.com/mail/u/0/?authuser=${encodeURIComponent(mailbox)}#all/${encodeURIComponent(thread.id)}`,
+      messages,
     };
   }
 

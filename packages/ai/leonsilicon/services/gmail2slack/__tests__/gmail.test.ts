@@ -60,3 +60,19 @@ test("registers a watch for the whole mailbox with the read-only Gmail token", a
     expiration: 1795597200000,
   });
 });
+
+test("reads a thread's metadata with From, To, Subject and Date headers", async () => {
+  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.hostname === "oauth2.googleapis.com") return reply(200, { access_token: "at" });
+    assert.equal(url.pathname, "/gmail/v1/users/me/threads/t-1");
+    assert.equal(init?.method ?? "GET", "GET");
+    assert.equal(url.searchParams.get("format"), "metadata");
+    assert.deepEqual(url.searchParams.getAll("metadataHeaders"), ["From", "To", "Subject", "Date"]);
+    return reply(200, { id: "t-1", messages: [{ id: "m-1", threadId: "t-1" }] });
+  }) as typeof fetch;
+  assert.deepEqual(await new GmailClient(credentials, impl).thread("t-1"), {
+    id: "t-1",
+    messages: [{ id: "m-1", threadId: "t-1" }],
+  });
+});

@@ -15,7 +15,7 @@ Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
 - **Tools registered in Paperclip Tool Gateway:**
-  - `gmail_{search,get_message,download_attachment}`
+  - `gmail_{search,get_thread,get_message,download_attachment}`
   - `dropbox_task_memory_{list,read,write,move}`
   - `slack_reply_own_thread`
   - `muse_{handoff,schedule,reply,wait,approvals,approve,app_methods,app,file}`, `slack_task_progress`
@@ -43,7 +43,7 @@ The Slack bot needs `files:read` for uploaded images. The gateway downloads imag
 
 The Gmail tools use the Gmail REST API with the same `gmail.readonly` grant Hermes and Gmail2Slack use. Supply `GMAIL_FEED_GOOGLE_CLIENT_ID`, `GMAIL_FEED_GOOGLE_CLIENT_SECRET`, and `GMAIL_FEED_GOOGLE_REFRESH_TOKEN` from Infisical's `/gmail-feed` in the private plugin env file. The tool handlers require the configured company and primary agent to match the calling run.
 
-Enable the three Gmail tools for the primary agent in the Paperclip Tool Gateway and verify with a search and a message read. Search accepts standard Gmail queries and returns a page token for continuation. Downloads up to 25 MiB are written to private directories under `<dataDir>/gmail-downloads`. The agent needs access to that filesystem to inspect them.
+Enable the four Gmail tools (`gmail_search`, `gmail_get_thread`, `gmail_get_message`, `gmail_download_attachment`) for the primary agent in the Paperclip Tool Gateway, document them in the agent's `AGENTS.md` / `MEMORY.md` (replacing any legacy `$GAPI` or "Gmail isn't connected" note), and verify with a search, thread lookup, and message read. Search accepts standard Gmail queries and returns snippets, labels, and a page token for continuation. Downloads up to 25 MiB are written to private directories under `<dataDir>/gmail-downloads`. The agent needs access to that filesystem to inspect them.
 
 ## Grok Bot browser
 

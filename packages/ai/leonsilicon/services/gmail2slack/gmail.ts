@@ -205,8 +205,19 @@ export class GmailClient implements GmailApi {
   message(id: string, format: "full" | "metadata" = "full") {
     return this.#request<GmailMessage>("message", `/messages/${encodeURIComponent(id)}`, {
       format,
-      ...(format === "metadata" ? { metadataHeaders: ["From", "Subject", "Date"] } : {}),
+      ...(format === "metadata" ? { metadataHeaders: ["From", "To", "Subject", "Date"] } : {}),
     });
+  }
+
+  thread(id: string, format: "full" | "metadata" = "metadata") {
+    return this.#request<{ id: string; messages?: GmailMessage[] }>(
+      "thread",
+      `/threads/${encodeURIComponent(id)}`,
+      {
+        format,
+        ...(format === "metadata" ? { metadataHeaders: ["From", "To", "Subject", "Date"] } : {}),
+      },
+    );
   }
 
   async attachment(messageId: string, attachmentId: string) {

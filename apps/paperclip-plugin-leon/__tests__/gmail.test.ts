@@ -9,8 +9,17 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
   const dataDir = await mkdtemp(path.join(tmpdir(), "paperclip-gmail-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const run = { companyId: "company", agentId: "agent", runId: "run", projectId: "" };
-  const headers = [{ name: "Subject", value: "Proof of address" }];
-  const message = { id: "m1", threadId: "t1", internalDate: "1700000000000" };
+  const headers = [
+    { name: "Subject", value: "Proof of address" },
+    { name: "To", value: "leon@example.test" },
+  ];
+  const message = {
+    id: "m1",
+    threadId: "t1",
+    internalDate: "1700000000000",
+    labelIds: ["INBOX"],
+    snippet: "The lease &amp; proof are attached.",
+  };
   const attachmentBytes = Buffer.from("document");
   const fetch = t.mock.method(
     globalThis,
@@ -36,9 +45,27 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
           });
         case "/gmail/v1/users/me/profile":
           return Response.json({ emailAddress: "leon@example.test", historyId: "1" });
+        case "/gmail/v1/users/me/threads/t1":
+          assert.equal(url.searchParams.get("format"), "metadata");
+          assert.ok(url.searchParams.getAll("metadataHeaders").includes("To"));
+          return Response.json({
+            id: "t1",
+            messages: [
+              { ...message, payload: { headers } },
+              {
+                id: "m2",
+                threadId: "t1",
+                internalDate: "1700000100000",
+                labelIds: ["SENT"],
+                snippet: "Thanks, received.",
+                payload: { headers },
+              },
+            ],
+          });
         case "/gmail/v1/users/me/messages/m1":
           if (url.searchParams.get("format") === "metadata") {
             assert.ok(url.searchParams.getAll("metadataHeaders").includes("Subject"));
+            assert.ok(url.searchParams.getAll("metadataHeaders").includes("To"));
             return Response.json({ ...message, payload: { headers } });
           }
           assert.equal(url.searchParams.get("format"), "full");
@@ -77,9 +104,14 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
     disabledFeatures: new Set(),
     gmail: { clientId: "client", clientSecret: "secret", refreshToken: "refresh" },
   });
+  assert.equal(gmail.available(), true);
 
   await assert.rejects(
     gmail.search({ query: "has:attachment" }, { ...run, agentId: "other" }),
+    /restricted/,
+  );
+  await assert.rejects(
+    gmail.getThread({ thread_id: "t1" }, { ...run, agentId: "other" }),
     /restricted/,
   );
   await assert.rejects(
@@ -96,9 +128,21 @@ test("Paperclip scopes Gmail reads and can search, read and download without mai
   assert.equal(found.messages.length, 1);
   assert.equal(found.messages[0].subject, "Proof of address");
   assert.equal(found.messages[0].message_id, "m1");
+  assert.deepEqual(found.messages[0].to, ["leon@example.test"]);
+  assert.deepEqual(found.messages[0].labels, ["INBOX"]);
+  assert.equal(found.messages[0].snippet, "The lease & proof are attached.");
   assert.match(found.messages[0].gmail_url, /authuser=leon%40example\.test#all\/t1$/);
+
+  const thread = await gmail.getThread({ thread_id: "t1" }, run);
+  assert.equal(thread.thread_id, "t1");
+  assert.match(thread.gmail_url, /authuser=leon%40example\.test#all\/t1$/);
+  assert.equal(thread.messages.length, 2);
+  assert.deepEqual(thread.messages[1].labels, ["SENT"]);
+  assert.equal(thread.messages[1].snippet, "Thanks, received.");
+
   const result = await gmail.getMessage({ message_id: "m1" }, run);
   assert.equal(result.body, "The lease is attached.");
+  assert.deepEqual(result.labels, ["INBOX"]);
   assert.equal(result.attachments[0].attachment_number, 1);
   assert.equal(result.attachments[0].filename, "../../lease.pdf");
 

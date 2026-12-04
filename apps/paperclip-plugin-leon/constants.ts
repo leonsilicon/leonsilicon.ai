@@ -51,6 +51,7 @@ export const TOOL_NAMES = {
   dropboxMove: "dropbox_task_memory_move",
 
   gmailSearch: "gmail_search",
+  gmailGetThread: "gmail_get_thread",
   gmailGetMessage: "gmail_get_message",
   gmailDownloadAttachment: "gmail_download_attachment",
 
