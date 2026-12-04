@@ -607,6 +607,10 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 		return nil
 	}
 	at, set := request["at"]
+	if !set {
+		// Paperclip used the remote API field name in its older local requests.
+		at, set = request["requestedAt"]
+	}
 	requested := jsNumber(at)
 	if !set || math.IsNaN(requested) || math.IsInf(requested, 0) {
 		return nil

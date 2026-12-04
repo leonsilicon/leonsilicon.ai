@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
@@ -152,12 +152,19 @@ export class GrokBoxBrowserService {
 
   private writeRepairRequest(detail: string): void {
     const file = path.join(this.sharedDir, "repair-request.json");
+    const temporary = path.join(this.sharedDir, `repair-request.${randomUUID()}.tmp`);
     try {
-      writeFileSync(file, JSON.stringify({ requestedAt: Date.now(), detail }, null, 2), {
+      // The local handoff uses the same Unix-millisecond `at` field as Hermes.
+      writeFileSync(temporary, JSON.stringify({ at: Date.now(), detail }, null, 2), {
         mode: 0o600,
       });
+      renameSync(temporary, file);
     } catch {
-      // ignore
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // Best-effort cleanup if the request could not be published.
+      }
     }
   }
 

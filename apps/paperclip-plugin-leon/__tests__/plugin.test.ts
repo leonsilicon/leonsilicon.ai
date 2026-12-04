@@ -474,6 +474,30 @@ test("Paperclip opens a Grok broker profile and drives its Chrome through the pl
   assert.equal(opens.length, 5);
 });
 
+test("Paperclip asks local beeperd for a Grok box repair when opening a session fails", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const broker = await listenLocal(() => Response.json({}, { status: 502 }));
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+
+  const before = Date.now();
+  const result = await box.ensureSession({ task: "leon-675" });
+  assert.ok(!result.ok);
+  assert.match(result.error, /A repair has been requested/);
+
+  const sharedDir = path.join(dataDir, "grok-box-browser");
+  const file = path.join(sharedDir, "repair-request.json");
+  const request = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(request, { at: request.at, detail: "HTTP 502" });
+  assert.ok(Number.isSafeInteger(request.at) && request.at >= before && request.at <= Date.now());
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(await readdir(sharedDir), ["repair-request.json"]);
+});
+
 test("agent-threads CodexRelay persists routes, pins room, and queues ordered replies", () => {
   const dir = makeTempDir();
   try {
