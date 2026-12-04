@@ -13,6 +13,7 @@ import { BeeperAndGrokTools } from "#beeper-tools";
 import { loadConfig, type LeonPluginConfig } from "#config";
 import { API_ROUTE_KEYS, PLUGIN_ID, PLUGIN_VERSION, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
+import { GmailTools } from "#gmail-tools";
 import { GrokBoxBrowserService } from "#grok-box-browser";
 import manifest from "#manifest";
 import { MuseService } from "#muse";
@@ -25,6 +26,7 @@ interface Runtime {
   config: LeonPluginConfig;
   gateway: SlackGateway;
   dropbox: DropboxTaskMemoryService;
+  gmail: GmailTools;
   ownThread: OwnThreadReplyService;
   muse: MuseService;
   slack22orca: Slack22OrcaService;
@@ -102,6 +104,7 @@ async function startRuntime(
   });
 
   const dropbox = new DropboxTaskMemoryService({ config, log });
+  const gmail = new GmailTools(config);
   const ownThread = new OwnThreadReplyService({ slack: gateway.slack, config, log });
   const muse = new MuseService({
     config,
@@ -146,6 +149,7 @@ async function startRuntime(
     config,
     gateway,
     dropbox,
+    gmail,
     ownThread,
     muse,
     slack22orca,
@@ -186,6 +190,12 @@ function registerTools(ctx: PluginContext): void {
       }
     });
   };
+
+  reg(TOOL_NAMES.gmailSearch, null, (p, run) => runtime!.gmail.search(p, run));
+  reg(TOOL_NAMES.gmailGetMessage, null, (p, run) => runtime!.gmail.getMessage(p, run));
+  reg(TOOL_NAMES.gmailDownloadAttachment, null, (p, run) =>
+    runtime!.gmail.downloadAttachment(p, run),
+  );
 
   // Dropbox Task Memory (4)
   reg(TOOL_NAMES.dropboxList, "List /Agents/Memory notes", () => runtime!.dropbox.list());

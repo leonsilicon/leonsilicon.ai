@@ -174,25 +174,38 @@ export class GmailClient implements GmailApi {
   }
 
   async list(query: string, pageToken?: string) {
-    const data = await this.#request<{ messages?: Array<{ id: string }>; nextPageToken?: string }>(
-      "list",
-      "/messages",
-      {
-        q: query,
-        includeSpamTrash: "true",
-        maxResults: "500",
-        ...(pageToken ? { pageToken } : {}),
-      },
-    );
+    const page = await this.searchMessages(query, 500, pageToken, true);
     return {
-      ids: (data.messages ?? []).map((m) => m.id),
+      ids: page.messages.map((message) => message.id),
+      ...(page.nextPageToken ? { nextPageToken: page.nextPageToken } : {}),
+    };
+  }
+
+  async searchMessages(
+    query: string,
+    pageSize: number,
+    pageToken?: string,
+    includeSpamTrash = false,
+  ) {
+    const data = await this.#request<{
+      messages?: Array<Pick<GmailMessage, "id" | "threadId">>;
+      nextPageToken?: string;
+    }>("list", "/messages", {
+      q: query,
+      includeSpamTrash: String(includeSpamTrash),
+      maxResults: String(pageSize),
+      ...(pageToken ? { pageToken } : {}),
+    });
+    return {
+      messages: data.messages ?? [],
       ...(data.nextPageToken ? { nextPageToken: data.nextPageToken } : {}),
     };
   }
 
-  message(id: string) {
+  message(id: string, format: "full" | "metadata" = "full") {
     return this.#request<GmailMessage>("message", `/messages/${encodeURIComponent(id)}`, {
-      format: "full",
+      format,
+      ...(format === "metadata" ? { metadataHeaders: ["From", "Subject", "Date"] } : {}),
     });
   }
 

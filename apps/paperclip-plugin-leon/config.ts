@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import type { GmailCredentials } from "@-/ai.leonsilicon.services.gmail2slack";
 import type { PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import {
   DEFAULT_AUTOLINEAR_URL,
@@ -34,6 +35,7 @@ export interface LeonPluginConfig {
   autolinearBotUserId: string;
   dropboxRefreshToken: string;
   dropboxAppKey: string;
+  gmail?: GmailCredentials;
   museMcpUrl: string;
   museMcpSecret: string;
   slack22museBotToken: string;
@@ -227,6 +229,11 @@ export async function loadConfig(
       parseEnvFile(path.join(beeperHome, "slack22grokbot", "slack22grokbot.env"))
         .GROK_BOT_ROSTER_MCP_TOKEN) ||
     "";
+  const gmail = {
+    clientId: await secret("gmailClientId", "GMAIL_FEED_GOOGLE_CLIENT_ID"),
+    clientSecret: await secret("gmailClientSecret", "GMAIL_FEED_GOOGLE_CLIENT_SECRET"),
+    refreshToken: await secret("gmailRefreshToken", "GMAIL_FEED_GOOGLE_REFRESH_TOKEN"),
+  };
 
   return {
     companyId: pick("companyId", "LEON_PAPERCLIP_COMPANY_ID"),
@@ -259,6 +266,7 @@ export async function loadConfig(
     autolinearBotUserId,
     dropboxRefreshToken: await secret("dropboxRefreshToken", "DROPBOX_TASK_MEMORY_REFRESH_TOKEN"),
     dropboxAppKey: await secret("dropboxAppKey", "DROPBOX_TASK_MEMORY_APP_KEY"),
+    gmail: gmail.clientId && gmail.clientSecret && gmail.refreshToken ? gmail : undefined,
     museMcpUrl: pick("museMcpUrl", "HERMES22MUSE_MCP_URL") || DEFAULT_MUSE_MCP_URL,
     museMcpSecret: await secret("museMcpSecret", "HERMES22MUSE_MCP_SECRET"),
     slack22museBotToken: await secret("slack22museBotToken", "SLACK22MUSE_BOT_TOKEN"),

@@ -5,6 +5,7 @@ export const FEATURES = [
   "agent_threads",
   "autolinear",
   "dropbox_task_memory",
+  "gmail",
   "grok_box_browser",
   "hermes22muse",
   "slack_always_react",
@@ -48,6 +49,10 @@ export const TOOL_NAMES = {
   dropboxRead: "dropbox_task_memory_read",
   dropboxWrite: "dropbox_task_memory_write",
   dropboxMove: "dropbox_task_memory_move",
+
+  gmailSearch: "gmail_search",
+  gmailGetMessage: "gmail_get_message",
+  gmailDownloadAttachment: "gmail_download_attachment",
 
   // slack_own_thread_reply
   slackReplyOwnThread: "slack_reply_own_thread",

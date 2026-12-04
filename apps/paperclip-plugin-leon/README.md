@@ -14,7 +14,8 @@ Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes
   - `slack_auto_join` (instant join on `channel_created`/`channel_unarchive` + periodic sweep + optional private-channel inviter)
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
-- **Tools registered in Paperclip Tool Gateway (36 tools):**
+- **Tools registered in Paperclip Tool Gateway:**
+  - `gmail_{search,get_message,download_attachment}`
   - `dropbox_task_memory_{list,read,write,move}`
   - `slack_reply_own_thread`
   - `muse_{handoff,schedule,reply,wait,approvals,approve,app_methods,app,file}`, `slack_task_progress`
@@ -37,6 +38,12 @@ node --test apps/paperclip-plugin-leon/__tests__/*.test.ts
 Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.
 
 The Slack bot needs `files:read` for uploaded images. The gateway downloads images from the original Slack message and gives the agent local files to inspect on its first turn, including after AutoLinear moves the message. The agent and plugin worker need a shared local filesystem. Each turn can load up to 20 MiB of images. The gateway removes the temporary files when the turn ends.
+
+## Gmail
+
+The Gmail tools use the Gmail REST API with the same `gmail.readonly` grant Hermes and Gmail2Slack use. Supply `GMAIL_FEED_GOOGLE_CLIENT_ID`, `GMAIL_FEED_GOOGLE_CLIENT_SECRET`, and `GMAIL_FEED_GOOGLE_REFRESH_TOKEN` from Infisical's `/gmail-feed` in the private plugin env file. The tool handlers require the configured company and primary agent to match the calling run.
+
+Enable the three Gmail tools for the primary agent in the Paperclip Tool Gateway and verify with a search and a message read. Search accepts standard Gmail queries and returns a page token for continuation. Downloads up to 25 MiB are written to private directories under `<dataDir>/gmail-downloads`. The agent needs access to that filesystem to inspect them.
 
 ## Grok Bot browser
 
