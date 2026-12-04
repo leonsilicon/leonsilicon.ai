@@ -17,9 +17,11 @@ import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID, TOOL_NAMES } from "#constants";
 import {
   markdownToSlack,
+  SlackFileShareUnconfirmedError,
   SlackSocketModeClient,
   SlackWebClient,
   splitSlackMrkdwn,
+  type SlackFileShare,
   type SocketEnvelope,
 } from "#slack-client";
 
@@ -90,8 +92,20 @@ interface AutoJoinState {
   left: Record<string, string[]>;
 }
 
+interface SlackReplyThread {
+  channel: string;
+  threadTs: string;
+}
+
+interface ActiveSlackTurn {
+  context: SlackTurnContext;
+  fileReplyThread?: SlackReplyThread;
+  fileShares: Map<string, Promise<SlackFileShare>>;
+}
+
 const UNSEEN_KEEP_MS = 120_000;
 const MAX_SLACK_IMAGE_BYTES = 20 * 1024 * 1024;
+const FILE_SHARE_WAIT_MS = 5_000; // Keep the first response inside the Tool Gateway timeout.
 const LOST_TURN_NOTE =
   "[Notice: The previous Slack turn in this conversation was interrupted by a gateway restart. " +
   "Some of its tool calls or external side effects may already have happened. Check what was done " +
@@ -108,7 +122,7 @@ export class SlackGateway {
   private readonly socket: SlackSocketModeClient | null;
   private readonly recentInbound = new Map<string, number>();
   private readonly processedTs = new Set<string>();
-  private readonly activeTurnsByRun = new Map<string, SlackTurnContext>();
+  private readonly activeTurnsByRun = new Map<string, ActiveSlackTurn>();
   private readonly activeTurnChats = new Map<string, number>();
   private readonly conversationChains = new Map<string, Promise<void>>();
   private readonly autoJoinStatePath: string;
@@ -203,9 +217,52 @@ export class SlackGateway {
 
   getActiveSlackTurn(runId?: string, useMostRecent = true): SlackTurnContext | undefined {
     return (
-      (runId ? this.activeTurnsByRun.get(runId) : undefined) ??
+      (runId ? this.activeTurnsByRun.get(runId)?.context : undefined) ??
       (useMostRecent ? this.mostRecentTurn : undefined)
     );
+  }
+
+  async shareReplyFile(
+    runId: string,
+    request: { key: string; read: () => Promise<{ filename: string; bytes: Buffer<ArrayBuffer> }> },
+  ) {
+    const turn = this.activeTurnsByRun.get(runId);
+    const thread = turn?.fileReplyThread;
+    if (!thread) throw new Error("File sharing requires an active Slack request from the owner");
+
+    let share = turn.fileShares.get(request.key);
+    if (!share) {
+      share = request.read().then((file) => {
+        if (this.activeTurnsByRun.get(runId) !== turn)
+          throw new Error("The Slack request ended before the file could be shared");
+        return this.slack.uploadThreadFile(thread.channel, thread.threadTs, file);
+      });
+      turn.fileShares.set(request.key, share);
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        share,
+        new Promise<{ status: "pending"; note: string }>((resolve) => {
+          timer = setTimeout(() => {
+            resolve({
+              status: "pending",
+              note: `Call ${TOOL_NAMES.gmailAttachToSlack} again with the same arguments to check delivery.`,
+            });
+          }, FILE_SHARE_WAIT_MS);
+        }),
+      ]);
+    } catch (err) {
+      if (
+        !(err instanceof SlackFileShareUnconfirmedError) &&
+        turn.fileShares.get(request.key) === share
+      )
+        turn.fileShares.delete(request.key);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   start(): void {
@@ -685,6 +742,13 @@ export class SlackGateway {
     }
 
     // 7. autolinear intake for Leon's DM / #project-* / #watcher-* messages
+    // Keep Gmail attachments in the original request thread if AutoLinear moves the task.
+    const originalThreadTs =
+      typeof event.thread_ts === "string" && event.thread_ts ? event.thread_ts : ts;
+    const fileReplyThread =
+      sender && !isBot && !isAgentReport && sender === this.config.slackOwnerUserId
+        ? { channel, threadTs: originalThreadTs }
+        : undefined;
     let targetChannel = channel;
     let targetTs = ts;
     let targetChannelName = await this.slack.resolveChannelName(channel);
@@ -764,6 +828,7 @@ export class SlackGateway {
         this.executePaperclipTurn({
           convKey,
           turnContext,
+          fileReplyThread,
           event,
           initialFiles,
           autolinearPrefix,
@@ -857,6 +922,7 @@ export class SlackGateway {
   private async executePaperclipTurn(opts: {
     convKey: string;
     turnContext: SlackTurnContext;
+    fileReplyThread?: SlackReplyThread;
     event: Record<string, unknown>;
     initialFiles: unknown[];
     autolinearPrefix: string;
@@ -867,6 +933,7 @@ export class SlackGateway {
     const {
       convKey,
       turnContext,
+      fileReplyThread,
       event,
       initialFiles,
       autolinearPrefix,
@@ -926,6 +993,12 @@ export class SlackGateway {
 
       if (reportRoute !== "existing" && threadTs) {
         contextBlocks.push(slackAsLeonGuard.reportPrompt(reportRoute, threadTs));
+      }
+
+      if (fileReplyThread && this.config.gmail && !this.isDisabled("gmail")) {
+        contextBlocks.push(
+          `When Leon explicitly asks you to attach a Gmail file here, call ${TOOL_NAMES.gmailAttachToSlack} with the message ID and attachment number from ${TOOL_NAMES.gmailGetMessage}. It shares the file in the original Slack request thread. Wait for a file_id before confirming delivery.`,
+        );
       }
 
       if (this.config.gmail && !this.isDisabled("gmail")) {
@@ -1013,6 +1086,7 @@ export class SlackGateway {
             if (settled) return;
             settled = true;
             clearTimeout(watchdog);
+            if (activeRunId) this.activeTurnsByRun.delete(activeRunId);
             fn();
           };
           const watchdog = setTimeout(() => {
@@ -1033,8 +1107,13 @@ export class SlackGateway {
               },
             })
             .then((sent) => {
+              if (settled) return;
               activeRunId = sent.runId;
-              this.activeTurnsByRun.set(sent.runId, turnContext);
+              this.activeTurnsByRun.set(sent.runId, {
+                context: turnContext,
+                fileReplyThread,
+                fileShares: new Map(),
+              });
             })
             .catch((err) => {
               finish(() => reject(err));

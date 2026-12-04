@@ -68,7 +68,25 @@ export interface SlackApiResponse {
   error?: string;
   warning?: string;
   retryAfter?: string;
+  requestFailed?: boolean;
   [key: string]: unknown;
+}
+
+export interface SlackFileShare {
+  file_id: string;
+  filename: string;
+  channel: string;
+  thread_ts: string;
+}
+
+export class SlackFileShareUnconfirmedError extends Error {}
+
+function fileUploadError(step: string, response: SlackApiResponse): Error {
+  const reason =
+    response.error === "missing_scope"
+      ? "the Paperclip Slack bot needs the files:write scope"
+      : (response.error ?? "invalid Slack response");
+  return new Error(`Slack ${step} failed: ${reason}`);
 }
 
 export interface SlackIdentity {
@@ -110,7 +128,7 @@ interface SlackFile {
   thumb_720?: string;
 }
 
-function slackDownloadUrl(value: string | undefined): URL | null {
+function slackFilesUrl(value: string | undefined): URL | null {
   const url = typeof value === "string" ? URL.parse(value) : null;
   return url?.origin === "https://files.slack.com" && !url.username && !url.password ? url : null;
 }
@@ -128,7 +146,7 @@ export class SlackWebClient {
   async call(
     method: string,
     params: Record<string, unknown> = {},
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; formEncoded?: boolean },
   ): Promise<SlackApiResponse> {
     if (!this.token) {
       return { ok: false, error: "missing_slack_token" };
@@ -157,13 +175,18 @@ export class SlackWebClient {
           signal: controller.signal,
         };
       } else {
+        const body = opts?.formEncoded
+          ? new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))
+          : JSON.stringify(params);
         init = {
           method: "POST",
           headers: {
             Authorization: `Bearer ${this.token}`,
-            "Content-Type": "application/json; charset=utf-8",
+            "Content-Type": opts?.formEncoded
+              ? "application/x-www-form-urlencoded"
+              : "application/json; charset=utf-8",
           },
-          body: JSON.stringify(params),
+          body,
           signal: controller.signal,
         };
       }
@@ -174,15 +197,69 @@ export class SlackWebClient {
       }
       const data = (await response.json()) as SlackApiResponse;
       if (retryAfter) data.retryAfter = retryAfter;
+      if (response.status >= 500) data.requestFailed = true;
       return data;
     } catch (err) {
       return {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
+        requestFailed: true,
       };
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async uploadThreadFile(
+    channel: string,
+    threadTs: string,
+    file: { filename: string; bytes: Buffer<ArrayBuffer> },
+  ): Promise<SlackFileShare> {
+    const { bytes } = file;
+    if (!bytes.length) throw new Error("Cannot share an empty file in Slack");
+    const filename = file.filename.split(/[/\\]/).at(-1)?.trim() || "attachment";
+    const ticket = await this.call(
+      "files.getUploadURLExternal",
+      { filename, length: bytes.length },
+      { formEncoded: true },
+    );
+    if (!ticket.ok) throw fileUploadError("file upload authorization", ticket);
+    const fileId = ticket.file_id;
+    const uploadUrl = typeof ticket.upload_url === "string" ? ticket.upload_url : "";
+    if (typeof fileId !== "string" || !/^F[A-Z0-9]+$/.test(fileId) || !slackFilesUrl(uploadUrl)) {
+      throw new Error("Slack returned an invalid file upload ticket");
+    }
+
+    const uploaded = await fetch(uploadUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: bytes,
+      redirect: "error",
+      signal: AbortSignal.timeout(60_000),
+    }).catch(() => {
+      throw new Error("Slack file upload request failed");
+    });
+    await uploaded.body?.cancel().catch(() => {});
+    if (uploaded.status !== 200)
+      throw new Error(`Slack file upload failed (HTTP ${uploaded.status})`);
+
+    const completed = await this.call(
+      "files.completeUploadExternal",
+      { files: [{ id: fileId, title: filename }], channel_id: channel, thread_ts: threadTs },
+      { timeoutMs: 60_000 },
+    );
+    if (
+      completed.requestFailed ||
+      completed.error === "fatal_error" ||
+      completed.error === "internal_error" ||
+      completed.error === "request_timeout"
+    ) {
+      throw new SlackFileShareUnconfirmedError(
+        `Slack did not confirm sharing the file (${fileId}). Check the original thread before retrying.`,
+      );
+    }
+    if (!completed.ok) throw fileUploadError("file sharing", completed);
+    return { file_id: fileId, filename, channel, thread_ts: threadTs };
   }
 
   async authTest(): Promise<SlackIdentity> {
@@ -236,7 +313,7 @@ export class SlackWebClient {
     let file = input as SlackFile;
     if (file.is_external || file.mode === "external") return null;
     const privateUrl = () =>
-      slackDownloadUrl(file.url_private_download) ?? slackDownloadUrl(file.url_private);
+      slackFilesUrl(file.url_private_download) ?? slackFilesUrl(file.url_private);
     if (
       (!file.mimetype || !privateUrl()) &&
       typeof file.id === "string" &&
@@ -254,7 +331,7 @@ export class SlackWebClient {
     if (!file.mimetype?.startsWith("image/") || file.is_external || file.mode === "external")
       return null;
     const thumbnail = [file.thumb_1024, file.thumb_960, file.thumb_720]
-      .map(slackDownloadUrl)
+      .map(slackFilesUrl)
       .find((url) => url !== null);
     const fits = file.size === undefined || file.size <= maxBytes;
     const url = (fits && IMAGE_EXTENSIONS.has(file.mimetype) ? privateUrl() : null) ?? thumbnail;

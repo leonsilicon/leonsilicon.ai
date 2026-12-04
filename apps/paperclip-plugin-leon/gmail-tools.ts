@@ -174,7 +174,7 @@ export class GmailTools {
     };
   }
 
-  async downloadAttachment(params: Record<string, unknown>, run: ToolRunContext) {
+  attachmentRequest(params: Record<string, unknown>, run: ToolRunContext) {
     const client = this.#authorizedClient(run);
     const id = requiredString(params.message_id, "message_id");
     const number = boundedInteger(
@@ -183,6 +183,13 @@ export class GmailTools {
       1,
       Number.MAX_SAFE_INTEGER,
     );
+    return {
+      key: JSON.stringify([id, number]),
+      read: () => this.#readAttachment(client, id, number),
+    };
+  }
+
+  async #readAttachment(client: GmailClient, id: string, number: number) {
     const message = await client.message(id);
     const part = attachmentParts(message.payload)[number - 1];
     if (!part?.body) throw new Error("There is no attachment at that number");
@@ -200,7 +207,11 @@ export class GmailTools {
     if (attachment.size !== undefined && bytes.length !== attachment.size) {
       throw new Error("Gmail returned incomplete attachment data");
     }
+    return { ...attachment, size: bytes.length, bytes };
+  }
 
+  async downloadAttachment(params: Record<string, unknown>, run: ToolRunContext) {
+    const { bytes, ...attachment } = await this.attachmentRequest(params, run).read();
     const parent = path.join(this.#config.dataDir, "gmail-downloads");
     await mkdir(parent, { recursive: true, mode: 0o700 });
     const dir = await mkdtemp(path.join(parent, "message-"));
@@ -215,6 +226,6 @@ export class GmailTools {
       await rm(dir, { recursive: true, force: true });
       throw err;
     }
-    return { ...attachment, size: bytes.length, path: file };
+    return { ...attachment, path: file };
   }
 }

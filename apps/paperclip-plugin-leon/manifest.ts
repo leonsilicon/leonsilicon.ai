@@ -190,6 +190,25 @@ const manifest: PaperclipPluginManifestV1 = {
         additionalProperties: false,
       },
     },
+    {
+      name: TOOL_NAMES.gmailAttachToSlack,
+      displayName: "Gmail: Attach to Slack",
+      description:
+        "Share a Gmail attachment, such as a PDF, in the original Slack request thread. Use only when Leon explicitly asks to share the file there. If pending, repeat with the same arguments to check delivery. Confirm sharing only after receiving a file_id.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          message_id: { type: "string" },
+          attachment_number: {
+            type: "integer",
+            minimum: 1,
+            description: "Attachment number from Gmail: Read Message.",
+          },
+        },
+        required: ["message_id", "attachment_number"],
+        additionalProperties: false,
+      },
+    },
     // ── Dropbox Task Memory (4) ──────────────────────────────────────────────
     {
       name: TOOL_NAMES.dropboxList,

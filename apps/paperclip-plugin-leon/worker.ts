@@ -197,6 +197,10 @@ function registerTools(ctx: PluginContext): void {
   reg(TOOL_NAMES.gmailDownloadAttachment, null, (p, run) =>
     runtime!.gmail.downloadAttachment(p, run),
   );
+  reg(TOOL_NAMES.gmailAttachToSlack, null, (p, run) => {
+    const { gmail, gateway } = runtime!;
+    return gateway.shareReplyFile(run.runId, gmail.attachmentRequest(p, run));
+  });
 
   // Dropbox Task Memory (4)
   reg(TOOL_NAMES.dropboxList, "List /Agents/Memory notes", () => runtime!.dropbox.list());

@@ -54,6 +54,7 @@ export const TOOL_NAMES = {
   gmailGetThread: "gmail_get_thread",
   gmailGetMessage: "gmail_get_message",
   gmailDownloadAttachment: "gmail_download_attachment",
+  gmailAttachToSlack: "gmail_attach_to_slack",
 
   // slack_own_thread_reply
   slackReplyOwnThread: "slack_reply_own_thread",

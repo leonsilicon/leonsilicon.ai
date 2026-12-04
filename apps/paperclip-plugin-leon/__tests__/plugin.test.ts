@@ -28,6 +28,7 @@ import { AutodeployService } from "#autodeploy";
 import { parseDisabledFeatures, parseEnvFile, type LeonPluginConfig } from "#config";
 import { API_ROUTE_KEYS, PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
+import { GmailTools } from "#gmail-tools";
 import manifest from "#manifest";
 import { isMuseChatId, MuseService, operationId } from "#muse";
 import { Slack22OrcaService } from "#slack22orca";
@@ -148,6 +149,176 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
   assert.match(prompts[0], /How do I do this\?$/);
   assert.deepEqual(receivedImages, [image]);
   await assert.rejects(stat(paths[0]), { code: "ENOENT" });
+});
+
+test("Paperclip uploads a Gmail PDF to the original request thread after AutoLinear moves it", async (t) => {
+  const dataDir = makeTempDir();
+  const config = {
+    ...baseConfig(dataDir),
+    autolinearToken: "autolinear-test-token",
+    slackBotToken: "slack-test-token",
+    disabledFeatures: new Set(["agent_threads"]),
+    gmail: { clientId: "client", clientSecret: "secret", refreshToken: "refresh" },
+  };
+  const pdf = Buffer.from("%PDF-1.4\n% test\n%%EOF\n");
+  const filename = "Confirmation of Enrolment.pdf";
+  const slackCalls: string[] = [];
+  let failUpload = true;
+  const fetch = t.mock.method(
+    globalThis,
+    "fetch",
+    async (input: URL | string, init: RequestInit) => {
+      const url = new URL(input);
+      const headers = new Headers(init.headers);
+      if (url.href === config.autolinearUrl) {
+        return Response.json({
+          ok: true,
+          issue: { identifier: "DEMO-1", url: "https://linear.example/demo-1" },
+          channel: { id: "CDEST", name: "leon-1-test" },
+          ts: "101.000001",
+        });
+      }
+      if (url.hostname === "oauth2.googleapis.com") {
+        return Response.json({ access_token: "gmail-access" });
+      }
+      if (url.hostname === "gmail.googleapis.com") {
+        assert.equal(headers.get("authorization"), "Bearer gmail-access");
+        assert.equal(init.method ?? "GET", "GET");
+        if (url.pathname.endsWith("/attachments/pdf")) {
+          return Response.json({ data: pdf.toString("base64url") });
+        }
+        assert.ok(url.pathname.endsWith("/messages/mail-1"));
+        return Response.json({
+          id: "mail-1",
+          payload: {
+            parts: [
+              {
+                filename,
+                mimeType: "application/pdf",
+                body: { attachmentId: "pdf", size: pdf.length },
+              },
+            ],
+          },
+        });
+      }
+      if (url.hostname === "files.slack.com") {
+        slackCalls.push("upload");
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "error");
+        assert.equal(headers.get("authorization"), null);
+        assert.deepEqual(init.body, pdf);
+        return new Response(null, { status: failUpload ? 503 : 200 });
+      }
+      assert.equal(url.hostname, "slack.com");
+      assert.equal(headers.get("authorization"), "Bearer slack-test-token");
+      switch (url.pathname) {
+        case "/api/auth.test":
+          return Response.json({ ok: true, user_id: "UBOT", bot_id: "BBOT", team_id: "TTEST" });
+        case "/api/files.getUploadURLExternal":
+          slackCalls.push("authorize");
+          assert.equal(headers.get("content-type"), "application/x-www-form-urlencoded");
+          assert.ok(init.body instanceof URLSearchParams);
+          assert.equal(init.body.get("filename"), filename);
+          assert.equal(init.body.get("length"), String(pdf.length));
+          return Response.json({
+            ok: true,
+            file_id: "FPDF",
+            upload_url: "https://files.slack.com/upload/v1/pdf",
+          });
+        case "/api/files.completeUploadExternal":
+          slackCalls.push("complete");
+          assert.ok(typeof init.body === "string");
+          assert.deepEqual(JSON.parse(init.body), {
+            channel_id: "DORIGINAL",
+            thread_ts: "100.000001",
+            files: [{ id: "FPDF", title: filename }],
+          });
+          return Response.json({ ok: true, files: [{ id: "FPDF" }] });
+        default:
+          return Response.json({ ok: true });
+      }
+    },
+  );
+
+  const run = {
+    companyId: config.companyId,
+    agentId: config.agentId,
+    runId: "run-pdf",
+    projectId: "",
+  };
+  const gmail = new GmailTools(config);
+  const params = { message_id: "mail-1", attachment_number: 1 };
+  const share = (runId = run.runId) =>
+    gateway.shareReplyFile(runId, gmail.attachmentRequest(params, run));
+  let verifyDelivery: Promise<void> | undefined;
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    agents: {
+      sessions: {
+        async create() {
+          return { sessionId: "session-pdf" };
+        },
+        async sendMessage(
+          _sessionId: string,
+          _companyId: string,
+          options: { prompt: string; onEvent: (event: AgentSessionEvent) => void },
+        ) {
+          verifyDelivery = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+            assert.match(options.prompt, /Source: slack channel=CDEST/);
+            assert.match(options.prompt, /gmail_attach_to_slack/);
+            await assert.rejects(share("unrelated-run"), /active Slack request from the owner/);
+            await assert.rejects(share(), /Slack file upload failed \(HTTP 503\)/);
+            assert.deepEqual(slackCalls, ["authorize", "upload"]);
+            failUpload = false;
+            const [first, replay] = await Promise.all([share(), share()]);
+            assert.deepEqual(first, {
+              file_id: "FPDF",
+              filename,
+              channel: "DORIGINAL",
+              thread_ts: "100.000001",
+            });
+            assert.deepEqual(replay, first);
+            assert.deepEqual(await share(), first);
+          });
+          const endTurn = () =>
+            options.onEvent({
+              sessionId: "session-pdf",
+              runId: run.runId,
+              seq: 1,
+              eventType: "done",
+              stream: "system",
+              message: "NO_REPLY",
+              payload: null,
+            });
+          void verifyDelivery.then(endTurn, endTurn);
+          return { runId: run.runId };
+        },
+      },
+    },
+  } as unknown as PluginContext;
+  const gateway = new SlackGateway({ ctx, config, hooks: {} });
+  t.after(() => {
+    gateway.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  await gateway.handleSlackMessage(
+    {
+      type: "message",
+      channel: "DORIGINAL",
+      channel_type: "im",
+      ts: "100.000001",
+      user: config.slackOwnerUserId,
+      text: "Attach the enrolment PDF here.",
+    },
+    "TTEST",
+  );
+  assert.ok(verifyDelivery);
+  await verifyDelivery;
+  assert.deepEqual(slackCalls, ["authorize", "upload", "authorize", "upload", "complete"]);
+  const callCount = fetch.mock.callCount();
+  await assert.rejects(share(), /active Slack request from the owner/);
+  assert.equal(fetch.mock.callCount(), callCount);
 });
 
 test("Slack image downloads keep the bot token on Slack's private file host", async (t) => {

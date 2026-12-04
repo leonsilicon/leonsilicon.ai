@@ -15,7 +15,7 @@ Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
 - **Tools registered in Paperclip Tool Gateway:**
-  - `gmail_{search,get_thread,get_message,download_attachment}`
+  - `gmail_{search,get_thread,get_message,download_attachment,attach_to_slack}`
   - `dropbox_task_memory_{list,read,write,move}`
   - `slack_reply_own_thread`
   - `muse_{handoff,schedule,reply,wait,approvals,approve,app_methods,app,file}`, `slack_task_progress`
