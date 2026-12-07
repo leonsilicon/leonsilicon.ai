@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, statusCheck, statusesInUse } from "#config";
+import { loadConfig, statusCheck, statusesInUse, webhookCheck } from "#config";
 
 const config = loadConfig({ SLACK_LEON_USER_ID: "ULEON", SLACK_HERMES_USER_ID: "UHERMES" });
 const named = (...names: string[]) => names.map((name) => ({ name }));
@@ -40,4 +40,16 @@ test("a status named in the environment is the one checked", () => {
   });
   assert.ok(statusesInUse(renamed).includes("Ready"));
   assert.ok(!statusesInUse(renamed).includes("Awaiting Start"));
+});
+
+test("Linear's webhook to the sync has to be there and on", () => {
+  const ours = "https://linear-slack.example.com/linear/webhook";
+  const other = { url: "https://elsewhere.example.com/hooks/linear", enabled: true };
+  assert.equal(webhookCheck([other, { url: ours, enabled: true }]), "ok");
+  assert.match(webhookCheck([other, { url: ours, enabled: false }]), /^turned off in Linear/);
+  assert.equal(webhookCheck([other]), "Linear has no webhook to the sync");
+  assert.equal(
+    webhookCheck([{ url: "not a url", enabled: true }]),
+    "Linear has no webhook to the sync",
+  );
 });

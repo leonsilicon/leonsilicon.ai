@@ -108,7 +108,7 @@ export const SERVICES: Service[] = [
     effect:
       "It moves issue channels with their Linear status and starts issues when their date comes; see `GET /admin/status` on it for what failed.",
     counts: { dead: "jobs that failed for good" },
-    explains: ["bot", "session", "projects", "autolinear", "statuses"],
+    explains: ["bot", "session", "projects", "autolinear", "statuses", "webhook"],
     asMonitor: true,
   },
   {

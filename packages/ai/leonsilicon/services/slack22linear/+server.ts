@@ -10,7 +10,14 @@ export {
   parseCommand,
 } from "#command";
 export type { AutolinearCommand, ParsedCommand } from "#command";
-export { DEFAULT_SECTION_ORDER, loadConfig, statusCheck, statusesInUse } from "#config";
+export {
+  DEFAULT_SECTION_ORDER,
+  LINEAR_WEBHOOK_PATH,
+  loadConfig,
+  statusCheck,
+  statusesInUse,
+  webhookCheck,
+} from "#config";
 export type { SyncConfig } from "#config";
 export {
   addDays,

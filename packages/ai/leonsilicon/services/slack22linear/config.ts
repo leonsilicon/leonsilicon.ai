@@ -138,6 +138,28 @@ export function statusCheck(names: string[], statuses: { name: string }[]): stri
   return missing.length ? `not in Linear: ${missing.join(", ")}` : "ok";
 }
 
+/** Where Linear sends its changes on the sync's Worker. */
+export const LINEAR_WEBHOOK_PATH = "/linear/webhook";
+
+/**
+ * A health check's answer about Linear's webhook to the sync: "ok", or that Linear has none or has
+ * turned it off. Linear turns a webhook off when its deliveries keep failing, and nothing turns it
+ * on again: the sync then hears of no change in Linear while everything else looks well.
+ */
+export function webhookCheck(hooks: { url: string; enabled: boolean }[]): string {
+  const ours = hooks.filter((hook) => {
+    try {
+      return new URL(hook.url).pathname === LINEAR_WEBHOOK_PATH;
+    } catch {
+      return false;
+    }
+  });
+  if (!ours.length) return "Linear has no webhook to the sync";
+  return ours.some((hook) => hook.enabled)
+    ? "ok"
+    : "turned off in Linear: turn it on again under Settings, API, Webhooks";
+}
+
 export function loadConfig(env: Record<string, string | undefined>): SyncConfig {
   const teamKey = env.LINEAR_TEAM_KEY ?? "LEON";
   return {

@@ -14,6 +14,7 @@ import {
   hermesCommandContent,
   wakerLine,
   IssueMetadata,
+  LINEAR_WEBHOOK_PATH,
   LinearClient,
   loadConfig,
   readRelayEventBody,
@@ -28,6 +29,7 @@ import {
   verifyLegacySlack,
   verifyLinear,
   verifySlack,
+  webhookCheck,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import type {
   Adoption,
@@ -311,7 +313,7 @@ export default {
       return json({ ok: true });
     }
 
-    if (request.method === "POST" && url.pathname === "/linear/webhook") {
+    if (request.method === "POST" && url.pathname === LINEAR_WEBHOOK_PATH) {
       const body = await request.text();
       if (
         !(await verifyLinear(
@@ -595,6 +597,11 @@ export class SyncObject {
       } catch (error) {
         checks.statuses = String(error);
       }
+      try {
+        checks.webhook = webhookCheck(await new LinearClient(this.#env.LINEAR_API_KEY).webhooks());
+      } catch (error) {
+        checks.webhook = String(error);
+      }
       checks.waker = this.#env.LINEAR_SYNC_ADMIN_TOKEN ? "feedwaker" : "unconfigured";
       const { queued, deaths } = this.#store.stats();
       return json({
@@ -603,7 +610,8 @@ export class SyncObject {
           checks.session === "ok" &&
           checks.projects === "ok" &&
           checks.autolinear === "ok" &&
-          checks.statuses === "ok",
+          checks.statuses === "ok" &&
+          checks.webhook === "ok",
         ...checks,
         issueMetadata: this.#env.LINEAR_ISSUE_METADATA_TOKEN ? "matrix" : "unconfigured",
         queued,

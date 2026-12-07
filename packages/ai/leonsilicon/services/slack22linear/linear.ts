@@ -539,6 +539,14 @@ export class LinearClient implements LinearApi {
     return data.issues.nodes.map(toIssue);
   }
 
+  /** The workspace's webhooks: where Linear sends changes, and whether it still does. */
+  async webhooks(): Promise<{ url: string; enabled: boolean }[]> {
+    const data = await this.gql<{ webhooks: { nodes: { url: string; enabled: boolean }[] } }>(
+      `{ webhooks(first: 100) { nodes { url enabled } } }`,
+    );
+    return data.webhooks.nodes;
+  }
+
   /** The workspace's project statuses (Backlog, Planned, In Progress…), each with its type. */
   async projectStatuses(): Promise<LinearState[]> {
     const data = await this.gql<{ projectStatuses: { nodes: LinearState[] } }>(
