@@ -101,6 +101,19 @@ The dump is at most three hours older than the set, and a set is at most a day o
 
 Paperclip's own dumps stay on the server's disk, and Paperclip keeps every dump of the last days, so their number decides how much disk they take. Two settings hold that down: the Compose override in `/docker/<project>` sets `PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES` to 180 (Paperclip's default is 60), and Instance settings, Backup retention is 3 days, then one a week for 4 weeks and one a month. The watchdog reports dumps that exceed 8 GB or stop coming.
 
+## Security updates
+
+The host's image has Debian's main archive only, so until 2026-12-07 it received no security fix. The deploy script's `--start` adds Debian's security archive and `unattended-upgrades`, set in `/etc/apt/apt.conf.d/52paperclip-security-updates`:
+
+- Only packages from Debian's security archive are installed, once a day. Nothing reboots the server.
+- `docker.io`, `containerd` and `runc` are left out, because updating Docker restarts the Paperclip container. Update them by hand when no agent runs (`live-runs` is empty): `apt-get update && apt-get install --only-upgrade docker.io containerd runc`.
+- `needrestart` only lists the services that still run an old library (`needrestart -b -r l`) and restarts none. `systemctl restart ssh` is safe at any time; a reboot brings everything onto the new libraries.
+- Tailscale comes from its own archive and is not updated by this. `apt-get install --only-upgrade tailscale` restarts `tailscaled`, which interrupts the server's Tailscale address for a few seconds.
+
+`/var/log/unattended-upgrades/unattended-upgrades.log` says what each run installed. To turn it off, delete `52paperclip-security-updates` and run `apt-get purge unattended-upgrades`.
+
+The server takes no password logins: `root` is its only account that can log in, has no password, and is let in by SSH key alone. One key is authorised, the laptop's; without it the way in is Hostinger's panel.
+
 ## Restarts
 
 A restart of the container (`docker restart`, `docker compose up -d`) or of the whole server needs no hands. Docker starts the container again, the daemons' units retry every five seconds until it answers, the gateway reads back the Slack messages sent meanwhile, and the timers are enabled. The server keeps `/etc`, `/opt` and `/root` across a restart: the upper layer of its root overlay is on the same persistent disk as Docker's data. After a restart of the server the watchdog tells Leon once that it restarted, and reports only what did not come back.

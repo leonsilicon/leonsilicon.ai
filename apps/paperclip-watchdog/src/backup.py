@@ -82,6 +82,9 @@ BACKUP_DEFAULTS: dict[str, Any] = {
         "/etc/cron.d",
         "/var/spool/cron/crontabs",
         "/etc/sysctl.d",
+        "/etc/apt/sources.list.d",
+        "/etc/apt/apt.conf.d",
+        "/etc/needrestart/conf.d",
     ],
     "backupPartBytes": 16 * 1024 * 1024,
     # A set larger than this is not sent: something large and new is in the volume, and the

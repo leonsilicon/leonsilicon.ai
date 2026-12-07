@@ -8,7 +8,8 @@
 # (mode 600) and never printed. And it writes /etc/paperclip-watchdog/env (`vpx _env-file
 # paperclip-watchdog-host`, values from Infisical): where the outside monitor is, and its token. That
 # needs Infisical access in the root .env. The outside monitor itself is this app's Worker, which CI
-# deploys (`vpr -w deploy:paperclip-watchdog`).
+# deploys (`vpr -w deploy:paperclip-watchdog`). And it turns on Debian's security updates, which the
+# host's image leaves out (README, "Security updates").
 #
 #   PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh [--start]
 #
@@ -121,6 +122,42 @@ Persistent=true
 WantedBy=timers.target
 UNIT
   vps "systemctl daemon-reload && systemctl enable -q --now paperclip-watchdog.timer paperclip-backup.timer"
+
+  # The image has Debian's main archive only, so the host got no security fix until 2026-12-07.
+  # Docker's packages are left to a person: updating them restarts the Paperclip container.
+  # needrestart only lists the services that still run an old library, and restarts none.
+  echo "security updates"
+  vps "bash -s" <<'APT'
+set -euo pipefail
+. /etc/os-release
+printf 'deb http://security.debian.org/debian-security %s-security main\n' "$VERSION_CODENAME" \
+  > /etc/apt/sources.list.d/debian-security.list
+cat > /etc/apt/apt.conf.d/52paperclip-security-updates <<'CONF'
+// Written by _deploy-paperclip-watchdog.sh: Debian's security updates and nothing else, daily.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+  "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+// Updating these restarts the Paperclip container: `apt-get install` them when the agent is idle.
+Unattended-Upgrade::Package-Blacklist {
+  "docker\.io$";
+  "containerd$";
+  "runc$";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+CONF
+mkdir -p /etc/needrestart/conf.d
+printf "# Written by _deploy-paperclip-watchdog.sh: list what runs an old library, restart nothing.\n\$nrconf{restart} = 'l';\n" \
+  > /etc/needrestart/conf.d/paperclip.conf
+export DEBIAN_FRONTEND=noninteractive
+if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  apt-get -qq update
+  apt-get -qq install -y --no-install-recommends unattended-upgrades >/dev/null
+fi
+systemctl enable -q --now apt-daily.timer apt-daily-upgrade.timer
+APT
 fi
 
 echo "check"
