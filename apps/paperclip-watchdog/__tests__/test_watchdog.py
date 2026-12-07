@@ -1,8 +1,11 @@
 """The watchdog's rules: what it repairs, what it reports, and when it stays quiet."""
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -11,9 +14,12 @@ from watchdog import (  # noqa: E402
     MINUTE,
     RULES,
     Host,
+    beeperd_trouble,
     evaluate,
     find_problems,
+    muse_link_trouble,
     notices,
+    orca_trouble,
     provider_limit,
     read_env_file,
     usage_windows,
@@ -486,6 +492,141 @@ class Connections(unittest.TestCase):
         self.assertIsNone(self.host((0, None)).connections())
         self.assertIsNone(self.host((500, {"error": "boom"})).connections())
         self.assertEqual(self.host((200, {"connections": []})).connections(), {})
+
+
+NOW = 1_796_677_600.0  # 2026-12-07T21:06:40Z
+
+
+def beeperd_status(**overrides):
+    status = {
+        "service": "beeper-inbox",
+        "state": "ready",
+        "healthy": True,
+        "sync": {
+            "consecutive_failures": 0,
+            "last_error": None,
+            "last_ok_at": "2026-12-07T21:05:29.326Z",
+            "last_state": "syncing",
+        },
+        "extensions": {
+            "whatsapp2slack": {"running": True, "failed": False, "last_tick_at": "2026-12-07T21:04:29.076Z"},
+            "linear-issue-metadata": {"running": True, "failure": None, "lastSuccess": "2026-12-07T21:05:40.467Z"},
+            "slack22grokbot": {"running": True, "errors": {}},
+            "reddit2slack": {"running": False, "reason": "no settings file"},
+        },
+    }
+    status.update(overrides)
+    return status
+
+
+class Daemons(unittest.TestCase):
+    def test_a_beeper_daemon_that_syncs_and_whose_services_run_is_fine(self):
+        self.assertIsNone(beeperd_trouble(beeperd_status(), NOW, 10, 30))
+
+    def test_a_beeper_daemon_that_no_longer_syncs_says_since_when_and_why(self):
+        stuck = beeperd_status(
+            healthy=False,
+            sync={"last_ok_at": "2026-12-07T20:54:40Z", "last_error": "M_UNKNOWN_TOKEN: Invalid access token"},
+        )
+        why = beeperd_trouble(stuck, NOW, 10, 30)
+        self.assertIn("last worked 12 min ago", why)
+        self.assertIn("Invalid access token", why)
+        self.assertIn("has not worked since it started", beeperd_trouble({"healthy": False, "state": "starting"}, NOW, 10, 30))
+        self.assertEqual(beeperd_trouble(None, NOW, 10, 30), "its status command does not answer")
+
+    def test_a_service_of_the_beeper_daemon_that_stopped_failed_or_is_stuck_is_named(self):
+        status = beeperd_status()
+        status["extensions"]["whatsapp2slack"]["last_tick_at"] = "2026-12-07T20:20:00Z"
+        status["extensions"]["x2slack"] = {"running": True, "failed": True}
+        status["extensions"]["slack22grokbot"] = {"running": False}
+        self.assertEqual(
+            beeperd_trouble(status, NOW, 10, 30),
+            "of its services, slack22grokbot has stopped, whatsapp2slack last looked 47 min ago, x2slack has failed",
+        )
+
+    def test_the_orca_link_counts_when_it_hangs_or_its_tailscale_is_not_running(self):
+        link = {"updatedAt": "2026-12-07T21:06:10.344Z", "tailscale": {"backendState": "Running", "error": None}}
+        self.assertIsNone(orca_trouble(link, NOW, 10))
+        self.assertIn("last wrote its status 26 min ago", orca_trouble({**link, "updatedAt": "2026-12-07T20:40:40Z"}, NOW, 10))
+        needs_login = {**link, "tailscale": {"backendState": "NeedsLogin", "error": "key expired"}}
+        self.assertIn("its Tailscale is NeedsLogin (key expired)", orca_trouble(needs_login, NOW, 10))
+        self.assertIsNone(orca_trouble(None, NOW, 10))
+
+    def test_the_muse_link_counts_only_when_it_stays_down(self):
+        at = lambda minutes_ago, text: f"{NOW - 60 * minutes_ago:.6f} host docker[1673]: {text}"
+        routine = [
+            at(130, "registered with the Muse"),
+            at(12, "control stream reset: response body error"),
+            at(12, "session ended: closed after 257s"),
+            at(12, "session failed: InvalidStatus: server rejected WebSocket connection: HTTP 400"),
+            at(11.9, "registered with the Muse"),
+        ]
+        self.assertIsNone(muse_link_trouble(routine, NOW, 10))
+        down = routine[:4] + [at(5, "session failed: InvalidStatus"), at(1, "session ended: closed after 0s")]
+        self.assertEqual(muse_link_trouble(down, NOW, 10), "its link to the Muse has been down for 12 min")
+        self.assertIsNone(muse_link_trouble(routine[:4], NOW - 60 * 9, 10))
+        self.assertIsNone(muse_link_trouble(["-- No entries --", ""], NOW, 10))
+
+    def test_a_daemon_that_runs_without_working_is_restarted_once_then_reported(self):
+        why = "its sync with Beeper last worked 12 min ago (state: ready)"
+        broken = healthy(daemons={"beeperd": why, "muse-gadget": None})
+        seen, state = checks([broken] * 12)
+        self.assertEqual([actions for actions, _ in seen[:4]], [[]] * 4)
+        self.assertEqual(seen[4][0], [{"kind": "restart_unit", "unit": "beeperd", "problem": "daemon:beeperd"}])
+        self.assertEqual([actions for actions, _ in seen[5:]], [[]] * 7)
+        self.assertEqual([alerts for _, alerts in seen[:9]], [[]] * 9)
+        self.assertEqual(
+            seen[9][1],
+            [f":warning: The host daemon `beeperd` runs but does not work: {why}. I restarted it, and it did not help."],
+        )
+        # It is not restarted again for hours, and working again is announced.
+        later, state = checks([broken] * 3, start=1_000_000.0 + 3600, state=state)
+        self.assertEqual(later, [([], [])] * 3)
+        again, _ = checks([broken, healthy(daemons={"beeperd": None})], start=1_000_000.0 + 7 * 3600, state=state)
+        self.assertEqual(again[0][0], [{"kind": "restart_unit", "unit": "beeperd", "problem": "daemon:beeperd"}])
+        self.assertIn("Recovered after I restarted it", again[1][1][0])
+
+    def test_a_daemon_that_could_not_be_asked_is_neither_over_nor_new(self):
+        broken = healthy(daemons={"beeperd": "its status command does not answer"})
+        seen, state = checks([broken] * 10 + [healthy(daemons={}), healthy()])
+        self.assertEqual(len(seen[9][1]), 1)
+        self.assertEqual(seen[10:], [([], []), ([], [])])
+        self.assertIn("daemon:beeperd", state["problems"])
+        # A daemon that is down is the unit's problem, not this one.
+        down = healthy(daemons={"beeperd": "x"}, units={"beeperd": "failed", "muse-gadget": "active"})
+        self.assertEqual(sorted(find_problems(down)), ["unit:beeperd"])
+
+    def test_each_running_daemon_is_asked_in_its_own_way(self):
+        with tempfile.TemporaryDirectory() as volume:
+            link = Path(volume, "orca-device", "state")
+            link.mkdir(parents=True)
+            (link / "link-status.json").write_text(
+                json.dumps({"updatedAt": "2020-01-01T00:00:00Z", "tailscale": {"backendState": "Running"}})
+            )
+            host = Host({**DEFAULT_CONFIG, "tokenFile": "/nonexistent/token", "volume": volume})
+            calls = []
+
+            def run(cmd, timeout=30, env=None):
+                calls.append(cmd)
+                if cmd[-1] == "status":
+                    return 0, json.dumps(beeperd_status(sync={"last_ok_at": "2099-01-01T00:00:00Z"}))
+                if cmd[0] == "journalctl":
+                    return 0, "1.0 host docker[1]: registered with the Muse"
+                return 0, "200\n503\n000"
+
+            units = {name: "active" for name in DEFAULT_CONFIG["units"]}
+            with mock.patch("watchdog.run", run):
+                asked = host.daemons({**units, "kvm-pilot": "active"})
+                stopped = host.daemons({**units, "beeperd": "failed", "muse-gadget": "inactive"})
+        self.assertIsNone(asked["beeperd"])
+        self.assertIsNone(asked["muse-gadget"])
+        self.assertIn("so it hangs", asked["orca-device"])
+        self.assertEqual(asked["cronometer"], "its health address answers HTTP 503")
+        self.assertEqual(asked["kvm-pilot"], "its health address does not answer")
+        self.assertNotIn("paperclip-tunnel", asked)
+        self.assertIn("/paperclip/beeperd/bin/beeperd", calls[0])
+        self.assertNotIn("beeperd", stopped)
+        self.assertNotIn("muse-gadget", stopped)
 
 
 class Usage(unittest.TestCase):

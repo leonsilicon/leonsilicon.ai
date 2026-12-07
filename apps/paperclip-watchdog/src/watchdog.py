@@ -81,6 +81,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # the allowance resets within these hours: a short one comes back before anyone could act.
     "usagePercent": 80,
     "usageMinHours": 12,
+    # A daemon can run and still do nothing, so each one that can say whether it works is asked.
+    # The Beeper daemon's home in the container: `bin/beeperd status` there prints its health.
+    "beeperdHome": "/paperclip/beeperd",
+    # In the volume: what the Orca link writes about itself every few seconds.
+    "orcaLinkStatus": "orca-device/state/link-status.json",
+    # In the container: the address each of these daemons answers 200 on while it serves.
+    "daemonHealthUrls": {
+        "muse-gadget": "http://127.0.0.1:7899/health",
+        "cronometer": "http://127.0.0.1:7901/healthz",
+        "kvm-pilot": "http://127.0.0.1:7902/healthz",
+    },
+    # The unit whose log says whether the Muse link is registered.
+    "museLinkUnit": "muse-gadget",
+    # How long a daemon may go without working before that counts.
+    "daemonStaleMinutes": 10,
+    # A feed of the Beeper daemon that has not looked for this long is stuck.
+    "feedStaleMinutes": 30,
 }
 
 MINUTE = 60
@@ -95,6 +112,9 @@ RULES: dict[str, dict[str, int]] = {
     "gateway_unhealthy": {"alert": 5, "act": 2, "cooldown": 10 * MINUTE},
     "gateway_unknown": {"alert": 10},
     "unit": {"alert": 4, "act": 2, "cooldown": 10 * MINUTE},
+    # A daemon that runs without working is restarted once, and again only hours later: a restart
+    # does not bring back a login that expired or a service that is down at the other end.
+    "daemon": {"alert": 10, "act": 5, "cooldown": 6 * 60 * MINUTE},
     "disk": {"alert": 1},
     "memory": {"alert": 5},
     "clock": {"alert": 10},
@@ -208,6 +228,10 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
         if state != "active":
             problems[f"unit:{name}"] = f"The host daemon `{name}` is {state}."
 
+    for name, why in sorted((obs.get("daemons") or {}).items()):
+        if why and (obs.get("units") or {}).get(name, "active") == "active":
+            problems[f"daemon:{name}"] = f"The host daemon `{name}` runs but does not work: {why}."
+
     disk = obs.get("diskPercent")
     if isinstance(disk, (int, float)) and disk >= obs.get("diskLimit", 90):
         problems["disk"] = f"The Paperclip host's disk is {disk:.0f}% full."
@@ -289,6 +313,93 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             + " resend those messages once the limit resets or you add credits or another provider."
         )
     return problems
+
+
+def iso_time(value: Any) -> float | None:
+    """A time such as 2026-12-07T21:05:29.326Z as seconds since 1970, or None."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def minutes_since(value: Any, now: float) -> float | None:
+    at = iso_time(value)
+    return None if at is None else (now - at) / 60
+
+
+def beeperd_trouble(status: Any, now: float, stale: float, feed_stale: float) -> str | None:
+    """Why the Beeper daemon is not doing its work, from `beeperd status`, else None."""
+    if not isinstance(status, dict):
+        return "its status command does not answer"
+    if status.get("healthy") is not True:
+        sync = status.get("sync") if isinstance(status.get("sync"), dict) else {}
+        ago = minutes_since(sync.get("last_ok_at"), now)
+        last = "has not worked since it started" if ago is None else f"last worked {ago:.0f} min ago"
+        error = str(sync.get("last_error") or status.get("state_error") or "").strip()
+        return (
+            f"its sync with Beeper {last} (state: {status.get('state') or 'unknown'}"
+            + (f"; {error[:160]}" if error else "")
+            + "), so no message reaches the feeds, the Grok relay or the agent's inbox"
+        )
+    broken: list[str] = []
+    extensions = status.get("extensions")
+    for name, extension in sorted(extensions.items() if isinstance(extensions, dict) else []):
+        if not isinstance(extension, dict) or extension.get("reason") == "no settings file":
+            continue
+        ticked = minutes_since(extension.get("last_tick_at"), now)
+        if extension.get("running") is False:
+            broken.append(f"{name} has stopped")
+        elif extension.get("failed") is True:
+            broken.append(f"{name} has failed")
+        elif ticked is not None and ticked >= feed_stale:
+            broken.append(f"{name} last looked {ticked:.0f} min ago")
+    if broken:
+        return "of its services, " + ", ".join(broken[:6]) + (
+            f" and {len(broken) - 6} more" if len(broken) > 6 else ""
+        )
+    return None
+
+
+def orca_trouble(status: Any, now: float, stale: float) -> str | None:
+    """Why the Orca link is not doing its work, from the status it writes, else None."""
+    if not isinstance(status, dict):
+        return None
+    written = minutes_since(status.get("updatedAt"), now)
+    if written is not None and written >= stale:
+        return f"it last wrote its status {written:.0f} min ago, so it hangs"
+    tailscale = status.get("tailscale") if isinstance(status.get("tailscale"), dict) else {}
+    state = tailscale.get("backendState")
+    if state != "Running" or tailscale.get("error"):
+        error = str(tailscale.get("error") or "").strip()
+        return (
+            f"its Tailscale is {state or 'not running'}"
+            + (f" ({error[:160]})" if error else "")
+            + ", so the agent cannot reach Orca on the Macs"
+        )
+    return None
+
+
+def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
+    """Why the Muse link is down, from the daemon's log (`journalctl -o short-unix`), else None.
+
+    The link is reset every two hours or so and registers again within seconds. It counts when no
+    registration has followed the end of a session for a while.
+    """
+    down_since: float | None = None
+    for line in lines:
+        stamp, _, text = line.partition(" ")
+        try:
+            at = float(stamp)
+        except ValueError:
+            continue
+        if "registered with the Muse" in text:
+            down_since = None
+        elif down_since is None and ("session ended" in text or "session failed" in text):
+            down_since = at
+    if down_since is not None and now - down_since >= stale * 60:
+        return f"its link to the Muse has been down for {(now - down_since) / 60:.0f} min"
+    return None
 
 
 def usage_nearly_gone(obs: dict[str, Any]) -> dict[str, Any] | None:
@@ -400,6 +511,8 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
         return isinstance(obs.get("usage"), list) and provider_limit(obs.get("runs")) is None
     if key.startswith("connection:"):
         return isinstance(obs.get("connections"), dict)
+    if key.startswith("daemon:"):
+        return key.split(":", 1)[1] in (obs.get("daemons") or {})
     if key in ("backup_failed", "backup_raw"):
         return isinstance(obs.get("backup"), dict)
     fact = {
@@ -415,7 +528,7 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
 
 
 def rule_for(key: str) -> dict[str, int]:
-    for family in ("unit", "connection"):
+    for family in ("unit", "connection", "daemon"):
         if key.startswith(family + ":"):
             return RULES[family]
     return RULES[key]
@@ -458,7 +571,7 @@ def action_for(key: str) -> dict[str, str] | None:
         return {"kind": "enable_plugin"}
     if key == "gateway_unhealthy":
         return {"kind": "reload_plugin"}
-    if key.startswith("unit:"):
+    if key.startswith(("unit:", "daemon:")):
         return {"kind": "restart_unit", "unit": key.split(":", 1)[1]}
     return None
 
@@ -683,6 +796,65 @@ class Host:
             broken[str(connection.get("name") or connection.get("id"))[:60]] = why[:160]
         return broken
 
+    def daemons(self, units: dict[str, str]) -> dict[str, str | None]:
+        """What the running daemons say about their own work: name -> what is wrong, or None when it
+        works. A daemon that is not running, or that could not be asked, is left out."""
+        config = self.config
+        now = time.time()
+        stale = float(config["daemonStaleMinutes"])
+        running = {name for name, state in units.items() if state == "active"}
+        asked: dict[str, str | None] = {}
+
+        home = str(config.get("beeperdHome") or "")
+        if home and "beeperd" in running:
+            code, out = run(
+                ["docker", "exec", "-u", "node", "-e", f"BEEPERD_HOME={home}"]
+                + ["-e", "HERMES_HOME=/paperclip", self.container, f"{home}/bin/beeperd", "status"],
+                timeout=20,
+            )
+            try:
+                status: Any = json.loads(out) if code == 0 else None
+            except ValueError:
+                status = None
+            asked["beeperd"] = beeperd_trouble(status, now, stale, float(config["feedStaleMinutes"]))
+
+        path = str(config.get("orcaLinkStatus") or "")
+        if path and "orca-device" in running and self.volume():
+            status = load_json(os.path.join(self.volume(), path))
+            if status:
+                asked["orca-device"] = orca_trouble(status, now, stale)
+
+        urls = {
+            name: str(url)
+            for name, url in (config.get("daemonHealthUrls") or {}).items()
+            if name in running and url
+        }
+        if urls:
+            script = 'for u in "$@"; do curl -s -o /dev/null -m 5 -w "%{http_code}\\n" "$u" || true; done'
+            code, out = run(
+                ["docker", "exec", self.container, "sh", "-c", script, "sh", *urls.values()],
+                timeout=10 + 6 * len(urls),
+            )
+            answers = out.split()
+            if code == 0 and len(answers) == len(urls):
+                for name, answer in zip(urls, answers):
+                    asked[name] = (
+                        None
+                        if answer == "200"
+                        else "its health address "
+                        + ("does not answer" if answer == "000" else f"answers HTTP {answer}")
+                    )
+
+        unit = str(config.get("museLinkUnit") or "")
+        if unit in running and not asked.get(unit):
+            code, out = run(
+                ["journalctl", "-u", unit, "--since", "-4h", "-o", "short-unix", "--no-pager", "-q"],
+                timeout=20,
+            )
+            if code == 0:
+                asked[unit] = muse_link_trouble(out.splitlines(), now, stale)
+        return asked
+
     def usage(self) -> list[dict[str, Any]] | None:
         """How much of each allowance with a model provider is used. None when not known."""
         company = urllib.parse.quote(self.setting("companyId", "LEON_PAPERCLIP_COMPANY_ID"))
@@ -806,6 +978,7 @@ class Host:
             obs["imageId"] = image
         if status != "running":
             return obs
+        obs["daemons"] = self.daemons(units)
 
         code, body = self.api("GET", "/api/health", timeout=8)
         obs["api"] = code == 200 and isinstance(body, dict) and body.get("status") == "ok"
