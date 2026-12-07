@@ -672,6 +672,83 @@ test("Paperclip asks local beeperd for a Grok box repair when opening a session 
   assert.deepEqual(await readdir(sharedDir), ["repair-request.json"]);
 });
 
+test(
+  "Paperclip returns pending before the gateway times out on a cold Chrome launch",
+  {
+    timeout: 10_000,
+  },
+  async (t) => {
+    const dataDir = makeTempDir();
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+    const opens: unknown[] = [];
+    let ready = false;
+    const broker = await listenLocal(async (request) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/health") return Response.json({ ok: true });
+      if (pathname === "/wake") {
+        await delay(20_000, undefined, { signal: request.signal });
+        return Response.json({ ok: true });
+      }
+      assert.equal(pathname, "/v1/sessions");
+      opens.push(await request.json());
+      if (!ready) await delay(20_000, undefined, { signal: request.signal });
+      return Response.json({ ws: "/s/session-secret/devtools/browser/browser-id" });
+    });
+    t.after(() => broker.close());
+    const cfg = baseConfig(dataDir);
+    cfg.grokBoxToken = "broker-token";
+    cfg.grokBoxWakeToken = "wake-token";
+    cfg.grokBoxWakeUrl = broker.origin + "/wake";
+    cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+    const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+    const scope = { task: "leon-701" };
+
+    const result = await box.act({ action: "tabs" }, scope);
+    assert.equal(result.ok, false);
+    assert.equal(result.pending, true);
+    assert.match(String(result.error), /Retry the same browser request/);
+    assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
+
+    ready = true;
+    const retry = await box.ensureSession(scope);
+    assert.equal(retry.ok, true);
+    assert.deepEqual(opens, [
+      { task: "leon-701", reconnect: false },
+      { task: "leon-701", reconnect: true },
+    ]);
+  },
+);
+
+test(
+  "a silent Grok box queues a repair before the gateway times out",
+  { timeout: 10_000 },
+  async (t) => {
+    const dataDir = makeTempDir();
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+    const requests: string[] = [];
+    const broker = await listenLocal(async (request) => {
+      requests.push(new URL(request.url).pathname);
+      await delay(20_000, undefined, { signal: request.signal });
+      return Response.json({});
+    });
+    t.after(() => broker.close());
+    const cfg = baseConfig(dataDir);
+    cfg.grokBoxToken = "broker-token";
+    cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+    const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+
+    const result = await box.ensureSession({ task: "leon-701" });
+    assert.ok(!result.ok);
+    assert.equal(result.pending, undefined);
+    assert.match(result.error, /broker connection timed out/);
+    const saved = JSON.parse(
+      await readFile(path.join(dataDir, "grok-box-browser", "repair-request.json"), "utf8"),
+    );
+    assert.equal(saved.detail, "broker connection timed out");
+    assert.deepEqual(requests, ["/v1/sessions", "/health"]);
+  },
+);
+
 test("agent-threads CodexRelay persists routes, pins room, and queues ordered replies", () => {
   const dir = makeTempDir();
   try {

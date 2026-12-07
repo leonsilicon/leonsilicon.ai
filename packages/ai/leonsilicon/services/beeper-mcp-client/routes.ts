@@ -102,11 +102,11 @@ export class GrokRepair {
     this.endpoint = endpoint;
   }
 
-  async request(input: BoxRepairRequest): Promise<BoxRepairStatus> {
-    return repairStatus(await this.endpoint.json("/repair/request", input));
+  async request(input: BoxRepairRequest, signal?: AbortSignal): Promise<BoxRepairStatus> {
+    return repairStatus(await this.endpoint.json("/repair/request", input, signal));
   }
 
-  async status(): Promise<BoxRepairStatus> {
-    return repairStatus(await this.endpoint.json("/repair/status"));
+  async status(signal?: AbortSignal): Promise<BoxRepairStatus> {
+    return repairStatus(await this.endpoint.json("/repair/status", undefined, signal));
   }
 }

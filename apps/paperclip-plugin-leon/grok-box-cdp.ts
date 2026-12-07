@@ -64,13 +64,17 @@ export function validateBrowserAction(input: BrowserAction): void {
 }
 
 /** Open one bounded CDP connection per operation. Closing it detaches from Chrome and leaves the tab open. */
-export async function runBrowserAction(endpoint: string, input: BrowserAction) {
+export async function runBrowserAction(
+  endpoint: string,
+  input: BrowserAction,
+  deadline: AbortSignal,
+) {
+  deadline.throwIfAborted();
   const socket = new WebSocket(endpoint);
   const pending = new Map<
     number,
     (message: { result?: unknown; error?: { message: string } }) => void
   >();
-  const deadline = AbortSignal.timeout(20_000);
   let nextId = 0;
   let sessionId: string | undefined;
   const { promise: disconnected, reject } = Promise.withResolvers<never>();
@@ -89,6 +93,7 @@ export async function runBrowserAction(endpoint: string, input: BrowserAction) {
   deadline.addEventListener("abort", onTimeout);
 
   const command: Command = async <T>(method: string, params?: Record<string, unknown>) => {
+    deadline.throwIfAborted();
     const id = ++nextId;
     try {
       return (await Promise.race([

@@ -17,9 +17,14 @@ interface BrowserScope {
 
 type SessionResult =
   | ({ ok: true } & ReturnType<typeof grokBoxBrowser.sessionInfo>)
-  | { ok: false; task?: string; error: string };
+  | { ok: false; task?: string; error: string; pending?: true };
 
 const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
+// Leave room for Paperclip's 10-second Tool Gateway deadline.
+const BROWSER_TOOL_TIMEOUT_MS = 8_500;
+const SESSION_REQUEST_TIMEOUT_MS = 6_000;
+const SESSION_HEALTH_TIMEOUT_MS = 1_000;
+const ACTION_TIMEOUT = "The Grok box browser action timed out. Check the tab before retrying.";
 
 function browserTaskKey(scope: BrowserScope): string {
   return grokBoxBrowser.taskKey(
@@ -175,27 +180,25 @@ export class GrokBoxBrowserService {
     return new GrokRepair(new RemoteEndpoint(remote.repairUrl, remote.repairToken));
   }
 
-  private async repairStatus(): Promise<unknown> {
+  private async repairStatus(signal: AbortSignal): Promise<unknown> {
     if (!this.config.beeperRemote) return this.readRepairStatus();
     try {
-      return await this.repairClient().status();
+      return await this.repairClient().status(signal);
     } catch {
       return null;
     }
   }
 
-  private async repairMessage(detail: string): Promise<string> {
+  private async repairMessage(detail: string, signal: AbortSignal): Promise<string> {
     if (!this.config.beeperRemote) {
       this.writeRepairRequest(detail);
       return grokBoxBrowser.unreachableMessage(detail, this.readRepairStatus(), Date.now());
     }
     try {
-      const status = await this.repairClient().request({
-        id: randomUUID(),
-        requestedAt: Date.now(),
-        callerProbe: "unreachable",
-        detail,
-      });
+      const status = await this.repairClient().request(
+        { id: randomUUID(), requestedAt: Date.now(), callerProbe: "unreachable", detail },
+        signal,
+      );
       return grokBoxBrowser.unreachableMessage(detail, status, Date.now());
     } catch {
       return "The Grok box browser is unreachable. Remote repair could not be confirmed.";
@@ -203,31 +206,50 @@ export class GrokBoxBrowserService {
   }
 
   async ensureSession(params: BrowserScope): Promise<SessionResult> {
-    return this.openSession(browserTaskKey(params), true);
+    return this.openSession(
+      browserTaskKey(params),
+      true,
+      AbortSignal.timeout(BROWSER_TOOL_TIMEOUT_MS),
+    );
   }
 
   async act(input: BrowserAction, scope: BrowserScope): Promise<Record<string, unknown>> {
     validateBrowserAction(input);
     const task = browserTaskKey(scope);
+    const deadline = AbortSignal.timeout(BROWSER_TOOL_TIMEOUT_MS);
+    const timedOut = { ok: false, task, error: ACTION_TIMEOUT };
     // A click or type spans several CDP commands. Keep concurrent calls from changing focus mid-action.
-    const action = Promise.resolve(this.actionsByTask.get(task)).then(async () => {
-      const session = await this.openSession(task, false);
-      if (!session.ok) return session;
-      try {
-        return { ok: true, task, ...(await runBrowserAction(session.cdp_url, input)) };
-      } catch (error) {
-        return { ok: false, task, error: error instanceof Error ? error.message : String(error) };
-      }
-    });
+    const action = Promise.resolve(this.actionsByTask.get(task))
+      .then(async () => {
+        if (deadline.aborted) return timedOut;
+        const session = await this.openSession(task, false, deadline);
+        if (!session.ok) return session;
+        try {
+          return { ok: true, task, ...(await runBrowserAction(session.cdp_url, input, deadline)) };
+        } catch (error) {
+          if (deadline.aborted) return timedOut;
+          return { ok: false, task, error: error instanceof Error ? error.message : String(error) };
+        }
+      })
+      .finally(() => {
+        if (this.actionsByTask.get(task) === action) this.actionsByTask.delete(task);
+      });
     this.actionsByTask.set(task, action);
+    const { promise: timeout, resolve } = Promise.withResolvers<typeof timedOut>();
+    const onTimeout = () => resolve(timedOut);
+    deadline.addEventListener("abort", onTimeout);
     try {
-      return await action;
+      return await Promise.race([action, timeout]);
     } finally {
-      if (this.actionsByTask.get(task) === action) this.actionsByTask.delete(task);
+      deadline.removeEventListener("abort", onTimeout);
     }
   }
 
-  private async openSession(task: string, reconnect: boolean): Promise<SessionResult> {
+  private async openSession(
+    task: string,
+    reconnect: boolean,
+    deadline: AbortSignal,
+  ): Promise<SessionResult> {
     if (this.config.disabledFeatures.has("grok_box_browser"))
       return { ok: false, error: "The Grok box browser feature is disabled." };
     if (!this.config.grokBoxToken) {
@@ -237,7 +259,9 @@ export class GrokBoxBrowserService {
       };
     }
     this.lastTrafficMs = Date.now();
-    await this.ensureBoxAwake();
+    // Begin waking the sandbox while the tailnet connection is being established.
+    void this.ensureBoxAwake();
+    const sessionDeadline = AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions`, {
         method: "POST",
@@ -247,7 +271,7 @@ export class GrokBoxBrowserService {
         },
         body: JSON.stringify({ task, reconnect }),
         redirect: "error",
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.any([deadline, sessionDeadline]),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -259,7 +283,7 @@ export class GrokBoxBrowserService {
         return {
           ok: false,
           task,
-          error: await this.repairMessage(detail),
+          error: await this.repairMessage(detail, deadline),
         };
       }
       const data = (await res.json()) as {
@@ -275,42 +299,61 @@ export class GrokBoxBrowserService {
         ...grokBoxBrowser.sessionInfo(task, this.config.grokBoxLocalPort, ws, data.seeded ?? 0),
       };
     } catch (err) {
+      if (sessionDeadline.aborted && !deadline.aborted) {
+        const { healthy } = await this.probeBroker(
+          AbortSignal.any([deadline, AbortSignal.timeout(SESSION_HEALTH_TIMEOUT_MS)]),
+        );
+        if (healthy) {
+          return {
+            ok: false,
+            pending: true,
+            task,
+            error:
+              "Chrome may still be starting. Retry the same browser request with the same task.",
+          };
+        }
+      }
       const detail = this.config.beeperRemote
         ? "broker connection failed"
-        : err instanceof Error
-          ? err.message
-          : String(err);
+        : sessionDeadline.aborted
+          ? "broker connection timed out"
+          : err instanceof Error
+            ? err.message
+            : String(err);
       return {
         ok: false,
         task,
-        error: await this.repairMessage(detail),
+        error: await this.repairMessage(detail, deadline),
       };
     }
   }
 
-  async status(): Promise<Record<string, unknown>> {
-    const configured = Boolean(this.config.grokBoxToken);
-    let healthy = false;
-    let healthDetail: unknown = null;
-    if (configured) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/health`, {
-          headers: { Authorization: `Bearer ${this.config.grokBoxToken}` },
-          signal: AbortSignal.timeout(5_000),
-        });
-        healthy = res.ok;
-        healthDetail = await res.json().catch(() => res.status);
-      } catch (err) {
-        healthDetail = err instanceof Error ? err.message : String(err);
-      }
+  private async probeBroker(
+    signal: AbortSignal,
+  ): Promise<{ healthy: boolean; healthDetail: unknown }> {
+    if (!this.config.grokBoxToken) return { healthy: false, healthDetail: null };
+    try {
+      const res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/health`, {
+        headers: { Authorization: `Bearer ${this.config.grokBoxToken}` },
+        signal,
+      });
+      return { healthy: res.ok, healthDetail: await res.json().catch(() => res.status) };
+    } catch (err) {
+      return { healthy: false, healthDetail: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  async status(): Promise<Record<string, unknown>> {
+    const [health, repairStatus] = await Promise.all([
+      this.probeBroker(AbortSignal.timeout(5_000)),
+      this.repairStatus(AbortSignal.timeout(BROWSER_TOOL_TIMEOUT_MS)),
+    ]);
     return {
-      configured,
+      configured: Boolean(this.config.grokBoxToken),
       localPort: this.config.grokBoxLocalPort,
       host: `${this.config.grokBoxHost}:${this.config.grokBoxPort}`,
-      healthy,
-      healthDetail,
-      repairStatus: await this.repairStatus(),
+      ...health,
+      repairStatus,
       activeTasks: [...this.activeTasks],
     };
   }

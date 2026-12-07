@@ -77,15 +77,20 @@ export class RemoteEndpoint {
     return response;
   }
 
-  async json(pathname: string, input?: object): Promise<Record<string, unknown>> {
+  async json(
+    pathname: string,
+    input?: object,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     const response = await this.request(
       pathname,
       input === undefined
-        ? { method: "GET" }
+        ? { method: "GET", signal }
         : {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(input),
+            signal,
           },
       15_000,
     );
