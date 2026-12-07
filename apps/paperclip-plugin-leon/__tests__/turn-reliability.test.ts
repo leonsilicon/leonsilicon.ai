@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import type { LeonPluginConfig } from "#config";
+import { API, config, OWNER } from "#fixtures";
 import { MuseService } from "#muse";
 import { PaperclipApi } from "#paperclip-api";
 import { SlackSocketModeClient, SlackWebClient, type SocketEnvelope } from "#slack-client";
@@ -24,8 +25,6 @@ import {
   waitingNotice,
 } from "#turn-failures";
 
-const OWNER = "UOWNER1";
-const API = "http://paperclip.test";
 /** Run IDs, as Paperclip issues them. */
 const RUN = {
   quota: "11111111-1111-4111-8111-000000000001",
@@ -37,68 +36,6 @@ const RUN = {
 } as const;
 const QUOTA_ERROR =
   "ACP agent reported a terminal limit failure.\nYou’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 12th, 2026 9:08 AM.";
-
-function config(dataDir: string, overrides: Partial<LeonPluginConfig> = {}): LeonPluginConfig {
-  return {
-    companyId: "company-1",
-    agentId: "agent-1",
-    dataDir,
-    disabledFeatures: new Set([
-      "agent_threads",
-      "autolinear",
-      "hermes22muse",
-      "grok_box_browser",
-      "slack_auto_join",
-    ]),
-    slackSocketModeEnabled: false,
-    slackBotToken: "xoxb-test",
-    slackAppToken: "",
-    slackAllowedUsers: new Set([OWNER, "UFRIEND1"]),
-    slackOwnerUserId: OWNER,
-    slackAutoJoinUserToken: "",
-    slackAutoJoinIntervalSec: 60,
-    slackOwnThreadMaxPerHour: 4,
-    slackOwnThreadChannels: [],
-    autolinearToken: "",
-    autolinearUrl: "https://autolinear.leonsilicon.ai/intake",
-    autolinearChannelPrefix: "leon",
-    autolinearSkipChannels: new Set(),
-    autolinearBotUserId: "UAUTOLINEAR",
-    dropboxRefreshToken: "",
-    dropboxAppKey: "",
-    museMcpUrl: "http://127.0.0.1:7899/mcp",
-    museMcpSecret: "",
-    slack22museBotToken: "",
-    musePythonBin: "/nonexistent/python3",
-    museWebScript: "/nonexistent/museweb.py",
-    museRoutesJson: "/nonexistent/muse-routes.json",
-    slack22orcaBotToken: "",
-    slack22orcaUserId: OWNER,
-    slack22orcaCloudCli: "/nonexistent/orca",
-    slack22orcaDeviceCli: "/nonexistent/orca-ide",
-    slack22orcaDeviceProfile: dataDir,
-    slack22orcaMacbook: "MacBook",
-    slack22orcaMini: "Mac mini",
-    slack22orcaRepo: "leonsilicon.ai",
-    grokBoxToken: "",
-    grokBoxHost: "grok-box",
-    grokBoxPort: 9400,
-    grokBoxLocalPort: 19400,
-    grokBoxTailscaleBin: "tailscale",
-    grokBoxTailscaleSocket: "",
-    grokBoxWakeToken: "",
-    grokBoxWakeUrl: "https://grokbot-admin.leonsilicon.ai/sandbox/ensure",
-    linearApiKey: "",
-    beeperBin: "/nonexistent/beeperd",
-    beeperHome: dataDir,
-    orcaDeviceDir: dataDir,
-    autodeployToken: "a".repeat(48),
-    autodeploySlackChannel: "",
-    paperclipApiUrl: API,
-    paperclipApiKey: "",
-    ...overrides,
-  };
-}
 
 interface StoredRun {
   id: string;

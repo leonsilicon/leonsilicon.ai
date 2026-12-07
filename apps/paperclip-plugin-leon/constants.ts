@@ -11,6 +11,7 @@ export const FEATURES = [
   "slack_always_react",
   "slack_as_leon_guard",
   "slack_auto_join",
+  "slack_catch_up",
   "slack_flat_replies",
   "slack_lost_turns",
   "slack_own_thread_reply",

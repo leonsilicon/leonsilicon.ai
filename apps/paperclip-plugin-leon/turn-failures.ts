@@ -162,6 +162,8 @@ export const NOTICE_OPENINGS = [
   "I couldn't answer this",
   "I lost track of this run",
   "I couldn't complete this",
+  // The list of missed messages, in slack-catch-up.ts.
+  "Slack messages I missed",
 ] as const;
 
 /** What the owner reads when the gateway will send the message again by itself. */

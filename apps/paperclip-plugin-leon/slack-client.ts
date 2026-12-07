@@ -432,6 +432,7 @@ export class SlackSocketModeClient {
   private readonly appClient: SlackWebClient;
   private readonly onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
+  private readonly onConnected: () => void;
   private readonly recycleMs: number;
   private readonly sockets = new Set<WebSocket>();
   private primary: WebSocket | null = null;
@@ -452,10 +453,13 @@ export class SlackSocketModeClient {
     appToken: string;
     onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
     log: (level: "info" | "warn" | "error", msg: string) => void;
+    /** Called when a connection opens after there was none: at the start and after an outage. */
+    onConnected?: () => void;
     recycleMs?: number;
   }) {
     this.appClient = new SlackWebClient(opts.appToken);
     this.onEnvelope = opts.onEnvelope;
+    this.onConnected = opts.onConnected ?? (() => {});
     this.log = opts.log;
     this.recycleMs = opts.recycleMs ?? SOCKET_RECYCLE_MS;
   }
@@ -554,6 +558,7 @@ export class SlackSocketModeClient {
           setTimeout(() => this.closeQuietly(previous), SOCKET_DRAIN_MS).unref?.();
         } else {
           this.log("info", "slack-socket: connected to Slack Socket Mode");
+          this.onConnected();
         }
       });
       ws.addEventListener("message", (event) => {

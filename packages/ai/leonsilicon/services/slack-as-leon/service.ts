@@ -175,7 +175,7 @@ function botMessage(text: string, marker: string, mention: string) {
  * retry or has failed: the notices in apps/paperclip-plugin-leon/turn-failures.ts.
  */
 const GATEWAY_NOTICE =
-  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:Interrupting current task|Queued for the next turn|Steered into current run|Redirected current run|Subagent working|Compressing context|Gateway (?:restarting|shutting down|is )|Working —|Agent is running|Another turn is still running|Turn setup stalled|Still starting this turn|This agent is draining|I couldn['’]t (?:start on this yet|answer this|complete this)|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run)/u;
+  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:Interrupting current task|Queued for the next turn|Steered into current run|Redirected current run|Subagent working|Compressing context|Gateway (?:restarting|shutting down|is )|Working —|Agent is running|Another turn is still running|Turn setup stalled|Still starting this turn|This agent is draining|I couldn['’]t (?:start on this yet|answer this|complete this)|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run|Slack messages I missed)/u;
 
 /** A bot's post that is one of Hermes's gateway notices, never an answer. */
 export const isGatewayNotice = (raw: RawMessage): boolean =>

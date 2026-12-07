@@ -13,6 +13,7 @@ Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes
   - `slack_as_leon_guard` (drops `de1e6a7e-` echoes, labels Grok `b075` & Codex `c0de` reports)
   - `slack_auto_join` (instant join on `channel_created`/`channel_unarchive` + periodic sweep + optional private-channel inviter)
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
+  - `slack_catch_up` (reads Slack's history for messages that never arrived; see [Reliability](#reliability))
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
 - **Tools registered in Paperclip Tool Gateway:**
   - `gmail_{search,get_thread,get_message,download_attachment,attach_to_slack}`
@@ -58,12 +59,11 @@ What the Slack gateway does so that a message is answered, or its sender is told
 - **The worker restarts mid-turn.** Turns are stored with their request in `slack-gateway.db`. The next worker delivers the reply of a run that was in flight and sends a message that had not reached Paperclip. Slack redeliveries of a message already seen are ignored (`seen_messages`, kept 14 days).
 - **Nothing more will happen.** The owner gets a message saying why and what to do. Messages from anyone else, such as the Gmail feed, get the :x: reaction only. While a turn waits, its message carries :hourglass_flowing_sand:.
 - **Slack's socket.** The replacement connection opens before the old one closes, and the connection is recycled every 10 minutes.
+- **A message never arrives** (the plugin or the server was down, or a connection lost events without closing). Slack sends an event again after about 1 minute and after 5, then drops it. So the gateway also reads the history of every conversation the bot is in: 3 seconds after its socket connects, and every 30 minutes. A message it has no record of in `seen_messages` is handled as if it had just arrived when it is less than 2 hours old, at most 10 from people per read. An older one is not acted on, because an instruction that old may no longer be wanted: the owner gets one DM listing those from people the gateway answers ("Slack messages I missed…"). A read reaches back at most 3 days, and replies are found in threads started up to a day before the missed time. `slack-catch-up.ts` holds the limits; the `slack_catch_up` feature switches it off.
 
 The gateway needs `LEON_PAPERCLIP_API_KEY` in `/paperclip/leon-plugin/env` for all of this except the queue: a board API key of an instance admin (in Paperclip, the key named "leon-plugin-gateway"). Without it the gateway falls back to the run's events alone and cannot reload itself.
 
-`GET /api/plugins/leonsilicon.leon/api/status?companyId=<company>&brief=1` (board auth) returns the gateway's state: `healthy`, `problems`, `hostState`, `socketConnected`, queued and followed turns, the last turn's outcome and `providerLimit`. The plugin's health in Paperclip is `degraded` while `problems` is not empty. The [watchdog](../paperclip-watchdog/README.md) on the host reads this route every minute.
-
-Slack redelivers an event that found no open socket after about 1 minute and again after 5. A message sent while the plugin is down for longer than that is lost; nothing reads it back from the channel's history.
+`GET /api/plugins/leonsilicon.leon/api/status?companyId=<company>&brief=1` (board auth) returns the gateway's state: `healthy`, `problems`, `hostState`, `socketConnected`, queued and followed turns, the last turn's outcome, `lastCatchUp` (the last history read) and `providerLimit`. The plugin's health in Paperclip is `degraded` while `problems` is not empty. The [watchdog](../paperclip-watchdog/README.md) on the host reads this route every minute.
 
 ## Configuration
 

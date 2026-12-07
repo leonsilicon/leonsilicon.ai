@@ -17,6 +17,13 @@ import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { PaperclipApi } from "#paperclip-api";
 import {
+  CATCH_UP,
+  findMissedMessages,
+  missedNotice,
+  tsMs,
+  type MissedMessage,
+} from "#slack-catch-up";
+import {
   markdownToSlack,
   SlackFileShareUnconfirmedError,
   SlackSocketModeClient,
@@ -282,6 +289,11 @@ export class SlackGateway {
   private consecutiveFailures = 0;
   private readonly lastWaitingNoticeAt = new Map<string, number>();
   private readonly startedAt = Date.now();
+  private catchUpTimer: ReturnType<typeof setInterval> | null = null;
+  private catchUpBusy = false;
+  /** The missed messages being handled, each until its turn ends. */
+  private readonly catchUpHandling = new Set<Promise<void>>();
+  private lastCatchUp: Record<string, unknown> | null = null;
 
   constructor(opts: {
     ctx: PluginContext;
@@ -382,6 +394,9 @@ export class SlackGateway {
       this.socket = new SlackSocketModeClient({
         appToken: opts.config.slackAppToken,
         onEnvelope: (env) => this.handleEnvelope(env),
+        // Slack sends again what it sent during a short gap. Reading the history just after that
+        // finds the rest.
+        onConnected: () => this.later(3_000, () => void this.catchUp({ urgent: true })),
         log: (level, msg) => this.log(level, msg),
       });
     } else {
@@ -437,6 +452,7 @@ export class SlackGateway {
       queuedTurns: count("queued"),
       followedTurns: count("following"),
       lastTurn: this.lastTurn && { ...this.lastTurn, at: iso(this.lastTurn.at) },
+      lastCatchUp: this.lastCatchUp,
       consecutiveFailures: this.consecutiveFailures,
       providerLimit: this.getState("provider_limit"),
       settledLostTurnsAtBoot: this.settledLostTurnsCount,
@@ -509,6 +525,8 @@ export class SlackGateway {
 
     if (this.socket) {
       this.socket.start();
+      this.catchUpTimer = setInterval(() => void this.catchUp(), CATCH_UP.everyMs);
+      this.catchUpTimer.unref?.();
     } else {
       this.log(
         "info",
@@ -557,6 +575,7 @@ export class SlackGateway {
     if (this.turnsHeartbeatTimer) clearInterval(this.turnsHeartbeatTimer);
     if (this.followTimer) clearInterval(this.followTimer);
     if (this.hostProbeTimer) clearInterval(this.hostProbeTimer);
+    if (this.catchUpTimer) clearInterval(this.catchUpTimer);
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
     // Turns still running stay recorded as such; the next worker picks them up.
@@ -565,6 +584,7 @@ export class SlackGateway {
 
   /** Resolves once the turns started so far have finished. */
   async settled(): Promise<void> {
+    await Promise.allSettled(this.catchUpHandling);
     await Promise.allSettled(this.conversationChains.values());
   }
 
@@ -686,6 +706,157 @@ export class SlackGateway {
       .prepare("INSERT OR IGNORE INTO seen_messages(message_key, seen_at) VALUES (?, ?)")
       .run(messageKey, nowSeconds());
     return Number(result.changes) > 0;
+  }
+
+  /**
+   * Find the Slack messages this gateway never received and handle them: at the start, after an
+   * outage, and every half hour in case a connection lost events without closing. A message less
+   * than two hours old is handled as if it had just arrived. An older one is listed for the owner
+   * once, because an instruction that old may no longer be wanted.
+   */
+  async catchUp(
+    opts: { urgent?: boolean; now?: number; pause?: (ms: number) => Promise<void> } = {},
+  ): Promise<void> {
+    if (this.stopped || this.catchUpBusy || this.isDisabled("slack_catch_up")) return;
+    if (!this.config.slackBotToken) return;
+    const now = opts.now ?? Date.now();
+    const through = Number(this.getState("catch_up")?.through ?? 0);
+    if (!through) {
+      // Nothing is known about the time before the first run, so it starts from now.
+      this.setState("catch_up", { through: now });
+      return;
+    }
+    this.catchUpBusy = true;
+    const since = Math.max(through - CATCH_UP.overlapMs, now - CATCH_UP.lookBackMs);
+    const pause =
+      opts.pause ??
+      ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.()));
+    try {
+      const identity = await this.slack.authTest();
+      const missed = await findMissedMessages({
+        call: (method, params) => this.slack.call(method, params),
+        since,
+        paceMs: opts.urgent ? CATCH_UP.catchingUpPaceMs : CATCH_UP.routinePaceMs,
+        pause,
+        stopped: () => this.stopped,
+      });
+      if (this.stopped) return;
+      let fromPeople = 0;
+      let fromBots = 0;
+      let deferred = 0;
+      const old: MissedMessage[] = [];
+      for (const message of missed.messages) {
+        const key = `${message.channel}:${message.ts}`;
+        if (this.hasSeen(key) || this.processedTs.has(key)) continue;
+        if (message.event.user === identity.userId) continue;
+        if (now - tsMs(message.ts) > CATCH_UP.actWithinMs) {
+          if (this.wouldListen(message)) old.push(message);
+          continue;
+        }
+        if (
+          message.fromPerson
+            ? fromPeople >= CATCH_UP.maxActedFromPeople
+            : fromBots >= CATCH_UP.maxActedFromBots
+        ) {
+          deferred++;
+          continue;
+        }
+        if (message.fromPerson) fromPeople++;
+        else fromBots++;
+        this.log(
+          "info",
+          `slack-catch-up: handling missed message ${message.channel}/${message.ts}`,
+        );
+        const handling = this.handleSlackMessage(message.event, identity.teamId)
+          .catch((err: unknown) => {
+            this.log(
+              "error",
+              `slack-catch-up: ${message.channel}/${message.ts}: ${errorText(err)}`,
+            );
+          })
+          .finally(() => this.catchUpHandling.delete(handling));
+        this.catchUpHandling.add(handling);
+        await pause(200);
+        if (this.stopped) return;
+      }
+      let unreported = false;
+      if (old.length) {
+        if (await this.reportMissed(old)) {
+          // Listed once: a later read finds them recorded and leaves them alone.
+          for (const message of old) this.firstSighting(`${message.channel}:${message.ts}`);
+        } else {
+          unreported = true;
+        }
+      }
+      // What was put off or could not be reported is still unrecorded. The time stays uncovered, so
+      // the next read finds it again.
+      if (!deferred && !unreported) this.setState("catch_up", { through: now });
+      this.lastCatchUp = {
+        at: new Date().toISOString(),
+        since: new Date(since).toISOString(),
+        conversations: missed.conversations,
+        handled: fromPeople + fromBots,
+        listed: old.length,
+        deferred,
+        incomplete: missed.incomplete.slice(0, 5),
+      };
+      if (fromPeople + fromBots + old.length + deferred + missed.incomplete.length) {
+        this.log(
+          "info",
+          `slack-catch-up: since ${new Date(since).toISOString()}: handled ${fromPeople + fromBots}, listed ${old.length}, deferred ${deferred}, incomplete ${missed.incomplete.length}`,
+        );
+      }
+      if (deferred) this.later(5 * 60_000, () => void this.catchUp({ urgent: true }));
+    } catch (err) {
+      // The time stays uncovered, so the next read covers it again.
+      if (!this.stopped) {
+        this.lastCatchUp = { at: new Date().toISOString(), error: errorText(err) };
+        this.log("warn", `slack-catch-up: ${errorText(err)}`);
+      }
+    } finally {
+      this.catchUpBusy = false;
+    }
+  }
+
+  private hasSeen(messageKey: string): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM seen_messages WHERE message_key = ?").get(messageKey),
+    );
+  }
+
+  /** Whether a missed message came from someone this gateway answers. */
+  private wouldListen(message: MissedMessage): boolean {
+    if (!message.fromPerson) return false;
+    const sender = typeof message.event.user === "string" ? message.event.user : "";
+    if (this.config.slackAllowedUsers.size > 0 && !this.config.slackAllowedUsers.has(sender)) {
+      return false;
+    }
+    if (this.isDisabled("slack_as_leon_guard")) return true;
+    return slackAsLeonGuard.prefilter(message.event, message.event).action !== "drop";
+  }
+
+  /** Tell the owner which missed messages were too old to act on. False when Slack refused. */
+  private async reportMissed(old: MissedMessage[]): Promise<boolean> {
+    const owner = this.config.slackOwnerUserId;
+    if (!owner) return true;
+    const opened = await this.slack.call("conversations.open", { users: owner });
+    const dm = (opened.channel as { id?: string } | undefined)?.id;
+    if (!opened.ok || !dm) {
+      this.log(
+        "warn",
+        `slack-catch-up: could not open the owner's DM (${opened.error ?? "no id"})`,
+      );
+      return false;
+    }
+    const listed = old.slice(-CATCH_UP.maxListed);
+    const posted = await this.slack.postMessage({
+      channel: dm,
+      text: missedNotice(listed, old.length - listed.length),
+    });
+    if (!posted.ok) {
+      this.log("warn", `slack-catch-up: could not post the notice (${posted.error ?? "unknown"})`);
+    }
+    return Boolean(posted.ok);
   }
 
   /** Run a turn after the turns already waiting in its conversation. */
@@ -1145,6 +1316,8 @@ export class SlackGateway {
         targetChannelName = intakeResult.channel.name;
         this.slack.cacheChannelName(targetChannel, targetChannelName);
         this.processedTs.add(`${targetChannel}:${targetTs}`);
+        // The copy is this same message, so a later read of the history must not take it for new.
+        this.firstSighting(`${targetChannel}:${targetTs}`);
         event = autolinear.copiedMessage(event, intakeResult, channel, ts, ["thread_ts", "blocks"]);
         autolinearPrefix = autolinear.issueNote(intakeResult);
       }
