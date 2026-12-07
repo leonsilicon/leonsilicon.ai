@@ -38,6 +38,7 @@ def healthy(**overrides):
         "outsideMonitor": True,
         "outsideMonitorError": "",
         "outsideMonitorSlack": "",
+        "outsideMonitorChecking": True,
         "runs": [{"status": "succeeded", "errorCode": None, "error": None}],
     }
     obs.update(overrides)
@@ -193,6 +194,8 @@ class WatchdogRules(unittest.TestCase):
         self.assertIn(
             "cannot send Slack messages (invalid_auth)", find_problems(mute)["outside_monitor"]
         )
+        stopped = healthy(outsideMonitorChecking=False)
+        self.assertIn("has stopped checking them", find_problems(stopped)["outside_monitor"])
         # It is found whatever else is wrong, Docker included.
         self.assertEqual(
             sorted(find_problems({"docker": False, "outsideMonitor": False})),
@@ -267,7 +270,10 @@ class Heartbeat(unittest.TestCase):
 
     def test_a_report_carries_the_token_and_what_the_watchdog_sees(self):
         report = {"problems": ["disk"], "paused": False}
-        self.assertEqual(self.host().heartbeat(report), {"ok": True, "error": "", "slack": ""})
+        self.assertEqual(
+            self.host().heartbeat(report),
+            {"ok": True, "error": "", "slack": "", "checking": True},
+        )
         self.assertEqual(
             self.received, [("/beat", "Bearer secret", '{"problems": ["disk"], "paused": false}')]
         )
@@ -275,13 +281,19 @@ class Heartbeat(unittest.TestCase):
     def test_a_monitor_that_cannot_reach_slack_says_so(self):
         self.answer = (200, {"ok": True, "slack": "invalid_auth"})
         self.assertEqual(
-            self.host().heartbeat({}), {"ok": True, "error": "", "slack": "invalid_auth"}
+            self.host().heartbeat({}),
+            {"ok": True, "error": "", "slack": "invalid_auth", "checking": True},
+        )
+        self.answer = (200, {"ok": True, "slack": "ok", "checking": False})
+        self.assertEqual(
+            self.host().heartbeat({}), {"ok": True, "error": "", "slack": "", "checking": False}
         )
 
     def test_a_refused_or_unreachable_monitor_is_an_error_not_a_crash(self):
         self.answer = (401, {"error": "unauthorized"})
         self.assertEqual(
-            self.host().heartbeat({}), {"ok": False, "error": "HTTP 401", "slack": ""}
+            self.host().heartbeat({}),
+            {"ok": False, "error": "HTTP 401", "slack": "", "checking": True},
         )
         self.answer = (200, {"unexpected": True})
         self.assertEqual(self.host().heartbeat({})["error"], "unexpected answer")

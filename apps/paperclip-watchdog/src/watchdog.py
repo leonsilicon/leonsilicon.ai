@@ -109,6 +109,11 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             f"The outside monitor cannot send Slack messages ({obs['outsideMonitorSlack']}), "
             "so it could not tell you if the server went down."
         )
+    elif obs.get("outsideMonitorChecking") is False:
+        problems["outside_monitor"] = (
+            "The outside monitor takes this server's reports but has stopped checking them, "
+            "so it would not notice the server going down."
+        )
 
     if obs.get("docker") is False:
         problems["docker_down"] = "Docker is not answering on the Paperclip host."
@@ -544,7 +549,7 @@ class Host:
         """Reports to the outside monitor. None when this host has no monitor to report to.
 
         Returns {"ok": whether it took the report, "error": why not, "slack": why it cannot write
-        to Leon, when it cannot}.
+        to Leon, when it cannot, "checking": whether it still runs its own checks}.
         """
         env = read_env_file(str(self.config.get("envFile") or ""))
         url = env.get("PAPERCLIP_WATCHDOG_HEARTBEAT_URL", "")
@@ -564,14 +569,24 @@ class Host:
             with urllib.request.urlopen(request, timeout=10) as response:
                 body = json.load(response)
         except urllib.error.HTTPError as err:
-            return {"ok": False, "error": f"HTTP {err.code}", "slack": ""}
+            return {"ok": False, "error": f"HTTP {err.code}", "slack": "", "checking": True}
         except (urllib.error.URLError, OSError, ValueError) as err:
             reason = str(getattr(err, "reason", "") or err)
-            return {"ok": False, "error": f"unreachable: {reason}"[:120], "slack": ""}
+            return {
+                "ok": False,
+                "error": f"unreachable: {reason}"[:120],
+                "slack": "",
+                "checking": True,
+            }
         if not isinstance(body, dict) or not body.get("ok"):
-            return {"ok": False, "error": "unexpected answer", "slack": ""}
+            return {"ok": False, "error": "unexpected answer", "slack": "", "checking": True}
         slack = str(body.get("slack") or "ok")
-        return {"ok": True, "error": "", "slack": "" if slack == "ok" else slack[:120]}
+        return {
+            "ok": True,
+            "error": "",
+            "slack": "" if slack == "ok" else slack[:120],
+            "checking": body.get("checking") is not False,
+        }
 
     def notify(self, text: str) -> bool:
         channel = self.setting("slackChannel", "AUTODEPLOY_SLACK_CHANNEL")
@@ -648,6 +663,7 @@ def main() -> int:
         obs["outsideMonitor"] = bool(outside.get("ok"))
         obs["outsideMonitorError"] = str(outside.get("error") or "")
         obs["outsideMonitorSlack"] = str(outside.get("slack") or "")
+        obs["outsideMonitorChecking"] = outside.get("checking") is not False
 
     if args.status:
         problems = find_problems(obs)

@@ -14,6 +14,8 @@ export const REMIND_AFTER_MS = 24 * 60 * 60_000;
 export const PROBE_FAILURES_TO_REPORT = 3;
 /** A host whose last report is this recent is reporting. Between this and silence, wait and see. */
 export const REPORTING_WITHIN_MS = 3 * 60_000;
+/** Checks are two minutes apart. This long without one, the monitor itself has stopped. */
+export const CHECKS_STOPPED_AFTER_MS = 15 * 60_000;
 /** A paused watchdog repairs and reports nothing. Left paused this long, it was forgotten. */
 export const PAUSED_REPORT_AFTER_MS = 2 * 60 * 60_000;
 
@@ -63,6 +65,10 @@ export const emptyState = (): MonitorState => ({
   outbox: [],
   slackError: null,
 });
+
+/** Whether the monitor still checks. The host's watchdog is told, and reports a monitor that stopped. */
+export const checking = (state: MonitorState, now: number): boolean =>
+  now - (state.lastTickAt ?? state.armedAt ?? now) < CHECKS_STOPPED_AFTER_MS;
 
 /** "7 min", "5 h", "3 days". */
 export function span(ms: number): string {

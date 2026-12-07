@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
   beat,
+  checking,
   emptyState,
   parseReport,
   tick,
@@ -204,7 +205,12 @@ export class MonitorObject {
       await this.#change((state, now) => beat(state, report, now));
       await this.#deliver();
       const state = await this.#load();
-      return json({ ok: true, slack: state.slackError ?? "ok" });
+      // The host's watchdog reports a monitor that cannot write to Leon or has stopped checking.
+      return json({
+        ok: true,
+        slack: state.slackError ?? "ok",
+        checking: checking(state, Date.now()),
+      });
     }
     if (path === "/tick") {
       await this.#tick();
@@ -218,6 +224,8 @@ export class MonitorObject {
         reporting: state.armedAt !== null && state.silence === null,
         lastReportSecondsAgo:
           state.lastBeatAt === null ? null : Math.round((Date.now() - state.lastBeatAt) / 1000),
+        lastCheckSecondsAgo:
+          state.lastTickAt === null ? null : Math.round((Date.now() - state.lastTickAt) / 1000),
         paused: state.lastBeat?.paused ?? false,
         addressAnswers: state.probe.failures === 0,
         unsent: state.outbox.length,

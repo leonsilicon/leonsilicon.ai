@@ -113,7 +113,7 @@ test("an oversized report is refused", async () => {
 test("the first report reaches Leon's DM, and later ones are silent", async () => {
   const { report, sent, health } = setup();
   const first = await report();
-  assert.deepEqual(await first.json(), { ok: true, slack: "ok" });
+  assert.deepEqual(await first.json(), { ok: true, slack: "ok", checking: true });
   assert.equal(sent.length, 1);
   assert.equal(sent[0]?.channel, LEON);
   assert.match(
@@ -128,6 +128,7 @@ test("the first report reaches Leon's DM, and later ones are silent", async () =
     armed: true,
     reporting: true,
     lastReportSecondsAgo: 0,
+    lastCheckSecondsAgo: null,
     paused: false,
     addressAnswers: true,
     unsent: 0,
@@ -164,7 +165,11 @@ test("silence is reported by the check, and the return by the next report", asyn
 test("a message Slack refuses is kept, the host is told, and it goes out later in order", async () => {
   const { report, check, sent, world, health } = setup();
   world.slackError = "invalid_auth";
-  assert.deepEqual(await (await report()).json(), { ok: true, slack: "invalid_auth" });
+  assert.deepEqual(await (await report()).json(), {
+    ok: true,
+    slack: "invalid_auth",
+    checking: true,
+  });
   mock.timers.tick(SILENT_AFTER_MS + 60_000);
   await check();
   assert.equal(sent.length, 0);
@@ -180,6 +185,19 @@ test("a message Slack refuses is kept, the host is told, and it goes out later i
   const mended = await health();
   assert.equal(mended.unsent, 0);
   assert.equal(mended.slack, "ok");
+});
+
+test("a monitor whose checks have stopped tells the host so", async () => {
+  const { report, check, health } = setup();
+  await report();
+  await check();
+  mock.timers.tick(14 * 60_000);
+  assert.equal(((await (await report()).json()) as { checking: boolean }).checking, true);
+  mock.timers.tick(2 * 60_000);
+  assert.equal(((await (await report()).json()) as { checking: boolean }).checking, false);
+  assert.equal((await health()).lastCheckSecondsAgo, 16 * 60);
+  await check();
+  assert.equal(((await (await report()).json()) as { checking: boolean }).checking, true);
 });
 
 test("the alarm checks only when the cron has not", async () => {
