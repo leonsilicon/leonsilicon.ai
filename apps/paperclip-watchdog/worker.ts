@@ -55,6 +55,8 @@ export interface Env {
   PAPERCLIP_WATCHDOG_RESTORE_TOKEN?: string;
   /** Paperclip's public health address. */
   PAPERCLIP_WATCHDOG_PROBE_URL?: string;
+  /** Sent with the health checks of the services marked `asMonitor`. Without it they are asked as anyone. */
+  PAPERCLIP_WATCHDOG_HEALTH_TOKEN?: string;
   /** The bot that writes to Leon, and Leon's user ID: a bot's message to a user ID is a DM. */
   SLACK_BOT_TOKEN?: string;
   SLACK_LEON_USER_ID?: string;
@@ -75,6 +77,11 @@ interface Service {
   judge?: Judge;
   /** Fields of the answer that each say "ok" or why not: quoted to Leon when the check fails. */
   explains?: string[];
+  /**
+   * The check is asked with the monitor's health token, because the service says only `ok` or `up`
+   * to anyone else once its relay setting is on (`apps/beeperd/SERVERLESS.md`).
+   */
+  asMonitor?: true;
 }
 
 const MINUTE = 60_000;
@@ -93,6 +100,7 @@ export const SERVICES: Service[] = [
     // It answers 200 with "unknown" when Slack could not be asked, and 503 only for a session Slack refused.
     judge: says("session", "ok", "its Slack session"),
     explains: ["session"],
+    asMonitor: true,
   },
   {
     name: "The Linear–Slack sync",
@@ -101,6 +109,7 @@ export const SERVICES: Service[] = [
       "It moves issue channels with their Linear status and starts issues when their date comes; see `GET /admin/status` on it for what failed.",
     counts: { dead: "jobs that failed for good" },
     explains: ["bot", "session", "projects", "autolinear", "statuses"],
+    asMonitor: true,
   },
   {
     name: "AutoLinear",
@@ -141,6 +150,7 @@ export const SERVICES: Service[] = [
     effect: "Without it the agent cannot list, answer or delete Grok bots.",
     judge: says("session", "ok", "its Grok sign-in"),
     explains: ["session"],
+    asMonitor: true,
   },
   {
     name: "grokbot22zami",
@@ -209,7 +219,7 @@ function because(service: Service, body: Record<string, unknown> | null): string
 }
 
 /** Asks a service's health check. It passes when it answers 200 and `judged` finds nothing wrong in the answer. */
-async function probeService(service: Service): Promise<ServiceProbe> {
+async function probeService(service: Service, healthToken?: string): Promise<ServiceProbe> {
   const result = (ok: boolean, detail: string, counts: ServiceProbe["counts"] = []) => ({
     name: service.name,
     effect: service.effect,
@@ -220,7 +230,11 @@ async function probeService(service: Service): Promise<ServiceProbe> {
   try {
     const response = await fetch(service.url, {
       redirect: "manual",
-      headers: { "User-Agent": "paperclip-watchdog/1.0", "Cache-Control": "no-cache" },
+      headers: {
+        "User-Agent": "paperclip-watchdog/1.0",
+        "Cache-Control": "no-cache",
+        ...(service.asMonitor && healthToken ? { Authorization: `Bearer ${healthToken}` } : {}),
+      },
       signal: AbortSignal.timeout(10_000),
     });
     const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
@@ -374,7 +388,13 @@ export class MonitorObject {
       servicesCheckedAt === null || Date.now() - servicesCheckedAt >= SERVICES_EVERY_MS - 30_000;
     const [probe, probes] = await Promise.all([
       probeAddress(this.#env.PAPERCLIP_WATCHDOG_PROBE_URL),
-      due ? Promise.all(SERVICES.map(probeService)) : null,
+      due
+        ? Promise.all(
+            SERVICES.map((service) =>
+              probeService(service, this.#env.PAPERCLIP_WATCHDOG_HEALTH_TOKEN),
+            ),
+          )
+        : null,
     ]);
     await this.#change((state, now) => tick(state, probe, now));
     if (probes) await this.#change((state, now) => services(state, probes, now));

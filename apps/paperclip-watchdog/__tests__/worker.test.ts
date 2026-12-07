@@ -53,6 +53,8 @@ function setup(overrides: Partial<Env> = {}) {
     /** What a service's health check answers, by name. The others say ok. */
     services: {} as Record<string, { status: number; body: unknown }>,
     serviceChecks: 0,
+    /** The Authorization header each service's health check was asked with, by name. */
+    askedAs: {} as Record<string, string | null>,
   };
   const store = new BackupStore({ storage: { sql: memorySql() } });
   const env: Env = {
@@ -88,6 +90,7 @@ function setup(overrides: Partial<Env> = {}) {
     const service = SERVICES.find((one) => one.url === url);
     if (service) {
       world.serviceChecks += 1;
+      world.askedAs[service.name] = new Headers(init?.headers).get("authorization");
       const answer = world.services[service.name] ?? { status: 200, body: healthy(service.name) };
       return Response.json(answer.body, { status: answer.status });
     }
@@ -388,6 +391,23 @@ test("an answer of 200 that proves too little does not pass", async () => {
     /Grok Bot Admin .* \(its health check no longer reports its Grok sign-in\)/,
   );
   assert.match(said[4] ?? "", /grokbot22zami .* \(it last read Grok Bot 3\d min ago\)/);
+});
+
+test("the health token goes to the services that shorten their answer for anyone else, and to no other", async () => {
+  const HEALTH_TOKEN = "h".repeat(64);
+  const { check, world } = setup({ PAPERCLIP_WATCHDOG_HEALTH_TOKEN: HEALTH_TOKEN });
+  await check();
+  const withToken = Object.keys(world.askedAs).filter((name) => world.askedAs[name] !== null);
+  assert.deepEqual(withToken.sort(), ["Grok Bot Admin", "Slack Puppet", "The Linear–Slack sync"]);
+  for (const name of withToken) assert.equal(world.askedAs[name], `Bearer ${HEALTH_TOKEN}`);
+  assert.equal(Object.keys(world.askedAs).length, SERVICES.length);
+
+  const none = setup();
+  await none.check();
+  assert.deepEqual(
+    Object.values(none.world.askedAs).filter((asked) => asked !== null),
+    [],
+  );
 });
 
 test("more dead jobs in the Linear sync are reported, and the number first seen is not", async () => {

@@ -22,6 +22,7 @@ interface Env {
   STATE: KVNamespace;
   GROK_BOT_ROSTER_MCP_TOKEN: string;
   GROK_ROSTER_RELAY_TOKEN?: string;
+  PAPERCLIP_WATCHDOG_HEALTH_TOKEN?: string;
   GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
 }
 

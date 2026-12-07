@@ -300,13 +300,16 @@ function streamed(id: RpcRequest["id"], work: Promise<ToolResult>): Response {
 /**
  * Stateless MCP over Streamable HTTP as a fetch handler, for a Cloudflare Worker (or any runtime
  * with web-standard Request and Response). `POST <base>` (also `<base>/` and `<base>/mcp`) is
- * the MCP endpoint and needs the bearer token; `GET <base>/healthz` is open.
+ * the MCP endpoint and needs the bearer token; `GET <base>/healthz` is open, and with a relay token
+ * set it says more than `up` only to the bearer token or the health token.
  */
 export function createHandler(
   config: Pick<SlackAsLeonConfig, "token" | "publicOrigin" | "grokToken" | "codexToken"> & {
     grokMarkerToken?: string;
     grokRelayToken?: string;
     grokThreads?: ReadonlySet<string>;
+    /** The outside monitor's token: it reads the full health answer, and nothing else. */
+    healthToken?: string;
   },
   service: SlackAsLeon,
   base = "",
@@ -318,9 +321,11 @@ export function createHandler(
       return reply(404, { error: "not_found" });
     const path = url.pathname.slice(base.length) || "/";
     if (path === "/healthz" && request.method === "GET") {
+      const asked = request.headers.get("authorization") ?? "";
       if (
         config.grokRelayToken &&
-        request.headers.get("authorization") !== `Bearer ${config.token}`
+        asked !== `Bearer ${config.token}` &&
+        !(config.healthToken && sameToken(asked, `Bearer ${config.healthToken}`))
       )
         return reply(200, { service: "slack-puppet", version: VERSION, up: true });
       // auth.test at most once a minute per instance; 503 says the session needs replacing.

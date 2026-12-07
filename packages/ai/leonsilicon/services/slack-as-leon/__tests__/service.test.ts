@@ -563,6 +563,44 @@ test("sessionClient sends the session like the web client and surfaces Slack err
   );
 });
 
+test("with a relay token set, the health check says more than `up` only to the bearer or the health token", async () => {
+  const { service } = setup();
+  const token = "k".repeat(64);
+  const healthToken = "h".repeat(64);
+  const url = "https://ai.example.com/healthz";
+  const ask = async (handle: (request: Request) => Promise<Response>, auth?: string) =>
+    (await (
+      await handle(new Request(url, { headers: auth ? { Authorization: auth } : {} }))
+    ).json()) as { up: boolean; session?: string };
+  const relay = createHandler(
+    { token, publicOrigin: "https://ai.example.com", grokRelayToken: "r".repeat(64), healthToken },
+    service,
+  );
+  assert.deepEqual(Object.keys(await ask(relay)).sort(), ["service", "up", "version"]);
+  assert.equal((await ask(relay, `Bearer ${healthToken}x`)).session, undefined);
+  assert.equal((await ask(relay, `Bearer ${"r".repeat(64)}`)).session, undefined);
+  assert.equal((await ask(relay, `Bearer ${healthToken}`)).session, "ok");
+  assert.equal((await ask(relay, `Bearer ${token}`)).session, "ok");
+
+  // The health token opens nothing else.
+  const rpc = await relay(
+    new Request("https://ai.example.com/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${healthToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+  );
+  assert.equal(rpc.status, 401);
+
+  // Without one, the relay setting still hides the session from everyone but the bearer token.
+  const unset = createHandler(
+    { token, publicOrigin: "https://ai.example.com", grokRelayToken: "r".repeat(64) },
+    service,
+  );
+  assert.equal((await ask(unset, "Bearer ")).session, undefined);
+  assert.equal((await ask(unset, `Bearer ${healthToken}`)).session, undefined);
+});
+
 test("the MCP endpoint needs the bearer token, lists three tools and streams tool calls", async () => {
   const { service } = setup();
   const token = "k".repeat(64);

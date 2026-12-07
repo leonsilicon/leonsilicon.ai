@@ -192,10 +192,11 @@ async function serveCards(
 /**
  * Stateless MCP over Streamable HTTP as a fetch handler. `POST /` (also `/mcp`) is the MCP endpoint
  * and needs the bearer token, as do `/sandbox/ensure`, `/cards` and `/cards/answer`; `GET /healthz`
- * is open and answers 503 when the sign-in is gone.
+ * is open and answers 503 when the sign-in is gone; with a relay token set it says more than `up`
+ * only to the bearer token or the health token.
  */
 export function createHandler(
-  config: Pick<RosterConfig, "token" | "relayToken" | "publicOrigin">,
+  config: Pick<RosterConfig, "token" | "relayToken" | "healthToken" | "publicOrigin">,
   roster: Roster,
   api: Pick<GrokBotApi, "sessionState" | "call">,
   cards?: Cards,
@@ -205,7 +206,12 @@ export function createHandler(
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/healthz" && request.method === "GET") {
-      if (config.relayToken && request.headers.get("authorization") !== `Bearer ${config.token}`)
+      const asked = request.headers.get("authorization") ?? "";
+      if (
+        config.relayToken &&
+        asked !== `Bearer ${config.token}` &&
+        !(config.healthToken && sameToken(asked, `Bearer ${config.healthToken}`))
+      )
         return reply(200, { service: "grokbot-admin", version: VERSION, up: true });
       // One API call a minute at most per instance.
       if (!health || Date.now() - health.at > 60_000)

@@ -42,6 +42,7 @@ interface Env {
   SLACK_PUPPET_MARKER_READ_TOKEN?: string;
   SLACK_PUPPET_GROK_MARKER_TOKEN?: string;
   SLACK_PUPPET_GROK_RELAY_TOKEN?: string;
+  PAPERCLIP_WATCHDOG_HEALTH_TOKEN?: string;
   SLACK_PUPPET_GROK_THREAD_PINS?: string;
   SLACK_PUPPET_MARKER_CHANNELS?: string;
   SLACK_PUPPET_MARKER_WRITERS?: string;
@@ -77,6 +78,7 @@ function build(env: Env): (request: Request) => Promise<Response> {
       ...config,
       grokMarkerToken: env.SLACK_PUPPET_GROK_MARKER_TOKEN,
       grokRelayToken: env.SLACK_PUPPET_GROK_RELAY_TOKEN,
+      healthToken: env.PAPERCLIP_WATCHDOG_HEALTH_TOKEN,
       grokThreads: new Set(
         env.SLACK_PUPPET_GROK_THREAD_PINS?.split(",")
           .map((pin) => pin.trim())

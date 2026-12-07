@@ -308,6 +308,11 @@ test("Grok's legacy env contains the full daemon configuration and the Worker us
   for (const app of ["slack22linear", "beeper-inbox", "slack22grokbot"])
     assert.ok(tag(app).includes("LINEAR_ISSUE_METADATA_TOKEN"), app);
   assert.ok(tag("slack22linear").includes("SLACK_RELAY_TEAM_ID"));
+  // The outside monitor's health token: the monitor and the three services it unlocks, nobody else.
+  for (const name of ["paperclip-watchdog", "slack-as-leon", "grok-bot-roster", "slack22linear"])
+    assert.ok(tag(name).includes("PAPERCLIP_WATCHDOG_HEALTH_TOKEN"), name);
+  for (const name of ["beeper-inbox", "slack22grokbot", "paperclip-watchdog-host"])
+    assert.ok(!tag(name).includes("PAPERCLIP_WATCHDOG_HEALTH_TOKEN"), name);
   for (const name of ["beeper-inbox", "slack-as-leon", "slack22grokbot"])
     assert.ok(!tag(name).includes("SLACK_RELAY_TEAM_ID"), name);
   assert.ok(tag("beeper-inbox").includes("BEEPER_SLACK_TEAM_ID"));

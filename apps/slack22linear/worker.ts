@@ -105,6 +105,7 @@ interface Env {
   /** Bearer token for /admin/* (backfill, tick, status). */
   LINEAR_SYNC_ADMIN_TOKEN: string;
   LINEAR_ISSUE_METADATA_TOKEN?: string;
+  PAPERCLIP_WATCHDOG_HEALTH_TOKEN?: string;
   [key: string]: unknown;
 }
 
@@ -216,7 +217,12 @@ export default {
     const now = Date.now();
 
     if (request.method === "GET" && url.pathname === "/healthz") {
-      if (relayWorkspace(env) && !authorized(request, env))
+      // With the relay on, the full answer goes to the admin token and the outside monitor's.
+      if (
+        relayWorkspace(env) &&
+        !authorized(request, env) &&
+        !metadataAuthorized(request, env.PAPERCLIP_WATCHDOG_HEALTH_TOKEN)
+      )
         return json({ ok: true, service: "linear-slack-sync" });
       const status = await (await stub(env).fetch(new Request("https://sync/health"))).json();
       return json(status, (status as { ok: boolean }).ok ? 200 : 503);

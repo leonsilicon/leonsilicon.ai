@@ -247,6 +247,61 @@ test("the MCP endpoint needs the token, lists tools and explains a refusal", asy
   assert.equal(health.status, 200);
 });
 
+test("with a relay token set, the health check says more than `up` only to the bearer or the health token", async () => {
+  const { roster, api } = setup([bot("1", "Grok Bot")]);
+  const token = "t".repeat(40);
+  const healthToken = "h".repeat(64);
+  const handler = createHandler(
+    {
+      token,
+      relayToken: "r".repeat(40),
+      healthToken,
+      publicOrigin: "https://grokbot-admin.leonsilicon.ai",
+    },
+    roster,
+    api,
+  );
+  const ask = async (auth?: string) =>
+    (await (
+      await handler(
+        new Request("https://grokbot-admin.leonsilicon.ai/healthz", {
+          headers: auth ? { authorization: auth } : {},
+        }),
+      )
+    ).json()) as { up: boolean; session?: string };
+  assert.deepEqual(Object.keys(await ask()).sort(), ["service", "up", "version"]);
+  assert.equal((await ask(`Bearer ${"r".repeat(40)}`)).session, undefined);
+  assert.equal((await ask(`Bearer ${healthToken}x`)).session, undefined);
+  assert.equal(typeof (await ask(`Bearer ${healthToken}`)).session, "string");
+  assert.equal(typeof (await ask(`Bearer ${token}`)).session, "string");
+
+  // The health token opens nothing else.
+  const rpc = await handler(
+    new Request("https://grokbot-admin.leonsilicon.ai/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${healthToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+  );
+  assert.equal(rpc.status, 401);
+
+  const env = { GROK_BOT_ROSTER_MCP_TOKEN: token };
+  assert.equal(loadConfig(env).healthToken, undefined);
+  assert.equal(
+    loadConfig({ ...env, PAPERCLIP_WATCHDOG_HEALTH_TOKEN: healthToken }).healthToken,
+    healthToken,
+  );
+  // A short one, or the bearer token again, is not taken.
+  assert.equal(
+    loadConfig({ ...env, PAPERCLIP_WATCHDOG_HEALTH_TOKEN: "short" }).healthToken,
+    undefined,
+  );
+  assert.equal(
+    loadConfig({ ...env, PAPERCLIP_WATCHDOG_HEALTH_TOKEN: token }).healthToken,
+    undefined,
+  );
+});
+
 test("/sandbox/ensure wakes the cloud computer and answers only its run state", async () => {
   const { roster, api, backend } = setup([bot("1", "Grok Bot")]);
   const handler = createHandler(
