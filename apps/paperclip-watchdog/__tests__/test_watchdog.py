@@ -159,6 +159,65 @@ class WatchdogRules(unittest.TestCase):
         self.assertEqual(days_later[0], ([], []))
         self.assertIn("Recovered", days_later[1][1][0])
 
+    def test_a_problem_the_check_cannot_look_for_is_neither_over_nor_new(self):
+        limited = healthy(
+            runs=[
+                {"status": "failed", "errorCode": "provider_quota", "error": QUOTA},
+                {"status": "succeeded", "errorCode": None, "error": None},
+            ]
+        )
+        # Paperclip restarts: the container runs, its API does not answer yet, no runs are read.
+        restarting = healthy(api=False, containerHealth="starting")
+        for key in ("plugin", "gateway", "runs"):
+            del restarting[key]
+        seen, state = checks([limited, restarting, limited, limited])
+        self.assertEqual([len(alerts) for _, alerts in seen], [1, 0, 0, 0])
+        self.assertEqual(state["problems"]["provider_limit"]["count"], 3)
+        self.assertEqual(state["problems"]["provider_limit"]["since"], 1_000_000.0)
+        # Once the runs can be read again and show a success, it is over, and said once.
+        after, state = checks([healthy(), healthy()], start=1_000_600.0, state=state)
+        self.assertEqual([len(alerts) for _, alerts in after], [1, 0])
+        self.assertIn("Recovered", after[0][1][0])
+        self.assertEqual(state["problems"], {})
+
+    def test_a_broken_gateway_is_not_called_recovered_while_the_plugin_is_down(self):
+        broken = healthy(gateway=None)
+        stopped = healthy(plugin="disabled")
+        del stopped["gateway"]
+        seen, state = checks([broken] * 5 + [stopped, broken, healthy()])
+        said = [text for _, alerts in seen for text in alerts]
+        self.assertEqual(sum("Recovered" in text for text in said), 1, said)
+        self.assertIn("Recovered", seen[7][1][0])
+        self.assertEqual(state["problems"], {})
+
+    def test_what_else_a_check_could_not_see_is_kept_too(self):
+        cases = {
+            "tailscale_key": (healthy(tailscaleKeyDays=3.0), healthy()),
+            "slack_auth": (healthy(slackAuth=False), {k: v for k, v in healthy().items() if k != "slackAuth"}),
+            "backup_failed": (healthy(backup={"ok": False, "error": "x"}), healthy()),
+            "connection:One": (healthy(connections={"One": "Your credential is missing"}), healthy()),
+            "container_down": (healthy(container="exited"), {**healthy(), "docker": False, "container": None}),
+            # A check of a stopped container never asks its API.
+            "api_down": (
+                healthy(api=False),
+                {k: v for k, v in healthy(container="exited").items() if k not in ("api", "plugin", "gateway", "runs")},
+            ),
+        }
+        for key, (wrong, blind) in cases.items():
+            _, state = checks([wrong] * 31)
+            self.assertIn(key, state["problems"], key)
+            seen, state = checks([blind], start=2_000_000.0, state=state)
+            self.assertIn(key, state["problems"], key)
+            self.assertFalse(any("Recovered" in text for text in seen[0][1]), (key, seen[0][1]))
+        # A unit, the disk and Docker itself are looked at by every check.
+        for key, wrong in {
+            "unit:beeperd": healthy(units={"beeperd": "failed", "muse-gadget": "active"}),
+            "disk": healthy(diskPercent=95.0),
+        }.items():
+            _, state = checks([wrong] * 12)
+            seen, state = checks([healthy()], start=2_000_000.0, state=state)
+            self.assertNotIn(key, state["problems"], key)
+
     def test_provider_limit_reads_the_newest_runs_only(self):
         self.assertIsNone(provider_limit([{"status": "succeeded"}, {"errorCode": "provider_quota"}]))
         self.assertIsNone(

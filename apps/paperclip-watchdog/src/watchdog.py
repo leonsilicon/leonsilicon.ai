@@ -303,6 +303,45 @@ def provider_limit(runs: Any) -> str | None:
     return hint if limited else None
 
 
+def observed(key: str, obs: dict[str, Any]) -> bool:
+    """Whether this check could have seen the problem.
+
+    A problem the check could not look for is neither there nor over: while Paperclip restarts,
+    nothing says whether the provider's limit still holds. Calling it recovered then, and new a
+    minute later, sent Leon both messages on 2026-12-07.
+    """
+    if key == "outside_monitor":
+        return "outsideMonitor" in obs
+    if key == "container_down":
+        return obs.get("docker") is True
+    if key == "api_down":
+        return "api" in obs
+    if key == "api_key":
+        return obs.get("api") is True
+    if key == "plugin_not_ready":
+        return obs.get("api") is True and obs.get("apiKey") is not False
+    if key in ("gateway_unhealthy", "gateway_unknown"):
+        return obs.get("api") is True and obs.get("plugin") == "ready"
+    if key == "turn_failures":
+        return isinstance(obs.get("gateway"), dict)
+    if key == "provider_limit":
+        return isinstance(obs.get("runs"), list)
+    if key.startswith("connection:"):
+        return isinstance(obs.get("connections"), dict)
+    if key in ("backup_failed", "backup_raw"):
+        return isinstance(obs.get("backup"), dict)
+    fact = {
+        "plugin_files": "pluginFiles",
+        "memory": "memoryAvailableMb",
+        "clock": "clockSynced",
+        "dump_stale": "dumpAgeHours",
+        "dumps_large": "dumpsMb",
+        "tailscale_key": "tailscaleKeyDays",
+        "slack_auth": "slackAuth",
+    }.get(key)
+    return fact is None or fact in obs
+
+
 def rule_for(key: str) -> dict[str, int]:
     for family in ("unit", "connection"):
         if key.startswith(family + ":"):
@@ -405,6 +444,10 @@ def evaluate(
 
     for key, entry in known.items():
         if key in current:
+            continue
+        if not observed(key, obs):
+            # Kept as it was, until a check can look again.
+            problems[key] = entry
             continue
         if entry.get("alertedAt"):
             minutes = max(1, int((now - float(entry.get("since") or now)) // 60))
