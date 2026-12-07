@@ -373,7 +373,11 @@ export class LinearClient implements LinearApi {
         botActor { name userDisplayName avatarUrl }
         externalUser { name avatarUrl } } }`,
       { id },
-    );
+    ).catch((error: unknown) => {
+      // Deleted before the sync read it: there is nothing to mirror, and no retry would find it.
+      if (notFound(error)) return { comment: null };
+      throw error;
+    });
     const c = data.comment;
     if (!c?.issueId) return null;
     const bot = c.botActor;

@@ -580,7 +580,7 @@ export class SyncObject {
           checks.autolinear = String(error);
         }
       checks.waker = this.#env.LINEAR_SYNC_ADMIN_TOKEN ? "feedwaker" : "unconfigured";
-      const { queued, dead } = this.#store.stats();
+      const { queued, deaths } = this.#store.stats();
       return json({
         ok:
           checks.bot === "ok" &&
@@ -590,7 +590,8 @@ export class SyncObject {
         ...checks,
         issueMetadata: this.#env.LINEAR_ISSUE_METADATA_TOKEN ? "matrix" : "unconfigured",
         queued,
-        dead: dead.length,
+        // Every death, not the rows of `dead`: the outside monitor reports this number rising.
+        dead: deaths,
       });
     }
     return json({ error: "not found" }, 404);

@@ -109,6 +109,7 @@ const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS dead (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, error TEXT, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS projects (
     project_id TEXT PRIMARY KEY, name TEXT NOT NULL, status_name TEXT NOT NULL, channel_id TEXT,
     section TEXT, archived INTEGER NOT NULL DEFAULT 0, requested_at INTEGER)`,
@@ -651,6 +652,7 @@ export class Store {
   fail(job: Job, error: string, now: number): void {
     const attempts = job.attempts + 1;
     if (attempts >= MAX_ATTEMPTS) {
+      const deaths = this.deaths() + 1;
       this.#sql.exec(`DELETE FROM queue WHERE id = ?`, job.id);
       this.#sql.exec(
         `INSERT OR REPLACE INTO dead (id, kind, payload, error, at) VALUES (?, ?, ?, ?, ?)`,
@@ -660,6 +662,7 @@ export class Store {
         error,
         now,
       );
+      this.#sql.exec(`INSERT OR REPLACE INTO counts (name, n) VALUES ('deaths', ?)`, deaths);
       return;
     }
     this.#sql.exec(
@@ -671,6 +674,18 @@ export class Store {
     );
   }
 
+  /**
+   * How many times a job has failed for good. It only rises, and a job that dies again counts
+   * again, so whoever watches it sees every death. `dead` cannot say that: it keeps one row per job
+   * ID, and a timer that fails every day keeps its ID.
+   */
+  deaths(): number {
+    const counted = this.#sql.exec(`SELECT n FROM counts WHERE name = 'deaths'`)[0];
+    if (counted) return Number(counted.n);
+    // Nothing has died since the count began: the rows from before are the count.
+    return Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM dead`)[0]?.n ?? 0);
+  }
+
   /** When the next queued job is due, or null when the queue is empty. */
   nextDue(): number | null {
     const row = this.#sql.exec(`SELECT MIN(not_before) AS t FROM queue`)[0];
@@ -680,7 +695,10 @@ export class Store {
   stats(): {
     queued: number;
     jobs: { id: string; kind: string; attempts: number; notBefore: number; error: string | null }[];
+    /** The newest 20 jobs that failed for good. */
     dead: { id: string; kind: string; error: string | null; at: number }[];
+    /** How many times a job has failed for good; see `deaths`. */
+    deaths: number;
   } {
     const jobs = this.#sql
       .exec(
@@ -702,6 +720,6 @@ export class Store {
         error: r.error as string | null,
         at: Number(r.at),
       }));
-    return { queued, jobs, dead };
+    return { queued, jobs, dead, deaths: this.deaths() };
   }
 }

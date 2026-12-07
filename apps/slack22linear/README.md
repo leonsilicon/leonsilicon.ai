@@ -40,13 +40,15 @@ It typechecks and builds `www/` first, then deploys with `varlock-wrangler`, whi
 
 Check `curl -s https://linear-slack.leonsilicon.ai/healthz`. It returns `{"ok":true,"bot":"ok","session":"ok","projects":"ok",…}`, or 503 when the bot token or the session fails, or when Linear has no Slack app for project channels (`projects: "off: …"`). Cloudflare 403s some default user agents on this zone, so send your own. Logs: `vpx wrangler tail linear-slack-sync`.
 
+`/healthz` also reports `queued`, the jobs waiting (timers included), and `dead`, how many times a job has failed for good. `dead` only rises, and a job that fails for good a second time counts a second time. The [Paperclip outside monitor](../paperclip-watchdog/README.md) reads it every few minutes and tells Leon when it has risen; `/admin/status` then shows which job and why.
+
 `/healthz` reports `issueMetadata: "matrix"` when the Beeper publisher's read-only endpoint has a credential configured, or `"unconfigured"` when `LINEAR_ISSUE_METADATA_TOKEN` is missing from Infisical's `/linear-slack-sync` folder. The sync keeps collecting issue details and project appearance in either case. The [Beeper inbox](../beeper-inbox/README.md#linear-metadata) reports room publishing status.
 
 ## Operating it
 
 With `T=$(vpx varlock load --filter LINEAR_SYNC_ADMIN_TOKEN --format json | jq -r .LINEAR_SYNC_ADMIN_TOKEN)` from the repository root:
 
-- `curl -s -H "authorization: Bearer $T" https://linear-slack.leonsilicon.ai/admin/status` shows the queue with each job's attempts and last error, plus dead jobs.
+- `curl -s -H "authorization: Bearer $T" https://linear-slack.leonsilicon.ai/admin/status` shows the queue with each job's attempts and last error, plus the newest 20 dead jobs with their errors and `deaths`, the count `/healthz` reports.
 - `curl -s -X POST -H "authorization: Bearer $T" …/admin/backfill` adopts or creates channels for every open issue and archives channels of closed ones, quietly (no posts), then gives every open project its channel. Safe to rerun.
 - `curl -s -X POST -H "authorization: Bearer $T" …/admin/tick` runs the daily safety net now. `/admin/status` lists queued jobs, timers included (`timer:<issue id>@<ms>`).
 
