@@ -104,6 +104,8 @@ class Backup(unittest.TestCase):
         write("instances/default/companies/c/db/notes.txt", "a folder named db further down")
         write("leon-plugin/env", "SLACK_BOT_TOKEN=xoxb-1\n")
         write("leon-plugin/gmail-deploy-20261204-2/worker.js", b"old bundle" * 5000)
+        write("leon-plugin/plugin-installs/20261207T170042836Z/worker.js", b"kept bundle" * 5000)
+        write("leon-plugin/plugin-installs/current.json", '{"workerSha256": "abc"}')
         write("kvm-pilot/.venv/bin/python", b"python" * 5000)
         write("kvm-pilot/src/serve.py", "print('serve')")
         write(".cache/uv/archive", b"cache" * 5000)
@@ -203,6 +205,7 @@ class Backup(unittest.TestCase):
             "instances/default/companies/c/db/notes.txt",
             "leon-plugin/env",
             "leon-plugin/slack-gateway.db",
+            "leon-plugin/plugin-installs/current.json",
             "kvm-pilot/src/serve.py",
             "beeperd/state/session.json",
             "beeperd/state/current",
@@ -213,6 +216,7 @@ class Backup(unittest.TestCase):
             "instances/default/db/base/1",
             "instances/default/data/backups",
             "leon-plugin/gmail-deploy-20261204-2",
+            "leon-plugin/plugin-installs/20261207T170042836Z",
             "kvm-pilot/.venv",
             ".cache",
             "beeperd/bin",

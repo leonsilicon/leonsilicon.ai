@@ -64,7 +64,9 @@ BACKUP_DEFAULTS: dict[str, Any] = {
         "orca-device/bundle.prev",
         "orca-device/tailscale/bin",
         "leon-plugin/*-deploy-*",
-        "leon-plugin/plugin-installs",
+        # The bundles the installer keeps to go back to. Its record of the one in use stays, since
+        # the watchdog compares the plugin with it.
+        "leon-plugin/plugin-installs/2*",
     ],
     # What host.tar.gz holds. A path that does not exist is skipped.
     "backupHostPaths": [
