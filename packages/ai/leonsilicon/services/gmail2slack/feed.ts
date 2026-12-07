@@ -247,7 +247,12 @@ export class GmailFeed {
       else
         try {
           verdict = await this.#screener.screen(screenInput(email, labels, this.#c.maxBody));
+          this.#store.set("screener_failing_since", null);
         } catch (error) {
+          // For /healthz: mail is still mirrored while the screener is down, but flagged, so it
+          // wakes nobody. Nothing else would say so.
+          if (this.#store.get("screener_failing_since") === null)
+            this.#store.set("screener_failing_since", this.#now());
           if (this.#now() - queued.firstSeen < FEED_LIMITS.screenGiveUpMs) throw error;
           this.#log("warn", "screener unavailable, flagging", { id: email.id });
           verdict = FAIL_CLOSED;
@@ -370,6 +375,8 @@ export class GmailFeed {
       started: Boolean(this.#store.get("history_id")),
       lastPollOkAgoMs: lastOk === null ? null : now - lastOk,
       pollError: this.#store.get("poll_error"),
+      // Whether the last email the screener was asked about got a verdict from it.
+      screener: this.#store.get("screener_failing_since") === null ? "ok" : "unavailable",
       pending: stats.pending,
       oldestPendingMs: stats.oldestPendingMs,
       postedLastDay: stats.postedLastDay,

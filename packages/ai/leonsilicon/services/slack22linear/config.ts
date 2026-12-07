@@ -111,6 +111,33 @@ function required(env: Record<string, string | undefined>, name: string): string
   return value;
 }
 
+/**
+ * The statuses the sync moves an issue into or waits in. Each must exist in Linear: a move into a
+ * status that is not there fails for good (2026-12-07: the team had no Awaiting Start, and six
+ * issues never started). `sectionOrder`, `mentionLeonStates` and `pingHermesStates` are left out,
+ * because they only react to the status an issue already has.
+ */
+export function statusesInUse(config: SyncConfig): string[] {
+  return [
+    ...new Set([
+      config.dateState,
+      config.dateTarget,
+      config.triggerState,
+      config.triggerExpiredTarget,
+      config.hermesAckState,
+      config.leaseEndedTarget,
+      config.intakeState,
+      config.hermesState,
+    ]),
+  ];
+}
+
+/** A health check's answer about statuses: "ok", or which of these names Linear has none for. */
+export function statusCheck(names: string[], statuses: { name: string }[]): string {
+  const missing = names.filter((name) => !statuses.some((status) => status.name === name));
+  return missing.length ? `not in Linear: ${missing.join(", ")}` : "ok";
+}
+
 export function loadConfig(env: Record<string, string | undefined>): SyncConfig {
   const teamKey = env.LINEAR_TEAM_KEY ?? "LEON";
   return {

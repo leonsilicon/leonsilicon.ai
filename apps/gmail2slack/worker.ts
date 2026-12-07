@@ -74,8 +74,10 @@ export default {
         lastPollOkAgoMs: number | null;
         mode?: "push" | "polling";
         watchExpiresAt?: number | null;
+        screener?: "ok" | "unavailable";
       };
-      // Public: freshness and a count, nothing about the mail itself.
+      // Public: freshness and a count, nothing about the mail itself. The outside monitor reads
+      // `watchExpiresAt` and `screener`, which `ok` does not cover (apps/paperclip-watchdog).
       return json(
         {
           ok: status.ok,
@@ -83,6 +85,7 @@ export default {
           lastPollOkAgoMs: status.lastPollOkAgoMs,
           mode: status.mode,
           watchExpiresAt: status.watchExpiresAt,
+          screener: status.screener,
         },
         status.ok ? 200 : 503,
       );

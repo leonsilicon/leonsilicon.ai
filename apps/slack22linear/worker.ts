@@ -21,6 +21,8 @@ import {
   relayWake,
   routineLink,
   Routines,
+  statusCheck,
+  statusesInUse,
   Store,
   Sync,
   verifyLegacySlack,
@@ -579,6 +581,14 @@ export class SyncObject {
         } catch (error) {
           checks.autolinear = String(error);
         }
+      // A move into a status Linear lacks fails for good, so each one the sync uses must be there.
+      try {
+        const config = loadConfig(this.#env as Record<string, string | undefined>);
+        const states = await new LinearClient(this.#env.LINEAR_API_KEY).states(config.teamKey);
+        checks.statuses = statusCheck(statusesInUse(config), states);
+      } catch (error) {
+        checks.statuses = String(error);
+      }
       checks.waker = this.#env.LINEAR_SYNC_ADMIN_TOKEN ? "feedwaker" : "unconfigured";
       const { queued, deaths } = this.#store.stats();
       return json({
@@ -586,7 +596,8 @@ export class SyncObject {
           checks.bot === "ok" &&
           checks.session === "ok" &&
           checks.projects === "ok" &&
-          checks.autolinear === "ok",
+          checks.autolinear === "ok" &&
+          checks.statuses === "ok",
         ...checks,
         issueMetadata: this.#env.LINEAR_ISSUE_METADATA_TOKEN ? "matrix" : "unconfigured",
         queued,

@@ -10,7 +10,7 @@ export {
   parseCommand,
 } from "#command";
 export type { AutolinearCommand, ParsedCommand } from "#command";
-export { DEFAULT_SECTION_ORDER, loadConfig } from "#config";
+export { DEFAULT_SECTION_ORDER, loadConfig, statusCheck, statusesInUse } from "#config";
 export type { SyncConfig } from "#config";
 export {
   addDays,

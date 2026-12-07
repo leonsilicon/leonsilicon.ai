@@ -1,4 +1,9 @@
-import { Intake, loadConfig, messageFromEvent } from "@-/ai.leonsilicon.services.autolinear";
+import {
+  Intake,
+  intakeChecks,
+  loadConfig,
+  messageFromEvent,
+} from "@-/ai.leonsilicon.services.autolinear";
 import type {
   AutolinearConfig,
   EventLookups,
@@ -199,10 +204,9 @@ export default {
         checks.session = String(error);
       }
       try {
-        const team = await new LinearClient(env.LINEAR_API_KEY).team(
-          loadConfig(env as Record<string, string | undefined>).teamKey,
-        );
-        checks.linear = team ? "ok" : "no such team";
+        const config = loadConfig(env as Record<string, string | undefined>);
+        const team = await new LinearClient(env.LINEAR_API_KEY).team(config.teamKey);
+        Object.assign(checks, intakeChecks(config, team));
       } catch (error) {
         checks.linear = String(error);
       }

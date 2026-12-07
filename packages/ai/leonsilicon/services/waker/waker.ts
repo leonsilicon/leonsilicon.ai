@@ -20,6 +20,8 @@ import {
 } from "@-/ai.leonsilicon.services.slack22linear";
 import { readMuseRun, skipFeedItem, type FeedMessage } from "#events";
 
+/** The model that decides which issue a message wakes and whether a Watcher takes it. */
+export const WAKER_MODEL = "gpt-6-luna";
 const NO_MATCH = "no_match";
 const MIN_CONFIDENCE = 0.9;
 const BATCH_SIZE = 40;
@@ -391,7 +393,7 @@ export class Waker {
       const batch = issues.slice(offset, offset + BATCH_SIZE);
       const choice = choiceFrom(
         await client.decisions.create({
-          model: "gpt-6-luna",
+          model: WAKER_MODEL,
           input: [
             {
               role: "developer",
@@ -462,7 +464,7 @@ export class Waker {
       cases: cases.filter((issue) => issue.projectId === watcher.id),
     }));
     const decision = await client.decisions.create({
-      model: "gpt-6-luna",
+      model: WAKER_MODEL,
       prompt_cache_key: "waker-watchers",
       input: [
         { role: "developer", content: WAKER_INSTRUCTIONS },

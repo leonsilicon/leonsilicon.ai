@@ -1,4 +1,4 @@
-export { loadConfig } from "#config";
+export { intakeChecks, loadConfig } from "#config";
 export type { AutolinearConfig } from "#config";
 export { fastPathKind, messageFromEvent } from "#events";
 export type { EventLookups, SlackMessageEvent } from "#events";

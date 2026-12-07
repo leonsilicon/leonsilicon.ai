@@ -51,7 +51,7 @@ Pushes to `main` deploy it automatically when they change its code ([Deploy work
 vpr -w deploy:autolinear
 ```
 
-slack22linear must already have `/adopt` (deployed with it on 2026-11-21): autolinear calls it on every intake. Check `curl -s https://autolinear.leonsilicon.ai/healthz`, which returns `{"ok":true,"token":"ok","events":"ok","session":"ok","linear":"ok"}`, or 503. Logs: `vpx wrangler tail autolinear`.
+slack22linear must already have `/adopt` (deployed with it on 2026-11-21): autolinear calls it on every intake. Check `curl -s https://autolinear.leonsilicon.ai/healthz`, which returns `{"ok":true,"token":"ok","events":"ok","session":"ok","linear":"ok","statuses":"ok"}`, or 503. `statuses` says whether Linear has the status new issues start in: the one `LINEAR_INTAKE_STATE_ID` names when it is set, else `INTAKE_STATE` by name. Logs: `vpx wrangler tail autolinear`.
 
 ## Operating it
 

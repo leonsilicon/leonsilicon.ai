@@ -106,7 +106,7 @@ export const SERVICES: Service[] = [
     name: "AutoLinear",
     url: "https://autolinear.leonsilicon.ai/healthz",
     effect: "Without it your Slack messages get no Linear issue and no channel.",
-    explains: ["token", "events", "session", "linear"],
+    explains: ["token", "events", "session", "linear", "statuses"],
   },
   {
     name: "DailyLinear",

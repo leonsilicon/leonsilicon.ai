@@ -75,6 +75,22 @@ An answer of 200 can still prove too little, so some services have a rule of the
 | grokbot22zami            | it last read Grok Bot more than 10 minutes ago (`polled_at`). Its answer is always 200                                                             |
 | Cronometer and kvm-pilot | the server on the Paperclip host does not answer its own health check through the tunnel. Until 2026-12-07 the Worker answered `ok` without asking |
 
+What each service's own health check asks before it answers 200:
+
+| Service                  | Its health check asks                                                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Slack Puppet             | Slack, whether it accepts Leon's session                                                                                                                     |
+| The Linear sync          | Slack (its bot, Leon's session, AutoLinear's bot) and Linear (project channels are on, and each status the sync moves issues into exists)                    |
+| AutoLinear               | Slack (Leon's session) and Linear (the team, and the status new issues start in)                                                                             |
+| DailyLinear              | Slack (Leon's session), Linear (the team, project channels), and its own record: today's project is ready and no run has failed                              |
+| Gmail2Slack              | its own record: the Gmail watch, changes and deliveries that have waited too long, and whether the screener's last call worked                               |
+| The feed waker           | Linear (the team, the statuses it reads and opens cases in, the Watcher project status), Slack (its bot, Leon's session) and OpenAI (the key, and the model) |
+| Grok Bot Admin           | Grok, whether it accepts the sign-in                                                                                                                         |
+| grokbot22zami            | nothing: it reports when it last read Grok Bot, and the monitor judges that                                                                                  |
+| Cronometer and kvm-pilot | the server on the Paperclip host, through the tunnel                                                                                                         |
+
+No check spends money: none asks a model to answer. So an OpenAI allowance that has run out shows in Gmail2Slack's `screener`, which reports the last real call, and in the Linear sync's `dead` count.
+
 A field the rule needs and the answer no longer has fails too: a health check that stopped saying something proves nothing about it. Slack Puppet, Grok Bot Admin and the Linear sync answer only `ok` or `up` to a caller without their token once their relay settings are on (`apps/beeperd/SERVERLESS.md`), so from then the monitor reports them until it is given a way to see more. When a check fails with a status other than 200, the message quotes the field of the answer that says why (`explains` in the list).
 
 A reboot, or anything else under 6 minutes, is not reported here (the host's watchdog mentions a restart once). Messages come from the feeds' bot (`SLACK_BOT_TOKEN`, which does not depend on the Paperclip host) in Leon's DM, headed "Paperclip outside monitor". One that Slack refuses is kept and sent with the next check, and the Worker's answer to each report says whether Slack takes its messages, and whether its own checks still run, so the watchdog reports a monitor that has gone mute or has stopped checking. `GET /healthz` shows whether the host is reporting, which services fail, and the last backup set.

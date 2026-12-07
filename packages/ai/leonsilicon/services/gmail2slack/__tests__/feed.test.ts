@@ -293,6 +293,32 @@ test("the screener being down defers mail briefly, then flags it in the Gmail fe
   assert.match(slack.posts[0].text, /couldn't check it/);
 });
 
+test("the status says when the screener is failing, and when it works again", async () => {
+  let down = true;
+  const { feed, gmail, slack, advance } = setup(async () => {
+    if (down) throw new Error("openai 429: insufficient_quota");
+    return safe(true);
+  });
+  await feed.poll();
+  assert.equal(feed.status().screener, "ok");
+  gmail.deliver(mail("m1", ["INBOX"]));
+  await feed.poll();
+  await feed.process();
+  assert.equal(feed.status().screener, "unavailable");
+  // Flagging the mail does not make the screener work: the status stays until one is screened.
+  advance(FEED_LIMITS.screenGiveUpMs + 1);
+  await feed.process();
+  assert.equal(slack.posts.length, 1);
+  assert.equal(feed.status().screener, "unavailable");
+  await feed.poll();
+  assert.equal(feed.status().ok, true, "mail still flows, so `ok` alone does not show it");
+  down = false;
+  gmail.deliver(mail("m2", ["INBOX"]));
+  await feed.poll();
+  await feed.process();
+  assert.equal(feed.status().screener, "ok");
+});
+
 test("expired history catches up by date; a long Gmail outage is announced once, then its end", async () => {
   const { feed, gmail, slack, advance } = setup();
   await feed.poll();

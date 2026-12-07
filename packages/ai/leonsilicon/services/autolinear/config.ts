@@ -31,6 +31,25 @@ function required(env: Record<string, string | undefined>, name: string): string
 
 const optional = (value: string | undefined) => value?.trim() || null;
 
+/**
+ * A health check's answers about where new issues go: `linear` for the team, `statuses` for the
+ * intake status, each "ok" or what is wrong. An ID that is set is checked, because intake then
+ * uses it without asking Linear; the name is checked unless both IDs stand in for it.
+ */
+export function intakeChecks(
+  config: Pick<AutolinearConfig, "teamKey" | "teamId" | "intakeStateId" | "intakeState">,
+  team: { id: string; states: { id: string; name: string }[] } | null,
+): { linear: string; statuses?: string } {
+  if (!team) return { linear: "no such team" };
+  if (config.teamId && config.teamId !== team.id)
+    return { linear: `LINEAR_TEAM_ID is not the team ${config.teamKey}` };
+  if (config.intakeStateId && !team.states.some((state) => state.id === config.intakeStateId))
+    return { linear: "ok", statuses: "not in Linear: the status LINEAR_INTAKE_STATE_ID names" };
+  const named = team.states.some((state) => state.name === config.intakeState);
+  const byIds = Boolean(config.teamId && config.intakeStateId);
+  return { linear: "ok", statuses: named || byIds ? "ok" : `not in Linear: ${config.intakeState}` };
+}
+
 export function loadConfig(env: Record<string, string | undefined>): AutolinearConfig {
   const teamKey = env.LINEAR_TEAM_KEY ?? "LEON";
   return {
