@@ -19,9 +19,10 @@ import { PaperclipApi } from "#paperclip-api";
 import {
   CATCH_UP,
   findMissedMessages,
+  lasting,
+  type MissedMessage,
   missedNotice,
   tsMs,
-  type MissedMessage,
 } from "#slack-catch-up";
 import {
   markdownToSlack,
@@ -788,9 +789,12 @@ export class SlackGateway {
           unreported = true;
         }
       }
-      // What was put off or could not be reported is still unrecorded. The time stays uncovered, so
-      // the next read finds it again.
-      if (!deferred && !unreported) this.setState("catch_up", { through: now });
+      // What was put off or could not be reported is still unrecorded, and a conversation Slack
+      // failed to return may hold more. The time stays uncovered, so the next read finds it again.
+      // A failure that keeps coming back does not hold the time forever.
+      const failed = missed.incomplete.filter((entry) => !lasting(entry));
+      const reread = failed.length > 0 && now - through < CATCH_UP.holdMs;
+      if (!deferred && !unreported && !reread) this.setState("catch_up", { through: now });
       this.lastCatchUp = {
         at: new Date().toISOString(),
         since: new Date(since).toISOString(),
@@ -800,10 +804,10 @@ export class SlackGateway {
         deferred,
         incomplete: missed.incomplete.slice(0, 5),
       };
-      if (fromPeople + fromBots + old.length + deferred + missed.incomplete.length) {
+      if (fromPeople + fromBots + old.length + deferred + failed.length) {
         this.log(
           "info",
-          `slack-catch-up: since ${new Date(since).toISOString()}: handled ${fromPeople + fromBots}, listed ${old.length}, deferred ${deferred}, incomplete ${missed.incomplete.length}`,
+          `slack-catch-up: since ${new Date(since).toISOString()}: handled ${fromPeople + fromBots}, listed ${old.length}, deferred ${deferred}, not read ${failed.join(", ") || "none"}`,
         );
       }
       if (deferred) this.later(5 * 60_000, () => void this.catchUp({ urgent: true }));

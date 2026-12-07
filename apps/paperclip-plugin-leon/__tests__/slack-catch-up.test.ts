@@ -6,7 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { API, config, OWNER } from "#fixtures";
-import { CATCH_UP, findMissedMessages, MISSED_NOTICE_OPENING, missedNotice } from "#slack-catch-up";
+import {
+  CATCH_UP,
+  findMissedMessages,
+  lasting,
+  MISSED_NOTICE_OPENING,
+  missedNotice,
+} from "#slack-catch-up";
 import type { SlackApiResponse } from "#slack-client";
 import { SlackGateway } from "#slack-gateway";
 import { NOTICE_OPENINGS } from "#turn-failures";
@@ -33,6 +39,7 @@ function slackWorkspace(t: TestContext) {
   const posts: { channel: string; text: string }[] = [];
   const calls: string[] = [];
   let failing = "";
+  let lastOldest = 0;
   const add = (id: string, info: Record<string, unknown>, messages: Posted[] = []) =>
     conversations.set(id, { info: { id, ...info }, messages });
 
@@ -59,6 +66,7 @@ function slackWorkspace(t: TestContext) {
     if (method === "conversations.history") {
       const found = conversations.get(param("channel"));
       const oldest = Number(param("oldest"));
+      lastOldest = oldest;
       const messages = (found?.messages ?? [])
         .filter((m) => Number(m.ts) > oldest && (!m.thread_ts || m.thread_ts === m.ts))
         .sort((a, b) => Number(b.ts) - Number(a.ts));
@@ -90,6 +98,8 @@ function slackWorkspace(t: TestContext) {
     failOn: (method: string) => {
       failing = method;
     },
+    /** The earliest time the last read of a history asked for, in seconds. */
+    oldest: () => lastOldest,
   };
 }
 
@@ -275,6 +285,41 @@ test("when Slack cannot be read, the same time is read again later", async (t) =
   assert.equal(g.prompts.length, 1);
 });
 
+test("a conversation Slack fails to return is read again, for six hours at most", async (t) => {
+  const slack = slackWorkspace(t);
+  const g = gatewayFor(t);
+  await g.catchUp(NOW - HOUR);
+  slack.add("DOWNER", { is_im: true }, [
+    { ts: ts(NOW - 30 * MINUTE), user: OWNER, text: "book the dentist" },
+  ]);
+
+  slack.failOn("conversations.history");
+  await g.catchUp(NOW);
+  await g.gateway.settled();
+  assert.deepEqual(g.prompts, []);
+  const last = g.gateway.status().lastCatchUp as { incomplete?: string[] } | null;
+  assert.deepEqual(last?.incomplete, ["DOWNER: internal_error"]);
+
+  // Half an hour later Slack answers, and the read still reaches back to the message.
+  slack.failOn("");
+  await g.catchUp(NOW + 30 * MINUTE);
+  await g.gateway.settled();
+  assert.equal(g.prompts.length, 1);
+  assert.match(g.prompts[0] ?? "", /book the dentist/);
+
+  // A failure that never passes holds the time for six hours, then lets it go.
+  slack.failOn("conversations.history");
+  for (let hour = 1; hour <= 7; hour++) await g.catchUp(NOW + hour * HOUR);
+  slack.failOn("");
+  slack.calls.length = 0;
+  slack.add("CTEAM", { is_channel: true }, [
+    { ts: ts(NOW + 7 * HOUR + MINUTE), user: OWNER, text: "@bot hello" },
+  ]);
+  await g.catchUp(NOW + 7 * HOUR + 30 * MINUTE);
+  const oldest = slack.oldest();
+  assert.ok(oldest > (NOW + 5 * HOUR - CATCH_UP.threadLookBackMs) / 1000, String(oldest));
+});
+
 test("an old message stays unlisted until the notice about it is posted", async (t) => {
   const slack = slackWorkspace(t);
   const g = gatewayFor(t);
@@ -354,6 +399,23 @@ test("a rate limit is waited out, and a conversation that cannot be read is name
   );
   assert.deepEqual(missed.incomplete, ["G2: not_in_channel"]);
   assert.deepEqual(waits, [7, 3000, 3000, 7]);
+});
+
+test("a conversation that is gone does not hold the time, and a failure that passes does", () => {
+  for (const entry of [
+    "D123: channel_not_found",
+    "C1: not_in_channel",
+    "C1/170.1: thread_not_found",
+    "C2: too many",
+  ])
+    assert.equal(lasting(entry), true, entry);
+  for (const entry of [
+    "C1: internal_error",
+    "C1: ratelimited",
+    "C1/170.1: fatal_error",
+    "C1: unknown",
+  ])
+    assert.equal(lasting(entry), false, entry);
 });
 
 test("the notice about missed messages opens like a gateway notice", () => {

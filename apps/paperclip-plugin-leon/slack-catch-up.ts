@@ -28,6 +28,8 @@ export const CATCH_UP = {
   maxListed: 20,
   /** The most pages of 200 messages read from one conversation. */
   pagesPerConversation: 3,
+  /** A time whose read could not finish a conversation is read again for this long at most. */
+  holdMs: 6 * 3_600_000,
   /** The pause between two Slack calls: after a reconnect, and in the half-hourly read. */
   catchingUpPaceMs: 250,
   routinePaceMs: 1_500,
@@ -62,6 +64,20 @@ type Pause = (ms: number) => Promise<void>;
 export const tsMs = (ts: unknown): number => Math.round(Number(ts) * 1000) || 0;
 
 const slackTs = (ms: number): string => (ms / 1000).toFixed(6);
+
+/** Why a conversation was not read in full, when reading it again would end the same way. */
+const LASTING_REASONS = new Set([
+  "channel_not_found",
+  "not_in_channel",
+  "is_archived",
+  "thread_not_found",
+  "missing_scope",
+  "too many",
+]);
+
+/** Whether an entry of `incomplete` would repeat on another read, unlike a failure that passes. */
+export const lasting = (entry: string): boolean =>
+  LASTING_REASONS.has(entry.slice(entry.lastIndexOf(": ") + 2));
 
 /** The subtypes the gateway handles. Joins, topic changes and the like are not messages to it. */
 const HANDLED_SUBTYPES = new Set(["bot_message", "thread_broadcast", "file_share"]);
