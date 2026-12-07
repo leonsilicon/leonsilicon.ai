@@ -522,28 +522,49 @@ def beeperd_status(**overrides):
 
 class Daemons(unittest.TestCase):
     def test_a_beeper_daemon_that_syncs_and_whose_services_run_is_fine(self):
-        self.assertIsNone(beeperd_trouble(beeperd_status(), NOW, 10, 30))
+        self.assertIsNone(beeperd_trouble(beeperd_status(), NOW, 10))
 
     def test_a_beeper_daemon_that_no_longer_syncs_says_since_when_and_why(self):
         stuck = beeperd_status(
             healthy=False,
             sync={"last_ok_at": "2026-12-07T20:54:40Z", "last_error": "M_UNKNOWN_TOKEN: Invalid access token"},
         )
-        why = beeperd_trouble(stuck, NOW, 10, 30)
+        why = beeperd_trouble(stuck, NOW, 10)
         self.assertIn("last worked 12 min ago", why)
         self.assertIn("Invalid access token", why)
-        self.assertIn("has not worked since it started", beeperd_trouble({"healthy": False, "state": "starting"}, NOW, 10, 30))
-        self.assertEqual(beeperd_trouble(None, NOW, 10, 30), "its status command does not answer")
+        self.assertIn("has not worked since it started", beeperd_trouble({"healthy": False, "state": "starting"}, NOW, 10))
+        self.assertEqual(beeperd_trouble(None, NOW, 10), "its status command does not answer")
 
-    def test_a_service_of_the_beeper_daemon_that_stopped_failed_or_is_stuck_is_named(self):
+    def test_a_service_of_the_beeper_daemon_that_stopped_or_failed_is_named(self):
         status = beeperd_status()
-        status["extensions"]["whatsapp2slack"]["last_tick_at"] = "2026-12-07T20:20:00Z"
         status["extensions"]["x2slack"] = {"running": True, "failed": True}
         status["extensions"]["slack22grokbot"] = {"running": False}
         self.assertEqual(
-            beeperd_trouble(status, NOW, 10, 30),
-            "of its services, slack22grokbot has stopped, whatsapp2slack last looked 47 min ago, x2slack has failed",
+            beeperd_trouble(status, NOW, 10),
+            "of its services, slack22grokbot has stopped, x2slack has failed",
         )
+
+    def test_a_feed_that_has_not_looked_for_hours_is_fine_because_it_looks_only_when_a_message_comes(self):
+        # 2026-12-07: a rule that called a feed stuck after 30 quiet minutes would have restarted the
+        # daemon in every quiet half hour.
+        status = beeperd_status()
+        status["extensions"]["whatsapp2slack"]["last_tick_at"] = "2026-12-07T14:00:00Z"
+        self.assertIsNone(beeperd_trouble(status, NOW, 10))
+
+    def test_the_issue_publisher_asks_every_ten_seconds_so_one_that_has_not_worked_for_long_is_named(self):
+        status = beeperd_status()
+        status["extensions"]["linear-issue-metadata"] = {
+            "running": True,
+            "failure": "snapshot: HTTP 503",
+            "lastSuccess": "2026-12-07T20:50:40.467Z",
+        }
+        self.assertEqual(
+            beeperd_trouble(status, NOW, 10),
+            "of its services, linear-issue-metadata last worked 16 min ago (snapshot: HTTP 503)",
+        )
+        # One failed cycle is not trouble yet.
+        status["extensions"]["linear-issue-metadata"]["lastSuccess"] = "2026-12-07T21:04:40.467Z"
+        self.assertIsNone(beeperd_trouble(status, NOW, 10))
 
     def test_the_orca_link_counts_when_it_hangs_or_its_tailscale_is_not_running(self):
         link = {"updatedAt": "2026-12-07T21:06:10.344Z", "tailscale": {"backendState": "Running", "error": None}}

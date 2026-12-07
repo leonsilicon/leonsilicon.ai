@@ -96,8 +96,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "museLinkUnit": "muse-gadget",
     # How long a daemon may go without working before that counts.
     "daemonStaleMinutes": 10,
-    # A feed of the Beeper daemon that has not looked for this long is stuck.
-    "feedStaleMinutes": 30,
 }
 
 MINUTE = 60
@@ -340,8 +338,13 @@ def minutes_since(value: Any, now: float) -> float | None:
     return None if at is None else (now - at) / 60
 
 
-def beeperd_trouble(status: Any, now: float, stale: float, feed_stale: float) -> str | None:
-    """Why the Beeper daemon is not doing its work, from `beeperd status`, else None."""
+def beeperd_trouble(status: Any, now: float, stale: float) -> str | None:
+    """Why the Beeper daemon is not doing its work, from `beeperd status`, else None.
+
+    A feed is judged by `running` and `failed` alone. It looks only when the journal changes or a
+    retry comes due (`apps/beeperd/internal/feeds/feed.go`), so the age of its last look says
+    nothing: in a quiet hour it is an hour old. The issue publisher asks every 10 seconds, so how
+    long ago it last worked does say something."""
     if not isinstance(status, dict):
         return "its status command does not answer"
     if status.get("healthy") is not True:
@@ -359,13 +362,16 @@ def beeperd_trouble(status: Any, now: float, stale: float, feed_stale: float) ->
     for name, extension in sorted(extensions.items() if isinstance(extensions, dict) else []):
         if not isinstance(extension, dict) or extension.get("reason") == "no settings file":
             continue
-        ticked = minutes_since(extension.get("last_tick_at"), now)
+        worked = minutes_since(extension.get("lastSuccess"), now)
         if extension.get("running") is False:
             broken.append(f"{name} has stopped")
         elif extension.get("failed") is True:
             broken.append(f"{name} has failed")
-        elif ticked is not None and ticked >= feed_stale:
-            broken.append(f"{name} last looked {ticked:.0f} min ago")
+        elif worked is not None and worked >= stale:
+            failure = str(extension.get("failure") or "").strip()
+            broken.append(
+                f"{name} last worked {worked:.0f} min ago" + (f" ({failure[:120]})" if failure else "")
+            )
     if broken:
         return "of its services, " + ", ".join(broken[:6]) + (
             f" and {len(broken) - 6} more" if len(broken) > 6 else ""
@@ -862,7 +868,7 @@ class Host:
                 status: Any = json.loads(out) if code == 0 else None
             except ValueError:
                 status = None
-            asked["beeperd"] = beeperd_trouble(status, now, stale, float(config["feedStaleMinutes"]))
+            asked["beeperd"] = beeperd_trouble(status, now, stale)
 
         path = str(config.get("orcaLinkStatus") or "")
         if path and "orca-device" in running and self.volume():
