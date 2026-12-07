@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from watchdog import evaluate, find_problems, provider_limit, read_env_file  # noqa: E402
+from watchdog import DEFAULT_CONFIG, Host, evaluate, find_problems, provider_limit, read_env_file  # noqa: E402
 
 QUOTA = (
     "ACP agent reported a terminal limit failure.\n"
@@ -35,6 +35,9 @@ def healthy(**overrides):
         "memoryAvailableMb": 2200.0,
         "clockSynced": True,
         "slackAuth": True,
+        "outsideMonitor": True,
+        "outsideMonitorError": "",
+        "outsideMonitorSlack": "",
         "runs": [{"status": "succeeded", "errorCode": None, "error": None}],
     }
     obs.update(overrides)
@@ -172,6 +175,32 @@ class WatchdogRules(unittest.TestCase):
         self.assertEqual(seen, [([], [])] * 6)
         self.assertEqual(state["problems"], {})
 
+    def test_an_outside_monitor_that_refuses_reports_is_reported_after_ten_checks(self):
+        refused = healthy(outsideMonitor=False, outsideMonitorError="HTTP 401")
+        seen, _ = checks([refused] * 12 + [healthy()])
+        self.assertTrue(all(not actions for actions, _ in seen))
+        alerts = [(minute, alerts) for minute, (_, alerts) in enumerate(seen) if alerts]
+        self.assertEqual([minute for minute, _ in alerts], [9, 12])
+        self.assertIn("does not take this server's reports (HTTP 401)", alerts[0][1][0])
+        self.assertIn("nothing would tell you if the server went down", alerts[0][1][0])
+        self.assertIn("Recovered", alerts[1][1][0])
+        # A blip of a few checks is not worth a message.
+        blip, _ = checks([refused] * 5 + [healthy()] * 3)
+        self.assertEqual([alerts for _, alerts in blip], [[]] * 8)
+
+    def test_an_outside_monitor_that_cannot_write_to_slack_is_reported(self):
+        mute = healthy(outsideMonitorSlack="invalid_auth")
+        self.assertIn(
+            "cannot send Slack messages (invalid_auth)", find_problems(mute)["outside_monitor"]
+        )
+        # It is found whatever else is wrong, Docker included.
+        self.assertEqual(
+            sorted(find_problems({"docker": False, "outsideMonitor": False})),
+            ["docker_down", "outside_monitor"],
+        )
+        # A host with no outside monitor set up has nothing to report about it.
+        self.assertNotIn("outside_monitor", find_problems({"docker": True, "container": "running"}))
+
     def test_other_findings(self):
         self.assertIn("docker_down", find_problems({"docker": False}))
         self.assertIn("api_key", find_problems(healthy(apiKey=False)))
@@ -184,6 +213,90 @@ class WatchdogRules(unittest.TestCase):
         socket_down = healthy()
         socket_down["gateway"] = {**socket_down["gateway"], "socketConnected": False}
         self.assertIn("Socket Mode", find_problems(socket_down)["gateway_unhealthy"])
+
+
+class Heartbeat(unittest.TestCase):
+    """The report to the outside monitor, against a monitor that answers here."""
+
+    def setUp(self):
+        import http.server
+        import tempfile
+        import threading
+
+        test = self
+        self.answer = (200, {"ok": True, "slack": "ok"})
+        self.received = []
+
+        class Monitor(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                test.received.append(
+                    (self.path, self.headers.get("Authorization"), self.rfile.read(length).decode())
+                )
+                status, body = test.answer
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(__import__("json").dumps(body).encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Monitor)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = Path(self.dir.name) / "env"
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/beat"
+        self.env.write_text(
+            f"PAPERCLIP_WATCHDOG_HEARTBEAT_URL='{self.url}'\nPAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN='secret'\n"
+        )
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.dir.cleanup()
+
+    def host(self, env_file=None):
+        return Host(
+            {
+                **DEFAULT_CONFIG,
+                "tokenFile": "/nonexistent/token",
+                "envFile": str(env_file or self.env),
+            }
+        )
+
+    def test_a_report_carries_the_token_and_what_the_watchdog_sees(self):
+        report = {"problems": ["disk"], "paused": False}
+        self.assertEqual(self.host().heartbeat(report), {"ok": True, "error": "", "slack": ""})
+        self.assertEqual(
+            self.received, [("/beat", "Bearer secret", '{"problems": ["disk"], "paused": false}')]
+        )
+
+    def test_a_monitor_that_cannot_reach_slack_says_so(self):
+        self.answer = (200, {"ok": True, "slack": "invalid_auth"})
+        self.assertEqual(
+            self.host().heartbeat({}), {"ok": True, "error": "", "slack": "invalid_auth"}
+        )
+
+    def test_a_refused_or_unreachable_monitor_is_an_error_not_a_crash(self):
+        self.answer = (401, {"error": "unauthorized"})
+        self.assertEqual(
+            self.host().heartbeat({}), {"ok": False, "error": "HTTP 401", "slack": ""}
+        )
+        self.answer = (200, {"unexpected": True})
+        self.assertEqual(self.host().heartbeat({})["error"], "unexpected answer")
+        self.env.write_text(
+            "PAPERCLIP_WATCHDOG_HEARTBEAT_URL='http://127.0.0.1:1/beat'\nPAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN='secret'\n"
+        )
+        gone = self.host().heartbeat({})
+        self.assertFalse(gone["ok"])
+        self.assertTrue(gone["error"].startswith("unreachable: "))
+
+    def test_a_host_with_no_monitor_set_up_reports_to_no_one(self):
+        self.assertIsNone(self.host("/nonexistent/env").heartbeat({}))
+        self.env.write_text(f"PAPERCLIP_WATCHDOG_HEARTBEAT_URL='{self.url}'\n")
+        self.assertIsNone(self.host().heartbeat({}))
+        self.assertEqual(self.received, [])
 
 
 class EnvFile(unittest.TestCase):

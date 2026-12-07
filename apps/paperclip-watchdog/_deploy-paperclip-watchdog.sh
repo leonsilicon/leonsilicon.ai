@@ -3,7 +3,10 @@
 # /opt/paperclip-watchdog/watchdog.py with the systemd units paperclip-watchdog.service and .timer.
 # With --start it also creates the watchdog's Paperclip API key when the host has none: a board key
 # of the instance admin, named "paperclip-host-watchdog", kept in /etc/paperclip-watchdog/token
-# (mode 600) and never printed.
+# (mode 600) and never printed. And it writes /etc/paperclip-watchdog/env (`vpx _env-file
+# paperclip-watchdog-host`, values from Infisical): where the outside monitor is, and its token. That
+# needs Infisical access in the root .env. The outside monitor itself is this app's Worker, which CI
+# deploys (`vpr -w deploy:paperclip-watchdog`).
 #
 #   PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh [--start]
 #
@@ -13,6 +16,7 @@ set -euo pipefail
 : "${PAPERCLIP_SSH:?Set PAPERCLIP_SSH to user@host of the Paperclip VPS}"
 : "${PAPERCLIP_CONTAINER:?Set PAPERCLIP_CONTAINER to the Paperclip container on it}"
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 read -r -a ssh_opts <<<"${PAPERCLIP_SSH_OPTS:-}"
 start=""
 while [ $# -gt 0 ]; do
@@ -56,6 +60,11 @@ await sql.end();
 process.stdout.write(token);
 MINT
   fi
+
+  # Piped over SSH, so the token is never written to disk here. An empty result leaves the old file.
+  echo "outside monitor → $etc/env"
+  node "$root/packages/ai/leonsilicon/configs/env-file/_env-file.ts" paperclip-watchdog-host |
+    vps "umask 077 && cat > $etc/env.new && [ -s $etc/env.new ] && mv $etc/env.new $etc/env"
 
   vps "cat > /etc/systemd/system/paperclip-watchdog.service" <<UNIT
 [Unit]

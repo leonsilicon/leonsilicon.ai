@@ -105,6 +105,7 @@ export default defineConfig({
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
+          "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
           "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
@@ -119,7 +120,8 @@ export default defineConfig({
         cache: false,
         command: "vp -C apps/paperclip-plugin-leon pack",
       },
-      // The watchdog is Python, as the Paperclip host has no Node: standard library only.
+      // The watchdog is Python, as the Paperclip host has no Node: standard library only. Its
+      // Worker's tests are TypeScript and run with the rest.
       "test:paperclip-watchdog": {
         cache: false,
         command: "python3 -m unittest discover -s apps/paperclip-watchdog/__tests__ -p 'test_*.py'",
@@ -170,6 +172,14 @@ export default defineConfig({
         // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. varlock-wrangler uploads the #kvm-pilot items.
         command:
           "tsc --noEmit && vp build && cd apps/kvm-pilot && varlock-wrangler deploy -c wrangler.jsonc",
+      },
+      "deploy:paperclip-watchdog": {
+        cache: false,
+        // The Worker only, the outside monitor: the watchdog itself runs on the Paperclip host and is
+        // deployed with apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh. varlock-wrangler
+        // uploads the #paperclip-watchdog items.
+        command:
+          "tsc --noEmit && vp build && cd apps/paperclip-watchdog && varlock-wrangler deploy -c wrangler.jsonc",
       },
       "deploy:dailylinear": {
         cache: false,

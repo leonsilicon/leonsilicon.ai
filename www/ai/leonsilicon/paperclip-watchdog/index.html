@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Tells Leon in Slack when his Paperclip server stops reporting."
+    />
+    <title>Paperclip watchdog · paperclip-watchdog.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://leonsilicon.ai/">Leon's AI setup</a>
+    </header>
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">paperclip-watchdog.leonsilicon.ai</p>
+          <h1>Paperclip watchdog</h1>
+          <p class="summary">
+            Tells Leon in Slack when his Paperclip server stops reporting: the one failure the
+            server cannot report itself.
+          </p>
+          <div class="hero-actions">
+            <a
+              class="primary"
+              href="https://github.com/leonsilicon/leonsilicon.ai/tree/main/apps/paperclip-watchdog"
+              >Runbook</a
+            >
+            <span class="health"
+              >Health check <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="Paperclip watchdog workflow">
+          <li>
+            <strong>Watchdog on the server</strong
+            ><small>Checks and repairs Paperclip, and reports here once a minute</small>
+          </li>
+          <li>
+            <strong>Worker</strong
+            ><small>Checks every two minutes, and asks Paperclip’s public address</small>
+          </li>
+          <li><strong>Slack</strong><small>A message to Leon when the reports stop</small></li>
+        </ol>
+      </div>
+    </main>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      void mountServicePage();
+    </script>
+  </body>
+</html>

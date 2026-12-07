@@ -1,5 +1,15 @@
 {
   "name": "@-apps/paperclip-watchdog",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "imports": {
+    "#monitor": "./monitor.ts"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"
+  },
+  "varlock": {
+    "loadPath": "../../",
+    "filter": "#paperclip-watchdog"
+  }
 }

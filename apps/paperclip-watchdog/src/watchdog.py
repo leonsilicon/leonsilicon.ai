@@ -10,6 +10,9 @@ Repairs are the ones that are safe to repeat: enable a plugin that is stopped, r
 whose gateway is broken, restart a daemon that is down, restart a container whose API has been
 dead for ten minutes. A stopped container is reported and left alone, since someone stopped it.
 
+Each check also reports to the outside monitor (worker.ts, a Cloudflare Worker), which tells Leon
+when the reports stop: a host that is down cannot say so itself.
+
 Standard library only: the host has Python and no project environment.
 """
 
@@ -46,6 +49,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tokenFile": "/etc/paperclip-watchdog/token",
     "pauseFile": "/etc/paperclip-watchdog/paused",
     "stateFile": "/var/lib/paperclip-watchdog/state.json",
+    # Where the outside monitor is and the token it asks for (PAPERCLIP_WATCHDOG_HEARTBEAT_URL and
+    # _TOKEN), written by the deploy script. Without it the host reports to no one.
+    "envFile": "/etc/paperclip-watchdog/env",
     # The plugin's env file on the host, for the Slack token. Found through Docker when empty.
     "pluginEnvFile": "",
     "slackChannel": "",
@@ -75,6 +81,7 @@ RULES: dict[str, dict[str, int]] = {
     "turn_failures": {"alert": 1},
     "api_key": {"alert": 3},
     "slack_auth": {"alert": 2},
+    "outside_monitor": {"alert": 10},
 }
 REMIND_AFTER = 24 * 60 * MINUTE
 # While one of these lasts, the gateway has no Slack connection and cannot keep what is sent.
@@ -90,6 +97,18 @@ PROVIDER_LIMIT_CODES = {"provider_quota", "provider_limit_wait"}
 def find_problems(obs: dict[str, Any]) -> dict[str, str]:
     """What is wrong now: problem key -> one sentence for Leon."""
     problems: dict[str, str] = {}
+
+    if obs.get("outsideMonitor") is False:
+        problems["outside_monitor"] = (
+            "The outside monitor does not take this server's reports"
+            + (f" ({obs['outsideMonitorError']})" if obs.get("outsideMonitorError") else "")
+            + ", so nothing would tell you if the server went down."
+        )
+    elif obs.get("outsideMonitorSlack"):
+        problems["outside_monitor"] = (
+            f"The outside monitor cannot send Slack messages ({obs['outsideMonitorSlack']}), "
+            "so it could not tell you if the server went down."
+        )
 
     if obs.get("docker") is False:
         problems["docker_down"] = "Docker is not answering on the Paperclip host."
@@ -521,6 +540,39 @@ class Host:
             return None, ""
         return bool(body.get("ok")), str(body.get("error") or "")
 
+    def heartbeat(self, report: dict[str, Any]) -> dict[str, Any] | None:
+        """Reports to the outside monitor. None when this host has no monitor to report to.
+
+        Returns {"ok": whether it took the report, "error": why not, "slack": why it cannot write
+        to Leon, when it cannot}.
+        """
+        env = read_env_file(str(self.config.get("envFile") or ""))
+        url = env.get("PAPERCLIP_WATCHDOG_HEARTBEAT_URL", "")
+        token = env.get("PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN", "")
+        if not url or not token:
+            return None
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(report).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": "paperclip-watchdog/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                body = json.load(response)
+        except urllib.error.HTTPError as err:
+            return {"ok": False, "error": f"HTTP {err.code}", "slack": ""}
+        except (urllib.error.URLError, OSError, ValueError) as err:
+            reason = str(getattr(err, "reason", "") or err)
+            return {"ok": False, "error": f"unreachable: {reason}"[:120], "slack": ""}
+        if not isinstance(body, dict) or not body.get("ok"):
+            return {"ok": False, "error": "unexpected answer", "slack": ""}
+        slack = str(body.get("slack") or "ok")
+        return {"ok": True, "error": "", "slack": "" if slack == "ok" else slack[:120]}
+
     def notify(self, text: str) -> bool:
         channel = self.setting("slackChannel", "AUTODEPLOY_SLACK_CHANNEL")
         if not channel:
@@ -586,6 +638,17 @@ def main() -> int:
         obs["slackAuth"] = bool(auth["ok"])
         obs["slackAuthError"] = str(auth.get("error") or "")
 
+    # The outside monitor hears from every check, a paused one too. `--status` shows the last
+    # answer and sends nothing.
+    outside = state.get("outsideMonitor")
+    if not args.status:
+        report = {"problems": sorted(find_problems(obs)), "paused": bool(obs.get("paused"))}
+        outside = host.heartbeat(report)
+    if isinstance(outside, dict):
+        obs["outsideMonitor"] = bool(outside.get("ok"))
+        obs["outsideMonitorError"] = str(outside.get("error") or "")
+        obs["outsideMonitorSlack"] = str(outside.get("slack") or "")
+
     if args.status:
         problems = find_problems(obs)
         obs.pop("runs", None)
@@ -594,6 +657,7 @@ def main() -> int:
 
     actions, alerts, new_state = evaluate(obs, state, now)
     new_state["slackAuth"] = auth
+    new_state["outsideMonitor"] = outside
     for action in actions:
         print(host.act(action), flush=True)
 

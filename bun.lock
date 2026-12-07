@@ -189,6 +189,9 @@
     },
     "apps/paperclip-watchdog": {
       "name": "@-apps/paperclip-watchdog",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
     },
     "apps/slack-as-leon": {
       "name": "@-apps/slack-as-leon",
@@ -791,6 +794,12 @@
     "www/ai/leonsilicon/orcahermes-supervisor": {
       "name": "@-apps/ai.leonsilicon.orcahermes-supervisor",
     },
+    "www/ai/leonsilicon/paperclip-watchdog": {
+      "name": "@-apps/ai.leonsilicon.paperclip-watchdog",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "www/ai/leonsilicon/slack-as-leon": {
       "name": "@-apps/ai.leonsilicon.slack-as-leon",
       "dependencies": {
@@ -986,6 +995,8 @@
     "@-apps/ai.leonsilicon.orcahermes-device": ["@-apps/ai.leonsilicon.orcahermes-device@workspace:www/ai/leonsilicon/orcahermes-device"],
 
     "@-apps/ai.leonsilicon.orcahermes-supervisor": ["@-apps/ai.leonsilicon.orcahermes-supervisor@workspace:www/ai/leonsilicon/orcahermes-supervisor"],
+
+    "@-apps/ai.leonsilicon.paperclip-watchdog": ["@-apps/ai.leonsilicon.paperclip-watchdog@workspace:www/ai/leonsilicon/paperclip-watchdog"],
 
     "@-apps/ai.leonsilicon.slack-as-leon": ["@-apps/ai.leonsilicon.slack-as-leon@workspace:www/ai/leonsilicon/slack-as-leon"],
 
