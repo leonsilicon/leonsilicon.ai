@@ -438,16 +438,29 @@ def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
     registration has followed the end of a session, or the daemon's start, for a while.
     """
     down_since: float | None = None
+    failed = ""
     for at, text in muse_log_lines(lines):
         if MUSE_REGISTERED in text:
-            down_since = None
-        elif down_since is None and (
+            down_since, failed = None, ""
+            continue
+        if "session failed" in text:
+            failed = text.split("session failed:", 1)[-1].strip()
+        if down_since is None and (
             "session ended" in text or "session failed" in text or "Started server process" in text
         ):
             down_since = at
-    if down_since is not None and now - down_since >= stale * 60:
-        return f"its link to the Muse has been down for {(now - down_since) / 60:.0f} min"
-    return None
+    if down_since is None or now - down_since < stale * 60:
+        return None
+    why = f"its link to the Muse has been down for {(now - down_since) / 60:.0f} min"
+    if failed:
+        why += f" (last try: {failed[:120]})"
+    # The Muse answers 401 once it no longer takes the saved tokens, and no restart mends that.
+    if "401" in failed:
+        why += (
+            "; the Muse no longer takes its saved tokens, so pair it again from a Mac"
+            " (`apps/muse-gadget/README.md`, “Pair again”)"
+        )
+    return why
 
 
 def usage_nearly_gone(obs: dict[str, Any]) -> dict[str, Any] | None:

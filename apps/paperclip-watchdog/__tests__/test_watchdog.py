@@ -585,9 +585,27 @@ class Daemons(unittest.TestCase):
         ]
         self.assertIsNone(muse_link_trouble(routine, NOW, 10))
         down = routine[:4] + [at(5, "session failed: InvalidStatus"), at(1, "session ended: closed after 0s")]
-        self.assertEqual(muse_link_trouble(down, NOW, 10), "its link to the Muse has been down for 12 min")
+        self.assertEqual(
+            muse_link_trouble(down, NOW, 10),
+            "its link to the Muse has been down for 12 min (last try: InvalidStatus)",
+        )
         self.assertIsNone(muse_link_trouble(routine[:4], NOW - 60 * 9, 10))
         self.assertIsNone(muse_link_trouble(["-- No entries --", ""], NOW, 10))
+
+    def test_a_muse_link_the_muse_answers_401_says_to_pair_again(self):
+        at = lambda minutes_ago, text: f"{NOW - 60 * minutes_ago:.6f} host docker[1673]: {text}"
+        refused = [
+            at(40, "registered with the Muse"),
+            at(20, "session ended: closed after 1173s"),
+            at(20, "session failed: InvalidStatus: server rejected WebSocket connection: HTTP 401"),
+            at(1, "session failed: InvalidStatus: server rejected WebSocket connection: HTTP 401"),
+        ]
+        why = muse_link_trouble(refused, NOW, 10)
+        self.assertIn("has been down for 20 min (last try: InvalidStatus: server rejected WebSocket connection: HTTP 401)", why)
+        self.assertIn("pair it again from a Mac", why)
+        # A failed try from before the last registration is not quoted.
+        later = refused[:3] + [at(19, "registered with the Muse"), at(15, "session ended: closed after 200s")]
+        self.assertEqual(muse_link_trouble(later, NOW, 10), "its link to the Muse has been down for 15 min")
 
     def test_a_muse_daemon_that_started_and_never_registered_is_down(self):
         at = lambda minutes_ago, text: f"{NOW - 60 * minutes_ago:.6f} host docker[1673]: {text}"
