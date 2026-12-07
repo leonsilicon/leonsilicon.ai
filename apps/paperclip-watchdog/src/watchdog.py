@@ -68,7 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "memoryAvailableMb": 150,
     # What backup.py last did.
     "backupResultFile": "/var/lib/paperclip-watchdog/backup.json",
-    # In the volume: where Paperclip writes its own database dumps, one an hour.
+    # In the volume: where Paperclip writes its own database dumps, one every three hours.
     "backupDumps": "instances/default/data/backups",
     # With no dump newer than this, Paperclip's own backups have stopped.
     "dumpMaxAgeHours": 13,
@@ -230,7 +230,7 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
     if isinstance(dump_age, (int, float)) and dump_age >= obs.get("dumpAgeLimit", 13):
         problems["dump_stale"] = (
             f"Paperclip has not written a database backup for {dump_age:.0f} hours, though it "
-            "writes one an hour. The offsite backup keeps sending the last one it wrote."
+            "writes one every few hours. The offsite backup keeps sending the last one it wrote."
         )
     dumps = obs.get("dumpsMb")
     if isinstance(dumps, (int, float)) and dumps >= obs.get("dumpsLimit", 8000):

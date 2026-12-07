@@ -3,7 +3,7 @@
 
 A set of three files goes to the outside monitor's /backups (backup-store.ts), in parts:
 
-  db.sql.gz      the newest database dump Paperclip wrote itself (it writes one an hour)
+  db.sql.gz      the newest database dump Paperclip wrote itself (one every three hours)
   volume.tar.gz  Paperclip's volume, without the live database, the dumps, and the programs and
                  caches that each component's deploy script puts back. SQLite databases in it are
                  copied through SQLite, so each is a consistent snapshot.

@@ -58,7 +58,7 @@ Everything Paperclip is lives on one disk of one server. So once a day, at 09:20
 
 | File            | What it holds                                                                                                                                                                                                                                            |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `db.sql.gz`     | The newest database dump Paperclip wrote itself (it writes one an hour), checked to read to its end                                                                                                                                                      |
+| `db.sql.gz`     | The newest database dump Paperclip wrote itself (it writes one every three hours), checked to read to its end                                                                                                                                            |
 | `volume.tar.gz` | Paperclip's volume: the secrets' master key, the plugin's env file and state, the daemons' state, the agent's files. SQLite databases are copied through SQLite, so each is a consistent snapshot; one SQLite refuses is copied as it lies, and reported |
 | `host.tar.gz`   | What the host adds: `/etc/systemd/system`, `/etc/paperclip-watchdog`, `/docker`, root's `authorized_keys`, the SSH daemon's settings, the Tailscale state                                                                                                |
 
@@ -96,7 +96,15 @@ Then, on a new server with Docker and the Paperclip image (Hostinger's Paperclip
 4. Put back the programs the archive leaves out by running each component's deploy script: the plugin (`apps/paperclip-plugin-leon/_deploy-paperclip-plugin.sh`), this watchdog (`--start`), and the daemons whose units came back in step 1 (beeperd, muse-gadget, orca-device, cronometer, kvm-pilot, the tunnel).
 5. Point the Hostinger address, or a new one, at the server, and check `python3 /opt/paperclip-watchdog/watchdog.py --status`.
 
-The dump is at most an hour older than the set, and a set is at most a day old, so a restore loses up to about a day.
+The dump is at most three hours older than the set, and a set is at most a day old, so a restore loses up to about a day.
+
+Paperclip's own dumps stay on the server's disk, and Paperclip keeps every dump of the last days, so their number decides how much disk they take. Two settings hold that down: the Compose override in `/docker/<project>` sets `PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES` to 180 (Paperclip's default is 60), and Instance settings, Backup retention is 3 days, then one a week for 4 weeks and one a month. The watchdog reports dumps that exceed 8 GB or stop coming.
+
+## Restarts
+
+A restart of the container (`docker restart`, `docker compose up -d`) or of the whole server needs no hands. Docker starts the container again, the daemons' units retry every five seconds until it answers, the gateway reads back the Slack messages sent meanwhile, and the timers are enabled. The server keeps `/etc`, `/opt` and `/root` across a restart: the upper layer of its root overlay is on the same persistent disk as Docker's data. After a restart of the server the watchdog tells Leon once that it restarted, and reports only what did not come back.
+
+Tried on 2026-12-07 with the agent idle: Paperclip's API answered 24 and 40 seconds after a restart and a recreation of the container, and 33 seconds after `systemctl reboot`, which the server came back from by itself. Check for running agents first (`GET /api/companies/<id>/live-runs`): a restart ends their runs.
 
 ## Pieces
 
