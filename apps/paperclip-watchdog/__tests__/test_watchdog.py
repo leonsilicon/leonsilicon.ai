@@ -39,6 +39,7 @@ def healthy(**overrides):
         "outsideMonitorError": "",
         "outsideMonitorSlack": "",
         "outsideMonitorChecking": True,
+        "pluginFiles": True,
         "runs": [{"status": "succeeded", "errorCode": None, "error": None}],
     }
     obs.update(overrides)
@@ -204,6 +205,18 @@ class WatchdogRules(unittest.TestCase):
         # A host with no outside monitor set up has nothing to report about it.
         self.assertNotIn("outside_monitor", find_problems({"docker": True, "container": "running"}))
 
+    def test_plugin_files_changed_by_hand_are_reported_but_not_during_an_install(self):
+        changed = healthy(pluginFiles=False)
+        # An install swaps the files up to two minutes before it records them.
+        install, _ = checks([changed] * 3 + [healthy()] * 3)
+        self.assertEqual([alerts for _, alerts in install], [[]] * 6)
+        seen, _ = checks([changed] * 6)
+        self.assertTrue(all(not actions for actions, _ in seen))
+        alerts = [(minute, alerts) for minute, (_, alerts) in enumerate(seen) if alerts]
+        self.assertEqual([minute for minute, _ in alerts], [4])
+        self.assertIn("are not the ones its installer put there", alerts[0][1][0])
+        self.assertIn("--rollback", alerts[0][1][0])
+
     def test_other_findings(self):
         self.assertIn("docker_down", find_problems({"docker": False}))
         self.assertIn("api_key", find_problems(healthy(apiKey=False)))
@@ -309,6 +322,53 @@ class Heartbeat(unittest.TestCase):
         self.env.write_text(f"PAPERCLIP_WATCHDOG_HEARTBEAT_URL='{self.url}'\n")
         self.assertIsNone(self.host().heartbeat({}))
         self.assertEqual(self.received, [])
+
+
+class PluginFiles(unittest.TestCase):
+    """The plugin's bundle against what its installer recorded, in a volume made here."""
+
+    def setUp(self):
+        import tempfile
+
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.worker = self.root / "custom-plugins/paperclip-plugin-leon/dist/worker.js"
+        self.record = self.root / "leon-plugin/plugin-installs/current.json"
+        self.worker.parent.mkdir(parents=True)
+        self.record.parent.mkdir(parents=True)
+        self.host = Host(
+            {**DEFAULT_CONFIG, "tokenFile": "/nonexistent/token", "volume": str(self.root)}
+        )
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def install(self, code):
+        import hashlib
+        import json
+
+        self.worker.write_text(code)
+        self.record.write_text(
+            json.dumps({"workerSha256": hashlib.sha256(code.encode()).hexdigest()})
+        )
+
+    def test_the_installed_bundle_matches_and_a_hand_copied_one_does_not(self):
+        self.install("// installed")
+        self.assertIs(self.host.plugin_files(), True)
+        self.worker.write_text("// copied in by hand")
+        self.assertIs(self.host.plugin_files(), False)
+
+    def test_nothing_is_claimed_without_a_record_or_a_bundle(self):
+        self.assertIsNone(self.host.plugin_files())
+        self.worker.write_text("// never installed by the script")
+        self.assertIsNone(self.host.plugin_files())
+        self.record.write_text("not json")
+        self.assertIsNone(self.host.plugin_files())
+        self.record.write_text("{}")
+        self.assertIsNone(self.host.plugin_files())
+        self.install("// installed")
+        self.worker.unlink()
+        self.assertIsNone(self.host.plugin_files())
 
 
 class EnvFile(unittest.TestCase):

@@ -19,6 +19,7 @@ Standard library only: the host has Python and no project environment.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -54,6 +55,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "envFile": "/etc/paperclip-watchdog/env",
     # The plugin's env file on the host, for the Slack token. Found through Docker when empty.
     "pluginEnvFile": "",
+    # Paperclip's volume (/paperclip in the container) on the host. Found through Docker when empty.
+    "volume": "",
+    # In that volume: the plugin's bundle, and what its installer last recorded about it.
+    "pluginWorker": "custom-plugins/paperclip-plugin-leon/dist/worker.js",
+    "pluginInstallRecord": "leon-plugin/plugin-installs/current.json",
     "slackChannel": "",
     # The bot that reports, then the one that reports when Slack refuses the first.
     "slackTokenNames": ["SLACK_BOT_TOKEN", "SLACK22MUSE_BOT_TOKEN"],
@@ -82,6 +88,8 @@ RULES: dict[str, dict[str, int]] = {
     "api_key": {"alert": 3},
     "slack_auth": {"alert": 2},
     "outside_monitor": {"alert": 10},
+    # An install swaps the files a minute or two before it records them.
+    "plugin_files": {"alert": 5},
 }
 REMIND_AFTER = 24 * 60 * MINUTE
 # While one of these lasts, the gateway has no Slack connection and cannot keep what is sent.
@@ -160,6 +168,14 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
                 problems["turn_failures"] = (
                     f"The last {failures} Slack turns failed ({last.get('kind') or 'unknown reason'})."
                 )
+
+    if obs.get("pluginFiles") is False:
+        problems["plugin_files"] = (
+            "The Leon plugin's files on the server are not the ones its installer put there, so "
+            "someone changed them by hand, and the build that runs may lack the gateway's "
+            "protections. Deploy it again with `_deploy-paperclip-plugin.sh`, or put the last "
+            "installed build back with `--rollback`."
+        )
 
     for name, state in sorted((obs.get("units") or {}).items()):
         if state != "active":
@@ -359,11 +375,13 @@ class Host:
         except OSError:
             pass
         self._plugin_env: dict[str, str] | None = None
+        self._volume: str | None = None
 
-    def plugin_env(self) -> dict[str, str]:
-        if self._plugin_env is None:
-            path = str(self.config.get("pluginEnvFile") or "")
-            if not path:
+    def volume(self) -> str:
+        """Paperclip's volume (/paperclip in the container) as a directory on the host, or ""."""
+        if self._volume is None:
+            self._volume = str(self.config.get("volume") or "")
+            if not self._volume:
                 code, out = run(
                     [
                         "docker",
@@ -374,9 +392,37 @@ class Host:
                     ]
                 )
                 if code == 0 and out:
-                    path = os.path.join(out, "leon-plugin", "env")
+                    self._volume = out
+        return self._volume
+
+    def plugin_env(self) -> dict[str, str]:
+        if self._plugin_env is None:
+            path = str(self.config.get("pluginEnvFile") or "")
+            if not path and self.volume():
+                path = os.path.join(self.volume(), "leon-plugin", "env")
             self._plugin_env = read_env_file(path) if path else {}
         return self._plugin_env
+
+    def plugin_files(self) -> bool | None:
+        """Whether the plugin's bundle is the one its installer last put there. None when unknown.
+
+        A bundle copied in by hand is what stopped the gateway on 2026-12-07. The gateway now
+        recovers from the copy itself, so only this tells that a build nobody installed is running.
+        """
+        root = self.volume()
+        if not root:
+            return None
+        try:
+            record = json.loads(
+                Path(root, str(self.config["pluginInstallRecord"])).read_text(encoding="utf-8")
+            )
+            worker = Path(root, str(self.config["pluginWorker"])).read_bytes()
+        except (OSError, ValueError):
+            return None
+        expected = record.get("workerSha256") if isinstance(record, dict) else None
+        if not isinstance(expected, str) or not expected:
+            return None
+        return hashlib.sha256(worker).hexdigest() == expected
 
     def setting(self, name: str, env_name: str) -> str:
         return str(self.config.get(name) or self.plugin_env().get(env_name) or "")
@@ -428,6 +474,10 @@ class Host:
         code, out = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=10)
         if code == 0 and out in ("yes", "no"):
             obs["clockSynced"] = out == "yes"
+
+        files = self.plugin_files()
+        if files is not None:
+            obs["pluginFiles"] = files
 
         units: dict[str, str] = {}
         for unit in config["units"]:
