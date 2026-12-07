@@ -16,6 +16,7 @@ from watchdog import (  # noqa: E402
     notices,
     provider_limit,
     read_env_file,
+    usage_windows,
 )
 
 QUOTA = (
@@ -158,6 +159,71 @@ class WatchdogRules(unittest.TestCase):
         days_later, state = checks([limited, healthy()], start=1_000_000.0 + 4 * 86_400, state=state)
         self.assertEqual(days_later[0], ([], []))
         self.assertIn("Recovered", days_later[1][1][0])
+
+    def test_an_allowance_nearly_used_up_is_reported_once_before_the_limit(self):
+        used = lambda percent, hours=100.0: healthy(
+            usage=[
+                {
+                    "account": "My OpenAI subscription",
+                    "label": "Weekly limit",
+                    "usedPercent": percent,
+                    "resetsAt": 1_797_084_506.0,
+                    "hoursToReset": hours,
+                },
+                {"account": "My OpenAI subscription", "label": "5h limit", "usedPercent": 96.0,
+                 "resetsAt": 1_796_700_000.0, "hoursToReset": 3.0},
+            ],
+            usageLimit=80,
+            usageMinHours=12,
+        )
+        seen, state = checks([used(79.0), used(83.0), used(84.0)])
+        self.assertEqual(seen[0], ([], []))
+        self.assertEqual(len(seen[1][1]), 1)
+        self.assertIn("has used 83% of its allowance", seen[1][1][0])
+        self.assertIn("(My OpenAI subscription)", seen[1][1][0])
+        self.assertIn("<!date^1797084506^{date_short_pretty} at {time}|Dec 12 at 14:08 UTC>", seen[1][1][0])
+        self.assertEqual(seen[2], ([], []))
+
+        # It is not repeated the next day, and the reset is announced.
+        later, state = checks([used(93.0), used(2.0)], start=1_000_000.0 + 86_400, state=state)
+        self.assertEqual(later[0], ([], []))
+        self.assertEqual(len(later[1][1]), 1)
+        self.assertIn("Recovered", later[1][1][0])
+
+    def test_an_allowance_that_resets_within_hours_is_not_reported(self):
+        short = healthy(
+            usage=[{"account": "A", "label": "5h limit", "usedPercent": 100.0,
+                    "resetsAt": 1_796_700_000.0, "hoursToReset": 4.5}],
+            usageLimit=80,
+            usageMinHours=12,
+        )
+        self.assertEqual(checks([short] * 3)[0], [([], [])] * 3)
+        # Nor is one whose reset has passed and whose numbers are therefore old.
+        old = healthy(usage=[{**short["usage"][0], "hoursToReset": -2.0}], usageLimit=80, usageMinHours=12)
+        self.assertEqual(find_problems(old), {})
+
+    def test_under_the_limit_itself_the_warning_says_nothing_more(self):
+        window = {"account": "A", "label": "Weekly limit", "usedPercent": 91.0,
+                  "resetsAt": 1_797_084_506.0, "hoursToReset": 100.0}
+        warned = healthy(usage=[window], usageLimit=80, usageMinHours=12)
+        limited = healthy(
+            usage=[{**window, "usedPercent": 100.0}],
+            usageLimit=80,
+            usageMinHours=12,
+            runs=[{"status": "failed", "errorCode": "provider_quota", "error": QUOTA}],
+        )
+        seen, state = checks([warned, limited, limited])
+        self.assertIn("has used 91%", seen[0][1][0])
+        # The limit is reported, and the warning is neither repeated nor called over.
+        self.assertEqual(len(seen[1][1]), 1)
+        self.assertIn("usage limit was reached", seen[1][1][0])
+        self.assertEqual(seen[2], ([], []))
+        self.assertIn("usage_high", state["problems"])
+
+        # A host that starts under the limit is not also warned that it is coming.
+        fresh, _ = checks([limited])
+        self.assertEqual(len(fresh[0][1]), 1)
+        self.assertNotIn("has used", fresh[0][1][0])
 
     def test_a_problem_the_check_cannot_look_for_is_neither_over_nor_new(self):
         limited = healthy(
@@ -420,6 +486,47 @@ class Connections(unittest.TestCase):
         self.assertIsNone(self.host((0, None)).connections())
         self.assertIsNone(self.host((500, {"error": "boom"})).connections())
         self.assertEqual(self.host((200, {"connections": []})).connections(), {})
+
+
+class Usage(unittest.TestCase):
+    BODY = [
+        {
+            "provider": "openai",
+            "accountLabel": "My OpenAI subscription",
+            "source": "managed-connection",
+            "ok": True,
+            "windows": [
+                {"label": "5h limit", "usedPercent": 100, "resetsAt": "2026-12-12T14:08:26.000Z"},
+                {"label": "Credits", "usedPercent": None, "resetsAt": None, "valueLabel": "$0.00 remaining"},
+                {"label": "Odd", "usedPercent": 40, "resetsAt": "soon"},
+            ],
+        },
+        {"provider": "anthropic", "ok": False, "error": "unavailable", "windows": []},
+    ]
+
+    def host(self, answer):
+        host = Host({**DEFAULT_CONFIG, "tokenFile": "/nonexistent/token", "companyId": "company"})
+        host.api = lambda method, path, timeout=20: answer
+        return host
+
+    def test_only_allowances_with_a_share_used_and_a_reset_time_count(self):
+        self.assertEqual(
+            self.host((200, self.BODY)).usage(),
+            [
+                {
+                    "account": "My OpenAI subscription",
+                    "label": "5h limit",
+                    "usedPercent": 100.0,
+                    "resetsAt": 1_797_084_506.0,
+                }
+            ],
+        )
+
+    def test_an_api_that_does_not_answer_says_nothing(self):
+        self.assertIsNone(self.host((0, None)).usage())
+        self.assertIsNone(self.host((500, {"error": "boom"})).usage())
+        self.assertIsNone(usage_windows({"error": "not a list"}))
+        self.assertEqual(self.host((200, [])).usage(), [])
 
 
 class Heartbeat(unittest.TestCase):

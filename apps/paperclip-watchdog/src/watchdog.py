@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dumpsMaxMb": 8000,
     # Leon is told this many days before the server's Tailscale key expires.
     "tailscaleKeyDays": 21,
+    # Leon is told when this much of the agent's allowance with its model provider is used, unless
+    # the allowance resets within these hours: a short one comes back before anyone could act.
+    "usagePercent": 80,
+    "usageMinHours": 12,
 }
 
 MINUTE = 60
@@ -95,6 +100,8 @@ RULES: dict[str, dict[str, int]] = {
     "clock": {"alert": 10},
     # The provider says when its limit resets, so once is enough.
     "provider_limit": {"alert": 1, "remind": 0},
+    # The warning that comes before that limit is told once too.
+    "usage_high": {"alert": 1, "remind": 0},
     "turn_failures": {"alert": 1},
     "api_key": {"alert": 3},
     "slack_auth": {"alert": 2},
@@ -264,6 +271,16 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
         )
 
     limit = provider_limit(obs.get("runs"))
+    # Under the limit itself, the warning that it is coming has nothing left to say.
+    nearly = usage_nearly_gone(obs) if limit is None else None
+    if nearly is not None:
+        who = f" ({nearly['account']})" if nearly.get("account") else ""
+        problems["usage_high"] = (
+            f"The agent has used {nearly['usedPercent']:.0f}% of its allowance with its model "
+            f"provider{who}, which resets {slack_time(nearly['resetsAt'])}. At 100% the provider "
+            "refuses new work and the agent answers nothing until then. Add credits or another "
+            "provider, or have it do less until the reset."
+        )
     if limit is not None:
         problems["provider_limit"] = (
             "The agent's model provider refuses new work: its usage limit was reached."
@@ -272,6 +289,58 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             + " resend those messages once the limit resets or you add credits or another provider."
         )
     return problems
+
+
+def usage_nearly_gone(obs: dict[str, Any]) -> dict[str, Any] | None:
+    """The most used allowance that is nearly gone and does not come back soon, else None."""
+    worst: dict[str, Any] | None = None
+    for window in obs.get("usage") or []:
+        if not isinstance(window, dict):
+            continue
+        used, hours = window.get("usedPercent"), window.get("hoursToReset")
+        if not isinstance(used, (int, float)) or not isinstance(hours, (int, float)):
+            continue
+        if used < obs.get("usageLimit", 80) or hours < obs.get("usageMinHours", 12):
+            continue
+        if worst is None or used > worst["usedPercent"]:
+            worst = window
+    return worst
+
+
+def usage_windows(body: Any) -> list[dict[str, Any]] | None:
+    """Paperclip's answer about the allowances with model providers, as the ones that say how much
+    is used and when they reset. None when it is no such answer."""
+    if not isinstance(body, list):
+        return None
+    windows: list[dict[str, Any]] = []
+    for account in body:
+        if not isinstance(account, dict):
+            continue
+        for window in account.get("windows") or []:
+            if not isinstance(window, dict):
+                continue
+            used = window.get("usedPercent")
+            if isinstance(used, bool) or not isinstance(used, (int, float)):
+                continue
+            try:
+                resets = datetime.fromisoformat(str(window.get("resetsAt")).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            windows.append(
+                {
+                    "account": str(account.get("accountLabel") or account.get("provider") or "")[:60],
+                    "label": str(window.get("label") or "")[:40],
+                    "usedPercent": float(used),
+                    "resetsAt": resets.timestamp(),
+                }
+            )
+    return windows
+
+
+def slack_time(at: float) -> str:
+    """A time as Slack shows it in the reader's own time zone, with UTC for where it does not."""
+    fallback = time.strftime("%b %d at %H:%M UTC", time.gmtime(at))
+    return f"<!date^{int(at)}^{{date_short_pretty}} at {{time}}|{fallback}>"
 
 
 def provider_limit(runs: Any) -> str | None:
@@ -326,6 +395,9 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
         return isinstance(obs.get("gateway"), dict)
     if key == "provider_limit":
         return isinstance(obs.get("runs"), list)
+    if key == "usage_high":
+        # It gives way to the limit when that is reached, and is not over then.
+        return isinstance(obs.get("usage"), list) and provider_limit(obs.get("runs")) is None
     if key.startswith("connection:"):
         return isinstance(obs.get("connections"), dict)
     if key in ("backup_failed", "backup_raw"):
@@ -610,6 +682,14 @@ class Host:
             why = str(connection.get("healthMessage") or health).strip().rstrip(".")
             broken[str(connection.get("name") or connection.get("id"))[:60]] = why[:160]
         return broken
+
+    def usage(self) -> list[dict[str, Any]] | None:
+        """How much of each allowance with a model provider is used. None when not known."""
+        company = urllib.parse.quote(self.setting("companyId", "LEON_PAPERCLIP_COMPANY_ID"))
+        if not company:
+            return None
+        code, body = self.api("GET", f"/api/companies/{company}/costs/quota-windows", timeout=45)
+        return usage_windows(body) if code == 200 else None
 
     def tailscale_key_days(self) -> float | None:
         """Days until the host's Tailscale key expires. None when it has no expiry or no Tailscale."""
@@ -943,6 +1023,20 @@ def main() -> int:
         obs["tailscaleKeyDays"] = (float(tailscale["expiresAt"]) - now) / 86400
         obs["tailscaleKeyLimit"] = config["tailscaleKeyDays"]
 
+    # Paperclip asks the provider how much of the agent's allowance is used, every half hour.
+    usage = dict(state.get("usage") or {})
+    if obs.get("api") and (args.status or now - float(usage.get("at") or 0) >= 30 * MINUTE):
+        windows = host.usage()
+        if windows is not None:
+            usage = {"at": now, "windows": windows}
+    if isinstance(usage.get("windows"), list):
+        obs["usage"] = [
+            {**window, "hoursToReset": (float(window["resetsAt"]) - now) / 3600}
+            for window in usage["windows"]
+        ]
+        obs["usageLimit"] = config["usagePercent"]
+        obs["usageMinHours"] = config["usageMinHours"]
+
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
@@ -967,6 +1061,7 @@ def main() -> int:
     new_state["slackAuth"] = auth
     new_state["connections"] = connections
     new_state["tailscale"] = tailscale
+    new_state["usage"] = usage
     new_state["outsideMonitor"] = outside
     for action in actions:
         print(host.act(action), flush=True)
