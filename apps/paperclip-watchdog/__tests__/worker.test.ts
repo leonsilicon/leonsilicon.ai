@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
-import { SILENT_AFTER_MS } from "#monitor";
-import worker, { MonitorObject, type DurableObjectState, type Env } from "../worker.ts";
+import { bytes, memorySql, sha256 } from "#fixtures";
+import { BACKUP_LATE_AFTER_MS, SILENT_AFTER_MS } from "#monitor";
+import worker, {
+  BackupStore,
+  MonitorObject,
+  SERVICES,
+  type DurableObjectState,
+  type Env,
+} from "#worker";
 
 const ORIGIN = "https://paperclip-watchdog.leonsilicon.ai";
 const TOKEN = "a".repeat(64);
+const RESTORE_TOKEN = "r".repeat(64);
+const SET = "2026-12-07T0920Z";
 const LEON = "U0000000001";
 const PROBE = "https://paperclip.example/api/health";
 
@@ -25,7 +34,15 @@ function setup(overrides: Partial<Env> = {}) {
     },
   };
   const sent: Slack[] = [];
-  const world = { slackError: null as string | null, probeStatus: 200, probes: 0 };
+  const world = {
+    slackError: null as string | null,
+    probeStatus: 200,
+    probes: 0,
+    /** What a service's health check answers, by name. The others say ok. */
+    services: {} as Record<string, { status: number; body: unknown }>,
+    serviceChecks: 0,
+  };
+  const store = new BackupStore({ storage: { sql: memorySql() } });
   const env: Env = {
     ASSETS: { fetch: async () => new Response(null, { status: 404 }) },
     MONITOR: {
@@ -35,7 +52,15 @@ function setup(overrides: Partial<Env> = {}) {
         return { fetch: (request) => object.fetch(request) };
       },
     },
+    BACKUPS: {
+      idFromName: (name) => name,
+      get: (id) => {
+        assert.equal(id, "paperclip");
+        return { fetch: (request) => store.fetch(request) };
+      },
+    },
     PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN: TOKEN,
+    PAPERCLIP_WATCHDOG_RESTORE_TOKEN: RESTORE_TOKEN,
     PAPERCLIP_WATCHDOG_PROBE_URL: PROBE,
     SLACK_BOT_TOKEN: "xoxb-test",
     SLACK_LEON_USER_ID: LEON,
@@ -47,6 +72,12 @@ function setup(overrides: Partial<Env> = {}) {
     if (url === PROBE) {
       world.probes += 1;
       return Response.json({ status: "ok" }, { status: world.probeStatus });
+    }
+    const service = SERVICES.find((one) => one.url === url);
+    if (service) {
+      world.serviceChecks += 1;
+      const answer = world.services[service.name] ?? { status: 200, body: { ok: true } };
+      return Response.json(answer.body, { status: answer.status });
     }
     assert.equal(url, "https://slack.com/api/chat.postMessage");
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer xoxb-test");
@@ -73,7 +104,26 @@ function setup(overrides: Partial<Env> = {}) {
       string,
       unknown
     >;
-  return { env, object, sent, world, alarms, report, check, health };
+  const backups = (
+    method: string,
+    path: string,
+    token: string | null,
+    init: { body?: BodyInit; headers?: Record<string, string> } = {},
+  ) =>
+    worker.fetch(
+      new Request(`${ORIGIN}${path}`, {
+        method,
+        body: init.body,
+        headers: { ...(token && { Authorization: `Bearer ${token}` }), ...init.headers },
+      }),
+      env,
+    );
+  const put = (name: string, data: Uint8Array<ArrayBuffer>, token: string | null = TOKEN) =>
+    backups("PUT", `/backups/${SET}/${name}`, token, {
+      body: data,
+      headers: { "Content-Length": String(data.length), "X-Sha256": sha256(data) },
+    });
+  return { env, object, sent, world, alarms, report, check, health, backups, put };
 }
 
 beforeEach(() => {
@@ -131,6 +181,9 @@ test("the first report reaches Leon's DM, and later ones are silent", async () =
     lastCheckSecondsAgo: null,
     paused: false,
     addressAnswers: true,
+    servicesChecked: 0,
+    servicesFailing: [],
+    lastBackup: null,
     unsent: 0,
     slack: "ok",
   });
@@ -158,7 +211,10 @@ test("silence is reported by the check, and the return by the next report", asyn
   mock.timers.tick(10 * 60_000);
   await report();
   assert.equal(sent.length, 3);
-  assert.match(sent[2]?.text ?? "", /reports again, after 18 min of silence\. Slack messages/);
+  assert.match(
+    sent[2]?.text ?? "",
+    /reports again, after 18 min of silence\. The agent reads back the Slack messages/,
+  );
   assert.equal((await health()).reporting, true);
 });
 
@@ -233,4 +289,133 @@ test("other paths are not found", async () => {
     404,
   );
   assert.equal((await worker.fetch(new Request(`${ORIGIN}/status`), env)).status, 404);
+});
+
+test("the services are asked every other check, and one that keeps failing is reported", async () => {
+  const { report, check, sent, world, health } = setup();
+  await report();
+  await check();
+  assert.equal(world.serviceChecks, SERVICES.length);
+  assert.equal((await health()).servicesChecked, SERVICES.length);
+  mock.timers.tick(2 * 60_000);
+  await report();
+  await check();
+  assert.equal(world.serviceChecks, SERVICES.length);
+
+  world.services["Slack Puppet"] = { status: 503, body: { ok: false } };
+  world.services["Grok Bot Admin"] = { status: 200, body: { up: false } };
+  for (let round = 0; round < 3; round++) {
+    assert.equal(sent.length, 1);
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  }
+  assert.equal(sent.length, 3);
+  assert.match(
+    sent[1]?.text ?? "",
+    /:warning: Slack Puppet has not passed its health check for 8 min \(HTTP 503\)\. Without it the agent cannot post as you/,
+  );
+  assert.match(sent[2]?.text ?? "", /Grok Bot Admin .* \(its health check does not say ok\)/);
+  assert.deepEqual((await health()).servicesFailing, ["Slack Puppet", "Grok Bot Admin"]);
+
+  world.services = {};
+  mock.timers.tick(4 * 60_000);
+  await report();
+  await check();
+  assert.equal(sent.length, 5);
+  assert.match(sent[3]?.text ?? "", /Slack Puppet passes its health check again, after 12 min/);
+  assert.deepEqual((await health()).servicesFailing, []);
+});
+
+test("more dead jobs in the Linear sync are reported, and the number first seen is not", async () => {
+  const { report, check, sent, world } = setup();
+  const name = "The Linear–Slack sync";
+  await report();
+  world.services[name] = { status: 200, body: { ok: true, queued: 6, dead: 7 } };
+  await check();
+  mock.timers.tick(4 * 60_000);
+  await report();
+  await check();
+  assert.equal(sent.length, 1);
+
+  world.services[name] = { status: 200, body: { ok: true, queued: 6, dead: 9 } };
+  mock.timers.tick(4 * 60_000);
+  await report();
+  await check();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]?.text ?? "", /reports 2 more jobs that failed for good \(9 in all\)/);
+});
+
+test("the host stores a set of backup files and cannot read it back", async () => {
+  const { backups, put, health } = setup();
+  const db = bytes(1_300_000, 1);
+  const volume = bytes(200_000, 2);
+  assert.equal((await put("db.sql.gz.000", db, null)).status, 401);
+  assert.equal((await put("db.sql.gz.000", db, "b".repeat(64))).status, 401);
+  assert.equal((await put("db.sql.gz.000", db, RESTORE_TOKEN)).status, 401);
+  assert.equal((await put("db.sql.gz.000", db)).status, 200);
+  assert.equal((await put("volume.tar.gz.000", volume)).status, 200);
+  assert.equal((await health()).lastBackup, null);
+
+  const manifest = {
+    files: [
+      { name: "db.sql.gz.000", bytes: db.length, sha256: sha256(db) },
+      { name: "volume.tar.gz.000", bytes: volume.length, sha256: sha256(volume) },
+    ],
+  };
+  const complete = (token: string | null) =>
+    backups("POST", `/backups/${SET}/complete`, token, { body: JSON.stringify(manifest) });
+  assert.equal((await complete(RESTORE_TOKEN)).status, 401);
+  assert.equal((await complete(TOKEN)).status, 200);
+  assert.deepEqual((await health()).lastBackup, { id: SET, megabytes: 1, hoursAgo: 0 });
+
+  for (const token of [TOKEN, RESTORE_TOKEN]) {
+    const listed = (await (await backups("GET", "/backups", token)).json()) as { sets: unknown };
+    assert.deepEqual(listed.sets, [{ id: SET, bytes: 1_500_000, files: 2, complete: true }]);
+  }
+  assert.equal((await backups("GET", "/backups", null)).status, 401);
+  // Reading back takes the restore token, which the host does not have.
+  assert.equal((await backups("GET", `/backups/${SET}`, TOKEN)).status, 401);
+  assert.equal((await backups("GET", `/backups/${SET}/db.sql.gz.000`, TOKEN)).status, 401);
+  assert.equal((await backups("GET", `/backups/${SET}/db.sql.gz.000`, null)).status, 401);
+  const back = await backups("GET", `/backups/${SET}/db.sql.gz.000`, RESTORE_TOKEN);
+  assert.equal(back.status, 200);
+  assert.equal(sha256(new Uint8Array(await back.arrayBuffer())), sha256(db));
+  assert.equal((await backups("GET", `/backups/${SET}`, RESTORE_TOKEN)).status, 200);
+});
+
+test("without a restore token nothing is read back, and without a store nothing is taken", async () => {
+  const none = setup({ PAPERCLIP_WATCHDOG_RESTORE_TOKEN: undefined });
+  await none.put("a.000", bytes(10));
+  assert.equal((await none.backups("GET", `/backups/${SET}/a.000`, "")).status, 401);
+  assert.equal((await none.backups("GET", `/backups/${SET}/a.000`, TOKEN)).status, 401);
+  const unbound = setup({ BACKUPS: undefined });
+  assert.equal((await unbound.put("a.000", bytes(10))).status, 503);
+});
+
+test("backups that stop coming are reported, and their return too", async () => {
+  const { report, check, sent, backups } = setup();
+  await report();
+  await check();
+  mock.timers.tick(BACKUP_LATE_AFTER_MS);
+  await report();
+  await check();
+  assert.equal(sent.length, 2);
+  assert.match(
+    sent[1]?.text ?? "",
+    /No backup of Paperclip has reached the offsite store for 36 h/,
+  );
+
+  const data = bytes(10);
+  const set = "2026-12-08T2120Z";
+  await backups("PUT", `/backups/${set}/a.000`, TOKEN, {
+    body: data,
+    headers: { "Content-Length": "10", "X-Sha256": sha256(data) },
+  });
+  const done = await backups("POST", `/backups/${set}/complete`, TOKEN, {
+    body: JSON.stringify({ files: [{ name: "a.000", bytes: 10, sha256: sha256(data) }] }),
+  });
+  assert.equal(done.status, 200);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2]?.text ?? "", /Backups of Paperclip reach the offsite store again/);
 });

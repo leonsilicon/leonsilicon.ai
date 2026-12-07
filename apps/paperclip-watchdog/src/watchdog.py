@@ -11,7 +11,8 @@ whose gateway is broken, restart a daemon that is down, restart a container whos
 dead for ten minutes. A stopped container is reported and left alone, since someone stopped it.
 
 Each check also reports to the outside monitor (worker.ts, a Cloudflare Worker), which tells Leon
-when the reports stop: a host that is down cannot say so itself.
+when the reports stop: a host that is down cannot say so itself. backup.py, beside this file, sends
+the daily offsite backup there; a check reports a backup that failed.
 
 Standard library only: the host has Python and no project environment.
 """
@@ -65,6 +66,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "slackTokenNames": ["SLACK_BOT_TOKEN", "SLACK22MUSE_BOT_TOKEN"],
     "diskPercent": 90,
     "memoryAvailableMb": 150,
+    # What backup.py last did.
+    "backupResultFile": "/var/lib/paperclip-watchdog/backup.json",
+    # In the volume: where Paperclip writes its own database dumps, one an hour.
+    "backupDumps": "instances/default/data/backups",
+    # With no dump newer than this, Paperclip's own backups have stopped.
+    "dumpMaxAgeHours": 13,
+    # Its dumps together above this, it keeps them too long for the disk.
+    "dumpsMaxMb": 8000,
+    # Leon is told this many days before the server's Tailscale key expires.
+    "tailscaleKeyDays": 21,
 }
 
 MINUTE = 60
@@ -90,8 +101,16 @@ RULES: dict[str, dict[str, int]] = {
     "outside_monitor": {"alert": 10},
     # An install swaps the files a minute or two before it records them.
     "plugin_files": {"alert": 5},
+    "backup_failed": {"alert": 1},
+    "dump_stale": {"alert": 5},
+    "dumps_large": {"alert": 1},
+    # A connection Leon leaves broken is his choice, so it is repeated weekly, not daily.
+    "connection": {"alert": 30, "remind": 7 * 24 * 60 * MINUTE},
+    "tailscale_key": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
 }
 REMIND_AFTER = 24 * 60 * MINUTE
+# A connection in one of these states has nothing wrong that Paperclip knows of.
+CONNECTION_FINE = {"ok", "unchecked"}
 # While one of these lasts, the gateway has no Slack connection and cannot keep what is sent.
 DEAF_PROBLEMS = {"docker_down", "container_down", "api_down", "plugin_not_ready", "slack_auth"}
 PROVIDER_LIMIT_CODES = {"provider_quota", "provider_limit_wait"}
@@ -190,6 +209,43 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
     if obs.get("clockSynced") is False:
         problems["clock"] = "The Paperclip host's clock is not synchronised."
 
+    backup = obs.get("backup")
+    if isinstance(backup, dict) and backup.get("ok") is False:
+        problems["backup_failed"] = (
+            "The last offsite backup of Paperclip failed: "
+            + str(backup.get("error") or "no reason is on record.")
+            + " `journalctl -u paperclip-backup -n 30` on the server says more."
+        )
+    dump_age = obs.get("dumpAgeHours")
+    if isinstance(dump_age, (int, float)) and dump_age >= obs.get("dumpAgeLimit", 13):
+        problems["dump_stale"] = (
+            f"Paperclip has not written a database backup for {dump_age:.0f} hours, though it "
+            "writes one an hour. The offsite backup keeps sending the last one it wrote."
+        )
+    dumps = obs.get("dumpsMb")
+    if isinstance(dumps, (int, float)) and dumps >= obs.get("dumpsLimit", 8000):
+        problems["dumps_large"] = (
+            f"Paperclip's own database backups take {dumps / 1024:.1f} GB of the server's disk "
+            "and grow with the database. Shorten how long it keeps them: Instance settings, "
+            "Backup retention."
+        )
+
+    for name, why in sorted((obs.get("connections") or {}).items()):
+        problems[f"connection:{name}"] = (
+            f"Paperclip's connection “{name}” is broken ({why}), so the agent's tools that go "
+            "through it fail. Reconnect it in Paperclip under Connections, or disable it there "
+            "if it is no longer used."
+        )
+
+    key_days = obs.get("tailscaleKeyDays")
+    if isinstance(key_days, (int, float)) and key_days < obs.get("tailscaleKeyLimit", 21):
+        when = "has expired" if key_days <= 0 else f"expires in {max(1, round(key_days))} days"
+        problems["tailscale_key"] = (
+            f"The Paperclip server's Tailscale key {when}. After that its Tailscale address "
+            "stops answering. Disable key expiry for the machine in the Tailscale admin console, "
+            "or run `tailscale up --force-reauth` on the server."
+        )
+
     if obs.get("slackAuth") is False:
         problems["slack_auth"] = (
             "Slack refuses the Paperclip bot's token"
@@ -238,7 +294,40 @@ def provider_limit(runs: Any) -> str | None:
 
 
 def rule_for(key: str) -> dict[str, int]:
-    return RULES["unit" if key.startswith("unit:") else key]
+    for family in ("unit", "connection"):
+        if key.startswith(family + ":"):
+            return RULES[family]
+    return RULES[key]
+
+
+def notices(obs: dict[str, Any], state: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """Changes that are not problems, each told once: (messages, what to remember as seen).
+
+    A restart shorter than six minutes is told by nobody else, and a new image is the first
+    suspect when the plugin misbehaves after it.
+    """
+    seen = dict(state.get("seen") or {})
+    messages: list[str] = []
+    boot = obs.get("bootId")
+    if boot:
+        if seen.get("bootId") and seen["bootId"] != boot:
+            minutes = obs.get("uptimeMinutes")
+            ago = f" {round(minutes)} min ago" if isinstance(minutes, (int, float)) else ""
+            messages.append(
+                f":information_source: The Paperclip server restarted{ago}. I check the "
+                "container, the plugin and the daemons as usual and report what did not come back."
+            )
+        seen["bootId"] = boot
+    image = obs.get("imageId")
+    if image:
+        if seen.get("imageId") and seen["imageId"] != image:
+            messages.append(
+                ":information_source: The Paperclip container now runs another image "
+                f"(`{str(seen['imageId'])[7:19]}` before, `{str(image)[7:19]}` now), so Paperclip "
+                "was updated. If the Leon plugin misbehaves from here on, suspect the update first."
+            )
+        seen["imageId"] = image
+    return ([] if obs.get("paused") else messages), seen
 
 
 def action_for(key: str) -> dict[str, str] | None:
@@ -311,9 +400,11 @@ def evaluate(
             minutes = max(1, int((now - float(entry.get("since") or now)) // 60))
             did = ACTION_TEXT.get(str(entry.get("acted") or ""))
             how = f" after I {did}" if did else ""
-            # Slack gives up on an event it could not deliver after about five minutes.
+            # Slack gives up on an event it could not deliver after about five minutes. The gateway
+            # reads the conversations' history when it reconnects (slack-catch-up.ts).
             lost = (
-                " Slack messages sent to the agent meanwhile may not have reached it; resend them."
+                " The agent reads back the Slack messages sent meanwhile: it answers those less "
+                "than two hours old and lists the older ones for you."
                 if key in DEAF_PROBLEMS and minutes > 5
                 else ""
             )
@@ -424,6 +515,63 @@ class Host:
             return None
         return hashlib.sha256(worker).hexdigest() == expected
 
+    def dumps(self) -> dict[str, float]:
+        """Paperclip's own database dumps: the age of the newest in hours, and their size in MB."""
+        root = self.volume()
+        if not root:
+            return {}
+        newest = 0.0
+        size = 0
+        try:
+            with os.scandir(os.path.join(root, str(self.config["backupDumps"]))) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".sql.gz"):
+                        continue
+                    info = entry.stat()
+                    newest = max(newest, info.st_mtime)
+                    size += info.st_size
+        except OSError:
+            return {}
+        if not newest:
+            return {}
+        return {"dumpAgeHours": (time.time() - newest) / 3600, "dumpsMb": size / 1024 / 1024}
+
+    def connections(self) -> dict[str, str] | None:
+        """Paperclip's connections that are in use and broken: name -> why. None when not known."""
+        company = urllib.parse.quote(self.setting("companyId", "LEON_PAPERCLIP_COMPANY_ID"))
+        if not company:
+            return None
+        code, body = self.api("GET", f"/api/companies/{company}/tools/connections")
+        found = body.get("connections") if isinstance(body, dict) else body
+        if code != 200 or not isinstance(found, list):
+            return None
+        broken: dict[str, str] = {}
+        for connection in found:
+            if not isinstance(connection, dict):
+                continue
+            if connection.get("status") != "active" or connection.get("enabled") is not True:
+                continue
+            health = str(connection.get("healthStatus") or "unchecked")
+            if health in CONNECTION_FINE:
+                continue
+            why = str(connection.get("healthMessage") or health).strip().rstrip(".")
+            broken[str(connection.get("name") or connection.get("id"))[:60]] = why[:160]
+        return broken
+
+    def tailscale_key_days(self) -> float | None:
+        """Days until the host's Tailscale key expires. None when it has no expiry or no Tailscale."""
+        code, out = run(["tailscale", "status", "--json"], timeout=15)
+        if code != 0:
+            return None
+        try:
+            expiry = (json.loads(out).get("Self") or {}).get("KeyExpiry")
+            if not expiry:
+                return None
+            at = time.mktime(time.strptime(str(expiry)[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+        except (ValueError, AttributeError):
+            return None
+        return (at - time.time()) / 86400
+
     def setting(self, name: str, env_name: str) -> str:
         return str(self.config.get(name) or self.plugin_env().get(env_name) or "")
 
@@ -475,9 +623,22 @@ class Host:
         if code == 0 and out in ("yes", "no"):
             obs["clockSynced"] = out == "yes"
 
+        try:
+            obs["bootId"] = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+            obs["uptimeMinutes"] = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]) / 60
+        except (OSError, ValueError, IndexError):
+            pass
+
         files = self.plugin_files()
         if files is not None:
             obs["pluginFiles"] = files
+
+        backup = load_json(str(config["backupResultFile"]))
+        if backup:
+            obs["backup"] = {"ok": backup.get("ok"), "error": backup.get("error"), "at": backup.get("at")}
+        obs["dumpAgeLimit"] = config["dumpMaxAgeHours"]
+        obs["dumpsLimit"] = config["dumpsMaxMb"]
+        obs.update(self.dumps())
 
         units: dict[str, str] = {}
         for unit in config["units"]:
@@ -490,7 +651,7 @@ class Host:
                 "docker",
                 "inspect",
                 "--format",
-                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}",
                 self.container,
             ]
         )
@@ -500,9 +661,11 @@ class Host:
             obs["container"] = "missing" if docker_code == 0 else None
             return obs
         obs["docker"] = True
-        status, _, health = out.partition(" ")
+        status, health, image = (out.split(" ") + ["", ""])[:3]
         obs["container"] = status
         obs["containerHealth"] = health
+        if image:
+            obs["imageId"] = image
         if status != "running":
             return obs
 
@@ -703,6 +866,25 @@ def main() -> int:
         obs["slackAuth"] = bool(auth["ok"])
         obs["slackAuthError"] = str(auth.get("error") or "")
 
+    # Paperclip is asked about its connections every quarter of an hour, and Tailscale about the
+    # host's key every hour.
+    connections = dict(state.get("connections") or {})
+    if obs.get("api") and (args.status or now - float(connections.get("at") or 0) >= 15 * MINUTE):
+        broken = host.connections()
+        if broken is not None:
+            connections = {"at": now, "broken": broken}
+    if isinstance(connections.get("broken"), dict):
+        obs["connections"] = connections["broken"]
+    tailscale = dict(state.get("tailscale") or {})
+    if args.status or now - float(tailscale.get("at") or 0) >= 60 * MINUTE:
+        tailscale = {"at": now, "expiresAt": None}
+        days = host.tailscale_key_days()
+        if days is not None:
+            tailscale["expiresAt"] = now + days * 86400
+    if tailscale.get("expiresAt"):
+        obs["tailscaleKeyDays"] = (float(tailscale["expiresAt"]) - now) / 86400
+        obs["tailscaleKeyLimit"] = config["tailscaleKeyDays"]
+
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
@@ -722,7 +904,11 @@ def main() -> int:
         return 0
 
     actions, alerts, new_state = evaluate(obs, state, now)
+    told, new_state["seen"] = notices(obs, state)
+    alerts += told
     new_state["slackAuth"] = auth
+    new_state["connections"] = connections
+    new_state["tailscale"] = tailscale
     new_state["outsideMonitor"] = outside
     for action in actions:
         print(host.act(action), flush=True)

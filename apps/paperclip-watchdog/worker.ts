@@ -1,15 +1,21 @@
 import { timingSafeEqual } from "node:crypto";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
+  backedUp,
   beat,
   checking,
   emptyState,
   parseReport,
+  services,
+  SERVICES_EVERY_MS,
   tick,
   type MonitorState,
   type Outcome,
   type Probe,
+  type ServiceProbe,
 } from "#monitor";
+
+export { BackupStore } from "#backup-store";
 
 // Just the Durable Object surface used here. Cloudflare's full type packages redefine globals such
 // as Response, which conflicts with the Node types this workspace compiles everything else against.
@@ -30,13 +36,16 @@ export interface DurableObjectState {
 interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
 }
-
 export interface Env {
   /** The Vite build of www/ (dist/www): this Worker's page is www/ai/leonsilicon/paperclip-watchdog/index.html. */
   ASSETS: Assets;
   MONITOR: DurableObjectNamespace;
+  /** Where the host's daily backup files are kept, away from the host: one BackupStore object. */
+  BACKUPS?: DurableObjectNamespace;
   /** Bearer token the host's watchdog sends with each report. */
   PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN?: string;
+  /** Bearer token that reads a backup file back. The host does not have it. */
+  PAPERCLIP_WATCHDOG_RESTORE_TOKEN?: string;
   /** Paperclip's public health address. */
   PAPERCLIP_WATCHDOG_PROBE_URL?: string;
   /** The bot that writes to Leon, and Leon's user ID: a bot's message to a user ID is a DM. */
@@ -48,6 +57,71 @@ export interface Env {
 const BACKSTOP_MS = 10 * 60_000;
 const OUTBOX_LIMIT = 20;
 const REPORT_LIMIT = 4096;
+
+interface Service {
+  name: string;
+  url: string;
+  effect: string;
+  /** Fields of the health check that count something that should never rise. */
+  counts?: Record<string, string>;
+}
+
+/** The services Paperclip's agent and its feeds rely on. Each answers its health check with `ok` or `up`. */
+export const SERVICES: Service[] = [
+  {
+    name: "Slack Puppet",
+    url: "https://slack-puppet.leonsilicon.ai/healthz",
+    effect:
+      "Without it the agent cannot post as you, and delegated agents cannot reply in their threads.",
+  },
+  {
+    name: "The Linear–Slack sync",
+    url: "https://linear-slack.leonsilicon.ai/healthz",
+    effect:
+      "It moves issue channels with their Linear status and starts issues when their date comes; see `GET /admin/status` on it for what failed.",
+    counts: { dead: "jobs that failed for good" },
+  },
+  {
+    name: "AutoLinear",
+    url: "https://autolinear.leonsilicon.ai/healthz",
+    effect: "Without it your Slack messages get no Linear issue and no channel.",
+  },
+  {
+    name: "DailyLinear",
+    url: "https://dailylinear.leonsilicon.ai/healthz",
+    effect: "Without it the day's Linear project and Slack channel are not created.",
+  },
+  {
+    name: "Gmail2Slack",
+    url: "https://gmail2slack.leonsilicon.ai/healthz",
+    effect: "Without it new email is not mirrored into Slack, so the agent does not see it.",
+  },
+  {
+    name: "The feed waker",
+    url: "https://feedwaker.leonsilicon.ai/healthz",
+    effect: "Without it the timers of the Linear sync and the feeds do not fire.",
+  },
+  {
+    name: "Grok Bot Admin",
+    url: "https://grokbot-admin.leonsilicon.ai/healthz",
+    effect: "Without it the agent cannot list, answer or delete Grok bots.",
+  },
+  {
+    name: "grokbot22zami",
+    url: "https://grokbot22zami.leonsilicon.ai/healthz",
+    effect: "Without it a Grok bot's 1Password requests do not reach Zami.",
+  },
+  {
+    name: "The Cronometer MCP",
+    url: "https://cronometer.leonsilicon.ai/healthz",
+    effect: "Without it the agent cannot read or write your food diary.",
+  },
+  {
+    name: "The kvm-pilot MCP",
+    url: "https://kvm-pilot.leonsilicon.ai/healthz",
+    effect: "Without it the agent cannot reach the Mac mini through the KVM.",
+  },
+];
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), {
@@ -85,6 +159,61 @@ async function probeAddress(url: string | undefined): Promise<Probe | null> {
   }
 }
 
+/** Asks a service's health check. It passes when it answers 200 and says neither `ok` nor `up` is false. */
+async function probeService(service: Service): Promise<ServiceProbe> {
+  const result = (ok: boolean, detail: string, counts: ServiceProbe["counts"] = []) => ({
+    name: service.name,
+    effect: service.effect,
+    ok,
+    detail,
+    counts,
+  });
+  try {
+    const response = await fetch(service.url, {
+      redirect: "manual",
+      headers: { "User-Agent": "paperclip-watchdog/1.0", "Cache-Control": "no-cache" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (response.status !== 200) return result(false, `HTTP ${response.status}`);
+    if (!body || body.ok === false || body.up === false)
+      return result(false, "its health check does not say ok");
+    const counts = Object.entries(service.counts ?? {}).flatMap(([key, label]) => {
+      const value = body[key];
+      return typeof value === "number" && Number.isFinite(value) ? [{ key, label, value }] : [];
+    });
+    return result(true, "", counts);
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "TimeoutError";
+    return result(false, timedOut ? "no answer in 10 s" : "the connection failed");
+  }
+}
+
+/**
+ * The offsite store of the host's backup files (backup-store.ts). The host's token adds files and
+ * lists the sets. Reading a set or a file back takes the restore token, which the host does not
+ * have, so whoever takes over the host cannot read what it stored earlier.
+ */
+async function backups(request: Request, env: Env, path: string): Promise<Response> {
+  const fromHost = authorized(request, env.PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN ?? "");
+  const restoring = authorized(request, env.PAPERCLIP_WATCHDOG_RESTORE_TOKEN ?? "");
+  const reads = request.method === "GET" && path !== "/backups";
+  if (reads ? !restoring : !fromHost && !(restoring && request.method === "GET"))
+    return json({ error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
+  if (!env.BACKUPS) return json({ error: "no backup store is configured" }, 503);
+  const response = await env.BACKUPS.get(env.BACKUPS.idFromName("paperclip")).fetch(request);
+  if (request.method === "POST" && response.ok) {
+    const done = (await response.clone().json()) as { id?: unknown; bytes?: unknown };
+    await stub(env).fetch(
+      new Request("https://monitor/backup", {
+        method: "POST",
+        body: JSON.stringify({ id: done.id, bytes: done.bytes }),
+      }),
+    );
+  }
+  return response;
+}
+
 /** Sends Leon a message. Returns null when Slack took it, else why not. */
 async function postToSlack(env: Env, text: string): Promise<string | null> {
   if (!env.SLACK_BOT_TOKEN || !env.SLACK_LEON_USER_ID) return "not configured";
@@ -115,7 +244,9 @@ async function postToSlack(env: Env, text: string): Promise<string | null> {
 /**
  * The outside half of the Paperclip watchdog. The watchdog on the Paperclip host reports to /beat
  * once a minute, and this Worker tells Leon in Slack when the reports stop: the one failure the
- * host cannot report itself. Every two minutes it also asks Paperclip's public address.
+ * host cannot report itself. Every two minutes it also asks Paperclip's public address, and every
+ * four the health checks of the services Paperclip relies on. /backups takes the host's daily
+ * backup files and keeps them in a second Durable Object.
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -139,6 +270,7 @@ export default {
       if (report.length > REPORT_LIMIT) return json({ error: "too large" }, 413);
       return stub(env).fetch(new Request("https://monitor/beat", { method: "POST", body: report }));
     }
+    if (path === "/backups" || path.startsWith("/backups/")) return backups(request, env, path);
     return json({ error: "not found" }, 404);
   },
 
@@ -192,8 +324,15 @@ export class MonitorObject {
   }
 
   async #tick(): Promise<void> {
-    const probe = await probeAddress(this.#env.PAPERCLIP_WATCHDOG_PROBE_URL);
+    const { servicesCheckedAt } = await this.#load();
+    const due =
+      servicesCheckedAt === null || Date.now() - servicesCheckedAt >= SERVICES_EVERY_MS - 30_000;
+    const [probe, probes] = await Promise.all([
+      probeAddress(this.#env.PAPERCLIP_WATCHDOG_PROBE_URL),
+      due ? Promise.all(SERVICES.map(probeService)) : null,
+    ]);
     await this.#change((state, now) => tick(state, probe, now));
+    if (probes) await this.#change((state, now) => services(state, probes, now));
     await this.#state.storage.setAlarm(Date.now() + BACKSTOP_MS);
     await this.#deliver();
   }
@@ -216,8 +355,18 @@ export class MonitorObject {
       await this.#tick();
       return json({ ok: true });
     }
+    if (path === "/backup") {
+      const { id, bytes } = (await request.json()) as { id?: unknown; bytes?: unknown };
+      if (typeof id !== "string" || typeof bytes !== "number") return json({ error: "bad" }, 400);
+      await this.#change((state, now) => backedUp(state, id, bytes, now));
+      await this.#deliver();
+      return json({ ok: true });
+    }
     if (path === "/status") {
       const state = await this.#load();
+      const failing = Object.entries(state.services)
+        .filter(([, service]) => service.failures > 0)
+        .map(([name]) => name);
       return json({
         ok: true,
         armed: state.armedAt !== null,
@@ -228,6 +377,13 @@ export class MonitorObject {
           state.lastTickAt === null ? null : Math.round((Date.now() - state.lastTickAt) / 1000),
         paused: state.lastBeat?.paused ?? false,
         addressAnswers: state.probe.failures === 0,
+        servicesChecked: Object.keys(state.services).length,
+        servicesFailing: failing,
+        lastBackup: state.backup && {
+          id: state.backup.id,
+          megabytes: Math.round(state.backup.bytes / 1024 / 1024),
+          hoursAgo: Math.round((Date.now() - state.backup.at) / 3_600_000),
+        },
         unsent: state.outbox.length,
         slack: state.slackError ?? "ok",
       });

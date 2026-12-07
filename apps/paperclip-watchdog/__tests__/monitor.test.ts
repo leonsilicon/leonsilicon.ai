@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  backedUp,
+  BACKUP_LATE_AFTER_MS,
+  BACKUPS_MAX_BYTES,
+  backupSetTime,
+  backupsToRemove,
   beat,
   emptyState,
   parseReport,
   PAUSED_REPORT_AFTER_MS,
   REMIND_AFTER_MS,
+  services,
   span,
   tick,
   type MonitorState,
   type Probe,
+  type ServiceProbe,
 } from "#monitor";
 
 const MINUTE = 60_000;
@@ -89,7 +96,7 @@ test("a host that stops reporting and whose address is dead is reported once, th
   );
 });
 
-test("the return of a dead host says how long it was gone and that messages may be lost", () => {
+test("the return of a dead host says how long it was gone and what happens to the messages sent meanwhile", () => {
   const { said, state } = run(60, {
     reports: (minute) => minute < 10 || minute >= 40,
     probe: (minute) => (minute < 10 || minute >= 40 ? UP : DOWN),
@@ -102,7 +109,10 @@ test("the return of a dead host says how long it was gone and that messages may 
     said[2]?.text ?? "",
     /^:white_check_mark: The Paperclip server reports again, after 31 min of silence\./,
   );
-  assert.match(said[2]?.text ?? "", /may not have reached it; resend them\.$/);
+  assert.match(
+    said[2]?.text ?? "",
+    /answers those less than two hours old and lists the older ones for you\.$/,
+  );
   assert.equal(state.silence, null);
   assert.equal(state.probe.failures, 0);
 });
@@ -215,4 +225,158 @@ test("spans read as minutes, hours and days", () => {
   assert.equal(span(90 * MINUTE), "2 h");
   assert.equal(span(47 * 60 * MINUTE), "47 h");
   assert.equal(span(72 * 60 * MINUTE), "3 days");
+});
+
+const service = (ok: boolean, counts: ServiceProbe["counts"] = []): ServiceProbe => ({
+  name: "The Linear–Slack sync",
+  effect: "It moves issue channels.",
+  ok,
+  detail: ok ? "" : "HTTP 503",
+  counts,
+});
+
+/** One check of the services every four minutes. */
+function check(probes: (round: number) => ServiceProbe[], rounds: number) {
+  let state = emptyState();
+  const said: { round: number; text: string }[] = [];
+  for (let round = 0; round < rounds; round++) {
+    const step = services(state, probes(round), START + round * 4 * MINUTE);
+    state = step.state;
+    said.push(...step.messages.map((text) => ({ round, text })));
+  }
+  return { state, said };
+}
+
+test("a service is reported after three failed health checks, daily while it lasts, and when it is back", () => {
+  const { said, state } = check((round) => [service(round < 2 || round >= 400)], 402);
+  assert.deepEqual(
+    said.map(({ round }) => round),
+    [4, 4 + 360, 400],
+  );
+  assert.equal(
+    said[0]?.text,
+    ":warning: The Linear–Slack sync has not passed its health check for 8 min (HTTP 503). It moves issue channels.",
+  );
+  assert.match(said[1]?.text ?? "", /still does not pass its health check \(HTTP 503\), 24 h now/);
+  assert.match(
+    said[2]?.text ?? "",
+    /^:white_check_mark: The Linear–Slack sync passes its health check again, after 27 h\./,
+  );
+  assert.equal(state.services["The Linear–Slack sync"]?.failures, 0);
+});
+
+test("one or two failed health checks are not reported", () => {
+  const { said } = check((round) => [service(round !== 3 && round !== 4)], 20);
+  assert.deepEqual(said, []);
+});
+
+test("a count that rises is reported, and the count first seen is not", () => {
+  const dead = (value: number) => [{ key: "dead", label: "jobs that failed for good", value }];
+  const { said, state } = check(
+    (round) => [service(true, dead(round < 3 ? 7 : round < 6 ? 9 : 2))],
+    10,
+  );
+  assert.deepEqual(
+    said.map(({ round }) => round),
+    [3],
+  );
+  assert.equal(
+    said[0]?.text,
+    ":warning: The Linear–Slack sync reports 2 more jobs that failed for good (9 in all). It moves issue channels.",
+  );
+  assert.deepEqual(state.services["The Linear–Slack sync"]?.counts, { dead: 2 });
+});
+
+test("a service taken off the list is forgotten", () => {
+  const { state } = check((round) => (round === 0 ? [service(false)] : []), 2);
+  assert.deepEqual(state.services, {});
+});
+
+test("a backup set's name is the time it was made", () => {
+  assert.equal(backupSetTime("2026-12-07T0920Z"), Date.UTC(2026, 11, 7, 9, 20));
+  for (const name of ["", "2026-12-07", "2026-12-07T09:20Z", "../2026-12-07T0920Z", "latest"])
+    assert.equal(backupSetTime(name), null);
+});
+
+test("backup sets are kept for two weeks, and the newest three whatever their age", () => {
+  const now = Date.UTC(2026, 11, 31, 12);
+  const set = (day: number, complete = true, bytes = 50_000_000) => ({
+    id: `2026-12-${String(day).padStart(2, "0")}T0920Z`,
+    bytes,
+    complete,
+  });
+  const daily = Array.from({ length: 31 }, (_, index) => set(index + 1));
+  assert.deepEqual(
+    backupsToRemove(daily, now),
+    daily.slice(0, 17).map(({ id }) => id),
+  );
+  // A host that stopped sending them keeps its last three.
+  const old = [set(1), set(2), set(3), set(4)];
+  assert.deepEqual(backupsToRemove(old, now), [set(1).id]);
+  // A set never completed goes after two days, and a fresh one stays.
+  assert.deepEqual(backupsToRemove([set(28, false), set(30, false), set(31)], now), [set(28).id]);
+  assert.deepEqual(backupsToRemove([], now), []);
+});
+
+test("sets that together are too large lose the oldest, down to the newest two", () => {
+  const now = Date.UTC(2026, 11, 31, 12);
+  const big = Math.floor(BACKUPS_MAX_BYTES / 3);
+  const sets = [27, 28, 29, 30, 31].map((day) => ({
+    id: `2026-12-${day}T0920Z`,
+    bytes: big,
+    complete: true,
+  }));
+  assert.deepEqual(backupsToRemove(sets, now), ["2026-12-27T0920Z", "2026-12-28T0920Z"]);
+  const huge = sets.map((set) => ({ ...set, bytes: BACKUPS_MAX_BYTES }));
+  assert.deepEqual(backupsToRemove(huge, now), [
+    "2026-12-27T0920Z",
+    "2026-12-28T0920Z",
+    "2026-12-29T0920Z",
+  ]);
+});
+
+test("a reporting host whose backups stop coming is reported after a day and a half, then daily", () => {
+  const first = run(61 * 60);
+  // No set has ever come: 36 hours after the first check, then a day later.
+  assert.deepEqual(
+    first.said.slice(1).map(({ minute }) => minute),
+    [36 * 60, 60 * 60],
+  );
+  assert.match(
+    first.said[1]?.text ?? "",
+    /^:warning: No backup of Paperclip has reached the offsite store for 36 h \(none has ever come\)\./,
+  );
+  assert.match(first.said[1]?.text ?? "", /journalctl -u paperclip-backup -n 30/);
+
+  const arrived = backedUp(first.state, "2026-12-09T0920Z", 40_000_000, START + 61 * 60 * MINUTE);
+  assert.deepEqual(arrived.messages, [
+    ":white_check_mark: Backups of Paperclip reach the offsite store again.",
+  ]);
+  assert.equal(arrived.state.backup?.id, "2026-12-09T0920Z");
+
+  // With a set every day, nothing is said.
+  let state = emptyState();
+  const said: string[] = [];
+  for (let minute = 0; minute < 5 * 24 * 60; minute += 2) {
+    const now = START + minute * MINUTE;
+    for (const rule of [beat.bind(null, state, FINE), (at: number) => tick(state, UP, at)]) {
+      const step = rule(now);
+      state = step.state;
+      said.push(...step.messages);
+    }
+    if (minute % (24 * 60) === 0) state = backedUp(state, "2026-12-07T0920Z", 1, now).state;
+  }
+  assert.deepEqual(
+    said.filter((text) => text.includes("backup")),
+    [],
+  );
+  assert.equal(BACKUP_LATE_AFTER_MS, 36 * 60 * MINUTE);
+});
+
+test("a silent host is not also told that its backups stopped", () => {
+  const { said } = run(50 * 60, { reports: (minute) => minute < 10, probe: () => DOWN });
+  assert.deepEqual(
+    said.filter(({ text }) => text.includes("backup")),
+    [],
+  );
 });

@@ -10,8 +10,17 @@
   // A Custom Domain; Cloudflare creates its DNS record and certificate on the first deploy.
   "routes": [{ "pattern": "paperclip-watchdog.leonsilicon.ai", "custom_domain": true }],
   // One object, "paperclip": when the host last reported, and the messages Slack has not taken yet.
-  "durable_objects": { "bindings": [{ "name": "MONITOR", "class_name": "MonitorObject" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MonitorObject"] }],
+  // And one "paperclip" BackupStore: the host's daily backup files, in its SQLite database.
+  "durable_objects": {
+    "bindings": [
+      { "name": "MONITOR", "class_name": "MonitorObject" },
+      { "name": "BACKUPS", "class_name": "BackupStore" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["MonitorObject"] },
+    { "tag": "v2", "new_sqlite_classes": ["BackupStore"] },
+  ],
   // The check. The object's alarm repeats it if this stops.
   "triggers": { "crons": ["*/2 * * * *"] },
   // The Vite build of www/ (vp build). The Worker runs first and serves a page only to browsers; see

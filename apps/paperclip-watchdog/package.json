@@ -3,7 +3,10 @@
   "private": true,
   "type": "module",
   "imports": {
-    "#monitor": "./monitor.ts"
+    "#backup-store": "./backup-store.ts",
+    "#fixtures": "./__tests__/fixtures.ts",
+    "#monitor": "./monitor.ts",
+    "#worker": "./worker.ts"
   },
   "dependencies": {
     "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"

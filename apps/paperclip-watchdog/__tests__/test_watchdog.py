@@ -6,7 +6,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from watchdog import DEFAULT_CONFIG, Host, evaluate, find_problems, provider_limit, read_env_file  # noqa: E402
+from watchdog import (  # noqa: E402
+    DEFAULT_CONFIG,
+    Host,
+    evaluate,
+    find_problems,
+    notices,
+    provider_limit,
+    read_env_file,
+)
 
 QUOTA = (
     "ACP agent reported a terminal limit failure.\n"
@@ -89,12 +97,12 @@ class WatchdogRules(unittest.TestCase):
         self.assertIn("I reloaded the plugin, and it did not help", alerts[0][1][0])
         self.assertIn("Recovered after I reloaded the plugin", alerts[1][1][0])
 
-    def test_a_long_outage_says_that_messages_may_be_lost(self):
+    def test_a_long_outage_says_what_happens_to_the_messages_sent_meanwhile(self):
         down = healthy(plugin="error", gateway=None)
         seen, _ = checks([down] * 8 + [healthy()])
-        self.assertIn("may not have reached it; resend them", seen[8][1][0])
+        self.assertIn("The agent reads back the Slack messages sent meanwhile", seen[8][1][0])
         short, _ = checks([down] * 4 + [healthy()])
-        self.assertNotIn("resend them", short[4][1][0])
+        self.assertNotIn("reads back", short[4][1][0])
 
     def test_a_stopped_plugin_is_enabled(self):
         seen, _ = checks([healthy(plugin="error", gateway=None)] * 2)
@@ -229,6 +237,115 @@ class WatchdogRules(unittest.TestCase):
         socket_down = healthy()
         socket_down["gateway"] = {**socket_down["gateway"], "socketConnected": False}
         self.assertIn("Socket Mode", find_problems(socket_down)["gateway_unhealthy"])
+
+
+    def test_a_failed_offsite_backup_is_reported_with_its_reason_and_when_one_works_again(self):
+        failed = healthy(backup={"ok": False, "error": "The offsite store refused PUT /x: HTTP 507"})
+        seen, _ = checks([healthy(backup={"ok": True})] + [failed] * 3 + [healthy(backup={"ok": True})])
+        self.assertEqual([len(alerts) for _, alerts in seen], [0, 1, 0, 0, 1])
+        self.assertIn("The last offsite backup of Paperclip failed: The offsite store refused", seen[1][1][0])
+        self.assertIn("journalctl -u paperclip-backup", seen[1][1][0])
+        self.assertIn("Recovered", seen[4][1][0])
+        self.assertEqual(find_problems(healthy()), {})
+
+    def test_dumps_that_stop_or_fill_the_disk_are_reported(self):
+        self.assertEqual(find_problems(healthy(dumpAgeHours=2.0, dumpsMb=2200.0)), {})
+        stale = find_problems(healthy(dumpAgeHours=14.2))
+        self.assertIn("has not written a database backup for 14 hours", stale["dump_stale"])
+        large = find_problems(healthy(dumpsMb=9216.0))
+        self.assertIn("take 9.0 GB of the server's disk", large["dumps_large"])
+        self.assertIn("Backup retention", large["dumps_large"])
+
+    def test_a_broken_connection_is_reported_after_half_an_hour_and_then_weekly(self):
+        broken = healthy(connections={"Dropbox": "Your credential is missing. Reconnect this connection"})
+        seen, state = checks([broken] * (8 * 24 * 60))
+        told = [minute for minute, (_, alerts) in enumerate(seen) if alerts]
+        self.assertEqual(told, [29, 29 + 7 * 24 * 60])
+        self.assertIn("Paperclip's connection “Dropbox” is broken (Your credential is missing", seen[29][1][0])
+        self.assertIn("or disable it there", seen[29][1][0])
+        mended, _ = checks([healthy(connections={})], state=state, start=1_000_000.0 + 60 * 8 * 24 * 60)
+        self.assertIn("Recovered", mended[0][1][0])
+        # One that mends itself within the half hour is never mentioned.
+        brief, _ = checks([broken] * 20 + [healthy(connections={})])
+        self.assertEqual([alerts for _, alerts in brief if alerts], [])
+
+    def test_a_tailscale_key_about_to_expire_is_reported(self):
+        self.assertEqual(find_problems(healthy(tailscaleKeyDays=174.0)), {})
+        soon = find_problems(healthy(tailscaleKeyDays=20.4))
+        self.assertIn("Tailscale key expires in 20 days", soon["tailscale_key"])
+        gone = find_problems(healthy(tailscaleKeyDays=-0.5))
+        self.assertIn("Tailscale key has expired", gone["tailscale_key"])
+        seen, _ = checks([healthy(tailscaleKeyDays=20.0)] * (8 * 24 * 60))
+        self.assertEqual([minute for minute, (_, alerts) in enumerate(seen) if alerts], [0, 7 * 24 * 60])
+
+
+class Notices(unittest.TestCase):
+    def test_a_restart_and_a_new_image_are_each_told_once(self):
+        first = {"bootId": "boot-1", "imageId": "sha256:" + "a" * 64, "uptimeMinutes": 9000.0}
+        told, seen = notices(first, {})
+        self.assertEqual(told, [])
+        self.assertEqual(notices(first, {"seen": seen}), ([], seen))
+
+        rebooted = {**first, "bootId": "boot-2", "uptimeMinutes": 3.4}
+        told, seen = notices(rebooted, {"seen": seen})
+        self.assertEqual(len(told), 1)
+        self.assertIn("The Paperclip server restarted 3 min ago", told[0])
+        self.assertEqual(notices(rebooted, {"seen": seen})[0], [])
+
+        updated = {**rebooted, "imageId": "sha256:" + "b" * 64}
+        told, seen = notices(updated, {"seen": seen})
+        self.assertEqual(len(told), 1)
+        self.assertIn("`aaaaaaaaaaaa` before, `bbbbbbbbbbbb` now", told[0])
+        self.assertEqual(notices(updated, {"seen": seen})[0], [])
+
+    def test_a_paused_watchdog_remembers_the_change_and_says_nothing(self):
+        _, seen = notices({"bootId": "boot-1"}, {})
+        told, seen = notices({"bootId": "boot-2", "paused": True}, {"seen": seen})
+        self.assertEqual(told, [])
+        self.assertEqual(notices({"bootId": "boot-2"}, {"seen": seen})[0], [])
+
+    def test_what_is_not_known_changes_nothing(self):
+        _, seen = notices({"bootId": "boot-1", "imageId": "sha256:" + "a" * 64}, {})
+        # The container is down, so its image is not known on this check.
+        told, after = notices({"bootId": "boot-1"}, {"seen": seen})
+        self.assertEqual((told, after), ([], seen))
+
+
+class Connections(unittest.TestCase):
+    def host(self, answer):
+        host = Host({**DEFAULT_CONFIG, "tokenFile": "/nonexistent/token", "companyId": "company"})
+        host.api = lambda method, path, timeout=20: answer
+        return host
+
+    def test_only_connections_in_use_and_broken_count(self):
+        connection = lambda **fields: {"status": "active", "enabled": True, "healthStatus": "ok", **fields}
+        body = {
+            "connections": [
+                connection(name="Linear"),
+                connection(name="My OpenAI subscription", healthMessage=None),
+                connection(name="New", healthStatus="unchecked"),
+                connection(
+                    name="Dropbox",
+                    healthStatus="missing_secret",
+                    healthMessage="Your credential is missing. Reconnect this connection.",
+                ),
+                connection(name="One", healthStatus="auth_failed", healthMessage=None),
+                connection(name="Remote.it", status="archived", enabled=False, healthStatus="missing_secret"),
+                connection(name="Slack", status="draft", enabled=False, healthStatus="unchecked"),
+            ]
+        }
+        self.assertEqual(
+            self.host((200, body)).connections(),
+            {
+                "Dropbox": "Your credential is missing. Reconnect this connection",
+                "One": "auth_failed",
+            },
+        )
+
+    def test_an_api_that_does_not_answer_says_nothing(self):
+        self.assertIsNone(self.host((0, None)).connections())
+        self.assertIsNone(self.host((500, {"error": "boom"})).connections())
+        self.assertEqual(self.host((200, {"connections": []})).connections(), {})
 
 
 class Heartbeat(unittest.TestCase):

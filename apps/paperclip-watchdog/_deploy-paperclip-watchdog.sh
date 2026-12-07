@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Installs the Paperclip watchdog (src/watchdog.py) on the Paperclip host and runs it every minute:
 # /opt/paperclip-watchdog/watchdog.py with the systemd units paperclip-watchdog.service and .timer.
+# Beside it goes the daily offsite backup (src/backup.py, paperclip-backup.service and .timer), which
+# sends its files to the outside monitor.
 # With --start it also creates the watchdog's Paperclip API key when the host has none: a board key
 # of the instance admin, named "paperclip-host-watchdog", kept in /etc/paperclip-watchdog/token
 # (mode 600) and never printed. And it writes /etc/paperclip-watchdog/env (`vpx _env-file
@@ -33,7 +35,9 @@ etc=/etc/paperclip-watchdog
 vps() { ssh "${ssh_opts[@]}" "$PAPERCLIP_SSH" "$@"; }
 
 echo "code → $app"
-vps "umask 022 && mkdir -p $app && cat > $app/watchdog.py.new && python3 -m py_compile $app/watchdog.py.new && mv $app/watchdog.py.new $app/watchdog.py && rm -rf $app/__pycache__" <"$here/src/watchdog.py"
+for file in watchdog.py backup.py; do
+  vps "umask 022 && mkdir -p $app && cat > $app/$file.new && python3 -m py_compile $app/$file.new && mv $app/$file.new $app/$file && rm -rf $app/__pycache__" <"$here/src/$file"
+done
 
 if [ -n "$start" ]; then
   echo "settings → $etc"
@@ -90,8 +94,34 @@ AccuracySec=1s
 [Install]
 WantedBy=timers.target
 UNIT
-  vps "systemctl daemon-reload && systemctl enable -q --now paperclip-watchdog.timer"
+  # Low priority: the host has one CPU, and the agent's work comes first.
+  vps "cat > /etc/systemd/system/paperclip-backup.service" <<UNIT
+[Unit]
+Description=Paperclip offsite backup: the database dump, the volume and the host's files, to the outside monitor
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $app/backup.py
+TimeoutStartSec=3600
+Nice=15
+IOSchedulingClass=idle
+UNIT
+  # Twelve minutes after Paperclip writes its hourly dump. Persistent: a run missed while the host
+  # was down happens when it is back.
+  vps "cat > /etc/systemd/system/paperclip-backup.timer" <<'UNIT'
+[Unit]
+Description=Paperclip offsite backup, every day
+
+[Timer]
+OnCalendar=*-*-* 09:20:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  vps "systemctl daemon-reload && systemctl enable -q --now paperclip-watchdog.timer paperclip-backup.timer"
 fi
 
 echo "check"
-vps "python3 $app/watchdog.py --status && systemctl is-active paperclip-watchdog.timer"
+vps "python3 $app/watchdog.py --status && systemctl is-active paperclip-watchdog.timer paperclip-backup.timer"

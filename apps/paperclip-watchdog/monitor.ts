@@ -18,6 +18,18 @@ export const REPORTING_WITHIN_MS = 3 * 60_000;
 export const CHECKS_STOPPED_AFTER_MS = 15 * 60_000;
 /** A paused watchdog repairs and reports nothing. Left paused this long, it was forgotten. */
 export const PAUSED_REPORT_AFTER_MS = 2 * 60 * 60_000;
+/** The services Paperclip relies on are asked this often, and reported after this many failures in a row. */
+export const SERVICES_EVERY_MS = 4 * 60_000;
+export const SERVICE_FAILURES_TO_REPORT = 3;
+/** A set of backup files is kept this long, and the newest few are kept whatever their age. */
+export const BACKUPS_KEPT_MS = 14 * 24 * 60 * 60_000;
+export const BACKUPS_ALWAYS_KEPT = 3;
+/** A set that was never completed is removed after this long. */
+export const UNFINISHED_BACKUP_KEPT_MS = 2 * 24 * 60 * 60_000;
+/** The most all sets together may hold. The oldest go first, down to the newest two. */
+export const BACKUPS_MAX_BYTES = 2 * 1024 ** 3;
+/** The host sends a set a day. This long without one, Leon is told. */
+export const BACKUP_LATE_AFTER_MS = 36 * 60 * 60_000;
 
 /** One answer from Paperclip's public address. */
 export interface Probe {
@@ -34,6 +46,36 @@ export interface Report {
   paused: boolean;
 }
 
+/** What a service's health check answered. */
+export interface ServiceProbe {
+  /** The service's name, as Leon knows it. */
+  name: string;
+  /** What stops working without it, as a sentence. */
+  effect: string;
+  ok: boolean;
+  /** Why not: "HTTP 503", "no answer in 10 s". */
+  detail: string;
+  /** Counts the health check reports that should never rise, such as jobs that failed for good. */
+  counts: { key: string; label: string; value: number }[];
+}
+
+export interface ServiceState {
+  failures: number;
+  since: number | null;
+  detail: string;
+  reportedAt: number | null;
+  counts: Record<string, number>;
+}
+
+/** One set of backup files in the offsite store. */
+export interface BackupSet {
+  /** Its name, which is when the host made it: "2026-12-07T0920Z". */
+  id: string;
+  bytes: number;
+  /** Whether the host finished it. */
+  complete: boolean;
+}
+
 export interface MonitorState {
   /** When the first report arrived. Nothing is said before it. */
   armedAt: number | null;
@@ -44,6 +86,14 @@ export interface MonitorState {
   silence: { since: number; reportedAt: number; unreachable: boolean } | null;
   probe: { failures: number; since: number | null; detail: string; reportedAt: number | null };
   paused: { since: number; reportedAt: number | null } | null;
+  /** The services Paperclip relies on, by name, and when they were last asked. */
+  services: Record<string, ServiceState>;
+  servicesCheckedAt: number | null;
+  /** The newest finished set of backup files. */
+  backup: { id: string; at: number; bytes: number } | null;
+  /** When sets were first expected, and the last message about their absence. */
+  backupsExpectedSince: number | null;
+  backupLateReportedAt: number | null;
   /** Messages Slack has not taken yet, oldest first. */
   outbox: string[];
   slackError: string | null;
@@ -62,6 +112,11 @@ export const emptyState = (): MonitorState => ({
   silence: null,
   probe: { failures: 0, since: null, detail: "", reportedAt: null },
   paused: null,
+  services: {},
+  servicesCheckedAt: null,
+  backup: null,
+  backupsExpectedSince: null,
+  backupLateReportedAt: null,
   outbox: [],
   slackError: null,
 });
@@ -118,9 +173,10 @@ export function beat(state: MonitorState, report: Report, now: number): Outcome 
   }
 
   if (next.silence) {
-    // Slack gives up on an event it could not deliver after about five minutes.
+    // Slack gives up on an event it could not deliver after about five minutes. The gateway then
+    // reads the conversations' history when it reconnects (slack-catch-up.ts in the plugin).
     const lost = next.silence.unreachable
-      ? " Slack messages sent to the agent meanwhile may not have reached it; resend them."
+      ? " The agent reads back the Slack messages sent meanwhile: it answers those less than two hours old and lists the older ones for you."
       : "";
     messages.push(
       `:white_check_mark: The Paperclip server reports again, after ${span(now - next.silence.since)} of silence.${lost}`,
@@ -217,5 +273,131 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
       );
     }
   }
+
+  // The host is up and reporting, so a set of backup files should have come.
+  next.backupsExpectedSince ??= now;
+  const lastBackup = next.backup?.at ?? next.backupsExpectedSince;
+  if (
+    now - lastBackup >= BACKUP_LATE_AFTER_MS &&
+    (next.backupLateReportedAt === null || now - next.backupLateReportedAt >= REMIND_AFTER_MS)
+  ) {
+    const last = next.backup ? `the last one came ${at(next.backup.at)}` : "none has ever come";
+    messages.push(
+      `:warning: No backup of Paperclip has reached the offsite store for ${span(now - lastBackup)} (${last}). If the server were lost now, everything since would be lost with it. On the server, run \`systemctl status paperclip-backup.timer\` and \`journalctl -u paperclip-backup -n 30\`.`,
+    );
+    next.backupLateReportedAt = now;
+  }
+  return { state: next, messages };
+}
+
+/** A check of the services Paperclip relies on. A service no longer in the list is forgotten. */
+export function services(state: MonitorState, probes: ServiceProbe[], now: number): Outcome {
+  const next = copy(state);
+  const messages: string[] = [];
+  const known = next.services;
+  next.services = {};
+  next.servicesCheckedAt = now;
+
+  for (const probe of probes) {
+    const entry: ServiceState = known[probe.name] ?? {
+      failures: 0,
+      since: null,
+      detail: "",
+      reportedAt: null,
+      counts: {},
+    };
+    if (probe.ok) {
+      if (entry.reportedAt !== null && entry.since !== null)
+        messages.push(
+          `:white_check_mark: ${probe.name} passes its health check again, after ${span(now - entry.since)}.`,
+        );
+      const counts: Record<string, number> = {};
+      for (const count of probe.counts) {
+        const before = entry.counts[count.key];
+        counts[count.key] = count.value;
+        if (before !== undefined && count.value > before)
+          messages.push(
+            `:warning: ${probe.name} reports ${count.value - before} more ${count.label} (${count.value} in all). ${probe.effect}`,
+          );
+      }
+      next.services[probe.name] = {
+        failures: 0,
+        since: null,
+        detail: "",
+        reportedAt: null,
+        counts,
+      };
+      continue;
+    }
+    entry.failures += 1;
+    entry.since ??= now;
+    entry.detail = probe.detail;
+    if (entry.failures >= SERVICE_FAILURES_TO_REPORT) {
+      if (entry.reportedAt === null) {
+        entry.reportedAt = now;
+        messages.push(
+          `:warning: ${probe.name} has not passed its health check for ${span(now - entry.since)} (${probe.detail}). ${probe.effect}`,
+        );
+      } else if (now - entry.reportedAt >= REMIND_AFTER_MS) {
+        entry.reportedAt = now;
+        messages.push(
+          `:warning: ${probe.name} still does not pass its health check (${probe.detail}), ${span(now - entry.since)} now. ${probe.effect}`,
+        );
+      }
+    }
+    next.services[probe.name] = entry;
+  }
+  return { state: next, messages };
+}
+
+/** When a set of backup files was made, from its name. Null when the name is not one. */
+export function backupSetTime(id: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})(\d{2})Z$/.exec(id);
+  if (!match) return null;
+  const [year, month, day, hour, minute] = match.slice(1).map(Number) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const time = Date.UTC(year, month - 1, day, hour, minute);
+  return Number.isNaN(time) ? null : time;
+}
+
+/** Which sets of backup files to remove from the offsite store, given all of them. */
+export function backupsToRemove(sets: BackupSet[], now: number): string[] {
+  const dated = sets
+    .map((set) => ({ ...set, at: backupSetTime(set.id) }))
+    .filter((set): set is BackupSet & { at: number } => set.at !== null)
+    .sort((a, b) => b.at - a.at);
+  const remove = new Set<string>();
+  const finished = dated.filter((set) => set.complete);
+  for (const set of dated) {
+    if (!set.complete && now - set.at >= UNFINISHED_BACKUP_KEPT_MS) remove.add(set.id);
+  }
+  finished.forEach((set, index) => {
+    if (index >= BACKUPS_ALWAYS_KEPT && now - set.at >= BACKUPS_KEPT_MS) remove.add(set.id);
+  });
+  const kept = dated.filter((set) => !remove.has(set.id));
+  let bytes = kept.reduce((sum, set) => sum + set.bytes, 0);
+  const keptFinished = kept.filter((set) => set.complete);
+  for (let index = keptFinished.length - 1; index >= 2 && bytes > BACKUPS_MAX_BYTES; index--) {
+    const set = keptFinished[index];
+    if (!set) continue;
+    remove.add(set.id);
+    bytes -= set.bytes;
+  }
+  return [...remove].sort();
+}
+
+/** The host finished a set of backup files. */
+export function backedUp(state: MonitorState, id: string, bytes: number, now: number): Outcome {
+  const next = copy(state);
+  const messages: string[] = [];
+  if (next.backupLateReportedAt !== null)
+    messages.push(":white_check_mark: Backups of Paperclip reach the offsite store again.");
+  next.backupLateReportedAt = null;
+  next.backup = { id, at: now, bytes };
   return { state: next, messages };
 }
