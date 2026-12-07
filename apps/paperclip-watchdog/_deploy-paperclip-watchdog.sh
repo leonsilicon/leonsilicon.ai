@@ -8,8 +8,9 @@
 # (mode 600) and never printed. And it writes /etc/paperclip-watchdog/env (`vpx _env-file
 # paperclip-watchdog-host`, values from Infisical): where the outside monitor is, and its token. That
 # needs Infisical access in the root .env. The outside monitor itself is this app's Worker, which CI
-# deploys (`vpr -w deploy:paperclip-watchdog`). And it turns on Debian's security updates, which the
-# host's image leaves out (README, "Security updates").
+# deploys (`vpr -w deploy:paperclip-watchdog`). And it sets up the host itself, which is Hostinger's
+# bare image otherwise (README, "The host"): the daemons' restart rules, the clock, the swap file and
+# Debian's security updates.
 #
 #   PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh [--start]
 #
@@ -39,6 +40,8 @@ echo "code → $app"
 for file in watchdog.py backup.py; do
   vps "umask 022 && mkdir -p $app && cat > $app/$file.new && python3 -m py_compile $app/$file.new && mv $app/$file.new $app/$file && rm -rf $app/__pycache__" <"$here/src/$file"
 done
+# The daemons' units run this before each start (the drop-ins below).
+vps "umask 022 && cat > $app/end-leftover.new && sh -n $app/end-leftover.new && chmod 755 $app/end-leftover.new && mv $app/end-leftover.new $app/end-leftover" <"$here/src/end-leftover.sh"
 
 if [ -n "$start" ]; then
   echo "settings → $etc"
@@ -122,6 +125,90 @@ Persistent=true
 WantedBy=timers.target
 UNIT
   vps "systemctl daemon-reload && systemctl enable -q --now paperclip-watchdog.timer paperclip-backup.timer"
+
+  # Each daemon is a process in the container that systemd starts through `docker exec`. Its own
+  # deploy script writes its unit. These drop-ins add what every one of them needs: start again
+  # whatever the exit, and first end what the last start left in the container, killing it when it
+  # does not go (src/end-leftover.sh). A drop-in takes effect at the daemon's next start: nothing
+  # is restarted here.
+  echo "daemons → /etc/systemd/system/<unit>.service.d/10-robust.conf"
+  robust() {
+    local unit=$1
+    shift
+    {
+      printf '# Written by _deploy-paperclip-watchdog.sh.\n[Service]\nRestart=always\nRestartSec=5\n'
+      printf 'ExecStartPre=-%s\n' "$@"
+    } | vps "[ ! -f /etc/systemd/system/$unit.service ] || { mkdir -p /etc/systemd/system/$unit.service.d && cat > /etc/systemd/system/$unit.service.d/10-robust.conf; }"
+  }
+  robust beeperd \
+    "/usr/bin/timeout 80 /usr/bin/docker exec -u node -e BEEPERD_HOME=/paperclip/beeperd $c /paperclip/beeperd/bin/beeperd stop" \
+    "$app/end-leftover 5 '^/paperclip/beeperd/bin/beeperd daemon'"
+  # Longer than the 20 s its launcher gives the link to finish a token refresh: cut off, the
+  # refresh loses the pairing with the Muse.
+  robust muse-gadget \
+    "$app/end-leftover 25 '^/paperclip/muse-gadget/.venv/bin/python3 /paperclip/muse-gadget/serve-cloud.py'"
+  # The link first, so it can stop its own Tailscale, then the Tailscale it may have left.
+  robust orca-device \
+    "$app/end-leftover 5 '^node /paperclip/orca-device/app/orca-device.mjs link'" \
+    "$app/end-leftover 3 '^/paperclip/orca-device/tailscale/bin/tailscaled '"
+  robust cronometer \
+    "$app/end-leftover 5 '^/paperclip/cronometer/.venv/bin/python /paperclip/cronometer/src/serve.py'"
+  robust kvm-pilot \
+    "$app/end-leftover 5 '^/paperclip/kvm-pilot/.venv/bin/python /paperclip/kvm-pilot/src/serve.py'"
+  robust paperclip-tunnel \
+    "$app/end-leftover 5 '^/paperclip/.local/bin/cloudflared tunnel .*paperclip-host'"
+  vps "systemctl daemon-reload"
+
+  # The image has no clock service, and a microVM's clock jumps when the VM is paused or moved: Slack
+  # and Cloudflare refuse requests signed with a time that is off. chrony follows the hypervisor's
+  # clock beside the NTP pool. And the container has reached its memory limit before: a swap file
+  # gives it room, used only under real pressure. fstab is ignored on this microVM, so a unit turns
+  # the swap on.
+  echo "clock and swap"
+  vps "bash -s" <<'HOST'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! dpkg -s chrony >/dev/null 2>&1; then
+  apt-get -qq update
+  apt-get -qq install -y --no-install-recommends chrony >/dev/null
+fi
+mkdir -p /etc/chrony/conf.d
+cat > /etc/chrony/conf.d/paperclip.conf <<'CONF'
+# KVM host clock as a local reference beside the NTP pool; step whenever the
+# clock is more than 1 s off (a paused or migrated VM can jump at any time).
+refclock PHC /dev/ptp_kvm poll 2 dpoll -2 offset 0 stratum 2
+makestep 1 -1
+CONF
+systemctl enable -q --now chrony
+systemctl is-active -q chrony && chronyc reload sources >/dev/null 2>&1 || true
+
+swap=/var/lib/docker/swapfile
+if [ ! -f "$swap" ]; then
+  fallocate -l 4G "$swap"
+  chmod 600 "$swap"
+  mkswap -q "$swap"
+fi
+cat > /etc/systemd/system/paperclip-swap.service <<UNIT
+[Unit]
+Description=Swap file for the Paperclip host (the container has hit its memory ceiling; fstab is ignored on this microVM)
+After=local-fs.target
+ConditionPathExists=$swap
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/swapon $swap
+ExecStop=/sbin/swapoff $swap
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+printf '# Swap only under real memory pressure.\nvm.swappiness = 10\n' > /etc/sysctl.d/90-paperclip-swap.conf
+sysctl -q -p /etc/sysctl.d/90-paperclip-swap.conf
+systemctl daemon-reload
+systemctl enable -q paperclip-swap.service
+swapon --show=NAME --noheadings | grep -qx "$swap" || systemctl start paperclip-swap.service
+HOST
 
   # The image has Debian's main archive only, so the host got no security fix until 2026-12-07.
   # Docker's packages are left to a person: updating them restarts the Paperclip container.

@@ -1,14 +1,21 @@
 import { timingSafeEqual } from "node:crypto";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
+  ahead,
   backedUp,
   beat,
   checking,
   emptyState,
+  every,
+  judged,
+  neverSays,
   parseReport,
+  recent,
+  says,
   services,
   SERVICES_EVERY_MS,
   tick,
+  type Judge,
   type MonitorState,
   type Outcome,
   type Probe,
@@ -62,17 +69,30 @@ interface Service {
   name: string;
   url: string;
   effect: string;
-  /** Fields of the health check that count something that should never rise. */
+  /** Fields of the health check that count something that should never rise. One that is gone fails. */
   counts?: Record<string, string>;
+  /** What else the answer must say, where `ok` or `up` alone proves too little. */
+  judge?: Judge;
+  /** Fields of the answer that each say "ok" or why not: quoted to Leon when the check fails. */
+  explains?: string[];
 }
 
-/** The services Paperclip's agent and its feeds rely on. Each answers its health check with `ok` or `up`. */
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+/**
+ * The services Paperclip's agent and its feeds rely on. Each answers its health check with `ok` or
+ * `up`. Where that alone says only that the Worker runs, `judge` reads the rest of the answer.
+ */
 export const SERVICES: Service[] = [
   {
     name: "Slack Puppet",
     url: "https://slack-puppet.leonsilicon.ai/healthz",
     effect:
       "Without it the agent cannot post as you, and delegated agents cannot reply in their threads.",
+    // It answers 200 with "unknown" when Slack could not be asked, and 503 only for a session Slack refused.
+    judge: says("session", "ok", "its Slack session"),
+    explains: ["session"],
   },
   {
     name: "The Linear–Slack sync",
@@ -80,46 +100,66 @@ export const SERVICES: Service[] = [
     effect:
       "It moves issue channels with their Linear status and starts issues when their date comes; see `GET /admin/status` on it for what failed.",
     counts: { dead: "jobs that failed for good" },
+    explains: ["bot", "session", "projects", "autolinear", "statuses"],
   },
   {
     name: "AutoLinear",
     url: "https://autolinear.leonsilicon.ai/healthz",
     effect: "Without it your Slack messages get no Linear issue and no channel.",
+    explains: ["token", "events", "session", "linear"],
   },
   {
     name: "DailyLinear",
     url: "https://dailylinear.leonsilicon.ai/healthz",
     effect: "Without it the day's Linear project and Slack channel are not created.",
+    explains: ["session", "linear", "projects"],
   },
   {
     name: "Gmail2Slack",
     url: "https://gmail2slack.leonsilicon.ai/healthz",
     effect: "Without it new email is not mirrored into Slack, so the agent does not see it.",
+    judge: every(
+      // Gmail's watch lasts seven days and is renewed daily. Two days of failed renewals leave five.
+      ahead("watchExpiresAt", 5 * DAY, "its Gmail watch", (body) => body.mode === "push"),
+      neverSays(
+        "screener",
+        "unavailable",
+        "its screener cannot be reached, so new email is filed as flagged and wakes nobody",
+      ),
+    ),
   },
   {
     name: "The feed waker",
     url: "https://feedwaker.leonsilicon.ai/healthz",
-    effect: "Without it the timers of the Linear sync and the feeds do not fire.",
+    effect:
+      "Without it a message in a feed channel wakes no waiting issue and opens no case for a Watcher.",
+    explains: ["settings", "linear", "statuses", "bot", "session", "openai"],
   },
   {
     name: "Grok Bot Admin",
     url: "https://grokbot-admin.leonsilicon.ai/healthz",
     effect: "Without it the agent cannot list, answer or delete Grok bots.",
+    judge: says("session", "ok", "its Grok sign-in"),
+    explains: ["session"],
   },
   {
     name: "grokbot22zami",
     url: "https://grokbot22zami.leonsilicon.ai/healthz",
     effect: "Without it a Grok bot's 1Password requests do not reach Zami.",
+    // It reads Grok Bot every 30 s, and a minute after a failed read. Its answer is always 200.
+    judge: recent("polled_at", 10 * MINUTE, "it last read Grok Bot"),
   },
   {
     name: "The Cronometer MCP",
     url: "https://cronometer.leonsilicon.ai/healthz",
     effect: "Without it the agent cannot read or write your food diary.",
+    explains: ["server"],
   },
   {
     name: "The kvm-pilot MCP",
     url: "https://kvm-pilot.leonsilicon.ai/healthz",
     effect: "Without it the agent cannot reach the Mac mini through the KVM.",
+    explains: ["server"],
   },
 ];
 
@@ -159,7 +199,16 @@ async function probeAddress(url: string | undefined): Promise<Probe | null> {
   }
 }
 
-/** Asks a service's health check. It passes when it answers 200 and says neither `ok` nor `up` is false. */
+/** The part of a failing health check that says why: the first of its `explains` fields that is not "ok". */
+function because(service: Service, body: Record<string, unknown> | null): string {
+  for (const field of service.explains ?? []) {
+    const said = body?.[field];
+    if (typeof said === "string" && said !== "ok") return `, ${field}: ${said.slice(0, 120)}`;
+  }
+  return "";
+}
+
+/** Asks a service's health check. It passes when it answers 200 and `judged` finds nothing wrong in the answer. */
 async function probeService(service: Service): Promise<ServiceProbe> {
   const result = (ok: boolean, detail: string, counts: ServiceProbe["counts"] = []) => ({
     name: service.name,
@@ -175,14 +224,10 @@ async function probeService(service: Service): Promise<ServiceProbe> {
       signal: AbortSignal.timeout(10_000),
     });
     const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-    if (response.status !== 200) return result(false, `HTTP ${response.status}`);
-    if (!body || body.ok === false || body.up === false)
-      return result(false, "its health check does not say ok");
-    const counts = Object.entries(service.counts ?? {}).flatMap(([key, label]) => {
-      const value = body[key];
-      return typeof value === "number" && Number.isFinite(value) ? [{ key, label, value }] : [];
-    });
-    return result(true, "", counts);
+    if (response.status !== 200)
+      return result(false, `HTTP ${response.status}${because(service, body)}`);
+    const { ok, detail, counts } = judged(body, service, Date.now());
+    return result(ok, detail, counts);
   } catch (error) {
     const timedOut = error instanceof Error && error.name === "TimeoutError";
     return result(false, timedOut ? "no answer in 10 s" : "the connection failed");

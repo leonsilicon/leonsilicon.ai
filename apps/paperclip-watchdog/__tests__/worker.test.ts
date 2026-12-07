@@ -22,6 +22,18 @@ interface Slack {
   text: string;
 }
 
+const DAY = 24 * 60 * 60_000;
+
+/** What each service answers when all is well. The others say only `ok`. */
+const healthy = (name: string): Record<string, unknown> =>
+  ({
+    "Slack Puppet": { service: "slack-puppet", up: true, session: "ok" },
+    "The Linear–Slack sync": { ok: true, session: "ok", queued: 0, dead: 0 },
+    Gmail2Slack: { ok: true, pending: 0, mode: "push", watchExpiresAt: Date.now() + 6.9 * DAY },
+    "Grok Bot Admin": { service: "grokbot-admin", up: true, session: "ok" },
+    grokbot22zami: { service: "grokbot22zami", up: true, polled_at: Date.now() - 20_000 },
+  })[name] ?? { ok: true };
+
 /** A Worker with one Durable Object in memory, and Slack and Paperclip's address answered here. */
 function setup(overrides: Partial<Env> = {}) {
   const stored = new Map<string, unknown>();
@@ -76,7 +88,7 @@ function setup(overrides: Partial<Env> = {}) {
     const service = SERVICES.find((one) => one.url === url);
     if (service) {
       world.serviceChecks += 1;
-      const answer = world.services[service.name] ?? { status: 200, body: { ok: true } };
+      const answer = world.services[service.name] ?? { status: 200, body: healthy(service.name) };
       return Response.json(answer.body, { status: answer.status });
     }
     assert.equal(url, "https://slack.com/api/chat.postMessage");
@@ -302,7 +314,7 @@ test("the services are asked every other check, and one that keeps failing is re
   await check();
   assert.equal(world.serviceChecks, SERVICES.length);
 
-  world.services["Slack Puppet"] = { status: 503, body: { ok: false } };
+  world.services["Slack Puppet"] = { status: 503, body: { up: true, session: "invalid" } };
   world.services["Grok Bot Admin"] = { status: 200, body: { up: false } };
   for (let round = 0; round < 3; round++) {
     assert.equal(sent.length, 1);
@@ -313,7 +325,7 @@ test("the services are asked every other check, and one that keeps failing is re
   assert.equal(sent.length, 3);
   assert.match(
     sent[1]?.text ?? "",
-    /:warning: Slack Puppet has not passed its health check for 8 min \(HTTP 503\)\. Without it the agent cannot post as you/,
+    /:warning: Slack Puppet has not passed its health check for 8 min \(HTTP 503, session: invalid\)\. Without it the agent cannot post as you/,
   );
   assert.match(sent[2]?.text ?? "", /Grok Bot Admin .* \(its health check does not say ok\)/);
   assert.deepEqual((await health()).servicesFailing, ["Slack Puppet", "Grok Bot Admin"]);
@@ -325,6 +337,57 @@ test("the services are asked every other check, and one that keeps failing is re
   assert.equal(sent.length, 5);
   assert.match(sent[3]?.text ?? "", /Slack Puppet passes its health check again, after 12 min/);
   assert.deepEqual((await health()).servicesFailing, []);
+});
+
+test("an answer of 200 that proves too little does not pass", async () => {
+  const { report, check, sent, world, health } = setup();
+  await report();
+  await check();
+  assert.deepEqual((await health()).servicesFailing, []);
+
+  // Each of these answered 200 and passed until 2026-12-07.
+  world.services["Slack Puppet"] = { status: 200, body: { up: true, session: "unknown" } };
+  world.services["Grok Bot Admin"] = { status: 200, body: { up: true } };
+  world.services.grokbot22zami = {
+    status: 200,
+    body: { up: true, polled_at: Date.now() - 25 * 60_000 },
+  };
+  world.services.Gmail2Slack = {
+    status: 200,
+    body: { ok: true, mode: "push", watchExpiresAt: Date.now() + 3 * DAY },
+  };
+  world.services["The Linear–Slack sync"] = { status: 200, body: { ok: true } };
+  for (let round = 0; round < 3; round++) {
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  }
+  assert.deepEqual((await health()).servicesFailing, [
+    "Slack Puppet",
+    "The Linear–Slack sync",
+    "Gmail2Slack",
+    "Grok Bot Admin",
+    "grokbot22zami",
+  ]);
+  const said = sent.slice(1).map((message) => message.text);
+  assert.equal(said.length, 5);
+  assert.match(
+    said[0] ?? "",
+    /Slack Puppet .* \(its health check says its Slack session is "unknown"\)/,
+  );
+  assert.match(
+    said[1] ?? "",
+    /The Linear–Slack sync .* \(its health check no longer reports its jobs that failed for good\)/,
+  );
+  assert.match(
+    said[2] ?? "",
+    /Gmail2Slack .* \(its Gmail watch runs out in 3 days and is not being renewed\)/,
+  );
+  assert.match(
+    said[3] ?? "",
+    /Grok Bot Admin .* \(its health check no longer reports its Grok sign-in\)/,
+  );
+  assert.match(said[4] ?? "", /grokbot22zami .* \(it last read Grok Bot 3\d min ago\)/);
 });
 
 test("more dead jobs in the Linear sync are reported, and the number first seen is not", async () => {

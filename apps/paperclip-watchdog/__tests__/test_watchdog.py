@@ -18,6 +18,7 @@ from watchdog import (  # noqa: E402
     evaluate,
     find_problems,
     muse_link_trouble,
+    muse_unpaired,
     notices,
     orca_trouble,
     provider_limit,
@@ -567,6 +568,51 @@ class Daemons(unittest.TestCase):
         self.assertIsNone(muse_link_trouble(routine[:4], NOW - 60 * 9, 10))
         self.assertIsNone(muse_link_trouble(["-- No entries --", ""], NOW, 10))
 
+    def test_a_muse_daemon_that_started_and_never_registered_is_down(self):
+        at = lambda minutes_ago, text: f"{NOW - 60 * minutes_ago:.6f} host docker[1673]: {text}"
+        started = [at(140, "registered with the Muse"), at(15, "INFO:     Started server process [10413]")]
+        self.assertEqual(muse_link_trouble(started, NOW, 10), "its link to the Muse has been down for 15 min")
+        self.assertIsNone(muse_link_trouble(started + [at(14.9, "registered with the Muse")], NOW, 10))
+        self.assertIsNone(muse_link_trouble(started, NOW - 60 * 8, 10), "a start takes a moment")
+
+    def test_a_muse_daemon_whose_pairing_was_revoked_is_unpaired_until_it_registers_again(self):
+        # 2026-12-07: a restart loop lost the daemon's rotated token, and the Muse refused the old one.
+        at = lambda minutes_ago, text: f"{NOW - 60 * minutes_ago:.6f} host docker[25528]: {text}"
+        revoked = [
+            at(130, "registered with the Muse"),
+            at(3, "INFO:     Started server process [10413]"),
+            at(3, "token refresh rejected: device must be paired again"),
+            at(3, "pairing revoked; run `musegadget pair` to set up again"),
+        ]
+        self.assertTrue(muse_unpaired(revoked))
+        self.assertTrue(muse_unpaired([at(1, "The Gadget needs a saved Muse pairing")]))
+        self.assertTrue(muse_unpaired([at(1, "not paired; run `musegadget pair` to set up")]))
+        self.assertFalse(muse_unpaired(revoked + [at(1, "registered with the Muse")]))
+        self.assertFalse(muse_unpaired(revoked[:2]))
+        self.assertFalse(muse_unpaired(["-- No entries --"]))
+
+    def test_a_lost_pairing_is_told_at_once_and_nothing_is_restarted_for_it(self):
+        obs = healthy()
+        obs["units"] = {**obs["units"], "muse-gadget": "activating"}
+        obs["daemons"] = {"muse-gadget": None}
+        obs["unpaired"] = ["muse-gadget"]
+        problems = find_problems(obs)
+        self.assertEqual(sorted(problems), ["pairing:muse-gadget"])
+        self.assertIn("Pair it again from a Mac", problems["pairing:muse-gadget"])
+        actions, alerts, state = evaluate(obs, {}, NOW)
+        self.assertEqual(actions, [])
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("lost its pairing with the Muse", alerts[0])
+        # Told once, then weekly. And it is over when the daemon registers again.
+        actions, alerts, state = evaluate(obs, state, NOW + 3600)
+        self.assertEqual((actions, alerts), ([], []))
+        obs["units"]["muse-gadget"] = "active"
+        obs["unpaired"] = []
+        actions, alerts, state = evaluate(obs, state, NOW + 7200)
+        self.assertEqual(actions, [])
+        self.assertEqual(len(alerts), 1)
+        self.assertNotIn("pairing:muse-gadget", state["problems"])
+
     def test_a_daemon_that_runs_without_working_is_restarted_once_then_reported(self):
         why = "its sync with Beeper last worked 12 min ago (state: ready)"
         broken = healthy(daemons={"beeperd": why, "muse-gadget": None})
@@ -611,15 +657,27 @@ class Daemons(unittest.TestCase):
                 if cmd[-1] == "status":
                     return 0, json.dumps(beeperd_status(sync={"last_ok_at": "2099-01-01T00:00:00Z"}))
                 if cmd[0] == "journalctl":
-                    return 0, "1.0 host docker[1]: registered with the Muse"
+                    return 0, journal[0]
                 return 0, "200\n503\n000"
 
+            journal = ["1.0 host docker[1]: registered with the Muse"]
             units = {name: "active" for name in DEFAULT_CONFIG["units"]}
-            with mock.patch("watchdog.run", run):
+            # The fixtures' times are told from NOW, so the clock stands there.
+            with mock.patch("watchdog.run", run), mock.patch("watchdog.time.time", lambda: NOW):
                 asked = host.daemons({**units, "kvm-pilot": "active"})
+                paired = host.unpaired
                 stopped = host.daemons({**units, "beeperd": "failed", "muse-gadget": "inactive"})
+                journal[0] = f"{NOW - 60:.6f} host docker[1]: The Gadget needs a saved Muse pairing"
+                host.daemons({**units, "muse-gadget": "activating"})
+                unpaired = host.unpaired
+                host.daemons({name: state for name, state in units.items() if name != "muse-gadget"})
+                unread = host.unpaired
         self.assertIsNone(asked["beeperd"])
         self.assertIsNone(asked["muse-gadget"])
+        self.assertEqual(paired, [])
+        # The Muse daemon's log is read even when it does not run: without its pairing it cannot start.
+        self.assertEqual(unpaired, ["muse-gadget"])
+        self.assertIsNone(unread)
         self.assertIn("so it hangs", asked["orca-device"])
         self.assertEqual(asked["cronometer"], "its health address answers HTTP 503")
         self.assertEqual(asked["kvm-pilot"], "its health address does not answer")

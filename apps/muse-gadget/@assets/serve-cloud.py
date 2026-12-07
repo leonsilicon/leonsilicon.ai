@@ -5,10 +5,21 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import signal
+import socket
 import sys
 
-ROOT = Path(os.environ.get("HERMES_MUSE_GADGET_DIR", "/opt/data/muse-gadget"))
+# Where this launcher is installed: /paperclip/muse-gadget on the Paperclip host (its unit sets
+# MUSE_GADGET_HOME), /opt/data/muse-gadget on Hermes Cloud.
+ROOT = Path(
+    os.environ.get("MUSE_GADGET_HOME")
+    or os.environ.get("HERMES_MUSE_GADGET_DIR")
+    or Path(__file__).resolve().parent
+)
 STATE = ROOT / "state"
+HOST, PORT = "127.0.0.1", 7899
+# How long a stopping launcher lets the link finish its step. A token refresh takes 15 s at most.
+LINK_STOP_S = 20
 
 
 def _approval_chat(approval):
@@ -99,6 +110,57 @@ def configure_muse_mcp(muse_mcp):
     muse_mcp._live_from_events = _scoped_live_from_events
 
 
+def take_port(host: str = HOST, port: int = PORT) -> socket.socket:
+    """Binds the server's port, or ends the process before anything else has started.
+
+    The Gadget link refreshes its tokens as it starts, and the Muse replaces the saved pair as it
+    answers. On 2026-12-07 the last process still held the port: uvicorn found out after the link
+    had asked, exited, and the answer was thrown away. The Muse then refused the old tokens and the
+    pairing was gone. So the port is taken first, and a start that cannot take it asks nothing.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind((host, port))
+    except OSError as error:
+        listener.close()
+        raise SystemExit(f"{host}:{port} is taken ({error}); nothing was started") from None
+    return listener
+
+
+async def serve(gadget, server, listener: socket.socket, stop_s: float = LINK_STOP_S) -> None:
+    """Runs the Gadget link beside the server and ends them together.
+
+    The link is not cut off in the middle of a step, however the server ended: a token refresh
+    whose answer is thrown away loses the pairing (see `take_port`). It is asked to stop and given
+    `stop_s` to finish what it is doing.
+    """
+    link = asyncio.ensure_future(gadget.run())
+    # A link that ends by itself, such as on a bad device description, takes the server with it.
+    link.add_done_callback(lambda _: setattr(server, "should_exit", True))
+    try:
+        await server.serve(sockets=[listener])
+    finally:
+        gadget.stop()
+        await asyncio.wait({link}, timeout=stop_s)
+        if not link.done():
+            link.cancel()
+        await asyncio.gather(link, return_exceptions=True)
+    if not link.cancelled() and link.exception() is not None:
+        raise link.exception()
+
+
+def keep_running_after_signals() -> None:
+    """Makes SIGTERM and SIGINT end the process through `serve`, not at once.
+
+    uvicorn handles both itself and, once it has shut down, sends the signal again to the handler
+    that was there before it. Python's own ends the process on the spot, in the middle of the link's
+    last step. With this one in its place, `serve` finishes and the process exits by itself.
+    """
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: None)
+
+
 class NoHostCommands:
     def specs(self, **kwargs):
         return {}
@@ -108,6 +170,8 @@ class NoHostCommands:
 
 
 async def main():
+    listener = take_port()
+    keep_running_after_signals()
     os.environ["MUSEGADGET_STATE_DIR"] = str(STATE)
     os.environ["SIDECHAT_DIRECTORY_FILE"] = str(ROOT / "directory.json")
     os.environ["SIDECHAT_AUDIT_LOG"] = str(ROOT / "mcp-audit.log")
@@ -143,13 +207,8 @@ async def main():
         transport_security=muse_mcp.TRANSPORT_SECURITY,
         host="127.0.0.1",
     ), secret)
-    mcp = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=7899, access_log=False))
-    async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(gadget.run())
-        try:
-            await mcp.serve()
-        finally:
-            gadget.stop()
+    mcp = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, access_log=False))
+    await serve(gadget, mcp, listener)
 
 
 if __name__ == "__main__":

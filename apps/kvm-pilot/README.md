@@ -14,7 +14,7 @@ Paperclip ──HTTPS + bearer──▶ kvm-pilot.leonsilicon.ai: Worker "kvm-pi
 - **[`src/serve.py`](src/serve.py)** is ours: kvm-pilot's tools as a stateless MCP endpoint over HTTP (JSON answers), with the bearer token on every request (401 otherwise) and a Host check (`kvm-pilot.leonsilicon.ai`, or `127.0.0.1`/`localhost`, which the VPC binding uses). `GET /healthz` answers without a token.
   - The Paperclip container reaches the tailnet only through the Orca device's userspace `tailscaled` (`/paperclip/orca-device/tailscale`), which has no proxy, so a forwarder on `127.0.0.1:7443` pipes each connection through `tailscale nc <Comet> 443`. It has its own thread: kvm-pilot's tools block while they wait on the Comet.
   - **Posture: full power** (Leon, 2026-12-01). Every control gate is open (HID, power, media, SSH, config, appliance reboot) and there is no per-call approval prompt (`KVM_PILOT_MCP_ELICIT=off`; act tools run when the caller passes `confirm=true`). Filing GitHub reports and Intel AMT's consent switch stay closed.
-- **[`worker.ts`](worker.ts)** is the public face, like [`apps/cronometer`](../cronometer/README.md): the page in `www/`, `GET /healthz`, the same bearer check, then the request to the server through the VPC binding. 502 `{"error":"paperclip_host_unreachable"}` when the tunnel or the server is down.
+- **[`worker.ts`](worker.ts)** is the public face, like [`apps/cronometer`](../cronometer/README.md): the page in `www/`, `GET /healthz` (which asks the server's own through the VPC binding and answers 503 when it gets no answer), the same bearer check, then the request to the server through the VPC binding. 502 `{"error":"paperclip_host_unreachable"}` when the tunnel or the server is down.
 
 ## Pieces
 

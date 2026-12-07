@@ -14,6 +14,18 @@ Runs Hermes Cloud's (Captain Claude's) [Muse Gadget](https://github.com/facebook
 
 `serve-cloud.py` replaces muse-mcp's provenance stamp with nothing, so Muse receives hermes22muse's messages exactly as written, as the user's own. It also scopes `muse_chat_status`'s `approvals.snapshot` count to the requested chat (marking `pending_approvals_scoped: true`), since Muse emits an account-wide snapshot whose pending approvals from other side chats, the main chat or background tasks would otherwise block unrelated chats.
 
+## On the Paperclip host
+
+Since 2026-12-01 the Gadget runs in the Paperclip container, from `/paperclip/muse-gadget` (the same files, with `.venv` for `venv`). The host's unit `muse-gadget.service` starts `serve-cloud.py` through `docker exec` and sets `MUSE_GADGET_HOME`; there is no `ensure-cloud.sh`, hook or cron script there. To deploy a change, copy `serve-cloud.py` into the volume (owner 1000, mode 600) and `systemctl restart muse-gadget`. The [Paperclip watchdog](../paperclip-watchdog/README.md) restarts the daemon when it hangs and tells Leon when the link stays down or the pairing is lost.
+
+## The tokens can be lost
+
+The Gadget link replaces its device tokens every three hours, as it starts a session: it sends the refresh token, and the Muse answers with a new pair and no longer accepts the old refresh token. If the process ends between the request and the saved answer, the new pair is gone, the Muse refuses the old one (HTTP 401), the SDK deletes `pairing.json`, and only pairing again helps.
+
+That happened on 2026-12-07. A frozen process still held port 7899, so every new start asked for new tokens and then exited on "address already in use" before the answer was saved. `serve-cloud.py` now takes the port before the link starts (`take_port`), lets the link finish its step when the server stops for any reason (`serve`, 20 seconds), and keeps SIGTERM from ending the process in the middle of it. The host's unit ends a leftover process before each start, waiting 25 seconds before it kills.
+
+The saved access token goes on working for a while after its refresh token is refused. Put back from a backup with `access_token_saved_at` set far in the future, `pairing.json` keeps the link up until the Muse stops accepting that access token; then pair again.
+
 ## Deploy a change
 
 Upload the changed file to `/opt/data/muse-gadget/` with the dashboard's `POST /api/files/upload-stream`, then restart the process from a `no_agent` cron script: `pkill -f /opt/data/muse-gadget/serve-cloud.py`, then `bash /opt/data/muse-gadget/ensure-cloud.sh`. Check `curl -fsS http://127.0.0.1:7899/health` and `registered with the Muse` at the end of `runtime.log`.

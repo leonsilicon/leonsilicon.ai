@@ -14,6 +14,7 @@ A problem must be seen on several checks in a row before anything happens, so a 
 | The gateway is broken: host disposed, Socket Mode down, no status route                                                       | Disable and enable the plugin, after 2 checks (again after 10 min)                                          | after 5 checks           |
 | A host daemon is not `active`                                                                                                 | `systemctl restart`, after 2 checks (again after 10 min)                                                    | after 4 checks           |
 | A host daemon runs but does not work (it is asked every check; see below)                                                     | Restart it after 5 checks, and again only 6 hours later                                                     | after 10 checks          |
+| The Muse daemon has lost its pairing: the Muse refused its token                                                              | None: only pairing it again helps                                                                           | at once, then weekly     |
 | Paperclip's API does not answer                                                                                               | `docker restart`, after 10 checks and only once Docker reports the container unhealthy (again after 1 hour) | after 3 checks           |
 | The gateway cannot tell whether Paperclip accepts its messages                                                                | None                                                                                                        | after 10 checks          |
 | The container is stopped or missing                                                                                           | None: someone stopped it                                                                                    | after 2 checks           |
@@ -30,16 +31,18 @@ A problem must be seen on several checks in a row before anything happens, so a 
 | A connection that is in use is broken (asked every 15 minutes)                                                                | None                                                                                                        | after 30 checks, weekly  |
 | The server's Tailscale key expires within 21 days (asked every hour)                                                          | None                                                                                                        | at once, weekly          |
 
-Leon gets one message when a problem is reported, one when it is over, and a reminder after 24 hours if it lasts (the usage limit and the warning before it are not repeated; a broken connection, a database copied in use and the Tailscale key are repeated weekly). A problem a check could not look for, such as the usage limit while Paperclip restarts, is kept as it was, neither over nor new.
+Leon gets one message when a problem is reported, one when it is over, and a reminder after 24 hours if it lasts (the usage limit and the warning before it are not repeated; a broken connection, a lost pairing, a database copied in use and the Tailscale key are repeated weekly). A problem a check could not look for, such as the usage limit while Paperclip restarts, is kept as it was, neither over nor new.
 
 A daemon can be running and do nothing, so the watchdog also asks each one that can answer whether it works:
 
 - **`beeperd`**: `beeperd status` in the container. It counts when the sync with Beeper has not worked for 5 minutes (the daemon's own rule), or when one of its services (a feed to Slack, the Grok relay, the Linear publisher) has stopped, failed, or not looked for 30 minutes.
 - **`orca-device`**: the status file its link writes every few seconds. It counts when the file is 10 minutes old or its Tailscale is not running.
-- **`muse-gadget`**: its health address, and its log, where the link registers with the Muse. The link is reset every two hours or so and registers again within seconds; it counts when no registration has followed for 10 minutes.
+- **`muse-gadget`**: its health address, and its log, where the link registers with the Muse. The link is reset every two hours or so and registers again within seconds; it counts when no registration has followed the end of a session, or the daemon's start, for 10 minutes. A log that says the pairing was revoked, or that none is saved, is the lost pairing of the table above: it is read even when the daemon does not run, since without its pairing it cannot start, and nothing is restarted for it.
 - **`cronometer`** and **`kvm-pilot`**: their health addresses in the container. The outside monitor also calls both through the Cloudflare Tunnel, which is what checks `paperclip-tunnel`.
 
 A restart does not bring back a login that expired or a service that is down at the other end, so the daemon is restarted once and the message says that this did not help.
+
+A restart must also end the process it replaces. systemd starts each daemon through `docker exec`, which does not carry a signal to the process it started, and a process that hangs ignores a polite `SIGTERM`: its port then stays taken and every new start fails. So each unit first runs [`end-leftover`](src/end-leftover.sh), which asks the old process to end, waits (5 seconds; 25 for `muse-gadget`, whose launcher lets a token refresh finish), and kills what is still there. Tried on 2026-12-07 by freezing `muse-gadget`: without it the unit failed 29 starts in four minutes on "address already in use"; with it the restart took 27 seconds and the daemon registered again.
 
 The warning about the allowance reads what Paperclip itself shows under Costs (`GET /api/companies/<id>/costs/quota-windows`); it gives way to the usage limit once that is reached, and a five-hour allowance that is full is not reported, because it comes back by itself. When the agent was unreachable for more than 5 minutes, the message that it is over says what happens to the Slack messages sent meanwhile: the gateway reads them back, answers those under two hours old and lists the older ones. Two changes that are not problems are told once each: a restart of the server, and a new image under the Paperclip container. A problem repaired before its report is due is only logged. Messages come from the Paperclip bot in Leon's DM (`AUTODEPLOY_SLACK_CHANNEL` in the plugin's env file), or from the Muse bot when Slack refuses the Paperclip bot. A message that could not be sent is kept and sent on the next check.
 
@@ -60,6 +63,19 @@ The watchdog runs on the host it watches, so it cannot say that the host is down
 | No backup set has arrived for 36 hours, from a host that reports    | That backups have stopped, with the commands to look. Again every 24 hours, and when one comes |
 
 The services are the Workers in `SERVICES` in [`worker.ts`](worker.ts): Slack Puppet, the Linear sync, AutoLinear, DailyLinear, Gmail2Slack, the feed waker, Grok Bot Admin, grokbot22zami and the Cronometer and kvm-pilot MCP servers. Each is asked for `/healthz` every four minutes and passes when it answers 200 without `ok` or `up` being false. A new Worker that the agent depends on belongs in that list.
+
+An answer of 200 can still prove too little, so some services have a rule of their own (`judge` in the list):
+
+| Service                  | It also fails when                                                                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Slack Puppet             | its `session` is not `ok`. It answers 200 with `unknown` when Slack could not be asked                                                             |
+| Grok Bot Admin           | its `session` is not `ok`                                                                                                                          |
+| The Linear sync          | its answer has no `dead` count, which is what the monitor watches for a rise                                                                       |
+| Gmail2Slack              | its Gmail watch runs out in under 5 days (it lasts 7 and is renewed daily), or its `screener` is `unavailable`                                     |
+| grokbot22zami            | it last read Grok Bot more than 10 minutes ago (`polled_at`). Its answer is always 200                                                             |
+| Cronometer and kvm-pilot | the server on the Paperclip host does not answer its own health check through the tunnel. Until 2026-12-07 the Worker answered `ok` without asking |
+
+A field the rule needs and the answer no longer has fails too: a health check that stopped saying something proves nothing about it. Slack Puppet, Grok Bot Admin and the Linear sync answer only `ok` or `up` to a caller without their token once their relay settings are on (`apps/beeperd/SERVERLESS.md`), so from then the monitor reports them until it is given a way to see more. When a check fails with a status other than 200, the message quotes the field of the answer that says why (`explains` in the list).
 
 A reboot, or anything else under 6 minutes, is not reported here (the host's watchdog mentions a restart once). Messages come from the feeds' bot (`SLACK_BOT_TOKEN`, which does not depend on the Paperclip host) in Leon's DM, headed "Paperclip outside monitor". One that Slack refuses is kept and sent with the next check, and the Worker's answer to each report says whether Slack takes its messages, and whether its own checks still run, so the watchdog reports a monitor that has gone mute or has stopped checking. `GET /healthz` shows whether the host is reporting, which services fail, and the last backup set.
 
@@ -113,6 +129,14 @@ The dump is at most three hours older than the set, and a set is at most a day o
 
 Paperclip's own dumps stay on the server's disk, and Paperclip keeps every dump of the last days, so their number decides how much disk they take. Two settings hold that down: the Compose override in `/docker/<project>` sets `PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES` to 180 (Paperclip's default is 60), and Instance settings, Backup retention is 3 days, then one a week for 4 weeks and one a month. The watchdog reports dumps that exceed 8 GB or stop coming.
 
+## The host
+
+Hostinger's image is bare, and the deploy script's `--start` sets up what Paperclip needs from it. Each of these was first made by hand on 2026-12-07 and is in the script since, so a rebuilt host gets them:
+
+- **The daemons' restart rules**: a drop-in for each daemon's unit (`/etc/systemd/system/<unit>.service.d/10-robust.conf`) with `Restart=always`, five seconds between tries, and `end-leftover` before each start. The daemons' own deploy scripts write the units themselves.
+- **The clock**: `chrony`, following the hypervisor's clock (`/dev/ptp_kvm`) beside the NTP pool, and stepping whenever the clock is more than a second off. The image has no clock service, and a microVM's clock jumps when the VM is paused or moved; Slack and Cloudflare refuse requests signed with a wrong time.
+- **Swap**: a 4 GB file, `/var/lib/docker/swapfile`, turned on by `paperclip-swap.service` (the microVM ignores `fstab`), with `vm.swappiness = 10` so it is used only under real pressure. The container has reached its memory limit before.
+
 ## Security updates
 
 The host's image has Debian's main archive only, so until 2026-12-07 it received no security fix. The deploy script's `--start` adds Debian's security archive and `unattended-upgrades`, set in `/etc/apt/apt.conf.d/52paperclip-security-updates`:
@@ -163,6 +187,6 @@ To revoke the API key, revoke "paperclip-host-watchdog" under Paperclip's board 
 PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh [--start]
 ```
 
-Without `--start` it replaces the code (`watchdog.py` and `backup.py`). With it, it also writes the settings file, the outside monitor's address and token (which needs Infisical access in the root `.env`) and the systemd units, creates the API key when the host has none, and starts the two timers.
+Without `--start` it replaces the code (`watchdog.py`, `backup.py` and `end-leftover`). With it, it also writes the settings file, the outside monitor's address and token (which needs Infisical access in the root `.env`) and the systemd units, creates the API key when the host has none, starts the two timers, and sets up the host (above) and its security updates. It restarts no daemon: a changed drop-in takes effect at the daemon's next start.
 
-The Worker deploys on a push to `main`, like the other Workers, or by hand with `vpr -w deploy:paperclip-watchdog`. Its token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in Infisical's `/paperclip-watchdog`, is shared with the host: after changing it, deploy the Worker and run the host script with `--start`.
+The Worker deploys on a push to `main`, like the other Workers. Its token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in Infisical's `/paperclip-watchdog`, is shared with the host: after changing it, deploy the Worker and run the host script with `--start`.

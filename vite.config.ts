@@ -107,6 +107,8 @@ export default defineConfig({
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
+          "apps/cronometer/__tests__/*.test.ts",
+          "apps/kvm-pilot/__tests__/*.test.ts",
           "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
         ].join(" "),

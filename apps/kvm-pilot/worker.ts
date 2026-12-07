@@ -23,6 +23,33 @@ const json = (status: number, body: unknown, headers: Record<string, string> = {
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers },
   });
 
+/** The server's answer is kept this long, so the open health check cannot be used to flood the tunnel. */
+const HEALTH_KEPT_MS = 30_000;
+let health: { at: number; server: string } | undefined;
+
+/**
+ * Asks the server on the Paperclip host for its own health check, through the tunnel: the Worker
+ * alone answering proves nothing about the host, the tunnel or the server behind them.
+ */
+async function serverHealth(env: Env, now: number): Promise<string> {
+  if (health && now - health.at < HEALTH_KEPT_MS) return health.server;
+  let server: string;
+  try {
+    const response = await env.PAPERCLIP.fetch(
+      new Request(`${SERVER_ORIGIN}/healthz`, { signal: AbortSignal.timeout(8000) }),
+    );
+    await response.body?.cancel();
+    server = response.status === 200 ? "ok" : `HTTP ${response.status}`;
+  } catch (error) {
+    server =
+      error instanceof Error && error.name === "TimeoutError"
+        ? "no answer in 8 s"
+        : "the Paperclip host is unreachable";
+  }
+  health = { at: now, server };
+  return server;
+}
+
 function authorized(request: Request, token: string): boolean {
   const [scheme, presented = ""] = (request.headers.get("Authorization") ?? "").split(" ", 2);
   if (token.length < 32 || scheme?.toLowerCase() !== "bearer") return false;
@@ -33,13 +60,17 @@ function authorized(request: Request, token: string): boolean {
 
 /**
  * The public face of kvm-pilot's MCP server for Leon's GL.iNet Comet: the page for a browser, a
- * health check, and the bearer check, then the request as it came (method, headers, body) to the
- * server on the Paperclip host. The response streams back as it arrives.
+ * health check that asks the server's own, and the bearer check, then the request as it came
+ * (method, headers, body) to the server on the Paperclip host. The response streams back as it
+ * arrives.
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/healthz") return json(200, { ok: true });
+    if (url.pathname === "/healthz") {
+      const server = await serverHealth(env, Date.now());
+      return json(server === "ok" ? 200 : 503, { ok: server === "ok", server });
+    }
     const page = await serveSite(request, env.ASSETS);
     if (page) return page;
     if (url.pathname !== "/" && url.pathname !== "/mcp") return json(404, { error: "not_found" });

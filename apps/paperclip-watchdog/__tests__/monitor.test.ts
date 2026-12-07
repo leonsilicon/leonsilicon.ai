@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ahead,
   backedUp,
   BACKUP_LATE_AFTER_MS,
   BACKUPS_MAX_BYTES,
@@ -8,9 +9,14 @@ import {
   backupsToRemove,
   beat,
   emptyState,
+  every,
+  judged,
+  neverSays,
   parseReport,
   PAUSED_REPORT_AFTER_MS,
+  recent,
   REMIND_AFTER_MS,
+  says,
   services,
   span,
   tick,
@@ -285,6 +291,107 @@ test("a count that rises is reported, and the count first seen is not", () => {
     ":warning: The Linear–Slack sync reports 2 more jobs that failed for good (9 in all). It moves issue channels.",
   );
   assert.deepEqual(state.services["The Linear–Slack sync"]?.counts, { dead: 2 });
+});
+
+test("a count the answer left out keeps its last value, so a rise is seen when it is back", () => {
+  const dead = (value: number) => [{ key: "dead", label: "jobs that failed for good", value }];
+  const { said, state } = check(
+    (round) => [service(true, round === 1 ? [] : dead(round === 0 ? 7 : 9))],
+    3,
+  );
+  assert.deepEqual(
+    said.map(({ round }) => round),
+    [2],
+  );
+  assert.deepEqual(state.services["The Linear–Slack sync"]?.counts, { dead: 9 });
+});
+
+test("a field must say what it should, and one that is gone does not pass either", () => {
+  const session = says("session", "ok", "its Slack session");
+  assert.equal(session({ session: "ok" }, START), "");
+  assert.equal(
+    session({ session: "unknown" }, START),
+    'its health check says its Slack session is "unknown"',
+  );
+  assert.equal(
+    session({ up: true }, START),
+    "its health check no longer reports its Slack session",
+  );
+  assert.equal(
+    session({ session: null }, START),
+    "its health check no longer reports its Slack session",
+  );
+  const long = session({ session: "x".repeat(500) }, START);
+  assert.ok(long.length < 130, "a long value is cut");
+});
+
+test("a field an older deploy lacks passes until it says the one thing it must not", () => {
+  const screener = neverSays("screener", "unavailable", "its screener cannot be reached");
+  assert.equal(screener({}, START), "");
+  assert.equal(screener({ screener: "ok" }, START), "");
+  assert.equal(screener({ screener: "unavailable" }, START), "its screener cannot be reached");
+});
+
+test("a time of last work must be recent", () => {
+  const read = recent("polled_at", 10 * MINUTE, "it last read Grok Bot");
+  assert.equal(read({ polled_at: START - 9 * MINUTE }, START), "");
+  assert.equal(read({ polled_at: START - 25 * MINUTE }, START), "it last read Grok Bot 25 min ago");
+  assert.equal(
+    read({ polled_at: null }, START),
+    "its health check does not say when it last read Grok Bot",
+  );
+  assert.equal(read({}, START), "its health check does not say when it last read Grok Bot");
+});
+
+test("a time that must stay ahead is judged only for the answers it applies to", () => {
+  const DAY = 24 * 60 * MINUTE;
+  const watch = ahead("watchExpiresAt", 5 * DAY, "its Gmail watch", (body) => body.mode === "push");
+  assert.equal(watch({ mode: "push", watchExpiresAt: START + 6 * DAY }, START), "");
+  assert.equal(
+    watch({ mode: "push", watchExpiresAt: START + 3 * DAY }, START),
+    "its Gmail watch runs out in 3 days and is not being renewed",
+  );
+  assert.equal(
+    watch({ mode: "push", watchExpiresAt: START - 2 * 60 * MINUTE }, START),
+    "its Gmail watch ran out 2 h ago",
+  );
+  assert.equal(
+    watch({ mode: "push", watchExpiresAt: null }, START),
+    "its health check does not say when its Gmail watch runs out",
+  );
+  assert.equal(watch({ mode: "polling", watchExpiresAt: null }, START), "");
+});
+
+test("every rule must pass, and the first that does not is the reason", () => {
+  const both = every(says("a", "ok", "a"), says("b", "ok", "b"));
+  assert.equal(both({ a: "ok", b: "ok" }, START), "");
+  assert.equal(both({ a: "ok", b: "no" }, START), 'its health check says b is "no"');
+  assert.equal(both({ a: "no", b: "no" }, START), 'its health check says a is "no"');
+});
+
+test("an answer is judged by ok or up, then its own rule, then the counts it must report", () => {
+  const rules = {
+    judge: says("session", "ok", "its session"),
+    counts: { dead: "jobs that failed for good" },
+  };
+  assert.deepEqual(judged({ ok: true, session: "ok", dead: 7 }, rules, START), {
+    ok: true,
+    detail: "",
+    counts: [{ key: "dead", label: "jobs that failed for good", value: 7 }],
+  });
+  assert.equal(judged(null, rules, START).detail, "its health check does not say ok");
+  assert.equal(judged({ ok: false, session: "ok", dead: 7 }, rules, START).ok, false);
+  assert.equal(judged({ up: false }, {}, START).detail, "its health check does not say ok");
+  assert.equal(
+    judged({ ok: true, session: "unknown", dead: 7 }, rules, START).detail,
+    'its health check says its session is "unknown"',
+  );
+  const blind = judged({ ok: true, session: "ok" }, rules, START);
+  assert.equal(blind.ok, false);
+  assert.equal(blind.detail, "its health check no longer reports its jobs that failed for good");
+  assert.equal(judged({ ok: true, session: "ok", dead: "7" }, rules, START).ok, false);
+  // A service with no rule of its own passes on ok alone.
+  assert.deepEqual(judged({ ok: true }, {}, START), { ok: true, detail: "", counts: [] });
 });
 
 test("a service taken off the list is forgotten", () => {

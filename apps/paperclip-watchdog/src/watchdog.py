@@ -115,6 +115,9 @@ RULES: dict[str, dict[str, int]] = {
     # A daemon that runs without working is restarted once, and again only hours later: a restart
     # does not bring back a login that expired or a service that is down at the other end.
     "daemon": {"alert": 10, "act": 5, "cooldown": 6 * 60 * MINUTE},
+    # A pairing the other side revoked comes back only when Leon pairs again: told at once, and
+    # nothing is restarted for it.
+    "pairing": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "disk": {"alert": 1},
     "memory": {"alert": 5},
     "clock": {"alert": 10},
@@ -224,12 +227,21 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             "installed build back with `--rollback`."
         )
 
+    # A daemon without its pairing cannot be repaired by a restart, so it is reported as that alone.
+    unpaired = set(obs.get("unpaired") or [])
+    for name in sorted(unpaired):
+        problems[f"pairing:{name}"] = (
+            f"The host daemon `{name}` has lost its pairing with the Muse: the Muse refused its "
+            "token, so the agent and the Muse cannot reach each other. A restart does not bring it "
+            "back. Pair it again from a Mac (`apps/muse-gadget/README.md`, “Pair again”)."
+        )
+
     for name, state in sorted((obs.get("units") or {}).items()):
-        if state != "active":
+        if state != "active" and name not in unpaired:
             problems[f"unit:{name}"] = f"The host daemon `{name}` is {state}."
 
     for name, why in sorted((obs.get("daemons") or {}).items()):
-        if why and (obs.get("units") or {}).get(name, "active") == "active":
+        if why and name not in unpaired and (obs.get("units") or {}).get(name, "active") == "active":
             problems[f"daemon:{name}"] = f"The host daemon `{name}` runs but does not work: {why}."
 
     disk = obs.get("diskPercent")
@@ -380,22 +392,52 @@ def orca_trouble(status: Any, now: float, stale: float) -> str | None:
     return None
 
 
+# What the Muse daemon logs when the Muse no longer accepts its pairing, or it has none saved.
+MUSE_UNPAIRED = (
+    "pairing revoked",
+    "pairing removed",
+    "not paired; run",
+    "needs a saved Muse pairing",
+)
+MUSE_REGISTERED = "registered with the Muse"
+
+
+def muse_log_lines(lines: list[str]) -> list[tuple[float, str]]:
+    """The daemon's log (`journalctl -o short-unix`) as (time, text), oldest first."""
+    read: list[tuple[float, str]] = []
+    for line in lines:
+        stamp, _, text = line.partition(" ")
+        try:
+            read.append((float(stamp), text))
+        except ValueError:
+            continue
+    return read
+
+
+def muse_unpaired(lines: list[str]) -> bool:
+    """Whether the Muse daemon has lost its pairing: it said so, and has not registered since."""
+    unpaired = False
+    for _, text in muse_log_lines(lines):
+        if MUSE_REGISTERED in text:
+            unpaired = False
+        elif any(mark in text for mark in MUSE_UNPAIRED):
+            unpaired = True
+    return unpaired
+
+
 def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
     """Why the Muse link is down, from the daemon's log (`journalctl -o short-unix`), else None.
 
     The link is reset every two hours or so and registers again within seconds. It counts when no
-    registration has followed the end of a session for a while.
+    registration has followed the end of a session, or the daemon's start, for a while.
     """
     down_since: float | None = None
-    for line in lines:
-        stamp, _, text = line.partition(" ")
-        try:
-            at = float(stamp)
-        except ValueError:
-            continue
-        if "registered with the Muse" in text:
+    for at, text in muse_log_lines(lines):
+        if MUSE_REGISTERED in text:
             down_since = None
-        elif down_since is None and ("session ended" in text or "session failed" in text):
+        elif down_since is None and (
+            "session ended" in text or "session failed" in text or "Started server process" in text
+        ):
             down_since = at
     if down_since is not None and now - down_since >= stale * 60:
         return f"its link to the Muse has been down for {(now - down_since) / 60:.0f} min"
@@ -513,6 +555,8 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
         return isinstance(obs.get("connections"), dict)
     if key.startswith("daemon:"):
         return key.split(":", 1)[1] in (obs.get("daemons") or {})
+    if key.startswith("pairing:"):
+        return isinstance(obs.get("unpaired"), list)
     if key in ("backup_failed", "backup_raw"):
         return isinstance(obs.get("backup"), dict)
     fact = {
@@ -528,7 +572,7 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
 
 
 def rule_for(key: str) -> dict[str, int]:
-    for family in ("unit", "connection", "daemon"):
+    for family in ("unit", "connection", "daemon", "pairing"):
         if key.startswith(family + ":"):
             return RULES[family]
     return RULES[key]
@@ -698,6 +742,8 @@ class Host:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.container = str(config["container"])
+        # The daemons that have lost their pairing, as `daemons` last found them. None: not read.
+        self.unpaired: list[str] | None = None
         self.token = ""
         try:
             self.token = Path(config["tokenFile"]).read_text(encoding="utf-8").strip()
@@ -845,14 +891,19 @@ class Host:
                         + ("does not answer" if answer == "000" else f"answers HTTP {answer}")
                     )
 
+        # The Muse daemon's log is read whatever its state: without its pairing it may not even start.
         unit = str(config.get("museLinkUnit") or "")
-        if unit in running and not asked.get(unit):
+        self.unpaired = None
+        if unit in units:
             code, out = run(
                 ["journalctl", "-u", unit, "--since", "-4h", "-o", "short-unix", "--no-pager", "-q"],
                 timeout=20,
             )
             if code == 0:
-                asked[unit] = muse_link_trouble(out.splitlines(), now, stale)
+                lines = out.splitlines()
+                self.unpaired = [unit] if muse_unpaired(lines) else []
+                if unit in running and not asked.get(unit) and not self.unpaired:
+                    asked[unit] = muse_link_trouble(lines, now, stale)
         return asked
 
     def usage(self) -> list[dict[str, Any]] | None:
@@ -979,6 +1030,8 @@ class Host:
         if status != "running":
             return obs
         obs["daemons"] = self.daemons(units)
+        if self.unpaired is not None:
+            obs["unpaired"] = self.unpaired
 
         code, body = self.api("GET", "/api/health", timeout=8)
         obs["api"] = code == 200 and isinstance(body, dict) and body.get("status") == "ok"

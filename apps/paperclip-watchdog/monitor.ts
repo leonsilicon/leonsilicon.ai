@@ -59,6 +59,9 @@ export interface ServiceProbe {
   counts: { key: string; label: string; value: number }[];
 }
 
+/** A rule about a health check's answer: what is wrong with it, for Leon, or "" when nothing is. */
+export type Judge = (body: Record<string, unknown>, now: number) => string;
+
 export interface ServiceState {
   failures: number;
   since: number | null;
@@ -139,6 +142,92 @@ const at = (ms: number): string =>
   `<!date^${Math.floor(ms / 1000)}^{date_short_pretty} at {time}|${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC>`;
 
 const copy = (state: MonitorState): MonitorState => structuredClone(state);
+
+/**
+ * The field must say exactly this, such as a session that is "ok". A field that is gone fails too:
+ * a health check that stopped saying it proves nothing about it.
+ */
+export const says =
+  (field: string, value: string, what: string): Judge =>
+  (body) => {
+    const said = body[field];
+    if (said === value) return "";
+    return said === undefined || said === null
+      ? `its health check no longer reports ${what}`
+      : `its health check says ${what} is ${JSON.stringify(said).slice(0, 80)}`;
+  };
+
+/** The field may be absent, but must not say this. For a field an older deploy does not have yet. */
+export const neverSays =
+  (field: string, value: string, why: string): Judge =>
+  (body) =>
+    body[field] === value ? why : "";
+
+/** The field holds a time in milliseconds, and it must be this recent: the service's last piece of work. */
+export const recent =
+  (field: string, withinMs: number, what: string): Judge =>
+  (body, now) => {
+    const time = body[field];
+    if (typeof time !== "number" || !Number.isFinite(time))
+      return `its health check does not say when ${what}`;
+    return now - time <= withinMs ? "" : `${what} ${span(now - time)} ago`;
+  };
+
+/**
+ * The field holds a time in milliseconds that must stay this far ahead, such as a subscription the
+ * service renews. `when` says which answers the rule is for.
+ */
+export const ahead =
+  (
+    field: string,
+    byMs: number,
+    what: string,
+    when: (body: Record<string, unknown>) => boolean = () => true,
+  ): Judge =>
+  (body, now) => {
+    if (!when(body)) return "";
+    const time = body[field];
+    if (typeof time !== "number" || !Number.isFinite(time))
+      return `its health check does not say when ${what} runs out`;
+    if (time - now >= byMs) return "";
+    return time <= now
+      ? `${what} ran out ${span(now - time)} ago`
+      : `${what} runs out in ${span(time - now)} and is not being renewed`;
+  };
+
+/** Every rule must pass. The first that does not is the reason given. */
+export const every =
+  (...judges: Judge[]): Judge =>
+  (body, now) => {
+    for (const judge of judges) {
+      const wrong = judge(body, now);
+      if (wrong) return wrong;
+    }
+    return "";
+  };
+
+/**
+ * Reads a health check's answer: whether it passes, why not, and the counts it reports. It passes
+ * when it says neither `ok` nor `up` is false, its service's own rule holds, and every count the
+ * monitor watches is there.
+ */
+export function judged(
+  body: Record<string, unknown> | null,
+  rules: { judge?: Judge; counts?: Record<string, string> },
+  now: number,
+): Pick<ServiceProbe, "ok" | "detail" | "counts"> {
+  if (!body || body.ok === false || body.up === false)
+    return { ok: false, detail: "its health check does not say ok", counts: [] };
+  const counts: ServiceProbe["counts"] = [];
+  let missing = "";
+  for (const [key, label] of Object.entries(rules.counts ?? {})) {
+    const value = body[key];
+    if (typeof value === "number" && Number.isFinite(value)) counts.push({ key, label, value });
+    else missing ||= `its health check no longer reports its ${label}`;
+  }
+  const wrong = rules.judge?.(body, now) || missing;
+  return { ok: !wrong, detail: wrong, counts };
+}
 
 /** Reads a report as the host sent it. Anything unexpected in it is dropped. */
 export function parseReport(text: string): Report {
@@ -311,7 +400,8 @@ export function services(state: MonitorState, probes: ServiceProbe[], now: numbe
         messages.push(
           `:white_check_mark: ${probe.name} passes its health check again, after ${span(now - entry.since)}.`,
         );
-      const counts: Record<string, number> = {};
+      // A count the answer left out keeps its last value, so a rise is still seen when it is back.
+      const counts: Record<string, number> = { ...entry.counts };
       for (const count of probe.counts) {
         const before = entry.counts[count.key];
         counts[count.key] = count.value;
