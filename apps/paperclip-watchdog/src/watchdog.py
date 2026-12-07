@@ -102,6 +102,7 @@ RULES: dict[str, dict[str, int]] = {
     # An install swaps the files a minute or two before it records them.
     "plugin_files": {"alert": 5},
     "backup_failed": {"alert": 1},
+    "backup_raw": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "dump_stale": {"alert": 5},
     "dumps_large": {"alert": 1},
     # A connection Leon leaves broken is his choice, so it is repeated weekly, not daily.
@@ -215,6 +216,15 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             "The last offsite backup of Paperclip failed: "
             + str(backup.get("error") or "no reason is on record.")
             + " `journalctl -u paperclip-backup -n 30` on the server says more."
+        )
+    raw = backup.get("raw") if isinstance(backup, dict) and backup.get("ok") else None
+    if isinstance(raw, list) and raw:
+        problems["backup_raw"] = (
+            "The last offsite backup could not take a snapshot of "
+            + ", ".join(f"`{name}`" for name in raw[:5])
+            + (f" and {len(raw) - 5} more" if len(raw) > 5 else "")
+            + f", so {'it was' if len(raw) == 1 else 'they were'} copied while in use and may not "
+            "restore whole. `journalctl -u paperclip-backup -n 30` on the server says more."
         )
     dump_age = obs.get("dumpAgeHours")
     if isinstance(dump_age, (int, float)) and dump_age >= obs.get("dumpAgeLimit", 13):
@@ -635,7 +645,12 @@ class Host:
 
         backup = load_json(str(config["backupResultFile"]))
         if backup:
-            obs["backup"] = {"ok": backup.get("ok"), "error": backup.get("error"), "at": backup.get("at")}
+            obs["backup"] = {
+                "ok": backup.get("ok"),
+                "error": backup.get("error"),
+                "at": backup.get("at"),
+                "raw": backup.get("rawSqlite"),
+            }
         obs["dumpAgeLimit"] = config["dumpMaxAgeHours"]
         obs["dumpsLimit"] = config["dumpsMaxMb"]
         obs.update(self.dumps())

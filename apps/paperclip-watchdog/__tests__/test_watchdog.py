@@ -8,6 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from watchdog import (  # noqa: E402
     DEFAULT_CONFIG,
+    MINUTE,
+    RULES,
     Host,
     evaluate,
     find_problems,
@@ -247,6 +249,19 @@ class WatchdogRules(unittest.TestCase):
         self.assertIn("journalctl -u paperclip-backup", seen[1][1][0])
         self.assertIn("Recovered", seen[4][1][0])
         self.assertEqual(find_problems(healthy()), {})
+
+    def test_a_backup_that_copied_a_database_in_use_is_reported_and_repeated_weekly(self):
+        raw = healthy(backup={"ok": True, "raw": ["beeperd/state/inbox.db", "leon-plugin/slack-gateway.db"]})
+        self.assertEqual(find_problems(healthy(backup={"ok": True, "raw": []})), {})
+        problem = find_problems(raw)["backup_raw"]
+        self.assertIn("`beeperd/state/inbox.db`, `leon-plugin/slack-gateway.db`", problem)
+        self.assertIn("they were copied while in use", problem)
+        one = find_problems(healthy(backup={"ok": True, "raw": ["a.db"]}))["backup_raw"]
+        self.assertIn("it was copied while in use", one)
+        # A backup that failed says so alone: what it copied went nowhere.
+        failed = healthy(backup={"ok": False, "error": "no store", "raw": ["a.db"]})
+        self.assertEqual(list(find_problems(failed)), ["backup_failed"])
+        self.assertEqual(RULES["backup_raw"], {"alert": 1, "remind": 7 * 24 * 60 * MINUTE})
 
     def test_dumps_that_stop_or_fill_the_disk_are_reported(self):
         self.assertEqual(find_problems(healthy(dumpAgeHours=2.0, dumpsMb=2200.0)), {})

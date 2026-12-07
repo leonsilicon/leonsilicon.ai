@@ -126,6 +126,11 @@ class Backup(unittest.TestCase):
         self.live.execute("CREATE TABLE seen (ts TEXT)")
         self.live.executemany("INSERT INTO seen VALUES (?)", [(str(n),) for n in range(500)])
         self.live.commit()
+        # A database a daemon keeps only as a lock, and holds for as long as it runs.
+        (self.volume / "orca-device/state").mkdir(parents=True)
+        self.lock = sqlite3.connect(self.volume / "orca-device/state/link.lock", isolation_level=None)
+        self.lock.execute("CREATE TABLE holder (pid INTEGER)")
+        self.lock.execute("BEGIN EXCLUSIVE")
         # A socket, as the daemons leave in their state folders.
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.bind(str(self.volume / "beeperd/state/daemon.sock"))
@@ -158,6 +163,7 @@ class Backup(unittest.TestCase):
     def tearDown(self):
         backup.time.sleep = self.real_sleep
         self.live.close()
+        self.lock.close()
         self.socket.close()
         self.server.shutdown()
         self.server.server_close()
@@ -230,6 +236,8 @@ class Backup(unittest.TestCase):
         restored.close()
         self.assertEqual(manifest["whole"]["volume.tar.gz"]["sqliteSnapshots"], ["leon-plugin/slack-gateway.db"])
         self.assertEqual(manifest["whole"]["volume.tar.gz"]["sqliteTakenRaw"], [])
+        # The lock is taken as the file it is, without waiting for its holder.
+        self.assertIn("orca-device/state/link.lock", names)
 
         host = tarfile.open(fileobj=io.BytesIO(self.whole("host.tar.gz")))
         base = str(self.hostfiles).lstrip("/")

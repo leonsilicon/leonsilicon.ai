@@ -93,8 +93,10 @@ SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
 # cannot break the archive. A larger one is copied first.
 IN_MEMORY_BYTES = 32 * 1024 * 1024
 
-# Runs as the database's owner: SQLite may create the -shm and -wal files beside a database it
-# opens, and a file root created there would lock the owner out of its own database.
+# Runs as root, as the backup does: the databases lie under /var/lib/docker, which only root can
+# enter, so their owner cannot reach them from the host. SQLite may create the -shm and -wal files
+# beside a database it opens, and as root it gives them to the database's owner. A file left to
+# root there would lock the owner out of its own database, so own_side_files checks that after.
 SQLITE_SNAPSHOT = """
 import os, sqlite3, sys, tempfile, urllib.parse
 handle, path = tempfile.mkstemp(suffix=".db")
@@ -172,7 +174,9 @@ def walk(root: str, patterns: list[str]) -> Iterator[tuple[str, str, os.stat_res
 def is_sqlite(path: str, info: os.stat_result) -> bool:
     if not stat.S_ISREG(info.st_mode) or info.st_size < 100:
         return False
-    if path.endswith(SQLITE_SIDE_FILES):
+    # A lock file some programs keep as a database: what it holds is nothing, and its holder
+    # never lets a reader in.
+    if path.endswith((*SQLITE_SIDE_FILES, ".lock")):
         return False
     try:
         with open(path, "rb") as handle:
@@ -189,14 +193,31 @@ def sqlite_snapshot(path: str, info: os.stat_result) -> bytes | None:
             capture_output=True,
             timeout=120,
             check=False,
-            user=info.st_uid if os.geteuid() == 0 else None,
-            group=info.st_gid if os.geteuid() == 0 else None,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
+    finally:
+        own_side_files(path, info)
     if done.returncode != 0 or not done.stdout.startswith(SQLITE_MAGIC):
         return None
     return done.stdout
+
+
+def own_side_files(path: str, info: os.stat_result) -> list[str]:
+    """Gives a database's side files to its owner when they are not theirs. Returns those changed."""
+    changed = []
+    for suffix in SQLITE_SIDE_FILES:
+        side = path + suffix
+        try:
+            found = os.lstat(side)
+            if not stat.S_ISREG(found.st_mode):
+                continue
+            if (found.st_uid, found.st_gid) != (info.st_uid, info.st_gid):
+                os.chown(side, info.st_uid, info.st_gid)
+                changed.append(side)
+        except OSError:
+            continue
+    return changed
 
 
 def newest_dump(folder: str) -> tuple[str, float] | None:
@@ -504,6 +525,7 @@ def main() -> int:
         result.update(ok=True, set=manifest["set"], bytes=manifest["bytes"])
         result["dumpWritten"] = manifest["whole"]["db.sql.gz"]["written"]
         raw = manifest["whole"]["volume.tar.gz"]["sqliteTakenRaw"]
+        result["rawSqlite"] = raw[:20]
         print(
             f"sent {manifest['set']}: {manifest['bytes'] // 1024 // 1024} MB in "
             f"{len(manifest['files'])} parts"
