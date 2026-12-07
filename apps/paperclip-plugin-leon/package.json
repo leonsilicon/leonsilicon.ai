@@ -19,10 +19,13 @@
     "#manifest": "./manifest.ts",
     "#muse": "./muse.ts",
     "#orca-tools": "./orca-tools.ts",
+    "#paperclip-api": "./paperclip-api.ts",
+    "#plugin-install": "./plugin-install.ts",
     "#slack-client": "./slack-client.ts",
     "#slack-gateway": "./slack-gateway.ts",
     "#slack-own-thread-reply": "./slack-own-thread-reply.ts",
-    "#slack22orca": "./slack22orca.ts"
+    "#slack22orca": "./slack22orca.ts",
+    "#turn-failures": "./turn-failures.ts"
   },
   "exports": {},
   "scripts": {

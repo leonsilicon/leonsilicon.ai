@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Watches Paperclip on its host, repairs what a restart repairs, and tells Leon about the rest.
+
+A systemd timer runs one check a minute. Each check reads the state of the Paperclip container,
+its API, the Leon plugin and its Slack gateway, the host's own daemons, the disk, memory and clock,
+and the agent's model provider. `evaluate` decides from that and from what earlier checks saw. It
+has no side effects, so the rules are tested without a host.
+
+Repairs are the ones that are safe to repeat: enable a plugin that is stopped, reload a plugin
+whose gateway is broken, restart a daemon that is down, restart a container whose API has been
+dead for ten minutes. A stopped container is reported and left alone, since someone stopped it.
+
+Standard library only: the host has Python and no project environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "container": "paperclip-microvm-snda-paperclip-1",
+    "apiUrl": "http://127.0.0.1:3100",
+    "pluginKey": "leonsilicon.leon",
+    # Read from the plugin's env file when empty.
+    "companyId": "",
+    "agentId": "",
+    "units": [
+        "beeperd",
+        "muse-gadget",
+        "orca-device",
+        "cronometer",
+        "kvm-pilot",
+        "paperclip-tunnel",
+    ],
+    "tokenFile": "/etc/paperclip-watchdog/token",
+    "pauseFile": "/etc/paperclip-watchdog/paused",
+    "stateFile": "/var/lib/paperclip-watchdog/state.json",
+    # The plugin's env file on the host, for the Slack token. Found through Docker when empty.
+    "pluginEnvFile": "",
+    "slackChannel": "",
+    # The bot that reports, then the one that reports when Slack refuses the first.
+    "slackTokenNames": ["SLACK_BOT_TOKEN", "SLACK22MUSE_BOT_TOKEN"],
+    "diskPercent": 90,
+    "memoryAvailableMb": 150,
+}
+
+MINUTE = 60
+
+# How many checks in a row a problem must be seen before it is repaired or reported, and the
+# least time between two repairs of it. Checks are a minute apart.
+RULES: dict[str, dict[str, int]] = {
+    "docker_down": {"alert": 2},
+    "container_down": {"alert": 2},
+    "api_down": {"alert": 3, "act": 10, "cooldown": 60 * MINUTE},
+    "plugin_not_ready": {"alert": 4, "act": 2, "cooldown": 5 * MINUTE},
+    "gateway_unhealthy": {"alert": 5, "act": 2, "cooldown": 10 * MINUTE},
+    "gateway_unknown": {"alert": 10},
+    "unit": {"alert": 4, "act": 2, "cooldown": 10 * MINUTE},
+    "disk": {"alert": 1},
+    "memory": {"alert": 5},
+    "clock": {"alert": 10},
+    # The provider says when its limit resets, so once is enough.
+    "provider_limit": {"alert": 1, "remind": 0},
+    "turn_failures": {"alert": 1},
+    "api_key": {"alert": 3},
+    "slack_auth": {"alert": 2},
+}
+REMIND_AFTER = 24 * 60 * MINUTE
+# While one of these lasts, the gateway has no Slack connection and cannot keep what is sent.
+DEAF_PROBLEMS = {"docker_down", "container_down", "api_down", "plugin_not_ready", "slack_auth"}
+PROVIDER_LIMIT_CODES = {"provider_quota", "provider_limit_wait"}
+
+
+# --------------------------------------------------------------------------------------------
+# Deciding
+# --------------------------------------------------------------------------------------------
+
+
+def find_problems(obs: dict[str, Any]) -> dict[str, str]:
+    """What is wrong now: problem key -> one sentence for Leon."""
+    problems: dict[str, str] = {}
+
+    if obs.get("docker") is False:
+        problems["docker_down"] = "Docker is not answering on the Paperclip host."
+        return problems
+
+    container = obs.get("container")
+    if container != "running":
+        problems["container_down"] = (
+            f"The Paperclip container is {container or 'missing'}. "
+            "I leave a stopped container alone; start it with `docker compose up -d`."
+        )
+    elif obs.get("api") is False:
+        problems["api_down"] = "Paperclip's API is not answering inside its container."
+    elif obs.get("apiKey") is False:
+        problems["api_key"] = (
+            "Paperclip refuses the watchdog's API key, so I can't check or repair the plugin."
+        )
+    else:
+        plugin = obs.get("plugin")
+        gateway = obs.get("gateway")
+        if plugin != "ready":
+            problems["plugin_not_ready"] = (
+                f"The Leon plugin is {plugin or 'not answering'}, so Slack messages reach no agent."
+            )
+        elif not isinstance(gateway, dict):
+            problems["gateway_unhealthy"] = "The Leon plugin's status route is not answering."
+        else:
+            reasons = [str(reason) for reason in gateway.get("problems") or []]
+            if gateway.get("hostState") == "disposed" and not reasons:
+                reasons.append("Paperclip no longer accepts messages from the plugin worker")
+            if gateway.get("socketModeEnabled") and gateway.get("socketConnected") is False:
+                if not any("Socket Mode" in reason for reason in reasons):
+                    # The gateway reconnects by itself; this only counts when it lasts.
+                    reasons.append("Slack Socket Mode is disconnected")
+            if reasons:
+                problems["gateway_unhealthy"] = "The Slack gateway is broken: " + "; ".join(reasons) + "."
+            elif gateway.get("hostState") == "unknown":
+                problems["gateway_unknown"] = (
+                    "The Slack gateway cannot tell whether Paperclip accepts its messages."
+                )
+            failures = gateway.get("consecutiveFailures") or 0
+            last = gateway.get("lastTurn") or {}
+            if failures >= 3 and last.get("kind") != "provider_limit":
+                problems["turn_failures"] = (
+                    f"The last {failures} Slack turns failed ({last.get('kind') or 'unknown reason'})."
+                )
+
+    for name, state in sorted((obs.get("units") or {}).items()):
+        if state != "active":
+            problems[f"unit:{name}"] = f"The host daemon `{name}` is {state}."
+
+    disk = obs.get("diskPercent")
+    if isinstance(disk, (int, float)) and disk >= obs.get("diskLimit", 90):
+        problems["disk"] = f"The Paperclip host's disk is {disk:.0f}% full."
+    memory = obs.get("memoryAvailableMb")
+    if isinstance(memory, (int, float)) and memory < obs.get("memoryLimit", 150):
+        problems["memory"] = f"The Paperclip host has only {memory:.0f} MB of memory available."
+    if obs.get("clockSynced") is False:
+        problems["clock"] = "The Paperclip host's clock is not synchronised."
+
+    if obs.get("slackAuth") is False:
+        problems["slack_auth"] = (
+            "Slack refuses the Paperclip bot's token"
+            + (f" ({obs['slackAuthError']})" if obs.get("slackAuthError") else "")
+            + ", so the agent can neither hear nor answer in Slack."
+        )
+
+    limit = provider_limit(obs.get("runs"))
+    if limit is not None:
+        problems["provider_limit"] = (
+            "The agent's model provider refuses new work: its usage limit was reached."
+            + (f" The provider said: “{limit}”" if limit else "")
+            + " Paperclip retries what arrives meanwhile for a few hours, then gives up on it;"
+            + " resend those messages once the limit resets or you add credits or another provider."
+        )
+    return problems
+
+
+def provider_limit(runs: Any) -> str | None:
+    """The provider's message when the agent's newest finished run hit a usage limit, else None.
+
+    An empty string means the limit is in force but the provider's own words are not on record.
+    """
+    if not isinstance(runs, list):
+        return None
+    hint = ""
+    limited = False
+    for run in runs:  # newest first
+        if not isinstance(run, dict):
+            continue
+        status = run.get("status")
+        if status == "succeeded":
+            break
+        if run.get("errorCode") in PROVIDER_LIMIT_CODES:
+            limited = True
+            error = str(run.get("error") or "")
+            if run.get("errorCode") == "provider_quota" and error and not hint:
+                lines = [line.strip() for line in error.splitlines() if line.strip()]
+                own = [line for line in lines if not line.startswith("ACP agent reported")]
+                hint = " ".join(own or lines)[:300]
+        elif status in ("failed", "cancelled", "timed_out"):
+            # Another kind of failure came after the limit, so the limit is not what stops it now.
+            if not limited:
+                break
+    return hint if limited else None
+
+
+def rule_for(key: str) -> dict[str, int]:
+    return RULES["unit" if key.startswith("unit:") else key]
+
+
+def action_for(key: str) -> dict[str, str] | None:
+    if key == "api_down":
+        return {"kind": "restart_container"}
+    if key == "plugin_not_ready":
+        return {"kind": "enable_plugin"}
+    if key == "gateway_unhealthy":
+        return {"kind": "reload_plugin"}
+    if key.startswith("unit:"):
+        return {"kind": "restart_unit", "unit": key.split(":", 1)[1]}
+    return None
+
+
+ACTION_TEXT = {
+    "restart_container": "restarted the Paperclip container",
+    "enable_plugin": "enabled the plugin",
+    "reload_plugin": "reloaded the plugin",
+    "restart_unit": "restarted it",
+}
+
+
+def evaluate(
+    obs: dict[str, Any], state: dict[str, Any], now: float
+) -> tuple[list[dict[str, str]], list[str], dict[str, Any]]:
+    """Returns (repairs to make, messages for Leon, the state to keep)."""
+    known: dict[str, Any] = dict(state.get("problems") or {})
+    actions: list[dict[str, str]] = []
+    alerts: list[str] = []
+
+    if obs.get("paused"):
+        # Someone is working on the host. Keep what is known, do nothing.
+        return [], [], {**state, "problems": known, "checkedAt": now}
+
+    current = find_problems(obs)
+    problems: dict[str, Any] = {}
+
+    for key, text in current.items():
+        entry = dict(known.get(key) or {"since": now, "count": 0})
+        entry["count"] = int(entry.get("count", 0)) + 1
+        entry["text"] = text
+        rule = rule_for(key)
+
+        action = action_for(key)
+        if action and entry["count"] >= rule.get("act", 10**9):
+            # A container still starting is not restarted: Paperclip takes minutes to come up.
+            starting = key == "api_down" and obs.get("containerHealth") != "unhealthy"
+            last = float(entry.get("actedAt") or 0)
+            if not starting and now - last >= rule.get("cooldown", 0):
+                actions.append({**action, "problem": key})
+                entry["actedAt"] = now
+                entry["acted"] = action["kind"]
+
+        alerted = float(entry.get("alertedAt") or 0)
+        remind = rule.get("remind", REMIND_AFTER)
+        again = bool(alerted) and remind > 0 and now - alerted >= remind
+        if entry["count"] >= rule["alert"] and (not alerted or again):
+            did = ACTION_TEXT.get(str(entry.get("acted") or ""))
+            minutes = int((now - float(entry["since"])) // 60)
+            lasting = f" (for {minutes} min)" if alerted else ""
+            tried = f" I {did}, and it did not help." if did and not alerted else ""
+            alerts.append(f":warning: {text}{lasting}{tried}")
+            entry["alertedAt"] = now
+        problems[key] = entry
+
+    for key, entry in known.items():
+        if key in current:
+            continue
+        if entry.get("alertedAt"):
+            minutes = max(1, int((now - float(entry.get("since") or now)) // 60))
+            did = ACTION_TEXT.get(str(entry.get("acted") or ""))
+            how = f" after I {did}" if did else ""
+            # Slack gives up on an event it could not deliver after about five minutes.
+            lost = (
+                " Slack messages sent to the agent meanwhile may not have reached it; resend them."
+                if key in DEAF_PROBLEMS and minutes > 5
+                else ""
+            )
+            alerts.append(
+                f":white_check_mark: Recovered{how}, {minutes} min after it started: {entry.get('text', key)}{lost}"
+            )
+
+    return actions, alerts, {**state, "problems": problems, "checkedAt": now}
+
+
+# --------------------------------------------------------------------------------------------
+# Observing and acting
+# --------------------------------------------------------------------------------------------
+
+
+def run(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) -> tuple[int, str]:
+    try:
+        done = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, **(env or {})},
+            check=False,
+        )
+        return done.returncode, done.stdout.strip()
+    except (subprocess.TimeoutExpired, OSError) as err:
+        return 255, str(err)
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+class Host:
+    """The Paperclip host as the watchdog reaches it: Docker, systemd and the API in the container."""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
+        self.container = str(config["container"])
+        self.token = ""
+        try:
+            self.token = Path(config["tokenFile"]).read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        self._plugin_env: dict[str, str] | None = None
+
+    def plugin_env(self) -> dict[str, str]:
+        if self._plugin_env is None:
+            path = str(self.config.get("pluginEnvFile") or "")
+            if not path:
+                code, out = run(
+                    [
+                        "docker",
+                        "inspect",
+                        "--format",
+                        '{{range .Mounts}}{{if eq .Destination "/paperclip"}}{{.Source}}{{end}}{{end}}',
+                        self.container,
+                    ]
+                )
+                if code == 0 and out:
+                    path = os.path.join(out, "leon-plugin", "env")
+            self._plugin_env = read_env_file(path) if path else {}
+        return self._plugin_env
+
+    def setting(self, name: str, env_name: str) -> str:
+        return str(self.config.get(name) or self.plugin_env().get(env_name) or "")
+
+    def api(self, method: str, path: str, timeout: int = 20) -> tuple[int, Any]:
+        """Calls Paperclip's API from inside its container. Returns (HTTP status, parsed body)."""
+        script = (
+            'curl -sS -m "$W" -o /dev/stdout -w "\\n%{http_code}" -X "$M" '
+            '-H "Authorization: Bearer $T" -H "Content-Type: application/json" '
+            '${B:+-d "$B"} "$U"'
+        )
+        code, out = run(
+            ["docker", "exec", "-e", "T", "-e", "M", "-e", "U", "-e", "B", "-e", "W"]
+            + [self.container, "sh", "-c", script],
+            timeout=timeout + 10,
+            env={
+                "T": self.token,
+                "M": method,
+                "U": f"{self.config['apiUrl']}{path}",
+                "B": "" if method == "GET" else "{}",
+                "W": str(timeout),
+            },
+        )
+        if code != 0:
+            return 0, None
+        body, _, status = out.rpartition("\n")
+        try:
+            parsed: Any = json.loads(body) if body else None
+        except ValueError:
+            parsed = None
+        return (int(status) if status.isdigit() else 0), parsed
+
+    def observe(self) -> dict[str, Any]:
+        config = self.config
+        obs: dict[str, Any] = {
+            "paused": os.path.exists(config["pauseFile"]),
+            "diskLimit": config["diskPercent"],
+            "memoryLimit": config["memoryAvailableMb"],
+        }
+
+        usage = shutil.disk_usage("/")
+        obs["diskPercent"] = 100 * usage.used / usage.total
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    obs["memoryAvailableMb"] = int(line.split()[1]) / 1024
+        except (OSError, ValueError):
+            pass
+        code, out = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=10)
+        if code == 0 and out in ("yes", "no"):
+            obs["clockSynced"] = out == "yes"
+
+        units: dict[str, str] = {}
+        for unit in config["units"]:
+            _, state = run(["systemctl", "is-active", unit], timeout=10)
+            units[unit] = state.splitlines()[0] if state else "unknown"
+        obs["units"] = units
+
+        code, out = run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                self.container,
+            ]
+        )
+        if code != 0:
+            docker_code, _ = run(["docker", "version", "--format", "{{.Server.Version}}"])
+            obs["docker"] = docker_code == 0
+            obs["container"] = "missing" if docker_code == 0 else None
+            return obs
+        obs["docker"] = True
+        status, _, health = out.partition(" ")
+        obs["container"] = status
+        obs["containerHealth"] = health
+        if status != "running":
+            return obs
+
+        code, body = self.api("GET", "/api/health", timeout=8)
+        obs["api"] = code == 200 and isinstance(body, dict) and body.get("status") == "ok"
+        if not obs["api"]:
+            return obs
+
+        key = urllib.parse.quote(str(config["pluginKey"]))
+        company = urllib.parse.quote(self.setting("companyId", "LEON_PAPERCLIP_COMPANY_ID"))
+        agent = urllib.parse.quote(self.setting("agentId", "LEON_PAPERCLIP_AGENT_ID"))
+
+        code, body = self.api("GET", f"/api/plugins/{key}")
+        if code in (401, 403):
+            obs["apiKey"] = False
+            return obs
+        obs["plugin"] = body.get("status") if code == 200 and isinstance(body, dict) else None
+        if obs["plugin"] == "ready":
+            code, body = self.api(
+                "GET", f"/api/plugins/{key}/api/status?companyId={company}&brief=1"
+            )
+            gateway = body.get("gateway") if code == 200 and isinstance(body, dict) else None
+            obs["gateway"] = gateway if isinstance(gateway, dict) else None
+
+        if company and agent:
+            code, body = self.api(
+                "GET", f"/api/companies/{company}/heartbeat-runs?agentId={agent}&limit=20"
+            )
+            if code == 200 and isinstance(body, list):
+                obs["runs"] = [
+                    {
+                        "status": run_.get("status"),
+                        "errorCode": run_.get("errorCode"),
+                        "error": run_.get("error"),
+                    }
+                    for run_ in body
+                    if isinstance(run_, dict)
+                ]
+        return obs
+
+    def act(self, action: dict[str, str]) -> str:
+        kind = action["kind"]
+        key = urllib.parse.quote(str(self.config["pluginKey"]))
+        if kind == "enable_plugin":
+            code, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=60)
+            return f"enable plugin -> HTTP {code}"
+        if kind == "reload_plugin":
+            first, _ = self.api("POST", f"/api/plugins/{key}/disable", timeout=60)
+            # Paperclip's file watcher must settle while the plugin is disabled.
+            time.sleep(3)
+            second = 0
+            for _ in range(5):
+                second, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=60)
+                if second == 200:
+                    break
+                time.sleep(3)
+            return f"reload plugin -> disable HTTP {first}, enable HTTP {second}"
+        if kind == "restart_unit":
+            code, out = run(["systemctl", "restart", action["unit"]], timeout=90)
+            return f"restart {action['unit']} -> {code} {out}"
+        if kind == "restart_container":
+            code, out = run(["docker", "restart", "-t", "60", self.container], timeout=180)
+            return f"restart container -> {code} {out}"
+        return f"unknown action {kind}"
+
+    def slack(self, token: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"https://slack.com/api/{method}",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                body = json.load(response)
+                return body if isinstance(body, dict) else {}
+        except (urllib.error.URLError, OSError, ValueError) as err:
+            return {"ok": False, "error": f"unreachable: {err}", "unreachable": True}
+
+    def slack_auth(self) -> tuple[bool | None, str]:
+        """Whether Slack accepts the Paperclip bot's token. None when Slack could not be asked."""
+        names = self.config["slackTokenNames"]
+        token = self.plugin_env().get(names[0], "") if names else ""
+        if not token:
+            return None, ""
+        body = self.slack(token, "auth.test", {})
+        if body.get("unreachable"):
+            return None, ""
+        return bool(body.get("ok")), str(body.get("error") or "")
+
+    def notify(self, text: str) -> bool:
+        channel = self.setting("slackChannel", "AUTODEPLOY_SLACK_CHANNEL")
+        if not channel:
+            return False
+        for name in self.config["slackTokenNames"]:
+            token = self.plugin_env().get(name, "")
+            if not token:
+                continue
+            body = self.slack(
+                token,
+                "chat.postMessage",
+                {"channel": channel, "text": f"*Paperclip watchdog*\n{text}", "unfurl_links": False},
+            )
+            if body.get("ok"):
+                return True
+        return False
+
+
+def load_json(path: str) -> dict[str, Any]:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path: str, value: dict[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, indent=1), encoding="utf-8")
+    os.chmod(temp, 0o600)
+    temp.replace(target)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--config", default="/etc/paperclip-watchdog/config.json")
+    parser.add_argument(
+        "--status", action="store_true", help="print what a check sees; repair and report nothing"
+    )
+    parser.add_argument("--test-alert", action="store_true", help="send Leon a test message")
+    args = parser.parse_args()
+
+    config = {**DEFAULT_CONFIG, **load_json(args.config)}
+    host = Host(config)
+    if args.test_alert:
+        sent = host.notify(":white_check_mark: Test message. Alerts from the Paperclip host reach you here.")
+        print("sent" if sent else "could not send")
+        return 0 if sent else 1
+
+    obs = host.observe()
+    state = load_json(config["stateFile"])
+    now = time.time()
+
+    # Slack is asked about the bot's token every quarter of an hour, and the answer kept between.
+    auth = dict(state.get("slackAuth") or {})
+    if args.status or now - float(auth.get("at") or 0) >= 15 * MINUTE:
+        ok, error = host.slack_auth()
+        if ok is not None:
+            auth = {"at": now, "ok": ok, "error": error}
+    if "ok" in auth:
+        obs["slackAuth"] = bool(auth["ok"])
+        obs["slackAuthError"] = str(auth.get("error") or "")
+
+    if args.status:
+        problems = find_problems(obs)
+        obs.pop("runs", None)
+        print(json.dumps({"observed": obs, "problems": problems}, indent=1))
+        return 0
+
+    actions, alerts, new_state = evaluate(obs, state, now)
+    new_state["slackAuth"] = auth
+    for action in actions:
+        print(host.act(action), flush=True)
+
+    # Messages that could not be sent wait for the next check.
+    pending = [str(text) for text in state.get("pendingAlerts") or []] + alerts
+    unsent: list[str] = []
+    for index, text in enumerate(pending):
+        print(text, flush=True)
+        if not host.notify(text):
+            unsent = pending[index:]
+            print("could not reach Slack; will retry", file=sys.stderr)
+            break
+    new_state["pendingAlerts"] = unsent[-20:]
+    save_json(config["stateFile"], new_state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

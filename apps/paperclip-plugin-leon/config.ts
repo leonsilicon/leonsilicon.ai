@@ -74,6 +74,8 @@ export interface LeonPluginConfig {
   autodeployToken: string;
   autodeploySlackChannel: string;
   paperclipApiUrl: string;
+  /** A board API key of an instance admin. Reads run results and reloads the plugin. */
+  paperclipApiKey: string;
 }
 
 export function parseEnvFile(filePath: string): Record<string, string> {
@@ -318,5 +320,6 @@ export async function loadConfig(
     autodeployToken: await secret("autodeployToken", "AUTODEPLOY_TOKEN"),
     autodeploySlackChannel: pick("autodeploySlackChannel", "AUTODEPLOY_SLACK_CHANNEL"),
     paperclipApiUrl: pick("paperclipApiUrl", "PAPERCLIP_API_URL") || "http://127.0.0.1:3100",
+    paperclipApiKey: await secret("paperclipApiKey", "LEON_PAPERCLIP_API_KEY"),
   };
 }

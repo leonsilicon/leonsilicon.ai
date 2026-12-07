@@ -187,6 +187,9 @@
         "vite-plus": "catalog:",
       },
     },
+    "apps/paperclip-watchdog": {
+      "name": "@-apps/paperclip-watchdog",
+    },
     "apps/slack-as-leon": {
       "name": "@-apps/slack-as-leon",
       "dependencies": {
@@ -1023,6 +1026,8 @@
     "@-apps/orcahermes-reference": ["@-apps/orcahermes-reference@workspace:apps/orcahermes-reference"],
 
     "@-apps/paperclip-plugin-leon": ["@-apps/paperclip-plugin-leon@workspace:apps/paperclip-plugin-leon"],
+
+    "@-apps/paperclip-watchdog": ["@-apps/paperclip-watchdog@workspace:apps/paperclip-watchdog"],
 
     "@-apps/slack-as-leon": ["@-apps/slack-as-leon@workspace:apps/slack-as-leon"],
 

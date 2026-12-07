@@ -73,24 +73,26 @@ CI deploys the Cloudflare Workers (see Deploying). Its credentials are in the Gi
 
 **Ship by pushing.** A finished, tested change to anything the workflow deploys is committed and pushed to `main`; that is the deploy (Leon's rule, 2026-11-23). Don't deploy it by hand: production then drifts from `main`, and the next push deploys `main` over it. The commands below, and Actions → Deploy with `all` or a list of Workers, are for recovering when a push can't deploy. Hermes plugins ship the same way, through their [mirrors](#hermes-plugin-mirrors). Everything else in the table is still deployed by hand, and its changes are committed and pushed too, so `main` matches what runs.
 
-| What                          | Command                                                                                                                                          |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `leonsilicon.ai` landing page | Automatic on push to `main`; by hand `vpr -w deploy:landing`                                                                                     |
-| `slack-as-leon` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack-as-leon`                                                                               |
-| `slack22linear` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack22linear`                                                                               |
-| `autolinear` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:autolinear` (after `slack22linear` when `/adopt` changes)                                    |
-| `dailylinear` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:dailylinear` (with `slack22linear` when day projects change)                                 |
-| `gmail2slack` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:gmail2slack`                                                                                 |
-| `cronometer` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:cronometer`                                                                                  |
-| Cronometer server (Paperclip) | By hand: `apps/cronometer/_deploy-cronometer-host.sh`; see [its README](apps/cronometer/README.md#deploy)                                        |
-| `kvm-pilot` Worker            | Automatic on push to `main`; by hand `vpr -w deploy:kvm-pilot`                                                                                   |
-| kvm-pilot server (Paperclip)  | By hand: `apps/kvm-pilot/_deploy-kvm-pilot-host.sh`; see [its README](apps/kvm-pilot/README.md#deploy)                                           |
-| `grok-bot-roster` Worker      | Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster`. Its sign-in lives in KV; see [its README](apps/grok-bot-roster/README.md)  |
-| Hermes skills                 | Install a skill from its repository path. See [Hermes skills](#hermes-skills).                                                                   |
-| Hermes plugins                | Automatic on push to `main`: the mirrors publish, then CI has [autodeploy](apps/hermes-plugin-autodeploy/README.md) install them on Hermes Cloud |
-| Beeper inbox (Hermes Cloud)   | `vpr -w build:beeperd`, then upload and install; see [its README](apps/beeperd/README.md#build-and-deploy)                                       |
-| Beeper inbox extensions       | Part of the Beeper inbox release above                                                                                                           |
-| Todoist Automations           | Automatic on every Deploy run; by hand `vpx _todoist-automations push --yes`                                                                     |
+| What                          | Command                                                                                                                                                  |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `leonsilicon.ai` landing page | Automatic on push to `main`; by hand `vpr -w deploy:landing`                                                                                             |
+| `slack-as-leon` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack-as-leon`                                                                                       |
+| `slack22linear` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack22linear`                                                                                       |
+| `autolinear` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:autolinear` (after `slack22linear` when `/adopt` changes)                                            |
+| `dailylinear` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:dailylinear` (with `slack22linear` when day projects change)                                         |
+| `gmail2slack` Worker          | Automatic on push to `main`; by hand `vpr -w deploy:gmail2slack`                                                                                         |
+| `cronometer` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:cronometer`                                                                                          |
+| Paperclip plugin              | By hand: `apps/paperclip-plugin-leon/_deploy-paperclip-plugin.sh`, never by copying files; see [its README](apps/paperclip-plugin-leon/README.md#deploy) |
+| Paperclip watchdog (host)     | By hand: `apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh`; see [its README](apps/paperclip-watchdog/README.md#deploy)                             |
+| Cronometer server (Paperclip) | By hand: `apps/cronometer/_deploy-cronometer-host.sh`; see [its README](apps/cronometer/README.md#deploy)                                                |
+| `kvm-pilot` Worker            | Automatic on push to `main`; by hand `vpr -w deploy:kvm-pilot`                                                                                           |
+| kvm-pilot server (Paperclip)  | By hand: `apps/kvm-pilot/_deploy-kvm-pilot-host.sh`; see [its README](apps/kvm-pilot/README.md#deploy)                                                   |
+| `grok-bot-roster` Worker      | Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster`. Its sign-in lives in KV; see [its README](apps/grok-bot-roster/README.md)          |
+| Hermes skills                 | Install a skill from its repository path. See [Hermes skills](#hermes-skills).                                                                           |
+| Hermes plugins                | Automatic on push to `main`: the mirrors publish, then CI has [autodeploy](apps/hermes-plugin-autodeploy/README.md) install them on Hermes Cloud         |
+| Beeper inbox (Hermes Cloud)   | `vpr -w build:beeperd`, then upload and install; see [its README](apps/beeperd/README.md#build-and-deploy)                                               |
+| Beeper inbox extensions       | Part of the Beeper inbox release above                                                                                                                   |
+| Todoist Automations           | Automatic on every Deploy run; by hand `vpx _todoist-automations push --yes`                                                                             |
 
 The service Worker tasks build `www/` before deploying and need Infisical access for their configuration. The landing page deploy needs Cloudflare credentials. The retired Mac mini Orca bridge keeps its deploy script for reference.
 

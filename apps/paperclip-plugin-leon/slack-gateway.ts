@@ -15,6 +15,7 @@ import {
 import { attributedReply, CodexRelay, extractThreadReply, isCodexPost } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID, TOOL_NAMES } from "#constants";
+import { PaperclipApi } from "#paperclip-api";
 import {
   markdownToSlack,
   SlackFileShareUnconfirmedError,
@@ -24,6 +25,19 @@ import {
   type SlackFileShare,
   type SocketEnvelope,
 } from "#slack-client";
+import {
+  classifyTurnFailure,
+  failedNotice,
+  FOLLOW_WINDOW_SECONDS,
+  HOST_DISPOSED_MESSAGE,
+  providerLimitHint,
+  queuedNotice,
+  RESEND_WINDOW_SECONDS,
+  resendDelaySeconds,
+  TurnRunError,
+  waitingNotice,
+  type TurnFailure,
+} from "#turn-failures";
 
 export interface SlackTurnContext {
   platform: "slack";
@@ -85,7 +99,95 @@ export interface SlackGatewayHooks {
     turn: SlackTurnContext,
     finalText: string,
   ) => Promise<{ handled: boolean; postedTs?: string }>;
+  /**
+   * Show a notice on the Task Progress card while it has no answer, or clear it with null.
+   * Resolves to whether the card is showing the notice.
+   */
+  onTaskTurnNotice?: (turn: SlackTurnContext, notice: string | null) => Promise<boolean>;
 }
+
+/** Timings the gateway runs on. Tests shorten them. */
+export interface SlackGatewayTiming {
+  /** How often an in-flight run is checked over Paperclip's REST API. */
+  runPollMs: number;
+  /** How long a stored terminal result waits for the run's own final event. */
+  runEventGraceMs: number;
+  /** How long a turn holds its conversation before the run is followed in the background. */
+  inTurnCapMs: number;
+  /** Without the REST API, how long a run may stay silent before its outcome counts as lost. */
+  silentRunMs: number;
+  /** How often queued and followed turns are checked. */
+  followTickMs: number;
+  /** How long after a run ends Paperclip may still create its retry. */
+  retryAppearsWithinMs: number;
+  /** How often the plugin host is probed, after the probes at startup. */
+  hostProbeMs: number;
+  /** When the plugin host is probed after startup. */
+  startupProbesMs: number[];
+  /** The least time between two "waiting" messages in one conversation. */
+  waitingNoticeGapMs: number;
+}
+
+const DEFAULT_TIMING: SlackGatewayTiming = {
+  runPollMs: 10_000,
+  runEventGraceMs: 3_000,
+  inTurnCapMs: 45 * 60_000,
+  silentRunMs: 30 * 60_000,
+  followTickMs: 10_000,
+  retryAppearsWithinMs: 45_000,
+  // Host services are disposed when a worker is bounced, which the startup probes catch. The
+  // later ones are a backstop, and each leaves an error line in Paperclip's log, so they are rare.
+  hostProbeMs: 5 * 60_000,
+  // Paperclip disposes a bounced worker's host services just after the worker starts.
+  startupProbesMs: [3_000, 15_000],
+  waitingNoticeGapMs: 30 * 60_000,
+};
+
+/** Everything a Slack turn needs to run, and to deliver its reply after a restart. */
+interface SlackTurnRequest {
+  convKey: string;
+  turnContext: SlackTurnContext;
+  fileReplyThread?: SlackReplyThread;
+  event: Record<string, unknown>;
+  initialFiles: unknown[];
+  autolinearPrefix: string;
+  replyFlat: boolean;
+  reportRoute: string;
+  trackReaction: boolean;
+}
+
+/** How the run a turn started has ended, as far as the turn itself waits for it. */
+type RunResult =
+  | { kind: "succeeded"; finalText: string }
+  | { kind: "ended"; status: string; error: string; errorCode: string }
+  // Still running when the turn stopped holding its conversation.
+  | { kind: "detached" };
+
+interface TurnRow {
+  turn_id: string;
+  conv_key: string;
+  channel: string;
+  ts: string;
+  started_at: number;
+  status: string;
+  run_id: string | null;
+  payload: string | null;
+  attempts: number;
+  noticed: number;
+  failure_kind: string | null;
+  last_error: string | null;
+}
+
+/** `active_turns.noticed` bits: what the owner has been shown about a turn that isn't done. */
+const NOTICED_REACTION = 1;
+const NOTICED_MESSAGE = 2;
+const NOTICED_CARD = 4;
+
+/** A session ID no plugin session has. Sending to it tests the plugin host without waking an agent. */
+const HOST_PROBE_SESSION_ID = "00000000-0000-4000-8000-000000000000";
+
+const TURN_COLUMNS =
+  "turn_id, conv_key, channel, ts, started_at, status, run_id, payload, attempts, noticed, failure_kind, last_error";
 
 interface AutoJoinState {
   members: Record<string, string[]>;
@@ -101,6 +203,37 @@ interface ActiveSlackTurn {
   context: SlackTurnContext;
   fileReplyThread?: SlackReplyThread;
   fileShares: Map<string, Promise<SlackFileShare>>;
+}
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function parseTurnRequest(payload: string | null): SlackTurnRequest | null {
+  if (!payload) return null;
+  try {
+    const parsed = JSON.parse(payload) as Partial<SlackTurnRequest>;
+    if (!parsed.convKey || !parsed.turnContext?.chat_id || !parsed.turnContext.message_id) {
+      return null;
+    }
+    return {
+      convKey: parsed.convKey,
+      turnContext: parsed.turnContext,
+      fileReplyThread: parsed.fileReplyThread,
+      event: parsed.event ?? {},
+      initialFiles: Array.isArray(parsed.initialFiles) ? parsed.initialFiles : [],
+      autolinearPrefix: parsed.autolinearPrefix ?? "",
+      replyFlat: Boolean(parsed.replyFlat),
+      reportRoute: parsed.reportRoute ?? "existing",
+      trackReaction: Boolean(parsed.trackReaction),
+    };
+  } catch {
+    return null;
+  }
 }
 
 const UNSEEN_KEEP_MS = 120_000;
@@ -131,11 +264,39 @@ export class SlackGateway {
   private turnsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private mostRecentTurn: SlackTurnContext | undefined;
   private settledLostTurnsCount = 0;
+  private readonly api: PaperclipApi;
+  private readonly timing: SlackGatewayTiming;
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private followTimer: ReturnType<typeof setInterval> | null = null;
+  private hostProbeTimer: ReturnType<typeof setInterval> | null = null;
+  private followBusy = false;
+  private stopped = false;
+  private closed = false;
+  /** Ends each wait for a run that is still in flight. */
+  private readonly runWaits = new Set<(reason: Error) => void>();
+  /** Whether Paperclip accepts messages from this worker. A bounced worker can be left unable to. */
+  private hostState: "unknown" | "ok" | "disposed" = "unknown";
+  private hostCheckedAt = 0;
+  private selfReloadRequestedAt = 0;
+  private lastTurn: { at: number; ok: boolean; kind?: string } | null = null;
+  private consecutiveFailures = 0;
+  private readonly lastWaitingNoticeAt = new Map<string, number>();
+  private readonly startedAt = Date.now();
 
-  constructor(opts: { ctx: PluginContext; config: LeonPluginConfig; hooks: SlackGatewayHooks }) {
+  constructor(opts: {
+    ctx: PluginContext;
+    config: LeonPluginConfig;
+    hooks: SlackGatewayHooks;
+    timing?: Partial<SlackGatewayTiming>;
+  }) {
     this.ctx = opts.ctx;
     this.config = opts.config;
     this.hooks = opts.hooks;
+    this.timing = { ...DEFAULT_TIMING, ...opts.timing };
+    this.api = new PaperclipApi({
+      baseUrl: opts.config.paperclipApiUrl,
+      apiKey: opts.config.paperclipApiKey,
+    });
     this.slack = new SlackWebClient(opts.config.slackBotToken);
     this.inviterSlack = opts.config.slackAutoJoinUserToken
       ? new SlackWebClient(opts.config.slackAutoJoinUserToken)
@@ -164,7 +325,39 @@ export class SlackGateway {
         conv_key TEXT PRIMARY KEY,
         settled_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS seen_messages (
+        message_key TEXT PRIMARY KEY,
+        seen_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS gateway_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    // A turn outlives the worker that started it: its request is kept so it can be sent again, and
+    // its run so the reply can still be delivered.
+    const turnColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(active_turns)").all() as { name: string }[]).map(
+        (column) => column.name,
+      ),
+    );
+    for (const [name, definition] of [
+      ["run_id", "TEXT"],
+      ["payload", "TEXT"],
+      ["attempts", "INTEGER NOT NULL DEFAULT 0"],
+      ["next_check_at", "INTEGER"],
+      ["noticed", "INTEGER NOT NULL DEFAULT 0"],
+      ["failure_kind", "TEXT"],
+      ["last_error", "TEXT"],
+      ["updated_at", "INTEGER"],
+    ] as const) {
+      if (!turnColumns.has(name)) {
+        this.db.exec(`ALTER TABLE active_turns ADD COLUMN ${name} ${definition}`);
+      }
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS active_turns_status ON active_turns(status)");
 
     const autoJoinDir = path.join(opts.config.dataDir, "slack-auto-join");
     mkdirSync(autoJoinDir, { recursive: true, mode: 0o700 });
@@ -205,11 +398,47 @@ export class SlackGateway {
   }
 
   status(): Record<string, unknown> {
+    const count = (status: string): number =>
+      this.stopped
+        ? 0
+        : (
+            this.db
+              .prepare("SELECT COUNT(*) AS n FROM active_turns WHERE status = ?")
+              .get(status) as { n: number }
+          ).n;
+    const iso = (at: number): string | null => (at ? new Date(at).toISOString() : null);
+    const problems: string[] = [];
+    if (this.hostState === "disposed") {
+      problems.push("Paperclip no longer accepts messages from this worker; reload the plugin");
+    }
+    const socketDownMs = this.socket?.disconnectedSince
+      ? Date.now() - this.socket.disconnectedSince
+      : 0;
+    if (socketDownMs > 90_000) {
+      problems.push(
+        `Slack Socket Mode has been disconnected for ${Math.round(socketDownMs / 1000)}s`,
+      );
+    }
     return {
+      healthy: problems.length === 0,
+      problems,
       slackConfigured: Boolean(this.config.slackBotToken),
       socketModeEnabled: this.config.slackSocketModeEnabled,
       socketConnected: this.socket?.connected ?? false,
+      socketConnectedAt: iso(this.socket?.connectedAt ?? 0),
+      socketReconnects: this.socket?.reconnects ?? 0,
+      lastSlackEventAt: iso(this.socket?.lastEnvelopeAt ?? 0),
+      hostState: this.hostState,
+      hostCheckedAt: iso(this.hostCheckedAt),
+      selfReloadRequestedAt: iso(this.selfReloadRequestedAt),
+      paperclipApiConfigured: this.api.available(),
+      startedAt: iso(this.startedAt),
       activeTurns: this.activeTurnsByRun.size,
+      queuedTurns: count("queued"),
+      followedTurns: count("following"),
+      lastTurn: this.lastTurn && { ...this.lastTurn, at: iso(this.lastTurn.at) },
+      consecutiveFailures: this.consecutiveFailures,
+      providerLimit: this.getState("provider_limit"),
       settledLostTurnsAtBoot: this.settledLostTurnsCount,
       codexRelayRunning: Boolean(this.codexRelay),
     };
@@ -266,10 +495,16 @@ export class SlackGateway {
   }
 
   start(): void {
-    // slack_lost_turns: settle any interrupted turns left over from a prior crash/restart
+    this.stopped = false;
+    // slack_lost_turns: pick up the turns a previous worker left unfinished
     if (!this.isDisabled("slack_lost_turns")) {
-      this.settleInterruptedTurnsAtBoot();
+      this.settleTurnsAtBoot();
     }
+    this.db.prepare("DELETE FROM seen_messages WHERE seen_at < ?").run(nowSeconds() - 14 * 86_400);
+    // A new worker has a fresh plugin host, so queued messages need not wait out their backoff.
+    this.db
+      .prepare("UPDATE active_turns SET next_check_at = ? WHERE status = 'queued'")
+      .run(nowSeconds());
     this.codexRelay?.start();
 
     if (this.socket) {
@@ -279,6 +514,18 @@ export class SlackGateway {
         "info",
         "slack-gateway: Socket Mode disabled (slackSocketModeEnabled=false); tools & HTTP APIs ready",
       );
+    }
+
+    this.followTimer = setInterval(() => void this.followDueTurns(), this.timing.followTickMs);
+    this.followTimer.unref?.();
+    this.later(1_000, () => void this.followDueTurns());
+
+    if (this.config.companyId) {
+      for (const delayMs of this.timing.startupProbesMs) {
+        this.later(delayMs, () => void this.probeHost());
+      }
+      this.hostProbeTimer = setInterval(() => void this.probeHost(), this.timing.hostProbeMs);
+      this.hostProbeTimer.unref?.();
     }
 
     if (
@@ -299,47 +546,163 @@ export class SlackGateway {
   }
 
   stop(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stopped = true;
+    for (const abort of this.runWaits) abort(new Error("Slack gateway stopped"));
+    this.runWaits.clear();
     this.socket?.stop();
     this.codexRelay?.stop();
     if (this.autoJoinTimer) clearInterval(this.autoJoinTimer);
     if (this.turnsHeartbeatTimer) clearInterval(this.turnsHeartbeatTimer);
+    if (this.followTimer) clearInterval(this.followTimer);
+    if (this.hostProbeTimer) clearInterval(this.hostProbeTimer);
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    // Turns still running stay recorded as such; the next worker picks them up.
     this.db.close();
   }
 
-  private settleInterruptedTurnsAtBoot(): void {
+  /** Resolves once the turns started so far have finished. */
+  async settled(): Promise<void> {
+    await Promise.allSettled(this.conversationChains.values());
+  }
+
+  private later(delayMs: number, run: () => void): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (!this.stopped) run();
+    }, delayMs);
+    timer.unref?.();
+    this.timers.add(timer);
+  }
+
+  private getTurn(turnId: string): TurnRow | undefined {
+    if (this.stopped) return undefined;
+    return this.db
+      .prepare(`SELECT ${TURN_COLUMNS} FROM active_turns WHERE turn_id = ?`)
+      .get(turnId) as TurnRow | undefined;
+  }
+
+  private setTurn(turnId: string, fields: Record<string, string | number | null>): void {
+    if (this.stopped) return;
+    const names = Object.keys(fields);
+    this.db
+      .prepare(
+        `UPDATE active_turns SET ${names.map((name) => `${name} = ?`).join(", ")}, updated_at = ? WHERE turn_id = ?`,
+      )
+      .run(...names.map((name) => fields[name] ?? null), nowSeconds(), turnId);
+  }
+
+  private getState(key: string): Record<string, unknown> | null {
+    if (this.stopped) return null;
+    const row = this.db.prepare("SELECT value FROM gateway_state WHERE key = ?").get(key) as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  private setState(key: string, value: Record<string, unknown> | null): void {
+    if (this.stopped) return;
+    if (value === null) {
+      this.db.prepare("DELETE FROM gateway_state WHERE key = ?").run(key);
+      return;
+    }
+    this.db
+      .prepare("INSERT OR REPLACE INTO gateway_state(key, value, updated_at) VALUES (?, ?, ?)")
+      .run(key, JSON.stringify(value), nowSeconds());
+  }
+
+  /**
+   * A turn recorded as running belonged to a worker that is gone. If its run was started, the run
+   * kept going and its reply is delivered when it ends. If no run was started, nothing has acted
+   * and the message is sent again. Otherwise the conversation is told a turn was interrupted.
+   */
+  private settleTurnsAtBoot(): void {
     const stale = this.db
-      .prepare("SELECT turn_id, conv_key, channel, ts FROM active_turns WHERE status = 'running'")
-      .all() as { turn_id: string; conv_key: string; channel: string; ts: string }[];
+      .prepare(`SELECT ${TURN_COLUMNS} FROM active_turns WHERE status = 'running'`)
+      .all() as unknown as TurnRow[];
     if (!stale.length) return;
-    const now = Math.floor(Date.now() / 1000);
+    const now = nowSeconds();
     for (const row of stale) {
-      this.db
-        .prepare("UPDATE active_turns SET status = 'interrupted' WHERE turn_id = ?")
-        .run(row.turn_id);
+      const request = parseTurnRequest(row.payload);
+      const where = `${row.turn_id} (${row.channel}/${row.ts})`;
+      if (request && row.run_id && this.api.available()) {
+        this.setTurn(row.turn_id, { status: "following", next_check_at: now });
+        this.log("info", `slack-lost-turns: following run ${row.run_id} of Slack turn ${where}`);
+        continue;
+      }
+      if (request && !row.run_id) {
+        this.setTurn(row.turn_id, {
+          status: "queued",
+          next_check_at: now,
+          failure_kind: "host_unavailable",
+          last_error: "the gateway restarted before the agent was started",
+        });
+        this.log("info", `slack-lost-turns: sending Slack turn ${where} again`);
+        continue;
+      }
       this.db
         .prepare(
           "INSERT OR REPLACE INTO pending_recovery_notes(conv_key, settled_at) VALUES (?, ?)",
         )
         .run(row.conv_key, now);
-      this.log(
-        "info",
-        `slack-lost-turns: lost Slack turn ${row.turn_id} (${row.channel}/${row.ts}) settled as interrupted`,
-      );
+      if (request) {
+        this.later(0, () => {
+          void this.failTurn(
+            row.turn_id,
+            request,
+            {
+              kind: "outcome_unknown",
+              resend: false,
+              detail: "the gateway restarted while the agent was working",
+            },
+            { status: "interrupted" },
+          );
+        });
+      } else {
+        this.setTurn(row.turn_id, { status: "interrupted" });
+      }
+      this.log("info", `slack-lost-turns: lost Slack turn ${where} settled as interrupted`);
     }
     this.settledLostTurnsCount = stale.length;
   }
 
-  private consumeRecoveryNote(convKey: string): string | null {
+  private pendingRecoveryNote(convKey: string): string | null {
     const row = this.db
       .prepare("SELECT settled_at FROM pending_recovery_notes WHERE conv_key = ?")
       .get(convKey);
-    if (!row) return null;
-    this.db.prepare("DELETE FROM pending_recovery_notes WHERE conv_key = ?").run(convKey);
-    return LOST_TURN_NOTE;
+    return row ? LOST_TURN_NOTE : null;
   }
 
-  private async reportActiveTurns(): Promise<void> {
-    if (!this.config.autolinearToken) return;
+  /** Record a Slack message as received. False when it already was, e.g. redelivered after a restart. */
+  private firstSighting(messageKey: string): boolean {
+    const result = this.db
+      .prepare("INSERT OR IGNORE INTO seen_messages(message_key, seen_at) VALUES (?, ?)")
+      .run(messageKey, nowSeconds());
+    return Number(result.changes) > 0;
+  }
+
+  /** Run a turn after the turns already waiting in its conversation. */
+  private enqueueTurn(convKey: string, run: () => Promise<void>): Promise<void> {
+    const prev = this.conversationChains.get(convKey) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(run);
+    this.conversationChains.set(convKey, next);
+    void next
+      .catch(() => {})
+      .then(() => {
+        if (this.conversationChains.get(convKey) === next) this.conversationChains.delete(convKey);
+      });
+    return next;
+  }
+
+  async reportActiveTurns(): Promise<void> {
+    if (!this.config.autolinearToken || this.stopped) return;
     const now = Date.now();
     const runningChats: string[] = [];
     for (const [chat, seenAt] of this.activeTurnChats.entries()) {
@@ -348,6 +711,14 @@ export class SlackGateway {
       } else {
         runningChats.push(chat);
       }
+    }
+    // A message that is queued, or waiting on Paperclip's own retry, is still this gateway's to
+    // answer. Reporting it keeps Autolinear from asking for the turn to be picked up again.
+    const waiting = this.db
+      .prepare("SELECT DISTINCT channel FROM active_turns WHERE status IN ('queued', 'following')")
+      .all() as { channel: string }[];
+    for (const { channel } of waiting) {
+      if (!runningChats.includes(channel)) runningChats.push(channel);
     }
     const base = this.config.autolinearUrl.replace(/\/intake\/?$/, "");
     try {
@@ -610,6 +981,8 @@ export class SlackGateway {
     for (const [k, t] of this.recentInbound) {
       if (now - t > UNSEEN_KEEP_MS) this.recentInbound.delete(k);
     }
+    // Slack redelivers an event it saw no acknowledgement for, which a restart can cause.
+    if (!this.firstSighting(dedupKey)) return;
 
     // 2. Capture replies in tracked agent threads (Codex, Muse, Orca) before mention/bot filters
     const reply = extractThreadReply(event, team);
@@ -821,24 +1194,19 @@ export class SlackGateway {
     };
 
     // Serialize turns per Slack conversation cleanly
-    const prev = this.conversationChains.get(convKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(() =>
-        this.executePaperclipTurn({
-          convKey,
-          turnContext,
-          fileReplyThread,
-          event,
-          initialFiles,
-          autolinearPrefix,
-          replyFlat,
-          reportRoute,
-          trackReaction,
-        }),
-      );
-    this.conversationChains.set(convKey, next);
-    await next;
+    await this.enqueueTurn(convKey, () =>
+      this.executePaperclipTurn({
+        convKey,
+        turnContext,
+        fileReplyThread,
+        event,
+        initialFiles,
+        autolinearPrefix,
+        replyFlat,
+        reportRoute,
+        trackReaction,
+      }),
+    );
   }
 
   private async runAutolinearIntake(
@@ -919,50 +1287,40 @@ export class SlackGateway {
     return session.sessionId;
   }
 
-  private async executePaperclipTurn(opts: {
-    convKey: string;
-    turnContext: SlackTurnContext;
-    fileReplyThread?: SlackReplyThread;
-    event: Record<string, unknown>;
-    initialFiles: unknown[];
-    autolinearPrefix: string;
-    replyFlat: boolean;
-    reportRoute: string;
-    trackReaction: boolean;
-  }): Promise<void> {
-    const {
-      convKey,
-      turnContext,
-      fileReplyThread,
-      event,
-      initialFiles,
-      autolinearPrefix,
-      replyFlat,
-      reportRoute,
-      trackReaction,
-    } = opts;
+  private async executePaperclipTurn(
+    request: SlackTurnRequest,
+    resume?: { turnId: string; attempt: number },
+  ): Promise<void> {
+    const { convKey, turnContext, fileReplyThread, event, initialFiles, autolinearPrefix } =
+      request;
+    const { reportRoute } = request;
     const { chat_id: channel, message_id: ts, thread_id: threadTs } = turnContext;
+    const attempt = resume?.attempt ?? 0;
+    const turnId = resume?.turnId ?? `${convKey}:${ts}:${Date.now()}`;
 
     if (!this.config.companyId || !this.config.agentId) {
       this.log("error", "slack-gateway: companyId or agentId not configured");
-      if (trackReaction) {
-        await this.slack.removeReaction(channel, ts, "eyes");
-        await this.slack.addReaction(channel, ts, "x");
+      if (resume) {
+        this.setTurn(turnId, { status: "failed", payload: null, last_error: "not configured" });
       }
+      await this.setReaction(request, "failed");
       return;
     }
 
-    const turnId = `${convKey}:${ts}:${Date.now()}`;
-    this.db
-      .prepare(
-        "INSERT OR REPLACE INTO active_turns(turn_id, conv_key, channel, ts, started_at, status) VALUES (?, ?, ?, ?, ?, 'running')",
-      )
-      .run(turnId, convKey, channel, ts, Math.floor(Date.now() / 1000));
+    if (resume) {
+      this.setTurn(turnId, { status: "running", next_check_at: null });
+    } else {
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO active_turns(turn_id, conv_key, channel, ts, started_at, status, payload, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
+        )
+        .run(turnId, convKey, channel, ts, nowSeconds(), JSON.stringify(request), nowSeconds());
+    }
     this.activeTurnChats.set(channel, Date.now());
     this.mostRecentTurn = turnContext;
 
-    let succeeded = false;
-    let activeRunId = "";
+    let runId = "";
+    let followed = false;
     let imageDir: string | undefined;
     try {
       // Optional hermes22muse Task Progress opening / routing metadata
@@ -977,7 +1335,7 @@ export class SlackGateway {
 
       // Build complete turn prompt preserving all Hermes context blocks
       const contextBlocks: string[] = [];
-      const recovery = this.consumeRecoveryNote(convKey);
+      const recovery = this.pendingRecoveryNote(convKey);
       if (recovery) contextBlocks.push(recovery);
       if (autolinearPrefix) contextBlocks.push(autolinearPrefix);
 
@@ -1072,108 +1430,617 @@ export class SlackGateway {
         "\n\n",
       );
 
-      const sendOnce = async (forceNew: boolean): Promise<string> => {
-        const sessionId = await this.getOrCreatePaperclipSession(
-          convKey,
-          channel,
-          threadTs ?? (replyFlat ? "top" : ts),
-          forceNew,
-        );
-
-        return new Promise<string>((resolve, reject) => {
-          let settled = false;
-          const finish = (fn: () => void) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(watchdog);
-            if (activeRunId) this.activeTurnsByRun.delete(activeRunId);
-            fn();
-          };
-          const watchdog = setTimeout(() => {
-            finish(() => reject(new Error("Paperclip agent turn timed out after 10m")));
-          }, 600_000);
-
-          void this.ctx.agents.sessions
-            .sendMessage(sessionId, this.config.companyId, {
-              prompt,
-              reason: `Slack message in #${turnContext.channel_name}`,
-              onEvent: (ev: AgentSessionEvent) => {
-                this.activeTurnChats.set(channel, Date.now());
-                if (ev.eventType === "done") {
-                  finish(() => resolve((ev.message ?? "").trim()));
-                } else if (ev.eventType === "error") {
-                  finish(() => reject(new Error(ev.message ?? "Paperclip agent run failed")));
-                }
-              },
-            })
-            .then((sent) => {
-              if (settled) return;
-              activeRunId = sent.runId;
-              this.activeTurnsByRun.set(sent.runId, {
-                context: turnContext,
-                fileReplyThread,
-                fileShares: new Map(),
-              });
-            })
-            .catch((err) => {
-              finish(() => reject(err));
+      const run = (forceNewSession: boolean): Promise<RunResult> =>
+        this.sendAndAwaitRun({
+          request,
+          prompt,
+          forceNewSession,
+          onRunStarted: (startedRunId) => {
+            runId = startedRunId;
+            this.activeTurnsByRun.set(startedRunId, {
+              context: turnContext,
+              fileReplyThread,
+              fileShares: new Map(),
             });
+            // Kept with the turn's final context, so the reply can be delivered after a restart.
+            this.setTurn(turnId, { run_id: startedRunId, payload: JSON.stringify(request) });
+            if (recovery && !this.stopped) {
+              this.db.prepare("DELETE FROM pending_recovery_notes WHERE conv_key = ?").run(convKey);
+            }
+          },
         });
-      };
 
-      let finalText: string;
+      let result: RunResult;
       try {
-        finalText = await sendOnce(false);
+        result = await run(false);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("Session not found")) {
-          this.db.prepare("DELETE FROM slack_sessions WHERE conv_key = ?").run(convKey);
-          finalText = await sendOnce(true);
-        } else {
-          throw err;
-        }
+        if (!errorText(err).includes("Session not found")) throw err;
+        this.db.prepare("DELETE FROM slack_sessions WHERE conv_key = ?").run(convKey);
+        result = await run(true);
       }
 
-      succeeded = true;
-      const trimmed = finalText.trim();
-      if (trimmed && trimmed !== "NO_REPLY") {
-        let handledByProgress = false;
-        if (this.hooks.onTaskTurnFinished) {
-          const outcome = await this.hooks.onTaskTurnFinished(turnContext, trimmed);
-          handledByProgress = outcome.handled;
-        }
-        if (!handledByProgress) {
-          const replyThreadTs = replyFlat ? undefined : (threadTs ?? ts);
-          const chunks = splitSlackMrkdwn(markdownToSlack(trimmed));
-          for (const chunk of chunks) {
-            await this.slack.postMessage({
-              channel,
-              thread_ts: replyThreadTs,
-              text: chunk,
-            });
-          }
-        }
+      if (result.kind === "succeeded") {
+        await this.deliverReply(request, result.finalText);
+        await this.completeTurn(turnId, request, runId);
+      } else if (result.kind === "detached" || this.api.available()) {
+        // Still running, or ended without success, which Paperclip often retries by itself. The
+        // follower takes the run from here, and this conversation is free for the next message.
+        this.setTurn(turnId, { status: "following", next_check_at: nowSeconds() });
+        followed = true;
+      } else {
+        throw new TurnRunError(result.status, {
+          errorCode: result.errorCode,
+          runError: result.error,
+        });
       }
     } catch (err) {
-      this.log(
-        "error",
-        `slack-gateway: turn failed in ${channel}/${ts}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      // A stopped gateway leaves the turn recorded as running, for the next worker to pick up.
+      if (!this.stopped) {
+        const failure = classifyTurnFailure(err);
+        this.log("error", `slack-gateway: turn failed in ${channel}/${ts}: ${errorText(err)}`);
+        if (failure.kind === "host_unavailable") this.noteHostDisposed();
+        try {
+          if (failure.resend && !runId) await this.queueTurn(turnId, request, failure, attempt);
+          else await this.failTurn(turnId, request, failure);
+        } catch (settleErr) {
+          this.log(
+            "error",
+            `slack-gateway: could not settle turn ${turnId}: ${errorText(settleErr)}`,
+          );
+        }
+      }
     } finally {
-      if (activeRunId) this.activeTurnsByRun.delete(activeRunId);
+      if (runId && !followed) this.activeTurnsByRun.delete(runId);
       this.activeTurnChats.delete(channel);
       if (imageDir) {
         await rm(imageDir, { recursive: true, force: true }).catch(() => {
           this.log("warn", "slack-gateway: could not clean up temporary image attachments");
         });
       }
-      this.db
-        .prepare("UPDATE active_turns SET status = ? WHERE turn_id = ?")
-        .run(succeeded ? "done" : "failed", turnId);
-      if (trackReaction) {
-        await this.slack.removeReaction(channel, ts, "eyes");
-        await this.slack.addReaction(channel, ts, succeeded ? "white_check_mark" : "x");
+    }
+    if (followed) void this.followDueTurns();
+  }
+
+  /**
+   * Send the prompt and wait for the run it starts. The run's own events are the fast path. Its
+   * stored status is read as well, so a lost event stream cannot lose the reply.
+   */
+  private async sendAndAwaitRun(opts: {
+    request: SlackTurnRequest;
+    prompt: string;
+    forceNewSession: boolean;
+    onRunStarted: (runId: string) => void;
+  }): Promise<RunResult> {
+    const { convKey, turnContext, replyFlat } = opts.request;
+    const { chat_id: channel, message_id: ts, thread_id: threadTs } = turnContext;
+    const sessionId = await this.getOrCreatePaperclipSession(
+      convKey,
+      channel,
+      threadTs ?? (replyFlat ? "top" : ts),
+      opts.forceNewSession,
+    );
+
+    return new Promise<RunResult>((resolve, reject) => {
+      const startedAt = Date.now();
+      let settled = false;
+      let runId = "";
+      let lastSignalAt = startedAt;
+      let polling = false;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      // Events can arrive before sendMessage returns the run they belong to.
+      const early: AgentSessionEvent[] = [];
+
+      const finish = (settle: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pollTimer);
+        clearTimeout(graceTimer);
+        this.runWaits.delete(abort);
+        settle();
+      };
+      const abort = (reason: Error) => finish(() => reject(reason));
+      this.runWaits.add(abort);
+
+      const onRunEvent = (ev: AgentSessionEvent) => {
+        // A session has one listener, and an earlier run of it can still be reporting.
+        if (settled || ev.runId !== runId) return;
+        lastSignalAt = Date.now();
+        this.activeTurnChats.set(channel, lastSignalAt);
+        if (ev.eventType === "done") {
+          finish(() => resolve({ kind: "succeeded", finalText: (ev.message ?? "").trim() }));
+          return;
+        }
+        if (ev.eventType !== "error") return;
+        const payload = ev.payload ?? {};
+        if (payload.reason === "delivery_unavailable" || typeof payload.status !== "string") {
+          // Paperclip stopped forwarding events; the run itself may be fine.
+          if (!this.api.available()) {
+            finish(() => reject(new Error(ev.message ?? "Run event delivery unavailable")));
+          }
+          return;
+        }
+        const status = payload.status;
+        finish(() =>
+          resolve({
+            kind: "ended",
+            status,
+            error: typeof payload.error === "string" ? payload.error : "",
+            errorCode: typeof payload.errorCode === "string" ? payload.errorCode : "",
+          }),
+        );
+      };
+
+      const poll = async () => {
+        if (settled || polling || !runId) return;
+        polling = true;
+        try {
+          const stored = this.api.available() ? await this.api.getRun(runId) : null;
+          if (settled) return;
+          if (!stored) {
+            if (Date.now() - lastSignalAt >= this.timing.silentRunMs) {
+              finish(() =>
+                reject(new Error("Paperclip agent turn timed out: the run went silent")),
+              );
+            }
+            return;
+          }
+          lastSignalAt = Date.now();
+          if (stored.terminal) {
+            // The run's final event normally arrives first with the same result.
+            graceTimer ??= setTimeout(() => {
+              finish(() =>
+                resolve(
+                  stored.succeeded
+                    ? { kind: "succeeded", finalText: stored.finalText }
+                    : {
+                        kind: "ended",
+                        status: stored.status,
+                        error: stored.error,
+                        errorCode: stored.errorCode,
+                      },
+                ),
+              );
+            }, this.timing.runEventGraceMs);
+          } else if (Date.now() - startedAt >= this.timing.inTurnCapMs) {
+            finish(() => resolve({ kind: "detached" }));
+          }
+        } finally {
+          polling = false;
+        }
+      };
+      const pollTimer = setInterval(() => void poll(), this.timing.runPollMs);
+
+      void this.ctx.agents.sessions
+        .sendMessage(sessionId, this.config.companyId, {
+          prompt: opts.prompt,
+          reason: `Slack message in #${turnContext.channel_name}`,
+          onEvent: (ev: AgentSessionEvent) => {
+            if (runId) onRunEvent(ev);
+            else early.push(ev);
+          },
+        })
+        .then((sent) => {
+          if (settled) return;
+          runId = sent.runId;
+          opts.onRunStarted(runId);
+          for (const ev of early.splice(0)) onRunEvent(ev);
+        })
+        .catch((err: unknown) => {
+          finish(() => reject(err instanceof Error ? err : new Error(String(err))));
+        });
+    });
+  }
+
+  private async postReliably(params: {
+    channel: string;
+    text: string;
+    thread_ts?: string;
+  }): Promise<void> {
+    let res = await this.slack.postMessage(params);
+    for (let retry = 0; retry < 3 && !res.ok; retry++) {
+      if (res.error !== "ratelimited" && !res.requestFailed) break;
+      const waitMs = Math.min(30_000, (Number(res.retryAfter) || 2 ** retry) * 1000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      res = await this.slack.postMessage(params);
+    }
+    if (!res.ok) {
+      this.log(
+        "warn",
+        `slack-gateway: could not post in ${params.channel} (${res.error ?? "unknown error"})`,
+      );
+    }
+  }
+
+  /** Where a turn's reply goes: the request's thread, or the channel for flat replies. */
+  private replyThread(request: SlackTurnRequest): string | undefined {
+    const { message_id: ts, thread_id: threadTs } = request.turnContext;
+    return request.replyFlat ? undefined : (threadTs ?? ts);
+  }
+
+  private async deliverReply(request: SlackTurnRequest, finalText: string): Promise<void> {
+    const trimmed = finalText.trim();
+    if (!trimmed || trimmed === "NO_REPLY") return;
+    if (this.hooks.onTaskTurnFinished) {
+      const outcome = await this.hooks.onTaskTurnFinished(request.turnContext, trimmed);
+      if (outcome.handled) return;
+    }
+    for (const chunk of splitSlackMrkdwn(markdownToSlack(trimmed))) {
+      await this.postReliably({
+        channel: request.turnContext.chat_id,
+        thread_ts: this.replyThread(request),
+        text: chunk,
+      });
+    }
+  }
+
+  private async setReaction(
+    request: SlackTurnRequest,
+    state: "waiting" | "done" | "failed",
+    noticed = 0,
+  ): Promise<void> {
+    if (!request.trackReaction) return;
+    const { chat_id: channel, message_id: ts } = request.turnContext;
+    if (state === "waiting") {
+      await this.slack.addReaction(channel, ts, "hourglass_flowing_sand");
+      return;
+    }
+    await this.slack.removeReaction(channel, ts, "eyes");
+    if (noticed & NOTICED_REACTION) {
+      await this.slack.removeReaction(channel, ts, "hourglass_flowing_sand");
+    }
+    await this.slack.addReaction(channel, ts, state === "done" ? "white_check_mark" : "x");
+  }
+
+  /**
+   * Tell the owner that a turn is waiting or has failed. A waiting notice goes on the Task
+   * Progress card when it can, and at most once per conversation in a while. A final failure is
+   * always a message, so Slack notifies. Turns from anyone else get the reaction only.
+   */
+  private async noticeTurn(
+    turnId: string,
+    request: SlackTurnRequest,
+    text: string,
+    final: boolean,
+  ): Promise<void> {
+    let noticed = this.getTurn(turnId)?.noticed ?? 0;
+    try {
+      if (!final && !(noticed & NOTICED_REACTION)) {
+        await this.setReaction(request, "waiting");
+        noticed |= NOTICED_REACTION;
       }
+      const turn = request.turnContext;
+      const owner = this.config.slackOwnerUserId;
+      if (!owner || turn.user_id !== owner || turn.is_agent_report) return;
+
+      let onCard = false;
+      if (this.hooks.onTaskTurnNotice) {
+        onCard = await this.hooks.onTaskTurnNotice(turn, text).catch(() => false);
+        if (onCard) noticed |= NOTICED_CARD;
+      }
+      const lastWaiting = this.lastWaitingNoticeAt.get(request.convKey) ?? 0;
+      const recentlyTold = Date.now() - lastWaiting < this.timing.waitingNoticeGapMs;
+      if (final || (!onCard && !recentlyTold)) {
+        await this.postReliably({
+          channel: turn.chat_id,
+          thread_ts: this.replyThread(request),
+          text,
+        });
+        noticed |= NOTICED_MESSAGE;
+      }
+      if (!final) this.lastWaitingNoticeAt.set(request.convKey, Date.now());
+    } catch (err) {
+      this.log("warn", `slack-gateway: could not post a notice for ${turnId}: ${errorText(err)}`);
+    } finally {
+      this.setTurn(turnId, { noticed });
+    }
+  }
+
+  private recordTurn(ok: boolean, kind?: string): void {
+    this.lastTurn = { at: Date.now(), ok, ...(kind ? { kind } : {}) };
+    this.consecutiveFailures = ok ? 0 : this.consecutiveFailures + 1;
+  }
+
+  private noteProviderLimit(hint?: string): void {
+    const now = new Date().toISOString();
+    const known = this.getState("provider_limit");
+    this.setState("provider_limit", {
+      since: typeof known?.since === "string" ? known.since : now,
+      lastSeenAt: now,
+      hint: hint ?? (typeof known?.hint === "string" ? known.hint : null),
+    });
+  }
+
+  private async completeTurn(
+    turnId: string,
+    request: SlackTurnRequest,
+    runId: string,
+  ): Promise<void> {
+    const noticed = this.getTurn(turnId)?.noticed ?? 0;
+    this.setTurn(turnId, { status: "done", payload: null, next_check_at: null });
+    if (runId) this.activeTurnsByRun.delete(runId);
+    this.recordTurn(true);
+    // A run that succeeds shows the provider is serving the agent again.
+    if (this.getState("provider_limit")) this.setState("provider_limit", null);
+    if (noticed & NOTICED_CARD) {
+      await this.hooks.onTaskTurnNotice?.(request.turnContext, null).catch(() => false);
+    }
+    await this.setReaction(request, "done", noticed);
+  }
+
+  private async failTurn(
+    turnId: string,
+    request: SlackTurnRequest,
+    failure: TurnFailure,
+    opts: { gaveUp?: boolean; status?: "failed" | "interrupted" } = {},
+  ): Promise<void> {
+    if (this.stopped) return;
+    this.setTurn(turnId, {
+      status: opts.status ?? "failed",
+      payload: null,
+      next_check_at: null,
+      failure_kind: failure.kind,
+      last_error: failure.detail,
+    });
+    this.recordTurn(false, failure.kind);
+    if (failure.kind === "provider_limit") this.noteProviderLimit(failure.providerHint);
+    if (failure.kind === "outcome_unknown") {
+      // The next message in this conversation is told that some work may already be done.
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO pending_recovery_notes(conv_key, settled_at) VALUES (?, ?)",
+        )
+        .run(request.convKey, nowSeconds());
+    }
+    await this.noticeTurn(turnId, request, failedNotice(failure, { gaveUp: opts.gaveUp }), true);
+    await this.setReaction(request, "failed", this.getTurn(turnId)?.noticed ?? 0);
+  }
+
+  /** Keep a message Paperclip refused before any run existed, to send it again shortly. */
+  private async queueTurn(
+    turnId: string,
+    request: SlackTurnRequest,
+    failure: TurnFailure,
+    attempt: number,
+  ): Promise<void> {
+    const row = this.getTurn(turnId);
+    if (!row) return;
+    if (nowSeconds() - row.started_at > RESEND_WINDOW_SECONDS) {
+      await this.failTurn(turnId, request, failure, { gaveUp: true });
+      return;
+    }
+    this.setTurn(turnId, {
+      status: "queued",
+      attempts: attempt + 1,
+      next_check_at: nowSeconds() + resendDelaySeconds(attempt),
+      failure_kind: failure.kind,
+      last_error: failure.detail,
+    });
+    this.recordTurn(false, failure.kind);
+    if (!(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
+      await this.noticeTurn(turnId, request, queuedNotice(failure), false);
+    }
+  }
+
+  /**
+   * Send the queued messages that are due, and check the runs being followed. `all` treats
+   * every one of them as due.
+   */
+  async followDueTurns(opts: { all?: boolean } = {}): Promise<void> {
+    if (this.stopped || this.followBusy) return;
+    this.followBusy = true;
+    try {
+      const due = this.db
+        .prepare(
+          `SELECT ${TURN_COLUMNS} FROM active_turns WHERE status IN ('queued', 'following') AND (? = 1 OR next_check_at IS NULL OR next_check_at <= ?) ORDER BY started_at, turn_id`,
+        )
+        .all(opts.all ? 1 : 0, nowSeconds()) as unknown as TurnRow[];
+      for (const row of due) {
+        if (this.stopped) return;
+        try {
+          if (row.status === "queued") this.resendQueuedTurn(row);
+          else await this.followTurn(row);
+        } catch (err) {
+          this.log("warn", `slack-gateway: could not check turn ${row.turn_id}: ${errorText(err)}`);
+          this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
+        }
+      }
+    } finally {
+      this.followBusy = false;
+    }
+  }
+
+  private resendQueuedTurn(row: TurnRow): void {
+    const request = parseTurnRequest(row.payload);
+    if (!request) {
+      this.setTurn(row.turn_id, { status: "failed", payload: null, last_error: "request lost" });
+      return;
+    }
+    // Marked running at once, so the next check does not send it twice.
+    this.setTurn(row.turn_id, { status: "running", next_check_at: null });
+    void this.enqueueTurn(request.convKey, async () => {
+      if (nowSeconds() - row.started_at > RESEND_WINDOW_SECONDS) {
+        await this.failTurn(
+          row.turn_id,
+          request,
+          {
+            kind: "host_unavailable",
+            resend: false,
+            detail: row.last_error || "Paperclip did not accept it",
+          },
+          { gaveUp: true },
+        );
+        return;
+      }
+      await this.executePaperclipTurn(request, { turnId: row.turn_id, attempt: row.attempts });
+    }).catch((err: unknown) => {
+      this.log("error", `slack-gateway: resending ${row.turn_id} failed: ${errorText(err)}`);
+    });
+  }
+
+  private trackFollowedRun(runId: string, request: SlackTurnRequest): void {
+    // The run's tool calls find their Slack request through this.
+    if (this.activeTurnsByRun.has(runId)) return;
+    this.activeTurnsByRun.set(runId, {
+      context: request.turnContext,
+      fileReplyThread: request.fileReplyThread,
+      fileShares: new Map(),
+    });
+  }
+
+  /**
+   * Check the run a turn is waiting on. When it has succeeded, deliver its reply. When it ended
+   * otherwise, move to the run Paperclip started to retry it, or report the failure if there is
+   * none.
+   */
+  private async followTurn(row: TurnRow): Promise<void> {
+    const request = parseTurnRequest(row.payload);
+    const runId = row.run_id ?? "";
+    if (!request || !runId) {
+      this.setTurn(row.turn_id, {
+        status: "failed",
+        payload: null,
+        last_error: "nothing to follow",
+      });
+      return;
+    }
+    const ageSeconds = nowSeconds() - row.started_at;
+    const lose = async (detail: string) => {
+      this.activeTurnsByRun.delete(runId);
+      await this.failTurn(row.turn_id, request, { kind: "outcome_unknown", resend: false, detail });
+    };
+
+    const run = await this.api.getRun(runId);
+    if (this.stopped) return;
+    if (!run) {
+      if (!this.api.available() || ageSeconds > FOLLOW_WINDOW_SECONDS) {
+        await lose("I could not read the run's result from Paperclip");
+      } else {
+        this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
+      }
+      return;
+    }
+    this.trackFollowedRun(runId, request);
+    const now = Date.now();
+
+    if (!run.terminal) {
+      if (ageSeconds > FOLLOW_WINDOW_SECONDS) {
+        await lose("the run had not finished after a day");
+        return;
+      }
+      const retryAt = run.scheduledRetryAt?.getTime() ?? 0;
+      const waitMs =
+        run.status === "scheduled_retry" && retryAt > now
+          ? Math.min(retryAt - now + 2_000, 5 * 60_000)
+          : this.timing.followTickMs;
+      if (run.status === "running") this.activeTurnChats.set(request.turnContext.chat_id, now);
+      this.setTurn(row.turn_id, { next_check_at: nowSeconds() + Math.ceil(waitMs / 1000) });
+      return;
+    }
+
+    if (run.succeeded) {
+      try {
+        await this.deliverReply(request, run.finalText);
+        await this.completeTurn(row.turn_id, request, runId);
+      } catch (err) {
+        this.activeTurnsByRun.delete(runId);
+        await this.failTurn(row.turn_id, request, classifyTurnFailure(err));
+      }
+      return;
+    }
+
+    const failure = classifyTurnFailure(
+      new TurnRunError(run.status, { errorCode: run.errorCode, runError: run.error }),
+    );
+    const recent = await this.api.listRuns(this.config.companyId, this.config.agentId);
+    if (this.stopped) return;
+    if (failure.kind === "provider_limit") {
+      // A run refused while the limit is known carries no provider message; the run that hit
+      // the limit does.
+      const hit = recent?.find((other) => other.errorCode === "provider_quota" && other.error);
+      failure.providerHint ??= hit ? providerLimitHint(hit.errorCode, hit.error) : undefined;
+      this.noteProviderLimit(failure.providerHint);
+    }
+
+    const retry = recent?.find((other) => other.retryOfRunId === run.id);
+    if (retry) {
+      this.activeTurnsByRun.delete(runId);
+      this.trackFollowedRun(retry.id, request);
+      this.setTurn(row.turn_id, {
+        run_id: retry.id,
+        next_check_at: nowSeconds(),
+        failure_kind: failure.kind,
+        last_error: failure.detail,
+      });
+      this.log(
+        "info",
+        `slack-gateway: run ${run.id} ended ${run.status}; following Paperclip's retry ${retry.id}`,
+      );
+      // A retry seconds away needs no announcement. One that waits does.
+      const retryAt = retry.scheduledRetryAt;
+      const waits =
+        retry.status === "scheduled_retry" && retryAt && retryAt.getTime() - now > 90_000;
+      if (waits && !(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
+        await this.noticeTurn(row.turn_id, request, waitingNotice(failure, retryAt), false);
+      }
+      return;
+    }
+
+    // Paperclip creates a retry within seconds of the run ending. Until then, none may yet exist.
+    const endedAt = run.finishedAt?.getTime() ?? now;
+    if (recent === null || now - endedAt < this.timing.retryAppearsWithinMs) {
+      this.setTurn(row.turn_id, { next_check_at: nowSeconds() + (recent === null ? 30 : 5) });
+      return;
+    }
+    this.activeTurnsByRun.delete(runId);
+    await this.failTurn(row.turn_id, request, failure);
+  }
+
+  /**
+   * Ask Paperclip whether it still accepts messages from this worker. After Paperclip bounces a
+   * worker (a crash, or a changed plugin file) it disposes the host services the worker keeps
+   * using, and every message is refused until the plugin is reloaded. Sending to a session that
+   * cannot exist tells the two states apart without waking an agent.
+   */
+  async probeHost(): Promise<"ok" | "disposed" | "unknown"> {
+    if (this.stopped || !this.config.companyId) return this.hostState;
+    let state: "ok" | "disposed" | "unknown" = "unknown";
+    try {
+      await this.ctx.agents.sessions.sendMessage(HOST_PROBE_SESSION_ID, this.config.companyId, {
+        prompt: "plugin host probe",
+        reason: "plugin host probe",
+      });
+    } catch (err) {
+      const message = errorText(err);
+      if (message.includes("Session not found")) state = "ok";
+      else if (message.includes(HOST_DISPOSED_MESSAGE)) state = "disposed";
+    }
+    if (this.stopped) return state;
+    if (state === "disposed") {
+      this.noteHostDisposed();
+    } else {
+      this.hostCheckedAt = Date.now();
+      if (state === "ok") this.hostState = "ok";
+    }
+    return state;
+  }
+
+  private noteHostDisposed(): void {
+    if (this.hostState !== "disposed") {
+      this.log(
+        "error",
+        "slack-gateway: Paperclip disposed this worker's host services; no agent can start until the plugin is reloaded",
+      );
+    }
+    this.hostState = "disposed";
+    this.hostCheckedAt = Date.now();
+    const asked = this.api.requestSelfReload({
+      pluginKey: PLUGIN_ID,
+      dataDir: this.config.dataDir,
+      reason: "host services disposed",
+    });
+    if (asked) {
+      this.selfReloadRequestedAt = Date.now();
+      this.log("warn", "slack-gateway: asked Paperclip to reload the plugin");
     }
   }
 }

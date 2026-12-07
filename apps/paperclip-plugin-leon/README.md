@@ -33,6 +33,38 @@ vp -C apps/paperclip-plugin-leon pack
 node --test apps/paperclip-plugin-leon/__tests__/*.test.ts
 ```
 
+## Deploy
+
+```sh
+PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-plugin-leon/_deploy-paperclip-plugin.sh
+```
+
+The script builds `dist/`, uploads it and runs [`plugin-install.ts`](plugin-install.ts) in the container. The installer waits for running agents to finish (up to 15 minutes), disables the plugin, replaces `dist/`, enables the plugin and checks that the Slack gateway reports healthy. If it does not within two minutes, the installer puts the previous bundle back and exits 1. `--force` skips the wait, `--rollback` restores the bundle that ran before the last install, and `--no-build` uploads `dist/` as it is. Earlier bundles (the last five) and `install.log` are in `/paperclip/leon-plugin/plugin-installs`.
+
+**Never copy files into `/paperclip/custom-plugins/paperclip-plugin-leon` by hand.** Paperclip watches a local plugin's files and restarts its worker when one changes, and after that restart it refuses every agent message ("Host services have been disposed") until the plugin is disabled and enabled again. A hand-copied `worker.js` did this on 2026-12-07 and Slack went unanswered for 53 minutes. From inside the container, an agent installs a bundle it built the same way:
+
+```sh
+INSTALL_INCOMING=/path/to/dist INSTALL_LABEL=<commit> node /paperclip/leon-plugin/plugin-install.ts
+```
+
+## Reliability
+
+What the Slack gateway does so that a message is answered, or its sender is told why not:
+
+- **Paperclip refuses the message** (its plugin host is unavailable, or it skipped the wakeup). No run exists, so the gateway keeps the message, tells the owner it is queued, and sends it again: after 15 s, then with a doubling delay up to 5 minutes, for 2 hours.
+- **The plugin host is disposed.** The gateway probes Paperclip 3 s and 15 s after it starts and every 5 minutes, by sending to a session that cannot exist: "Session not found" means healthy. When Paperclip answers "disposed", the gateway asks Paperclip's API to disable and enable the plugin (at most once in 10 minutes), which takes about 5 seconds. Queued messages go out as soon as the new worker starts.
+- **A run fails and Paperclip retries it** (a usage limit, a transient provider error, a lost process). The gateway follows the retry chain through Paperclip's API for up to 24 hours and delivers the reply of the run that succeeds. It never sends the message a second time. When the retry is more than 90 seconds away, the owner is told when it is due, with the provider's own words about its limit.
+- **The run's event stream is lost.** The gateway reads the run's stored result every 10 seconds, so the reply still arrives.
+- **The worker restarts mid-turn.** Turns are stored with their request in `slack-gateway.db`. The next worker delivers the reply of a run that was in flight and sends a message that had not reached Paperclip. Slack redeliveries of a message already seen are ignored (`seen_messages`, kept 14 days).
+- **Nothing more will happen.** The owner gets a message saying why and what to do. Messages from anyone else, such as the Gmail feed, get the :x: reaction only. While a turn waits, its message carries :hourglass_flowing_sand:.
+- **Slack's socket.** The replacement connection opens before the old one closes, and the connection is recycled every 10 minutes.
+
+The gateway needs `LEON_PAPERCLIP_API_KEY` in `/paperclip/leon-plugin/env` for all of this except the queue: a board API key of an instance admin (in Paperclip, the key named "leon-plugin-gateway"). Without it the gateway falls back to the run's events alone and cannot reload itself.
+
+`GET /api/plugins/leonsilicon.leon/api/status?companyId=<company>&brief=1` (board auth) returns the gateway's state: `healthy`, `problems`, `hostState`, `socketConnected`, queued and followed turns, the last turn's outcome and `providerLimit`. The plugin's health in Paperclip is `degraded` while `problems` is not empty. The [watchdog](../paperclip-watchdog/README.md) on the host reads this route every minute.
+
+Slack redelivers an event that found no open socket after about 1 minute and again after 5. A message sent while the plugin is down for longer than that is lost; nothing reads it back from the channel's history.
+
 ## Configuration
 
 Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.

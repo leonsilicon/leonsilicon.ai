@@ -119,6 +119,11 @@ export default defineConfig({
         cache: false,
         command: "vp -C apps/paperclip-plugin-leon pack",
       },
+      // The watchdog is Python, as the Paperclip host has no Node: standard library only.
+      "test:paperclip-watchdog": {
+        cache: false,
+        command: "python3 -m unittest discover -s apps/paperclip-watchdog/__tests__ -p 'test_*.py'",
+      },
       // beeperd is Go: its tests need a C compiler (SQLite), and goolm keeps Olm in pure Go.
       "test:beeperd": {
         cache: false,

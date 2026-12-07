@@ -297,7 +297,8 @@ export class MuseService {
         summary TEXT NOT NULL DEFAULT '',
         reports_json TEXT NOT NULL DEFAULT '[]',
         answer TEXT NOT NULL DEFAULT '',
-        revision INTEGER NOT NULL DEFAULT 1
+        revision INTEGER NOT NULL DEFAULT 1,
+        notice TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS muse_schedules (
         id TEXT PRIMARY KEY,
@@ -317,6 +318,9 @@ export class MuseService {
         PRIMARY KEY (schedule_id, run_id)
       );
     `);
+    if (!this.tableColumns("task_progress").has("notice")) {
+      this.db.exec("ALTER TABLE task_progress ADD COLUMN notice TEXT NOT NULL DEFAULT ''");
+    }
     this.rekeyed = this.rekeyNonUuidHandoffs();
   }
 
@@ -635,6 +639,25 @@ elif action == "file":
     await this.renderProgressCard(channel);
   }
 
+  /**
+   * Show a notice on the Task Progress card in place of "Thinking…" while the card has no answer,
+   * or clear it with null. Resolves to whether the card is showing the notice.
+   */
+  async onTaskTurnNotice(turn: SlackTurnContext, notice: string | null): Promise<boolean> {
+    const card = this.db
+      .prepare("SELECT answer, notice FROM task_progress WHERE channel = ?")
+      .get(turn.chat_id) as { answer: string; notice: string } | undefined;
+    if (!card) return false;
+    const next = notice ?? "";
+    const shown = Boolean(next) && !card.answer;
+    if (card.notice === next) return shown;
+    this.db
+      .prepare("UPDATE task_progress SET notice = ?, revision = revision + 1 WHERE channel = ?")
+      .run(next, turn.chat_id);
+    if (!card.answer) await this.renderProgressCard(turn.chat_id);
+    return shown;
+  }
+
   async onTaskTurnFinished(
     turn: SlackTurnContext,
     finalText: string,
@@ -657,14 +680,18 @@ elif action == "file":
       const postedTs = typeof res.ts === "string" ? res.ts : undefined;
       const note = hermes22muse.pingedOwnerNote(turn.chat_id, postedTs);
       this.db
-        .prepare("UPDATE task_progress SET answer = ?, revision = revision + 1 WHERE channel = ?")
+        .prepare(
+          "UPDATE task_progress SET answer = ?, notice = '', revision = revision + 1 WHERE channel = ?",
+        )
         .run(note, turn.chat_id);
       await this.renderProgressCard(turn.chat_id);
       return { handled: true, postedTs };
     }
 
     this.db
-      .prepare("UPDATE task_progress SET answer = ?, revision = revision + 1 WHERE channel = ?")
+      .prepare(
+        "UPDATE task_progress SET answer = ?, notice = '', revision = revision + 1 WHERE channel = ?",
+      )
       .run(finalText, turn.chat_id);
     await this.renderProgressCard(turn.chat_id);
     return { handled: true, postedTs: card.root_ts };
@@ -679,6 +706,7 @@ elif action == "file":
           reports_json: string;
           answer: string;
           revision: number;
+          notice: string;
         }
       | undefined;
     if (!card) return;
@@ -687,7 +715,8 @@ elif action == "file":
       text: string;
       ts: string;
     }[];
-    const answer = markdownToSlack(card.answer);
+    // Until there is an answer, the card says why there isn't one yet.
+    const answer = markdownToSlack(card.answer || card.notice);
     const answerParts = splitSlackMrkdwn(answer, 2800);
     const rendered = hermes22muse.progressMessage(
       channel,

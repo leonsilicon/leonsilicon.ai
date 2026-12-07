@@ -100,6 +100,8 @@ async function startRuntime(
       onStartTaskThread: (turn) => museRef?.onStartTaskThread(turn) ?? Promise.resolve({}),
       onTaskTurnFinished: (turn, finalText) =>
         museRef?.onTaskTurnFinished(turn, finalText) ?? Promise.resolve({ handled: false }),
+      onTaskTurnNotice: (turn, notice) =>
+        museRef?.onTaskTurnNotice(turn, notice) ?? Promise.resolve(false),
     },
   });
 
@@ -434,11 +436,15 @@ const plugin = definePlugin({
 
   async onHealth() {
     if (!runtime) return { status: "degraded", message: "runtime not started" };
+    const gateway = runtime.gateway.status();
+    const problems = Array.isArray(gateway.problems) ? gateway.problems.map(String) : [];
     return {
-      status: "ok",
-      message: `${PLUGIN_ID} v${PLUGIN_VERSION} ready`,
+      status: problems.length ? "degraded" : "ok",
+      message: problems.length
+        ? `${PLUGIN_ID} v${PLUGIN_VERSION}: ${problems.join("; ")}`
+        : `${PLUGIN_ID} v${PLUGIN_VERSION} ready`,
       details: {
-        gateway: runtime.gateway.status(),
+        gateway,
         dropboxConfigured: runtime.dropbox.available(),
         gmailConfigured: runtime.gmail.available(),
         disabledFeatures: [...runtime.config.disabledFeatures],
@@ -455,6 +461,13 @@ const plugin = definePlugin({
       return runtime.autodeploy.handleDeployGet(input);
     }
     if (input.routeKey === API_ROUTE_KEYS.statusGet) {
+      // What a watchdog polls: nothing here waits on another machine.
+      if (input.query.brief) {
+        return {
+          status: 200,
+          body: { plugin: PLUGIN_ID, version: PLUGIN_VERSION, gateway: runtime.gateway.status() },
+        };
+      }
       return {
         status: 200,
         body: {

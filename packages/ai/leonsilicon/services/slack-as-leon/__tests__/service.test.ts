@@ -351,9 +351,22 @@ test("Hermes's gateway notices never reach a Grok bot or a Codex session as a re
     ":hourglass_flowing_sand: Queued for the next turn. I'll respond once the current task finishes.",
     "⏩ Steered into current run. Your message arrives after the next tool call.",
     "↪️ Redirected current run. I'll adjust using your correction.",
+    // Paperclip's Slack gateway, when a turn is queued, waiting for a retry or has failed.
+    ":hourglass_flowing_sand: I couldn't start on this yet: Paperclip's plugin host was restarting. Your message is queued and I'll run it as soon as Paperclip recovers.",
+    ":hourglass_flowing_sand: I can't answer yet: the model provider's usage limit was reached. Paperclip will try again around <!date^1796663585^{time}|17:13 UTC>, and I'll post the answer here.",
+    "⏳ I hit a temporary problem: the run failed. Paperclip will try again shortly, and I'll post the answer here.",
+    ":x: I gave up on this message after retrying: Paperclip's plugin host was restarting. Send it again when you want me to try once more.",
+    ":x: I couldn’t answer this: the model provider's usage limit was reached, and Paperclip has stopped retrying. Send it again once the limit has reset.",
+    ":warning: I lost track of this run: I lost the connection to the agent run before it reported a result. It may have done some of the work. Reply here and I'll check what was done before continuing.",
+    "❌ I couldn't complete this: the run failed. Reply here to have me try again.",
   ];
   notices.forEach((text, index) =>
-    messages.get(TODO)!.push({ ts: `1794500001.00000${index}`, thread_ts: root, ...hermes, text }),
+    messages.get(TODO)!.push({
+      ts: `1794500001.${String(index).padStart(6, "0")}`,
+      thread_ts: root,
+      ...hermes,
+      text,
+    }),
   );
   messages.get(TODO)!.push({
     ts: "1794500002.000000",

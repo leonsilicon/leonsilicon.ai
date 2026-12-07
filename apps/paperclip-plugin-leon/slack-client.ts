@@ -423,29 +423,56 @@ export interface SocketEnvelope {
   reason?: string;
 }
 
+/** How long one Socket Mode connection is kept before it is replaced by a fresh one. */
+const SOCKET_RECYCLE_MS = 10 * 60_000;
+/** How long a replaced connection stays open to finish delivering what Slack already sent it. */
+const SOCKET_DRAIN_MS = 5_000;
+
 export class SlackSocketModeClient {
   private readonly appClient: SlackWebClient;
   private readonly onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
-  private ws: WebSocket | null = null;
+  private readonly recycleMs: number;
+  private readonly sockets = new Set<WebSocket>();
+  private primary: WebSocket | null = null;
   private stopped = false;
+  private connecting = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private recycleTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
   connected = false;
+  /** When the current connection opened, the last envelope arrived, and how often it reconnected. */
+  connectedAt = 0;
+  lastEnvelopeAt = 0;
+  reconnects = 0;
+  /** Since when no connection has been open, or 0 while one is. */
+  disconnectedSince = 0;
 
   constructor(opts: {
     appToken: string;
     onEnvelope: (envelope: SocketEnvelope) => Promise<void>;
     log: (level: "info" | "warn" | "error", msg: string) => void;
+    recycleMs?: number;
   }) {
     this.appClient = new SlackWebClient(opts.appToken);
     this.onEnvelope = opts.onEnvelope;
     this.log = opts.log;
+    this.recycleMs = opts.recycleMs ?? SOCKET_RECYCLE_MS;
   }
 
   start(): void {
     this.stopped = false;
+    this.disconnectedSince = Date.now();
     void this.connect();
+    // A connection whose network path died without a close never reports it, and this runtime's
+    // WebSocket has no ping. Replacing the connection on a timer bounds how long that can last.
+    this.recycleTimer = setInterval(
+      () => {
+        if (this.primary && Date.now() - this.connectedAt >= this.recycleMs) void this.connect();
+      },
+      Math.max(1_000, Math.floor(this.recycleMs / 4)),
+    );
+    this.recycleTimer.unref?.();
   }
 
   stop(): void {
@@ -455,19 +482,30 @@ export class SlackSocketModeClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore close error
-      }
-      this.ws = null;
+    if (this.recycleTimer) {
+      clearInterval(this.recycleTimer);
+      this.recycleTimer = null;
+    }
+    for (const ws of this.sockets) this.closeQuietly(ws);
+    this.sockets.clear();
+    this.primary = null;
+  }
+
+  private closeQuietly(ws: WebSocket): void {
+    try {
+      ws.close();
+    } catch {
+      // ignore close error
     }
   }
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    const delayMs = Math.min(30_000, 1_500 * 2 ** Math.min(this.reconnectAttempt, 5));
+    // The first retry is immediate: Slack drops events while no connection is open.
+    const delayMs =
+      this.reconnectAttempt === 0
+        ? 100
+        : Math.min(30_000, 1_500 * 2 ** Math.min(this.reconnectAttempt - 1, 5));
     this.reconnectAttempt++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -475,46 +513,71 @@ export class SlackSocketModeClient {
     }, delayMs);
   }
 
+  /**
+   * Open a connection and make it the primary one. An older connection keeps receiving until the
+   * new one is open, then drains and closes, so a planned replacement loses no events.
+   */
   private async connect(): Promise<void> {
-    if (this.stopped) return;
-    const opened = await this.appClient.call("apps.connections.open", {});
-    if (this.stopped) return;
-    const url = typeof opened.url === "string" ? opened.url : "";
-    if (!opened.ok || !url) {
-      this.log("warn", `slack-socket: apps.connections.open failed (${opened.error ?? "no url"})`);
-      this.scheduleReconnect();
-      return;
-    }
+    if (this.stopped || this.connecting) return;
+    this.connecting = true;
     try {
+      const opened = await this.appClient.call("apps.connections.open", {});
+      if (this.stopped) return;
+      const url = typeof opened.url === "string" ? opened.url : "";
+      if (!opened.ok || !url) {
+        this.log(
+          "warn",
+          `slack-socket: apps.connections.open failed (${opened.error ?? "no url"})`,
+        );
+        this.scheduleReconnect();
+        return;
+      }
       const ws = new WebSocket(url);
-      this.ws = ws;
+      this.sockets.add(ws);
+      const opening = setTimeout(() => {
+        if (ws.readyState !== WebSocket.OPEN) this.closeQuietly(ws);
+      }, 20_000);
       ws.addEventListener("open", () => {
-        if (this.stopped || this.ws !== ws) {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
+        clearTimeout(opening);
+        if (this.stopped) {
+          this.closeQuietly(ws);
           return;
         }
+        const previous = this.primary;
+        this.primary = ws;
         this.reconnectAttempt = 0;
         this.connected = true;
-        this.log("info", "slack-socket: connected to Slack Socket Mode");
+        this.connectedAt = Date.now();
+        this.disconnectedSince = 0;
+        if (previous && previous !== ws) {
+          this.reconnects++;
+          setTimeout(() => this.closeQuietly(previous), SOCKET_DRAIN_MS).unref?.();
+        } else {
+          this.log("info", "slack-socket: connected to Slack Socket Mode");
+        }
       });
       ws.addEventListener("message", (event) => {
-        if (this.stopped || this.ws !== ws) return;
+        if (this.stopped || !this.sockets.has(ws)) return;
         void this.handleMessage(ws, String(event.data ?? ""));
       });
       ws.addEventListener("close", () => {
+        clearTimeout(opening);
+        this.sockets.delete(ws);
+        if (this.primary !== ws) {
+          // A replaced connection, or one that never opened while another still serves.
+          if (!this.primary && !this.stopped) this.scheduleReconnect();
+          return;
+        }
+        this.primary = null;
         this.connected = false;
-        if (this.ws === ws) this.ws = null;
+        this.disconnectedSince = Date.now();
         if (!this.stopped) {
           this.log("warn", "slack-socket: disconnected; scheduling reconnect");
           this.scheduleReconnect();
         }
       });
       ws.addEventListener("error", () => {
-        this.connected = false;
+        if (this.primary === ws) this.connected = false;
       });
     } catch (err) {
       this.log(
@@ -522,6 +585,8 @@ export class SlackSocketModeClient {
         `slack-socket: WebSocket init error (${err instanceof Error ? err.message : String(err)})`,
       );
       this.scheduleReconnect();
+    } finally {
+      this.connecting = false;
     }
   }
 
@@ -532,15 +597,15 @@ export class SlackSocketModeClient {
     } catch {
       return;
     }
+    this.lastEnvelopeAt = Date.now();
     if (envelope.envelope_id && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
     }
     if (envelope.type === "disconnect") {
-      this.log("info", `slack-socket: server requested disconnect (${envelope.reason ?? ""})`);
-      try {
-        ws.close();
-      } catch {
-        // ignore
+      // Slack announces a refresh ahead of closing. Open the replacement first.
+      if (ws === this.primary) {
+        this.log("info", `slack-socket: server requested disconnect (${envelope.reason ?? ""})`);
+        void this.connect();
       }
       return;
     }

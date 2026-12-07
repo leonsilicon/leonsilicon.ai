@@ -394,6 +394,7 @@ function baseConfig(dataDir: string): LeonPluginConfig {
     autodeployToken: "a".repeat(48),
     autodeploySlackChannel: "",
     paperclipApiUrl: "http://127.0.0.1:3100",
+    paperclipApiKey: "",
   };
 }
 
