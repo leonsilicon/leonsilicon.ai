@@ -611,6 +611,57 @@ function tunnel(port, target) {
   });
 }
 
+test("the proxy tries a host's addresses one after another, IPv4 first", async (t) => {
+  const site = net.createServer((socket) => {
+    socket.on("data", (data) => socket.write(String(data).toUpperCase()));
+    socket.on("error", () => {});
+  });
+  await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
+  t.after(() => site.close());
+  const tried = [];
+  const { port } = await proxying(t, {
+    attemptMs: 300,
+    // The resolver names an IPv6 address first, then an IPv4 one nothing answers at, then the site.
+    lookup: async (host, options) => {
+      assert.equal(host, "site.example");
+      assert.equal(options.all, true);
+      return [
+        { address: "2001:db8::1", family: 6 },
+        { address: "192.0.2.1", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ];
+    },
+    connect: (options) => {
+      tried.push(options.host);
+      // 192.0.2.1 never answers: a socket that stays unconnected until the proxy gives up on it.
+      if (options.host !== "127.0.0.1") return new net.Socket();
+      return net.connect(options);
+    },
+  });
+
+  const { socket, status } = await tunnel(port, `site.example:${site.address().port}`);
+  assert.equal(status, 200);
+  socket.write("hello");
+  assert.equal(String(await new Promise((resolve) => socket.once("data", resolve))), "HELLO");
+  assert.deepEqual(tried, ["192.0.2.1", "127.0.0.1"]);
+  socket.destroy();
+});
+
+test("the proxy answers 502 when no address of a host connects or its name is unknown", async (t) => {
+  const { port } = await proxying(t, {
+    attemptMs: 200,
+    lookup: async (host) => {
+      if (host === "nowhere.example") throw new Error("ENOTFOUND");
+      return [{ address: "192.0.2.1", family: 4 }];
+    },
+    connect: () => new net.Socket(),
+  });
+  const silent = await tunnel(port, "silent.example:443");
+  assert.equal(silent.status, 502);
+  const unknown = await tunnel(port, "nowhere.example:443");
+  assert.equal(unknown.status, 502);
+});
+
 test("the proxy tunnels to the site Chrome names, and after a thaw closes both ends", async (t) => {
   const there = [];
   const site = net.createServer((socket) => {

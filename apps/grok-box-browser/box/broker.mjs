@@ -7,6 +7,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import dns from "node:dns";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -439,6 +440,50 @@ const forwarded = (headers) =>
   Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP_BY_HOP.includes(name)));
 
 /**
+ * A host's addresses, IPv4 first. The proxy tries them one after another by itself, so a computer
+ * without a route for IPv6 does not depend on the runtime trying the other family.
+ */
+async function addressesOf(host, lookup) {
+  if (net.isIP(host)) return [host];
+  let timer;
+  const found = await Promise.race([
+    lookup(host, { all: true }),
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("lookup timed out")), 5_000);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  const list = (Array.isArray(found) ? found : [found]).filter((entry) => entry?.address);
+  const ordered = [...list.filter((e) => e.family !== 6), ...list.filter((e) => e.family === 6)];
+  if (!ordered.length) throw new Error("no address");
+  return ordered.slice(0, 6).map((entry) => entry.address);
+}
+
+/** One connection attempt: the connected socket, or null when it failed or took too long. */
+function attempt(connect, address, port, track, ms) {
+  return new Promise((resolve) => {
+    let socket;
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!value) socket?.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => settle(null), ms);
+    try {
+      socket = track(connect({ host: address, port }));
+    } catch {
+      settle(null);
+      return;
+    }
+    socket.once("connect", () => settle(socket));
+    socket.on("error", () => settle(null));
+    socket.once("close", () => settle(null));
+  });
+}
+
+/**
  * The proxy on loopback that every Chrome here browses through. A thaw leaves each connection a
  * Chrome held to a site dead, and Chrome has no way to tell: a request on one waits ten seconds
  * where the site speaks HTTP/2, and for as long as TCP keeps trying where it does not (measured
@@ -448,6 +493,8 @@ const forwarded = (headers) =>
  */
 export function forwardProxy(deps = {}) {
   const connect = deps.connect ?? net.connect;
+  const lookup = deps.lookup ?? dns.promises.lookup;
+  const attemptMs = deps.attemptMs ?? 4_000;
   const sockets = new Set();
   const track = (socket) => {
     if (sockets.has(socket)) return socket;
@@ -457,7 +504,7 @@ export function forwardProxy(deps = {}) {
   };
 
   // A site without TLS: Chrome sends the whole address, and the request is made again from here.
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     let url;
     try {
       url = new URL(request.url ?? "");
@@ -466,9 +513,18 @@ export function forwardProxy(deps = {}) {
       response.writeHead(400).end();
       return;
     }
+    const name = url.hostname.replace(/^\[|\]$/g, "");
+    let host = name;
+    try {
+      [host] = await addressesOf(name, lookup);
+    } catch {
+      response.writeHead(502).end();
+      return;
+    }
+    if (response.destroyed) return;
     const upstream = http.request(
       {
-        host: url.hostname.replace(/^\[|\]$/g, ""),
+        host,
         port: url.port || 80,
         method: request.method,
         path: url.pathname + url.search,
@@ -496,33 +552,39 @@ export function forwardProxy(deps = {}) {
   server.on("clientError", (_error, socket) => socket.destroy());
 
   // Everything else, HTTPS and WebSockets among it, is a tunnel to the host and port Chrome names.
-  server.on("connect", (request, client, head) => {
+  server.on("connect", async (request, client, head) => {
     const target = /^(?:\[([0-9a-fA-F:.]+)\]|([^:[\]\s]+)):(\d{1,5})$/.exec(request.url ?? "");
     if (!target || client.destroyed) {
       client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
       return;
     }
-    let joined = false;
-    const upstream = track(connect({ host: target[1] ?? target[2], port: Number(target[3]) }));
+    client.on("error", () => client.destroy());
+    let upstream = null;
+    try {
+      for (const address of await addressesOf(target[1] ?? target[2], lookup)) {
+        if (client.destroyed) return;
+        upstream = await attempt(connect, address, Number(target[3]), track, attemptMs);
+        if (upstream) break;
+      }
+    } catch {}
+    if (!upstream || client.destroyed) {
+      upstream?.destroy();
+      if (!client.destroyed) client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      return;
+    }
     const end = () => {
       client.destroy();
       upstream.destroy();
     };
-    upstream.once("connect", () => {
-      joined = true;
-      upstream.setNoDelay(true);
-      client.setNoDelay(true);
-      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head?.length) upstream.write(head);
-      upstream.pipe(client);
-      client.pipe(upstream);
-    });
-    upstream.on("error", () => {
-      if (joined || client.destroyed) end();
-      else client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-    });
-    client.on("error", end);
-    client.on("close", () => upstream.destroy());
+    upstream.on("error", end);
+    upstream.once("close", () => client.destroy());
+    client.once("close", () => upstream.destroy());
+    upstream.setNoDelay(true);
+    client.setNoDelay(true);
+    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head?.length) upstream.write(head);
+    upstream.pipe(client);
+    client.pipe(upstream);
   });
 
   return {
