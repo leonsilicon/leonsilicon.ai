@@ -220,6 +220,24 @@ export const ahead =
       : `${what} runs out in ${span(time - now)} and is not being renewed`;
   };
 
+/**
+ * The field counts something by the length of a list the service keeps this short, so it can go no
+ * higher: at the limit, one more is no longer seen. `when` says which answers count that way.
+ */
+export const belowLimit =
+  (
+    field: string,
+    limit: number,
+    what: string,
+    when: (body: Record<string, unknown>) => boolean = () => true,
+  ): Judge =>
+  (body) => {
+    const count = body[field];
+    return when(body) && typeof count === "number" && count >= limit
+      ? `it counts ${count} ${what}, and the build that runs cannot count past ${limit}: the next one will not be reported`
+      : "";
+  };
+
 /** Every rule must pass. The first that does not is the reason given. */
 export const every =
   (...judges: Judge[]): Judge =>

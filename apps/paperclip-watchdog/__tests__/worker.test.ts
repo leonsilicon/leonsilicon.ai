@@ -577,6 +577,51 @@ test("more dead jobs in the Linear sync are reported, and the number first seen 
   assert.match(sent[1]?.text ?? "", /reports 2 more jobs that failed for good \(9 in all\)/);
 });
 
+test("the Linear sync's count of dead jobs is said to be full when the build that runs can count no further", async () => {
+  const { report, check, sent, world } = setup();
+  const name = "The Linear–Slack sync";
+  const round = async () => {
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  };
+  await report();
+  world.services[name] = { status: 200, body: { ok: true, session: "ok", queued: 6, dead: 19 } };
+  await check();
+  await round();
+  assert.equal(sent.length, 1, "one short of the limit is a number like any other");
+
+  // The build that runs reports no `statuses`: its count is the length of a list of 20.
+  world.services[name] = { status: 200, body: { ok: true, session: "ok", queued: 6, dead: 20 } };
+  await round();
+  await round();
+  assert.equal(sent.length, 1, "told after three checks, like any failing check");
+  await round();
+  assert.equal(sent.length, 2);
+  assert.match(
+    sent[1]?.text ?? "",
+    /The Linear–Slack sync has not passed its health check for \d+ min \(it counts 20 jobs that failed for good, and the build that runs cannot count past 20: the next one will not be reported\)\.$/,
+  );
+
+  // The build behind the gate counts every death and says so by reporting `statuses`.
+  world.services[name] = {
+    status: 200,
+    body: { ok: true, session: "ok", statuses: "ok", webhook: "ok", queued: 6, dead: 20 },
+  };
+  await round();
+  assert.equal(sent.length, 4);
+  assert.match(sent[2]?.text ?? "", /The Linear–Slack sync passes its health check again/);
+  // The rise that filled the list was not counted while the check failed. It is now.
+  assert.match(sent[3]?.text ?? "", /reports 1 more jobs that failed for good \(20 in all\)/);
+  world.services[name] = {
+    status: 200,
+    body: { ok: true, session: "ok", statuses: "ok", webhook: "ok", queued: 6, dead: 23 },
+  };
+  await round();
+  assert.equal(sent.length, 5);
+  assert.match(sent[4]?.text ?? "", /reports 3 more jobs that failed for good \(23 in all\)/);
+});
+
 test("the host stores a set of backup files and cannot read it back", async () => {
   const { backups, put, health } = setup();
   const db = bytes(1_300_000, 1);

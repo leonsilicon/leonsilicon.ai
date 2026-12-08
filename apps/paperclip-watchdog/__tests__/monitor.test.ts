@@ -8,6 +8,7 @@ import {
   backupSetTime,
   backupsToRemove,
   beat,
+  belowLimit,
   emptyState,
   every,
   FAILING_CHECKS_TO_REPORT,
@@ -737,6 +738,22 @@ test("a time that must stay ahead is judged only for the answers it applies to",
     "its health check does not say when its Gmail watch runs out",
   );
   assert.equal(watch({ mode: "polling", watchExpiresAt: null }, START), "");
+});
+
+test("a count that can go no higher is said to be full, for the answers that count that way", () => {
+  const full = belowLimit("dead", 20, "jobs that failed for good", (body) => body.old === true);
+  const text =
+    "it counts 20 jobs that failed for good, and the build that runs cannot count past 20: the next one will not be reported";
+  assert.equal(full({ old: true, dead: 19 }, START), "");
+  assert.equal(full({ old: true, dead: 20 }, START), text);
+  assert.equal(full({ old: true, dead: 21 }, START), text.replace("counts 20", "counts 21"));
+  assert.equal(full({ old: false, dead: 20 }, START), "", "another build counts every one");
+  assert.equal(full({ old: true }, START), "", "a count that is gone is another rule's to report");
+  assert.equal(full({ old: true, dead: "20" }, START), "");
+  assert.equal(
+    belowLimit("dead", 20, "jobs")({ dead: 20 }, START).slice(0, 18),
+    "it counts 20 jobs,",
+  );
 });
 
 test("every rule must pass, and the first that does not is the reason", () => {

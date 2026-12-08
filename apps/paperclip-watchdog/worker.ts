@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
   ahead,
+  belowLimit,
   backedUp,
   beat,
   checking,
@@ -113,6 +114,14 @@ export const SERVICES: Service[] = [
     effect:
       "It moves issue channels with their Linear status and starts issues when their date comes; see `GET /admin/status` on it for what failed.",
     counts: { dead: "jobs that failed for good" },
+    // The build that runs reports how long its list of dead jobs is, and the list holds 20. The
+    // build after it counts every death; it also reports `statuses`, which tells the two apart.
+    partial: belowLimit(
+      "dead",
+      20,
+      "jobs that failed for good",
+      (body) => body.statuses === undefined,
+    ),
     explains: ["bot", "session", "projects", "autolinear", "statuses", "webhook"],
     asMonitor: true,
   },
