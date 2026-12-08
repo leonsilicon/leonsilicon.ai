@@ -89,6 +89,8 @@ Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Once
 
 Set `GROK_BOX_BROWSER_TOKEN` to the broker bearer token. The plugin uses the Orca device's userspace Tailscale at `/paperclip/orca-device/tailscale` by default. Set `GROK_BOX_TAILSCALE` and `GROK_BOX_TAILSCALE_SOCKET` for a different binary or socket. Use `grok_box_browser_status` to check broker connectivity and repair status.
 
+Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08: every 2.6 minutes, for 23 to 38 seconds, day and night). A browser call that meets a freeze returns `pending: true` with `retry_after_seconds` inside the Tool Gateway's 10-second deadline, and the agent calls again. The failed call starts a watch that wakes and probes the box every 2 seconds, so the next call finds it ready, and the plugin log records how long each outage lasted (`the box answers again after N s`). Only a box that stays out of reach for 2 minutes gets a repair request, once per outage. `grok_box_browser_status` reports `outOfReachSeconds`. In the box, the broker restarts its tailscaled at each thaw, because a thawed sandbox has a new network address and tailscaled's old connections stay dead for a minute or two ([grok-box-browser](../hermes-plugin-leon/grok_box_browser/README.md#when-the-sandbox-is-frozen)).
+
 ## Remote Beeper and Grok
 
 Set `BEEPER_REMOTE_MCP=true` or enable **Use remote Beeper and Grok tools** in the plugin settings after the Workers have been provisioned. The default uses the local beeperd commands and Codex relay. A missing endpoint or credential in remote mode fails that capability.

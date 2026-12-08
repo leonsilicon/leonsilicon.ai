@@ -42,6 +42,12 @@ const (
 	verifyAfterMS = 5 * 60_000
 	retryAfterMS  = 5 * 60_000
 	healthTimeout = 8 * time.Second
+	// Grok Bot's sandbox is frozen for about half a minute every few minutes, and answers nothing
+	// until it has thawed and its tailscaled has reconnected (grok_box_browser README, "When the
+	// sandbox is frozen"). So one unanswered check says nothing: the box is down only when it stays
+	// silent through reachTries checks, reachPause apart, which outlasts a freeze.
+	reachTries = 6
+	reachPause = 6 * time.Second
 	// commandTimeout bounds one git or tailscale command, and one call to the Tailscale API.
 	commandTimeout = 20 * time.Second
 	commandOutput  = 4 << 20
@@ -170,6 +176,9 @@ type boxDeps struct {
 	// nc sends request over a `tailscale nc` connection and returns what came back.
 	nc   func(ctx context.Context, settings *boxSettings, request string, timeout time.Duration) string
 	wake func(context.Context) error
+	// pause waits between two checks of a silent box, and is false when ctx ended first. nil waits
+	// in real time.
+	pause func(ctx context.Context, wait time.Duration) bool
 	// client reaches the Tailscale API at tailscaleAPI.
 	client       httpDoer
 	tailscaleAPI string
@@ -419,15 +428,37 @@ type boxHealth struct {
 	ok bool
 }
 
-// A repaired box may have gone to sleep before the verification tick.
-func (k *boxKeeper) reachableForRepair(ctx context.Context, settings *boxSettings) bool {
-	if k.healthy(ctx, settings, true) {
+// reachable asks the broker until it answers, waking the box between checks: a check that meets a
+// frozen sandbox, or one whose tailscaled is reconnecting after a thaw, gets no answer.
+func (k *boxKeeper) reachable(ctx context.Context, settings *boxSettings) bool {
+	for try := 1; ; try++ {
+		if k.healthy(ctx, settings, true) {
+			return true
+		}
+		if try == reachTries {
+			return false
+		}
+		if k.deps.wake != nil {
+			_ = k.deps.wake(ctx)
+		}
+		if !k.pause(ctx, reachPause) {
+			return false
+		}
+	}
+}
+
+func (k *boxKeeper) pause(ctx context.Context, wait time.Duration) bool {
+	if k.deps.pause != nil {
+		return k.deps.pause(ctx, wait)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
 		return true
 	}
-	if k.deps.wake == nil || k.deps.wake(ctx) != nil {
-		return false
-	}
-	return k.healthy(ctx, settings, true)
 }
 
 type boxKeeper struct {
@@ -544,7 +575,7 @@ func (k *boxKeeper) setupIfDown(ctx context.Context, settings *boxSettings) (str
 	if asked != 0 && k.deps.now()-asked < upkeepEveryMS {
 		return "", nil
 	}
-	if k.healthy(ctx, settings, false) {
+	if k.healthy(ctx, settings, false) || k.reachable(ctx, settings) {
 		return "", nil
 	}
 	command, err := k.command(ctx, settings)
@@ -574,7 +605,7 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 	verify := k.state.VerifyAt != 0 && now >= k.state.VerifyAt
 	k.mu.Unlock()
 	if verify {
-		ok := k.reachableForRepair(ctx, settings)
+		ok := k.reachable(ctx, settings)
 		k.mu.Lock()
 		failures := 0
 		event := "grok_box_repaired"
@@ -624,7 +655,7 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 	if retryAt != 0 && now < retryAt {
 		return nil
 	}
-	if k.reachableForRepair(ctx, settings) {
+	if k.reachable(ctx, settings) {
 		if err := os.Remove(requestFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

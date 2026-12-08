@@ -70,11 +70,14 @@ type boxWorld struct {
 	healthy     bool
 	online      bool
 	statusFails bool
-	head        string
-	keys        int
-	now         int64
-	commands    [][]string
-	api         []tailscaleRequest
+	// pauses counts the waits between checks of a silent box, which thaws at the thawsAfter-th.
+	pauses     int
+	thawsAfter int
+	head       string
+	keys       int
+	now        int64
+	commands   [][]string
+	api        []tailscaleRequest
 }
 
 func newBoxWorld(t *testing.T) *boxWorld {
@@ -139,6 +142,16 @@ func newBoxWorld(t *testing.T) *boxWorld {
 				return "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"
 			}
 			return ""
+		},
+		// A wait between two checks of a silent box passes at once, and thaws a frozen one.
+		pause: func(context.Context, time.Duration) bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.pauses++
+			if w.thawsAfter > 0 && w.pauses >= w.thawsAfter {
+				w.healthy = true
+			}
+			return true
 		},
 		client:       api.Client(),
 		tailscaleAPI: api.URL,
@@ -613,6 +626,57 @@ func TestTheKeeperWakesTheBoxBeforeMarkingARepairFailed(t *testing.T) {
 	mustEqual(t, wakes, 1)
 	mustEqual(t, w.keeper.state.Result, "ok")
 	mustEqual(t, *w.keeper.state.Failures, 0)
+}
+
+func TestAFrozenBoxIsNotDownAndGetsNoSetupNoRepairAndNoFailedVerdict(t *testing.T) {
+	w := newBoxWorld(t)
+	ctx := context.Background()
+	sent := 0
+	send := func(context.Context, string, string) error { sent++; return nil }
+	// Frozen at each first check, thawed four waits later.
+	freeze := func() {
+		w.set(func() { w.healthy, w.pauses, w.thawsAfter = false, 0, 4 })
+		w.advance(2 * time.Minute)
+	}
+
+	freeze()
+	mustEqual(t, w.keeper.upkeep(ctx), "")
+	mustEqual(t, w.pauses, 4)
+
+	freeze()
+	if err := os.MkdirAll(w.settings.shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	request := filepath.Join(w.settings.shared, "repair-request.json")
+	if err := os.WriteFile(request, []byte(`{"at":`+strconv.FormatInt(w.now, 10)+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.keeper.tick(ctx, send); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, sent, 0)
+	if _, err := os.Stat(request); !os.IsNotExist(err) {
+		t.Error("a request the box outlived is still there")
+	}
+
+	freeze()
+	w.keeper.state.VerifyAt = w.now
+	if err := w.keeper.tick(ctx, send); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, w.keeper.state.Result, "ok")
+	mustEqual(t, *w.keeper.state.Failures, 0)
+}
+
+func TestABoxSilentThroughEveryCheckIsDown(t *testing.T) {
+	w := newBoxWorld(t)
+	w.keeper.state.VerifyAt = w.now
+	if err := w.keeper.tick(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, w.pauses, reachTries-1)
+	mustEqual(t, w.keeper.state.Result, "failed")
+	mustEqual(t, *w.keeper.state.Failures, 1)
 }
 
 func TestTheKeepersStateSurvivesARestartAndItsStatusFileIsForThePlugin(t *testing.T) {

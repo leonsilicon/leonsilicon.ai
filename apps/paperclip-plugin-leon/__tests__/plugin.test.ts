@@ -721,32 +721,82 @@ test(
 );
 
 test(
-  "a silent Grok box queues a repair before the gateway times out",
-  { timeout: 10_000 },
+  "a silent Grok box is paused first: the agent is told to call again and nothing is repaired",
+  { timeout: 20_000 },
   async (t) => {
     const dataDir = makeTempDir();
     t.after(() => rmSync(dataDir, { recursive: true, force: true }));
     const requests: string[] = [];
+    let frozen = true;
     const broker = await listenLocal(async (request) => {
-      requests.push(new URL(request.url).pathname);
-      await delay(20_000, undefined, { signal: request.signal });
-      return Response.json({});
+      const pathname = new URL(request.url).pathname;
+      requests.push(pathname);
+      if (frozen) await delay(20_000, undefined, { signal: request.signal });
+      if (pathname === "/health") return Response.json({ ok: true });
+      return Response.json({ ws: "/s/session-secret/devtools/browser/browser-id" });
     });
     t.after(() => broker.close());
     const cfg = baseConfig(dataDir);
     cfg.grokBoxToken = "broker-token";
     cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
-    const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+    const logs: string[] = [];
+    const box = new GrokBoxBrowserService({ config: cfg, log: (_level, msg) => logs.push(msg) });
+    t.after(() => box.stop());
 
     const result = await box.ensureSession({ task: "leon-701" });
     assert.ok(!result.ok);
-    assert.equal(result.pending, undefined);
-    assert.match(result.error, /broker connection timed out/);
-    const saved = JSON.parse(
-      await readFile(path.join(dataDir, "grok-box-browser", "repair-request.json"), "utf8"),
+    assert.equal(result.pending, true);
+    assert.equal(result.retry_after_seconds, 10);
+    assert.match(result.error, /paused or reconnecting.*Call the same browser action again/);
+    assert.deepEqual(requests.slice(0, 2), ["/v1/sessions", "/health"]);
+    assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
+    assert.equal((await box.status()).outOfReachSeconds !== null, true);
+
+    // The box thaws: the watch started by the failed call finds it, and the next call works.
+    frozen = false;
+    await delay(4_500);
+    assert.match(logs.join("\n"), /the box answers again after \d+ s/);
+    assert.equal((await box.status()).outOfReachSeconds, null);
+    assert.equal((await box.ensureSession({ task: "leon-701" })).ok, true);
+    assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
+  },
+);
+
+test(
+  "a Grok box that stays out of reach gets one repair request, from the watch or the next call",
+  { timeout: 20_000 },
+  async (t) => {
+    const dataDir = makeTempDir();
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+    // Nothing listens: every connection is refused at once, as while the box's tailscaled restarts.
+    const closed = await listenLocal(() => Response.json({}));
+    const port = Number(new URL(closed.origin).port);
+    closed.close();
+    const cfg = baseConfig(dataDir);
+    cfg.grokBoxToken = "broker-token";
+    cfg.grokBoxLocalPort = port;
+    const box = new GrokBoxBrowserService({ config: cfg, log() {}, repairAfterMs: 1_000 });
+    t.after(() => box.stop());
+
+    const started = Date.now();
+    const first = await box.ensureSession({ task: "leon-701" });
+    assert.ok(!first.ok && first.pending);
+    assert.ok(Date.now() - started >= 5_500, "a refused connection is tried until the deadline");
+
+    const file = path.join(dataDir, "grok-box-browser", "repair-request.json");
+    const second = await box.ensureSession({ task: "leon-701" });
+    assert.ok(!second.ok);
+    assert.equal(second.pending, undefined);
+    assert.match(
+      second.error,
+      /unreachable \(broker connection timed out\).*A repair has been requested/,
     );
-    assert.equal(saved.detail, "broker connection timed out");
-    assert.deepEqual(requests, ["/v1/sessions", "/health"]);
+    const request = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(request.detail, "broker connection timed out");
+
+    // The request is written once per outage: a later call leaves its time alone.
+    await box.ensureSession({ task: "leon-701" });
+    assert.equal(JSON.parse(await readFile(file, "utf8")).at, request.at);
   },
 );
 

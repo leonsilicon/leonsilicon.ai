@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
 import { GrokRepair, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
 import { childEnv } from "#child-env";
@@ -17,13 +18,22 @@ interface BrowserScope {
 
 type SessionResult =
   | ({ ok: true } & ReturnType<typeof grokBoxBrowser.sessionInfo>)
-  | { ok: false; task?: string; error: string; pending?: true };
+  | { ok: false; task?: string; error: string; pending?: true; retry_after_seconds?: number };
 
 const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
 // Leave room for Paperclip's 10-second Tool Gateway deadline.
 const BROWSER_TOOL_TIMEOUT_MS = 8_500;
 const SESSION_REQUEST_TIMEOUT_MS = 6_000;
 const SESSION_HEALTH_TIMEOUT_MS = 1_000;
+// Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08:
+// every 2.6 minutes, 23 to 38 seconds), so a box that does not answer is paused before it is down.
+// Only one that stays out of reach this long gets a repair request.
+const REPAIR_AFTER_MS = 120_000;
+const RECOVERY_PROBE_MS = 2_000;
+const RECOVERY_WATCH_MS = 15 * 60_000;
+const WAKE_EVERY_MS = 5_000;
+const PAUSED =
+  "Grok Bot's cloud computer is paused or reconnecting. This is routine: it pauses for about half a minute every few minutes, and the browser keeps its tabs. Call the same browser action again in 10 seconds, and keep retrying for 3 minutes before treating the browser as unavailable.";
 const ACTION_TIMEOUT = "The Grok box browser action timed out. Check the tab before retrying.";
 
 function browserTaskKey(scope: BrowserScope): string {
@@ -46,13 +56,22 @@ export class GrokBoxBrowserService {
   private lastWakeMs = 0;
   private activeTasks = new Set<string>();
   private actionsByTask = new Map<string, Promise<Record<string, unknown>>>();
+  private readonly repairAfterMs: number;
+  /** When the box first failed to answer in the outage under way, or 0 while it answers. */
+  private outageSince = 0;
+  private repairRequested = false;
+  private recovery: Promise<void> | null = null;
+  private stopped = false;
 
   constructor(opts: {
     config: LeonPluginConfig;
     log: (level: "info" | "warn" | "error", msg: string) => void;
+    /** For tests: how long the box may stay out of reach before a repair is requested. */
+    repairAfterMs?: number;
   }) {
     this.config = opts.config;
     this.log = opts.log;
+    this.repairAfterMs = opts.repairAfterMs ?? REPAIR_AFTER_MS;
     this.sharedDir = path.join(opts.config.dataDir, "grok-box-browser");
     if (!this.config.beeperRemote) mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
   }
@@ -71,6 +90,7 @@ export class GrokBoxBrowserService {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
     if (this.retireTimer) clearInterval(this.retireTimer);
     if (this.server) {
@@ -127,7 +147,7 @@ export class GrokBoxBrowserService {
 
   async ensureBoxAwake(): Promise<boolean> {
     if (!this.config.grokBoxWakeToken) return false;
-    if (Date.now() - this.lastWakeMs < 15_000) return true;
+    if (Date.now() - this.lastWakeMs < WAKE_EVERY_MS) return true;
     this.lastWakeMs = Date.now();
     try {
       const res = await fetch(this.config.grokBoxWakeUrl, {
@@ -189,19 +209,80 @@ export class GrokBoxBrowserService {
     }
   }
 
+  /** Asks for the box's setup to be run again, once per outage, and says what the agent is told. */
   private async repairMessage(detail: string, signal: AbortSignal): Promise<string> {
+    const first = !this.repairRequested;
+    this.repairRequested = true;
     if (!this.config.beeperRemote) {
-      this.writeRepairRequest(detail);
+      if (first) this.writeRepairRequest(detail);
       return grokBoxBrowser.unreachableMessage(detail, this.readRepairStatus(), Date.now());
     }
     try {
-      const status = await this.repairClient().request(
-        { id: randomUUID(), requestedAt: Date.now(), callerProbe: "unreachable", detail },
-        signal,
-      );
+      const repair = this.repairClient();
+      const status = first
+        ? await repair.request(
+            { id: randomUUID(), requestedAt: Date.now(), callerProbe: "unreachable", detail },
+            signal,
+          )
+        : await repair.status(signal);
       return grokBoxBrowser.unreachableMessage(detail, status, Date.now());
     } catch {
+      // The request may not have arrived: the next failure sends it again.
+      if (first) this.repairRequested = false;
       return "The Grok box browser is unreachable. Remote repair could not be confirmed.";
+    }
+  }
+
+  /** The broker answered: any outage is over. */
+  private reachable(): void {
+    this.repairRequested = false;
+    if (!this.outageSince) return;
+    const seconds = Math.round((Date.now() - this.outageSince) / 1000);
+    this.log("info", `grok-box-browser: the box answers again after ${seconds} s`);
+    this.outageSince = 0;
+  }
+
+  /**
+   * The box did not answer. A pause ends by itself, so the agent is told to call again while a
+   * watch waits for the box. One that stays away gets a repair request.
+   */
+  private async unreachable(
+    task: string,
+    detail: string,
+    deadline: AbortSignal,
+  ): Promise<SessionResult> {
+    const now = Date.now();
+    // An outage nobody watches any more is over as far as this call can tell: start counting again.
+    if (!this.recovery && now - this.outageSince > RECOVERY_WATCH_MS) this.outageSince = 0;
+    if (!this.outageSince) {
+      this.outageSince = now;
+      this.repairRequested = false;
+      this.log("warn", `grok-box-browser: the box does not answer (${detail})`);
+    }
+    this.recovery ??= this.recover(detail).finally(() => {
+      this.recovery = null;
+    });
+    if (now - this.outageSince < this.repairAfterMs)
+      return { ok: false, pending: true, task, retry_after_seconds: 10, error: PAUSED };
+    return { ok: false, task, error: await this.repairMessage(detail, deadline) };
+  }
+
+  /** Wakes and probes the box until it answers, so the agent's next call finds it ready. */
+  private async recover(detail: string): Promise<void> {
+    while (!this.stopped && this.outageSince) {
+      const away = Date.now() - this.outageSince;
+      if (away > RECOVERY_WATCH_MS) return;
+      void this.ensureBoxAwake();
+      const { healthy } = await this.probeBroker(AbortSignal.timeout(RECOVERY_PROBE_MS));
+      if (healthy) {
+        this.reachable();
+        return;
+      }
+      if (away >= this.repairAfterMs && !this.repairRequested) {
+        this.log("warn", `grok-box-browser: out of reach for ${Math.round(away / 1000)} s`);
+        await this.repairMessage(detail, AbortSignal.timeout(BROWSER_TOOL_TIMEOUT_MS));
+      }
+      await delay(RECOVERY_PROBE_MS, undefined, { ref: false });
     }
   }
 
@@ -262,17 +343,29 @@ export class GrokBoxBrowserService {
     // Begin waking the sandbox while the tailnet connection is being established.
     void this.ensureBoxAwake();
     const sessionDeadline = AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS);
+    const patience = AbortSignal.any([deadline, sessionDeadline]);
     try {
-      const res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.config.grokBoxToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ task, reconnect }),
-        redirect: "error",
-        signal: AbortSignal.any([deadline, sessionDeadline]),
-      });
+      let res: Response;
+      for (;;) {
+        try {
+          res = await fetch(`http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${this.config.grokBoxToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ task, reconnect }),
+            redirect: "error",
+            signal: patience,
+          });
+          break;
+        } catch (error) {
+          if (patience.aborted) throw error;
+          // Refused at once: the box's tailscaled is starting again after a thaw. Try until the deadline.
+          await delay(400, undefined, { signal: patience });
+        }
+      }
+      this.reachable();
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: string } | null;
         if (res.status === 503 && /^all \d+ browsers are busy$/.test(body?.error ?? ""))
@@ -292,18 +385,22 @@ export class GrokBoxBrowserService {
         seeded?: number;
       };
       const ws = (reconnect && data.reconnect_ws) || data.ws;
-      if (!ws || !CDP_PATH.test(ws)) throw new Error("Broker returned an invalid CDP endpoint.");
+      if (!ws || !CDP_PATH.test(ws)) {
+        const detail = "Broker returned an invalid CDP endpoint.";
+        return { ok: false, task, error: await this.repairMessage(detail, deadline) };
+      }
       this.activeTasks.add(task);
       return {
         ok: true,
         ...grokBoxBrowser.sessionInfo(task, this.config.grokBoxLocalPort, ws, data.seeded ?? 0),
       };
-    } catch (err) {
+    } catch {
       if (sessionDeadline.aborted && !deadline.aborted) {
         const { healthy } = await this.probeBroker(
           AbortSignal.any([deadline, AbortSignal.timeout(SESSION_HEALTH_TIMEOUT_MS)]),
         );
         if (healthy) {
+          this.reachable();
           return {
             ok: false,
             pending: true,
@@ -315,16 +412,8 @@ export class GrokBoxBrowserService {
       }
       const detail = this.config.beeperRemote
         ? "broker connection failed"
-        : sessionDeadline.aborted
-          ? "broker connection timed out"
-          : err instanceof Error
-            ? err.message
-            : String(err);
-      return {
-        ok: false,
-        task,
-        error: await this.repairMessage(detail, deadline),
-      };
+        : "broker connection timed out";
+      return this.unreachable(task, detail, deadline);
     }
   }
 
@@ -354,6 +443,10 @@ export class GrokBoxBrowserService {
       host: `${this.config.grokBoxHost}:${this.config.grokBoxPort}`,
       ...health,
       repairStatus,
+      // Seconds since a browser call first found the box out of reach, or null while it answers.
+      outOfReachSeconds: this.outageSince
+        ? Math.round((Date.now() - this.outageSince) / 1000)
+        : null,
       activeTasks: [...this.activeTasks],
     };
   }
@@ -390,8 +483,12 @@ export class GrokBoxBrowserService {
         signal: AbortSignal.timeout(10_000),
       });
       if (!listRes.ok) return;
-      const body = (await listRes.json()) as { sessions?: { task?: string }[] };
+      const body = (await listRes.json()) as {
+        sessions?: { task?: string; retiredAt?: number | null }[];
+      };
       for (const s of body.sessions ?? []) {
+        // A retired profile stays listed for a week, until the broker deletes it.
+        if (s.retiredAt) continue;
         const task = s.task ?? "";
         const identifier = grokBoxBrowser.issueIdentifier(task);
         if (!identifier) continue;
