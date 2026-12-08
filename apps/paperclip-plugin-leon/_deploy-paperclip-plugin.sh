@@ -62,6 +62,13 @@ if [ -n "$(git -C "$root" status --porcelain -- apps/paperclip-plugin-leon packa
   label="$label-dirty"
 fi
 
+# The Muse app client the plugin runs with the Muse Gadget's Python, and its method table. Each is
+# written next to the old one and moved into place, so a running call keeps the file it started with.
+for file in museweb.py muse-routes.json; do
+  echo "$file → $data/$file"
+  in_container "umask 022 && cat > $data/.$file.new && mv $data/.$file.new $data/$file" <"$here/@assets/$file"
+done
+
 echo "bundle ($label) → $incoming"
 tar -C "$here/dist" -czf - . |
   in_container "umask 077 && rm -rf $incoming && mkdir -p $incoming && tar -xzf - -C $incoming"

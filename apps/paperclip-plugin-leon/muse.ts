@@ -403,7 +403,7 @@ export class MuseService {
     if (!this.hasMuseApp()) {
       return {
         error:
-          "Muse app gateway (museweb) is not signed in yet. Copy muse-login.json and museweb.py to /paperclip/leon-plugin/paperclip22muse/.",
+          "Muse app gateway (museweb) is not set up: it needs the Muse Gadget's Python, museweb.py (installed by the plugin's deploy script) and a saved muse.ai login in /paperclip/leon-plugin/paperclip22muse/muse-login.json.",
       };
     }
     const runner = `

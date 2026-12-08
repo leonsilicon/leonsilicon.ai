@@ -33,6 +33,11 @@ jobs:
         run: |
           uv run --no-project --python 3.14 --with pytest python -m pytest \
             --rootdir=. --import-mode=importlib apps/muse-gadget/__tests__
+      # The Muse app client the Paperclip plugin runs with the Muse Gadget's Python.
+      - name: Test the Muse app client
+        run: |
+          uv run --no-project --python 3.14 --with pytest --with cryptography python -m pytest \
+            --rootdir=. --import-mode=importlib apps/paperclip-plugin-leon/__tests__/test_museweb.py
       - run: vp build
       - run: vpr -w build:beeper-sites
       - name: Bundle the Beeper bootstrap and connected Worker configs offline
