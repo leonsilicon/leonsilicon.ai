@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -22,6 +23,22 @@ from backup import BACKUP_DEFAULTS, BackupError, Store, back_up, excluded, newes
 from watchdog import DEFAULT_CONFIG  # noqa: E402
 
 NOW = 1_796_635_200.0  # 2026-12-07T09:20:00Z
+
+
+class Clock:
+    """`time` as backup.py alone sees it: its waits are written down and skipped, the rest is real.
+
+    Replacing `time.sleep` itself replaces it for the whole process. Python waits for a subprocess
+    with a timeout by sleeping in steps of up to 0.05 s, so those steps were written down as well,
+    and without a real sleep they span as fast as the processor went: 4,629 of them on a slow
+    runner, where the test expected the two waits of the backup (2026-12-08).
+    """
+
+    def __init__(self, sleeps: list):
+        self.sleep = sleeps.append
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
 
 
 class Patterns(unittest.TestCase):
@@ -159,11 +176,10 @@ class Backup(unittest.TestCase):
             "backupPartBytes": 300_000,
         }
         self.sleeps = []
-        self.real_sleep = backup.time.sleep
-        backup.time.sleep = self.sleeps.append
+        backup.time = Clock(self.sleeps)
 
     def tearDown(self):
-        backup.time.sleep = self.real_sleep
+        backup.time = time
         self.live.close()
         self.lock.close()
         self.socket.close()
