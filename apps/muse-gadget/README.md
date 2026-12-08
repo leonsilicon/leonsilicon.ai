@@ -18,6 +18,8 @@ Runs Hermes Cloud's (Captain Claude's) [Muse Gadget](https://github.com/facebook
 
 Since 2026-12-01 the Gadget runs in the Paperclip container, from `/paperclip/muse-gadget` (the same files, with `.venv` for `venv`). The host's unit `muse-gadget.service` starts `serve-cloud.py` through `docker exec` and sets `MUSE_GADGET_HOME`; there is no `ensure-cloud.sh`, hook or cron script there. To deploy a change, copy `serve-cloud.py` into the volume (owner 1000, mode 600) and `systemctl restart muse-gadget`. The [Paperclip watchdog](../paperclip-watchdog/README.md) restarts the daemon when it hangs and tells Leon when the link stays down or the pairing is lost.
 
+Without a pairing the launcher starts all the same: muse-mcp answers, and the link looks for `state/pairing.json` every 30 seconds and takes it up once it is saved, so pairing again needs no restart (restart the unit only when `identity.json` or `sdk_token` changed too). Until 2026-12-08 the launcher ended at such a start. Under systemd's `Restart=always` that was a new start every 7 seconds for as long as nobody paired, about a quarter of the server's one processor. It still ends when the SDK token or the origin secret is missing, since nothing saves those again while it waits; the watchdog tells that as a daemon that keeps crashing.
+
 ## The tokens can be lost
 
 The Gadget link replaces its device tokens every three hours, as it starts a session: it sends the refresh token, and the Muse answers with a new pair and no longer accepts the old refresh token. If the process ends between the request and the saved answer, the new pair is gone, the Muse refuses the old one (HTTP 401), the SDK deletes `pairing.json`, and only pairing again helps.

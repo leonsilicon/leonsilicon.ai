@@ -28,6 +28,7 @@ SERVER_STOP_S = 2
 CUT_OFF_S = 2
 # Set by a signal that asks the process to end, whenever it comes.
 stop_asked = threading.Event()
+log = logging.getLogger("serve-cloud")
 
 
 def _approval_chat(approval):
@@ -224,7 +225,10 @@ async def main():
     logging.getLogger("websockets").setLevel(logging.WARNING)
     pairing = config.load_json(config.PAIRING_FILE)
     if config.pairing_problem(pairing):
-        raise SystemExit("The Gadget needs a saved Muse pairing")
+        # The link looks for a pairing every 30 seconds and takes it up once one is saved, so the
+        # start goes on. It used to end here, and where systemd starts the launcher again that
+        # became a start every 7 seconds for as long as nobody paired (2026-12-08).
+        log.warning("The Gadget needs a saved Muse pairing; the link waits for one")
     sdk_token = config.sdk_token()
     if not sdk_token:
         raise SystemExit("The Gadget SDK token is missing")

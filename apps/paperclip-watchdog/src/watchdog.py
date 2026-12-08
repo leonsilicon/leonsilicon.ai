@@ -273,9 +273,10 @@ PROVIDER_LIMIT_CODES = {"provider_quota", "provider_limit_wait"}
 def crash_loops(obs: dict[str, Any]) -> dict[str, int]:
     """The daemons that keep ending while systemd keeps starting them again: name -> how often
     lately. One that systemd has given up on is down, which is the unit's problem and is repaired
-    as that. One without its pairing ends for that reason, and is told as that: it says so at each
-    start, so that holds while its log said it lately. A pairing that is only still on record, with
-    a daemon that has said nothing of it for a quarter of an hour, does not explain why it ends."""
+    as that. One without its pairing that ends for that reason is told as that: its launcher ended
+    at each start until 2026-12-08 and said so, so that holds while its log said it lately. A
+    pairing that is only still on record, with a daemon that has said nothing of it for a quarter
+    of an hour, does not explain why it ends."""
     if obs.get("container") != "running" or obs.get("docker") is False:
         return {}
     units = obs.get("units") if isinstance(obs.get("units"), dict) else {}
@@ -751,12 +752,14 @@ def orca_trouble(status: Any, now: float, stale: float) -> str | None:
     return None
 
 
-# What the Muse daemon logs when the Muse no longer accepts its pairing, or it has none saved.
+# What the Muse daemon logs when the Muse no longer accepts its pairing, or it has none saved, or
+# the one it has saved lacks its tokens (the last of these ends "... pair --force` to pair again.").
 MUSE_UNPAIRED = (
     "pairing revoked",
     "pairing removed",
     "not paired; run",
     "needs a saved Muse pairing",
+    "pair --force` to pair again",
 )
 MUSE_REGISTERED = "registered with the Muse"
 

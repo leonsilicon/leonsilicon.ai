@@ -1,11 +1,17 @@
 import asyncio
 import importlib.util
+import logging
+import os
 from pathlib import Path
+import shutil
 import signal
 import socket
+import sys
+import tempfile
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest import mock
 
 path = Path(__file__).resolve().parents[1] / "@assets" / "serve-cloud.py"
 spec = importlib.util.spec_from_file_location("muse_gadget_serve_cloud", path)
@@ -218,3 +224,98 @@ class StartAndStopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             asyncio.run(serve_cloud.serve(link, server, None, stop_s=1))
         self.assertTrue(server.should_exit)
+
+
+class Said(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class StartTests(unittest.TestCase):
+    """`main` with the Gadget SDK, muse-mcp and uvicorn replaced: what a start decides."""
+
+    def start(self, pairing, sdk_token="sdk-token", secret="s" * 40):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "state").mkdir()
+        (root / "state" / "origin-secret").write_text(secret)
+
+        musegadget = ModuleType("musegadget")
+        musegadget.config = SimpleNamespace(
+            PAIRING_FILE="pairing.json",
+            load_json=lambda name: pairing,
+            pairing_problem=lambda saved: (
+                None if isinstance(saved, dict) and saved.get("access_token") else "Saved pairing lacks device tokens."
+            ),
+            sdk_token=lambda: sdk_token,
+        )
+        musegadget.identity = SimpleNamespace(load_or_create=lambda: "identity")
+        service = ModuleType("musegadget.service")
+        service.Service = lambda **given: SimpleNamespace(**given)
+        muse_mcp = ModuleType("server")
+        muse_mcp._OriginSecretGuard = lambda app, secret: (app, secret)
+        muse_mcp.mcp = SimpleNamespace(streamable_http_app=lambda **given: "app")
+        muse_mcp.TRANSPORT_SECURITY = None
+        uvicorn = ModuleType("uvicorn")
+        uvicorn.Config = lambda app, **given: SimpleNamespace(app=app, **given)
+        uvicorn.Server = lambda config: SimpleNamespace(config=config)
+
+        served = []
+
+        async def serve(gadget, server, listener):
+            served.append((gadget, server, listener))
+
+        said = Said()
+        serve_cloud.log.addHandler(said)
+        self.addCleanup(serve_cloud.log.removeHandler, said)
+        path_before = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), path_before))
+        replaced = {
+            "musegadget": musegadget,
+            "musegadget.service": service,
+            "server": muse_mcp,
+            "uvicorn": uvicorn,
+        }
+        with mock.patch.dict(sys.modules, replaced), mock.patch.dict(os.environ), mock.patch.object(
+            serve_cloud, "ROOT", root
+        ), mock.patch.object(serve_cloud, "STATE", root / "state"), mock.patch.object(
+            serve_cloud, "take_port", lambda: "listener"
+        ), mock.patch.object(serve_cloud, "keep_running_after_signals", lambda: None), mock.patch.object(
+            serve_cloud, "serve", serve
+        ), mock.patch.object(serve_cloud.logging, "basicConfig", lambda **given: None):
+            asyncio.run(serve_cloud.main())
+        return served, said.lines
+
+    def test_a_start_without_a_pairing_goes_on_and_says_that_it_waits_for_one(self):
+        # 2026-12-08: it ended instead, and systemd started it again every 7 seconds, for good.
+        for pairing in (None, {}, {"refresh_token": "r"}):
+            served, said = self.start(pairing)
+            self.assertEqual(len(served), 1, pairing)
+            gadget, server, listener = served[0]
+            self.assertEqual(listener, "listener")
+            self.assertEqual(gadget.sdk_token, "sdk-token")
+            # The words the watchdog reads as a lost pairing, so the daemon is told as that.
+            self.assertEqual([line for line in said if "needs a saved Muse pairing" in line], said)
+            self.assertEqual(len(said), 1, pairing)
+
+    def test_a_start_with_a_pairing_says_nothing_of_it(self):
+        served, said = self.start({"access_token": "a", "refresh_token": "r"})
+        self.assertEqual(len(served), 1)
+        self.assertEqual(said, [])
+
+    def test_a_start_without_what_only_a_new_set_up_brings_back_still_ends(self):
+        # Nothing saves these again while the process waits, so waiting would hide the fault.
+        paired = {"access_token": "a", "refresh_token": "r"}
+        with self.assertRaises(SystemExit) as ended:
+            self.start(paired, sdk_token=None)
+        self.assertIn("SDK token is missing", str(ended.exception))
+        with self.assertRaises(SystemExit) as ended:
+            self.start(None, sdk_token=None)
+        self.assertIn("SDK token is missing", str(ended.exception))
+        with self.assertRaises(SystemExit) as ended:
+            self.start(paired, secret="short")
+        self.assertIn("origin secret", str(ended.exception))

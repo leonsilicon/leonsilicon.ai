@@ -1820,6 +1820,13 @@ class Daemons(unittest.TestCase):
         self.assertIs(muse_unpaired(revoked), True)
         self.assertIs(muse_unpaired([at(1, "The Gadget needs a saved Muse pairing")]), True)
         self.assertIs(muse_unpaired([at(1, "not paired; run `musegadget pair` to set up")]), True)
+        # A pairing that is saved without its tokens is no pairing, and the daemon repeats this one.
+        lacks = "Saved pairing lacks device tokens. Run `musegadget pair --force` to pair again."
+        self.assertIs(muse_unpaired([at(1, lacks)]), True)
+        self.assertIs(muse_unpaired([at(2, lacks), at(1, "registered with the Muse")]), False)
+        # Paired with another SDK token is a warning about the token, and the link still runs.
+        other = "paired with SDK token abc, not this one; run `musegadget pair --force` to use this one"
+        self.assertIsNone(muse_unpaired([at(1, other)]))
         self.assertIs(muse_unpaired(revoked + [at(1, "registered with the Muse")]), False)
         self.assertIs(muse_unpaired(revoked[:2]), False)
         # A log that holds neither says neither: the pairing is then not known to be lost or kept.
