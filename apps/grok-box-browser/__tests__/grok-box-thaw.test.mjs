@@ -7,7 +7,7 @@ import { BUILD, createBroker, settings, tailnetKeeper } from "../box/broker.mjs"
 /** A stand-in tailscaled, and a clock the test moves. */
 function world({ running = true, ready = true } = {}) {
   const calls = [];
-  const state = { clock: 1_000_000, running, starting: null };
+  const state = { clock: 1_000_000, running, starting: null, told: 0 };
   const tailscaled = {
     pid: () => (state.running ? 4242 : 0),
     async stop(pid) {
@@ -24,7 +24,11 @@ function world({ running = true, ready = true } = {}) {
       return state.starting.promise;
     },
   };
-  const keeper = tailnetKeeper("/nowhere", 9400, { now: () => state.clock, tailscaled });
+  const keeper = tailnetKeeper("/nowhere", 9400, {
+    now: () => state.clock,
+    tailscaled,
+    thawed: () => state.told++,
+  });
   /** One timer tick, `ms` after the last. */
   const tick = (ms = 1_000) => {
     state.clock += ms;
@@ -53,6 +57,7 @@ test("a thaw replaces tailscaled at once, and a steady clock leaves it alone", a
   const w = world();
   for (let i = 0; i < 60; i++) assert.equal(w.tick(), null);
   assert.deepEqual(w.calls, []);
+  assert.equal(w.state.told, 0);
 
   // The sandbox was frozen for 27 seconds: the next tick comes 28 seconds after the last.
   const replacing = w.tick(28_000);
@@ -60,6 +65,8 @@ test("a thaw replaces tailscaled at once, and a steady clock leaves it alone", a
   await replacing;
   assert.deepEqual(w.calls, ["stop 4242", "start", "ready"]);
   assert.equal(w.keeper.vitals.thaws, 1);
+  // Whoever holds connections that a freeze kills is told of each thaw, once.
+  assert.equal(w.state.told, 1);
   assert.equal(w.keeper.vitals.lastThawAt, w.state.clock);
   assert.equal(w.keeper.vitals.tailscaledStarts, 1);
   assert.equal(w.keeper.vitals.lastStartMs, 0);
@@ -243,7 +250,7 @@ test("/health names the broker's build and the keeper's counts, without a token"
   assert.match(BUILD, /^[0-9a-f]{12}$/);
   assert.deepEqual(await health.json(), {
     ok: true,
-    version: "1.5.0",
+    version: "1.6.0",
     build: BUILD,
     running: 0,
     max: 6,

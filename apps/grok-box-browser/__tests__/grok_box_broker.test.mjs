@@ -10,6 +10,8 @@ import {
   boxWitness,
   checkAction,
   chromeLauncher,
+  forwardProxy,
+  tunnelWorks,
   cookieParam,
   createBroker,
   rewriteDiscovery,
@@ -367,6 +369,15 @@ test("idle browsers stop, the oldest idle one makes room, and retired profiles g
   assert.equal(fs.existsSync(path.join(home, "profiles", "leon-2")), true);
   clock += 2 * 86_400_000;
   broker.sweep();
+  // The files go without this program waiting for them, and a new profile of that name waits.
+  const again = api("POST", "/v1/sessions", { task: "leon-2" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(fs.existsSync(path.join(home, "profiles", "leon-2", "Cookies")), false);
+  assert.equal((await again).status, 200);
+  await api("POST", "/v1/sessions/leon-2/retire");
+  clock += 8 * 86_400_000;
+  broker.sweep();
+  await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(fs.existsSync(path.join(home, "profiles", "leon-2")), false);
   listed = (await api("GET", "/v1/sessions")).body.sessions;
   assert.deepEqual(listed.map((entry) => entry.task).sort(), ["leon-1", "leon-3"]);
@@ -573,6 +584,212 @@ test("what Chrome wrote as it ended is kept, each run's apart", async () => {
   );
 });
 
+/** The proxy listening on a free loopback port, closed with the test. */
+async function proxying(t, deps) {
+  const proxy = forwardProxy(deps);
+  await new Promise((resolve) => proxy.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    proxy.drop();
+    proxy.server.close();
+  });
+  return { proxy, port: proxy.server.address().port };
+}
+
+/** Asks the proxy for a tunnel and gives the socket and the proxy's answer. */
+function tunnel(port, target) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    let answer = "";
+    socket.on("error", reject);
+    socket.on("data", function head(chunk) {
+      answer += chunk;
+      if (!answer.includes("\r\n\r\n")) return;
+      socket.off("data", head);
+      resolve({ socket, status: Number(answer.split(" ")[1]) });
+    });
+    socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+  });
+}
+
+test("the proxy tunnels to the site Chrome names, and after a thaw closes both ends", async (t) => {
+  const there = [];
+  const site = net.createServer((socket) => {
+    there.push(socket);
+    socket.on("data", (data) => socket.write(String(data).toUpperCase()));
+    socket.on("error", () => {});
+  });
+  await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
+  t.after(() => site.close());
+  const { proxy, port } = await proxying(t);
+
+  const { socket, status } = await tunnel(port, `127.0.0.1:${site.address().port}`);
+  assert.equal(status, 200);
+  socket.write("hello");
+  assert.equal(String(await new Promise((resolve) => socket.once("data", resolve))), "HELLO");
+  assert.equal(proxy.connections(), 2);
+
+  // Chrome's end and the site's end both close, so Chrome's next request opens a new connection.
+  const closed = Promise.all([
+    new Promise((resolve) => socket.once("close", resolve)),
+    new Promise((resolve) => there[0].once("close", resolve)),
+  ]);
+  assert.equal(proxy.drop(), 2);
+  await closed;
+  assert.equal(proxy.connections(), 0);
+  const next = await tunnel(port, `127.0.0.1:${site.address().port}`);
+  assert.equal(next.status, 200);
+  next.socket.destroy();
+});
+
+test("a proxy is used only once it has carried a tunnel here", async (t) => {
+  const { port } = await proxying(t);
+  assert.equal(await tunnelWorks(port), true);
+
+  // One that answers every tunnel with a refusal, and one that says nothing at all.
+  const refusing = http.createServer();
+  refusing.on("connect", (_request, socket) =>
+    socket.end("HTTP/1.1 405 Method Not Allowed\r\n\r\n"),
+  );
+  const silent = net.createServer((socket) => socket.resume());
+  for (const server of [refusing, silent]) {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => {
+      server.close();
+      server.closeAllConnections?.();
+    });
+  }
+  assert.equal(await tunnelWorks(refusing.address().port), false);
+  assert.equal(await tunnelWorks(silent.address().port, 100), false);
+  const free = silent.address().port;
+  await new Promise((resolve) => silent.close(resolve));
+  assert.equal(await tunnelWorks(free), false);
+});
+
+test("a page load cut when the proxy closed its connections is made once more", async (t) => {
+  const { proxy } = await proxying(t);
+  const commands = [];
+  let cut = true;
+  const Socket = fakeDevtools(
+    {
+      "Target.getTargets": {
+        targetInfos: [{ targetId: "tab-id", type: "page", title: "", url: "" }],
+      },
+      "Target.attachToTarget": { sessionId: "page-session" },
+      "Page.navigate": () => {
+        if (!cut) return {};
+        cut = false;
+        proxy.drop();
+        return { errorText: "net::ERR_CONNECTION_CLOSED" };
+      },
+    },
+    commands,
+  );
+  const run = (url) =>
+    runAction("ws://127.0.0.1:9401/devtools/browser/abc", { action: "navigate", url }, Socket);
+  assert.deepEqual(await run("https://example.com/a"), {
+    tab_id: "tab-id",
+    requested_url: "https://example.com/a",
+  });
+  assert.equal(commands.filter(({ method }) => method === "Page.navigate").length, 2);
+});
+
+test("the proxy answers for a site it cannot reach and for a name it cannot read", async (t) => {
+  const taken = net.createServer();
+  await new Promise((resolve) => taken.listen(0, "127.0.0.1", resolve));
+  const free = taken.address().port;
+  await new Promise((resolve) => taken.close(resolve));
+  const { proxy, port } = await proxying(t);
+  for (const [target, status] of [
+    [`127.0.0.1:${free}`, 502],
+    ["no-port", 400],
+    ["host:port:more", 400],
+  ]) {
+    const refused = await tunnel(port, target);
+    assert.equal(refused.status, status, target);
+    await new Promise((resolve) => refused.socket.once("close", resolve));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(proxy.connections(), 0);
+});
+
+test("the proxy makes a request to a site without TLS again from here", async (t) => {
+  const seen = [];
+  const site = http.createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      seen.push({ method: request.method, url: request.url, headers: request.headers, body });
+      response.writeHead(request.url === "/missing" ? 404 : 200, {
+        "content-type": "text/plain",
+        "set-cookie": ["a=1", "b=2"],
+      });
+      response.end(`you sent ${body || "nothing"}`);
+    });
+  });
+  await new Promise((resolve) => site.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    site.close();
+    site.closeAllConnections();
+  });
+  const { port } = await proxying(t);
+  const origin = `http://127.0.0.1:${site.address().port}`;
+  /** One request the way Chrome sends it to a proxy: the whole address on the request line. */
+  const through = (method, target, body) =>
+    new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          method,
+          path: target,
+          agent: false,
+          headers: { host: new URL(origin).host, "proxy-connection": "keep-alive" },
+        },
+        (response) => {
+          let text = "";
+          response.on("data", (chunk) => (text += chunk));
+          response.on("end", () =>
+            resolve({ status: response.statusCode, headers: response.headers, text }),
+          );
+        },
+      );
+      request.on("error", reject);
+      request.end(body);
+    });
+
+  const page = await through("GET", `${origin}/page?q=1`);
+  assert.deepEqual([page.status, page.text], [200, "you sent nothing"]);
+  assert.deepEqual(page.headers["set-cookie"], ["a=1", "b=2"]);
+  assert.deepEqual(
+    [seen[0].method, seen[0].url, seen[0].headers["proxy-connection"]],
+    ["GET", "/page?q=1", undefined],
+  );
+  const posted = await through("POST", `${origin}/form`, "name=leon");
+  assert.equal(posted.text, "you sent name=leon");
+  assert.equal((await through("GET", `${origin}/missing`)).status, 404);
+  assert.equal((await through("GET", "/no-site")).status, 400);
+  assert.equal((await through("GET", "http://127.0.0.1:1/")).status, 502);
+});
+
+test("a Chrome is started behind the proxy once there is one", async () => {
+  // A script stands in for Chrome and writes down what it was started with.
+  const chrome = path.join(home, "chrome.sh");
+  fs.writeFileSync(
+    chrome,
+    '#!/bin/sh\nfor a in "$@"; do case "$a" in --proxy-server=*) echo "$a" >&2 ;; esac; last=$a; done\necho "last $last" >&2\n',
+    { mode: 0o755 },
+  );
+  const config = { home, chrome, headless: true, displayBase: 100, cdpBase: 9400 };
+  const launch = chromeLauncher(config, () => {});
+  const before = await launch({ task: "leon-1", slot: 0, profile: path.join(home, "p1") });
+  await before.exited;
+  assert.deepEqual(before.lastWords(), ["last about:blank"]);
+  config.proxyServer = "http://127.0.0.1:9399";
+  const after = await launch({ task: "leon-1", slot: 0, profile: path.join(home, "p1") });
+  await after.exited;
+  assert.deepEqual(after.lastWords(), ["--proxy-server=http://127.0.0.1:9399", "last about:blank"]);
+});
+
 test("what is written down when a Chrome ends: the memory left and the programs just started", () => {
   const files = {
     "/proc/meminfo": "MemTotal:        8000000 kB\nMemAvailable:    1048576 kB\n",
@@ -618,7 +835,8 @@ function fakeDevtools(responses, commands) {
     send(data) {
       const command = JSON.parse(data);
       commands.push(command);
-      const answer = responses[command.method];
+      let answer = responses[command.method];
+      if (typeof answer === "function") answer = answer(command);
       if (answer === undefined) return;
       const message =
         answer instanceof Error
