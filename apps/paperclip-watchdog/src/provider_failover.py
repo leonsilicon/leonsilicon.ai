@@ -384,6 +384,9 @@ def main() -> int:
     new_state["pending"] = unsent[-10:]
     new_state.setdefault("active", "primary")
     new_state.setdefault("since", now)
+    if view is not None:
+        # For the watchdog, which warns Leon before the cap is reached (its `backup_cost`).
+        new_state["cost"] = {"spentUsd": view.get("spentUsd"), "capUsd": view.get("capUsd"), "at": now}
     save_json(state_file, new_state)
     return 0
 
