@@ -472,7 +472,7 @@ test("only a caller that knows the token can say its next call is due, and so pr
   assert.deepEqual(holds, [10_000, 0, undefined]);
 });
 
-test("the action after a Chrome that ended by itself says that its tabs are gone, once", async () => {
+test("the action after a Chrome that stopped without the agent asking says that its tabs are gone, once", async () => {
   await start();
   act = async (_ws, input) => {
     if (input.tab_id === "old-tab")
@@ -495,7 +495,7 @@ test("the action after a Chrome that ended by itself says that its tabs are gone
   assert.equal(next.outcome.ok, false);
   assert.match(
     next.outcome.error,
-    /^Chrome in the cloud computer ended by itself and has been started again\. .*take a fresh snapshot\. This action was not carried out: The tab is unavailable/,
+    /^Chrome in the cloud computer stopped and has been started again since this task's last browser action\. .*take a fresh snapshot\. This action was not carried out: The tab is unavailable/,
   );
   assert.deepEqual((await send("job-0003", { action: "tabs" })).body.outcome, {
     ok: true,
@@ -507,12 +507,45 @@ test("the action after a Chrome that ended by itself says that its tabs are gone
   await new Promise((resolve) => setImmediate(resolve));
   const after = (await send("job-0004", { action: "navigate", url: "https://example.com" })).body;
   assert.equal(after.outcome.ok, true);
-  assert.match(after.outcome.notice, /ended by itself.*Logins are kept/);
+  assert.match(after.outcome.notice, /stopped and has been started again.*Logins are kept/);
   assert.equal((await send("job-0005", { action: "tabs" })).body.outcome.notice, undefined);
 
-  // A Chrome the broker stops itself is no news.
+  // A Chrome stopped because its caller asked is no news.
   await api("DELETE", "/v1/sessions/leon-9");
   assert.equal((await send("job-0006", { action: "tabs" })).body.outcome.notice, undefined);
+
+  // One the broker stopped after 30 idle minutes is: the agent comes back to an empty browser.
+  clock += 31 * 60_000;
+  broker.sweep();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(chromes[2].stopped, true);
+  assert.match(
+    (await send("job-0007", { action: "tabs" })).body.outcome.notice,
+    /Its tabs are gone/,
+  );
+  assert.equal((await send("job-0008", { action: "tabs" })).body.outcome.notice, undefined);
+});
+
+test("a task the broker before this one was using when it stopped is told as well", () => {
+  const state = {
+    tasks: {
+      "leon-9": { created: 1, lastUsed: clock - 5_000 },
+      "leon-10": { created: 1, lastUsed: clock - 3_600_000 },
+      "leon-11": { created: 1, lastUsed: clock - 5_000, retiredAt: clock - 5_000 },
+    },
+  };
+  broker = createBroker(
+    { ...settings({ GBB_HOME: home }), max: 2 },
+    { token: TOKEN, state, now: () => clock, log() {} },
+  );
+  assert.deepEqual(
+    Object.entries(state.tasks).map(([task, entry]) => [task, entry.lostAt ?? null]),
+    [
+      ["leon-9", clock],
+      ["leon-10", null],
+      ["leon-11", null],
+    ],
+  );
 });
 
 test("what is written down when a Chrome ends: the memory left and the programs just started", () => {
