@@ -453,6 +453,125 @@ test("another run's events in the same session do not end a turn", async (t) => 
   assert.deepEqual(h.posts(), ["The answer."]);
 });
 
+test("the owner's messages sent while a turn runs are answered together by the next turn", async (t) => {
+  // On 2026-12-08 a 4-minute turn left six messages waiting in an issue channel. Each got a
+  // turn of its own, so every reply arrived after the next message and seemed one behind.
+  let release = () => {};
+  const firstTurnHeld = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const answers = ["Added your classes.", "I'm here: 123.", "Hi friend.", "Yes."];
+  const h = harness(t, {
+    send: async ({ emit }) => {
+      const turn = h.sent.length;
+      const runId = `11111111-1111-4111-8111-00000000010${turn}`;
+      void (turn === 1 ? firstTurnHeld : Promise.resolve()).then(() =>
+        setImmediate(() => emit({ runId, eventType: "done", message: answers[turn - 1] })),
+      );
+      return { runId };
+    },
+  });
+  const say = (ts: string, text: string, user = OWNER) =>
+    h.gateway.handleSlackMessage({ type: "message", channel: "CISSUE", ts, user, text }, "TTEST");
+
+  const first = say("100.000001", "add my classes");
+  while (h.sent.length < 1) await delay(5);
+  const later = [
+    say("100.000002", "hello?"),
+    say("100.000003", "reply 123"),
+    say("100.000004", "hi", "UFRIEND1"),
+    say("100.000005", "did it work?"),
+  ];
+  await delay(30);
+  assert.equal(h.sent.length, 1, "nothing more is sent while the first turn runs");
+  release();
+  await Promise.all([first, ...later]);
+
+  const prompts = h.sent.map((call) => call.prompt);
+  assert.equal(prompts.length, 4, "the owner's two waiting messages share one turn");
+  assert.match(prompts[0] ?? "", /\n---\n\nadd my classes$/);
+  assert.match(prompts[1] ?? "", /These 2 messages arrived while you were still answering/);
+  assert.match(
+    prompts[1] ?? "",
+    /ts=100\.000003 .*\n[\s\S]*\n---\n\nMessage 1 of 2 \(ts=100\.000002\):\nhello\?\n\nMessage 2 of 2 \(ts=100\.000003\):\nreply 123$/,
+  );
+  // Someone else's message keeps a turn of its own, and so does what the owner said after it.
+  assert.match(prompts[2] ?? "", /user=UFRIEND1[\s\S]*\n---\n\nhi$/);
+  assert.match(prompts[3] ?? "", /\n---\n\ndid it work\?$/);
+  assert.doesNotMatch(prompts[3] ?? "", /Message 1 of/);
+  assert.deepEqual(h.posts(), answers);
+
+  const checked = h.slack
+    .filter((call) => call.method === "reactions.add" && call.body.name === "white_check_mark")
+    .map((call) => String(call.body.timestamp));
+  assert.deepEqual(checked.toSorted(), [
+    "100.000001",
+    "100.000002",
+    "100.000003",
+    "100.000004",
+    "100.000005",
+  ]);
+  assert.deepEqual(
+    h.turns().map((turn) => turn.status),
+    ["done", "done", "done", "done"],
+  );
+});
+
+test("a stored turn that answers several messages still answers all of them when it is sent again", async (t) => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-turns-test-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  {
+    // A worker that queued the turn, because Paperclip refused it, and then stopped.
+    const h = harness(t, { dataDir, send: async () => ({ runId: RUN.refused }) });
+    h.gateway.stop();
+    const joined = {
+      convKey: "CISSUE:top",
+      turnContext: {
+        platform: "slack",
+        user_id: OWNER,
+        scope_id: "TTEST",
+        chat_id: "CISSUE",
+        channel_name: "leon-711",
+        message_id: "100.000003",
+        is_dm: false,
+        is_issue_channel: true,
+        is_agent_report: false,
+      },
+      event: { text: "reply 123" },
+      initialFiles: [],
+      autolinearPrefix: "",
+      replyFlat: true,
+      reportRoute: "existing",
+      trackReaction: true,
+      earlier: [{ ts: "100.000002", text: "hello?", trackReaction: true }],
+    };
+    const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+    db.prepare(
+      "INSERT INTO active_turns(turn_id, conv_key, channel, ts, started_at, status, payload, attempts, next_check_at, updated_at) VALUES ('t1', 'CISSUE:top', 'CISSUE', '100.000003', ?, 'queued', ?, 1, 0, ?)",
+    ).run(Math.floor(Date.now() / 1000), JSON.stringify(joined), Math.floor(Date.now() / 1000));
+    db.close();
+  }
+
+  const h = harness(t, {
+    dataDir,
+    send: async ({ emit }) => {
+      setImmediate(() => emit({ runId: RUN.one, eventType: "done", message: "123" }));
+      return { runId: RUN.one };
+    },
+  });
+  await h.follow(() => h.turns()[0]?.status === "done");
+
+  assert.match(
+    h.sent[0]?.prompt ?? "",
+    /Message 1 of 2 \(ts=100\.000002\):\nhello\?\n\nMessage 2 of 2 \(ts=100\.000003\):\nreply 123$/,
+  );
+  assert.deepEqual(h.posts(), ["123"]);
+  const checked = h.slack
+    .filter((call) => call.method === "reactions.add" && call.body.name === "white_check_mark")
+    .map((call) => String(call.body.timestamp));
+  assert.deepEqual(checked, ["100.000002", "100.000003"]);
+});
+
 test("a run that fails with no retry is reported to the owner, and only to the owner", async (t) => {
   let runNumber = 0;
   const h = harness(t, {

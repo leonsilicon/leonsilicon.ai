@@ -162,6 +162,18 @@ interface SlackTurnRequest {
   replyFlat: boolean;
   reportRoute: string;
   trackReaction: boolean;
+  /**
+   * The owner's earlier messages in this conversation, oldest first, that waited while a turn
+   * ran. This turn answers them together with its own message, in one reply.
+   */
+  earlier?: EarlierMessage[];
+}
+
+/** A message that waited for a turn and is answered by the turn of a later one. */
+interface EarlierMessage {
+  ts: string;
+  text: string;
+  trackReaction: boolean;
 }
 
 /** How the run a turn started has ended, as far as the turn itself waits for it. */
@@ -228,6 +240,13 @@ function parseTurnRequest(payload: string | null): SlackTurnRequest | null {
     if (!parsed.convKey || !parsed.turnContext?.chat_id || !parsed.turnContext.message_id) {
       return null;
     }
+    const earlier = (Array.isArray(parsed.earlier) ? parsed.earlier : [])
+      .filter((message) => typeof message?.ts === "string" && typeof message.text === "string")
+      .map((message) => ({
+        ts: message.ts,
+        text: message.text,
+        trackReaction: Boolean(message.trackReaction),
+      }));
     return {
       convKey: parsed.convKey,
       turnContext: parsed.turnContext,
@@ -238,10 +257,59 @@ function parseTurnRequest(payload: string | null): SlackTurnRequest | null {
       replyFlat: Boolean(parsed.replyFlat),
       reportRoute: parsed.reportRoute ?? "existing",
       trackReaction: Boolean(parsed.trackReaction),
+      ...(earlier.length > 0 && { earlier }),
     };
   } catch {
     return null;
   }
+}
+
+/** A Slack message's own text. */
+function messageText(event: Record<string, unknown>): string {
+  return typeof event.text === "string" ? event.text.trim() : "";
+}
+
+/**
+ * One turn for messages that waited in the same conversation, oldest first: the turn of the
+ * newest, which also carries the others' text, files and reactions.
+ */
+function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
+  const ordered = waited.toSorted((a, b) =>
+    a.turnContext.message_id.localeCompare(b.turnContext.message_id, "en", { numeric: true }),
+  );
+  const newest = ordered.at(-1);
+  if (!newest) throw new Error("joinTurns needs at least one turn");
+  if (ordered.length === 1) return newest;
+  const earlier = ordered.slice(0, -1).flatMap((request) => [
+    ...(request.earlier ?? []),
+    {
+      ts: request.turnContext.message_id,
+      text: messageText(request.event),
+      trackReaction: request.trackReaction,
+    },
+  ]);
+  return {
+    ...newest,
+    initialFiles: ordered.flatMap((request) => request.initialFiles),
+    autolinearPrefix: [...new Set(ordered.map((request) => request.autolinearPrefix))]
+      .filter(Boolean)
+      .join("\n\n"),
+    earlier,
+  };
+}
+
+/** What a turn says to the agent: its message, or each message it answers, oldest first. */
+function turnText(request: SlackTurnRequest): string {
+  const own = messageText(request.event);
+  const earlier = request.earlier ?? [];
+  if (!earlier.length) return own;
+  const all = [...earlier, { ts: request.turnContext.message_id, text: own }];
+  return all
+    .map(
+      (message, i) =>
+        `Message ${i + 1} of ${all.length} (ts=${message.ts}):\n${message.text || "(empty message)"}`,
+    )
+    .join("\n\n");
 }
 
 const UNSEEN_KEEP_MS = 120_000;
@@ -266,6 +334,8 @@ export class SlackGateway {
   private readonly activeTurnsByRun = new Map<string, ActiveSlackTurn>();
   private readonly activeTurnChats = new Map<string, number>();
   private readonly conversationChains = new Map<string, Promise<void>>();
+  /** Messages waiting for their conversation's turn, in the order they arrived. */
+  private readonly waitingTurns = new Map<string, SlackTurnRequest[]>();
   private readonly autoJoinStatePath: string;
   private autoJoinState: AutoJoinState = { members: {}, left: {} };
   private autoJoinTimer: ReturnType<typeof setInterval> | null = null;
@@ -1370,20 +1440,57 @@ export class SlackGateway {
       is_agent_report: isAgentReport,
     };
 
-    // Serialize turns per Slack conversation cleanly
-    await this.enqueueTurn(convKey, () =>
-      this.executePaperclipTurn({
-        convKey,
-        turnContext,
-        fileReplyThread,
-        event,
-        initialFiles,
-        autolinearPrefix,
-        replyFlat,
-        reportRoute,
-        trackReaction,
-      }),
-    );
+    // A conversation runs one turn at a time. The owner's messages that arrive while a turn runs
+    // are answered together by the next one, so each reply answers the newest of them.
+    const waiting = this.waitingTurns.get(convKey) ?? [];
+    waiting.push({
+      convKey,
+      turnContext,
+      fileReplyThread,
+      event,
+      initialFiles,
+      autolinearPrefix,
+      replyFlat,
+      reportRoute,
+      trackReaction,
+    });
+    this.waitingTurns.set(convKey, waiting);
+    await this.enqueueTurn(convKey, async () => {
+      const request = this.takeWaitingTurn(convKey);
+      if (request) await this.executePaperclipTurn(request);
+    });
+  }
+
+  /**
+   * The next turn of a conversation: the message that has waited longest, joined by the owner's
+   * messages that came after it. Anyone else's message, and an agent's report, gets a turn of
+   * its own. Null when an earlier turn already took every waiting message.
+   */
+  private takeWaitingTurn(convKey: string): SlackTurnRequest | null {
+    const waiting = this.waitingTurns.get(convKey) ?? [];
+    const joinable = (request: SlackTurnRequest) =>
+      Boolean(this.config.slackOwnerUserId) &&
+      request.turnContext.user_id === this.config.slackOwnerUserId &&
+      !request.turnContext.is_agent_report &&
+      request.reportRoute === "existing";
+    const [first] = waiting;
+    if (!first) return null;
+    let count = 1;
+    if (joinable(first)) {
+      for (const request of waiting.slice(1)) {
+        if (!joinable(request)) break;
+        count++;
+      }
+    }
+    const taken = waiting.splice(0, count);
+    if (!waiting.length) this.waitingTurns.delete(convKey);
+    if (taken.length > 1) {
+      this.log(
+        "info",
+        `slack-gateway: answering ${taken.length} waiting messages in ${convKey} in one turn`,
+      );
+    }
+    return joinTurns(taken);
   }
 
   private async runAutolinearIntake(
@@ -1569,7 +1676,13 @@ export class SlackGateway {
         .filter(Boolean)
         .join(" ");
 
-      const messageText = String(event.text ?? "").trim();
+      if (request.earlier?.length) {
+        contextBlocks.push(
+          `These ${request.earlier.length + 1} messages arrived while you were still answering an earlier one, and none of them has a reply yet. Answer them together in one reply. Where a later message changes or replaces an earlier one, follow the later one.`,
+        );
+      }
+
+      const text = turnText(request);
       const images: string[] = [];
       let unreadableImages = 0;
       let imageBytesLeft = MAX_SLACK_IMAGE_BYTES;
@@ -1603,9 +1716,7 @@ export class SlackGateway {
           `${unreadableImages} Slack image attachment(s) could not be loaded. If needed to answer, ask the user to reattach the image.`,
         );
       }
-      const prompt = [sourceLine, ...contextBlocks, "---", messageText || "(empty message)"].join(
-        "\n\n",
-      );
+      const prompt = [sourceLine, ...contextBlocks, "---", text || "(empty message)"].join("\n\n");
 
       const run = (forceNewSession: boolean): Promise<RunResult> =>
         this.sendAndAwaitRun({
@@ -1855,17 +1966,23 @@ export class SlackGateway {
     state: "waiting" | "done" | "failed",
     noticed = 0,
   ): Promise<void> {
-    if (!request.trackReaction) return;
-    const { chat_id: channel, message_id: ts } = request.turnContext;
-    if (state === "waiting") {
-      await this.slack.addReaction(channel, ts, "hourglass_flowing_sand");
-      return;
+    const { chat_id: channel, message_id: own } = request.turnContext;
+    // Every message the turn answers shows how it went.
+    const messages = [
+      ...(request.earlier ?? []).filter((message) => message.trackReaction).map(({ ts }) => ts),
+      ...(request.trackReaction ? [own] : []),
+    ];
+    for (const ts of messages) {
+      if (state === "waiting") {
+        await this.slack.addReaction(channel, ts, "hourglass_flowing_sand");
+        continue;
+      }
+      await this.slack.removeReaction(channel, ts, "eyes");
+      if (noticed & NOTICED_REACTION) {
+        await this.slack.removeReaction(channel, ts, "hourglass_flowing_sand");
+      }
+      await this.slack.addReaction(channel, ts, state === "done" ? "white_check_mark" : "x");
     }
-    await this.slack.removeReaction(channel, ts, "eyes");
-    if (noticed & NOTICED_REACTION) {
-      await this.slack.removeReaction(channel, ts, "hourglass_flowing_sand");
-    }
-    await this.slack.addReaction(channel, ts, state === "done" ? "white_check_mark" : "x");
   }
 
   /**
