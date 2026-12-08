@@ -873,12 +873,9 @@ def usage_nearly_gone(obs: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def usage_warned(warned: Any) -> list[str]:
-    """The allowances Leon was warned about, by problem key. Until 2026-12-08 the record held one,
-    as [account, label]."""
+    """The allowances Leon was warned about, by problem key."""
     if not isinstance(warned, list):
         return []
-    if len(warned) == 2 and not any(str(item).startswith("usage_high:") for item in warned):
-        return [usage_key({"account": warned[0], "label": warned[1]})]
     return [str(item) for item in warned if str(item).startswith("usage_high:")]
 
 
@@ -1059,7 +1056,7 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
         return isinstance(last, dict) and last.get("ok") is True
     if key == "provider_limit":
         return isinstance(obs.get("runs"), list)
-    if key.startswith("usage_high:"):
+    if key == "usage_high" or key.startswith("usage_high:"):
         # It gives way to the limit when that is reached, and is not over then. Nor is it over
         # when the reset has come within hours and as much is used as before.
         still = obs.get("usageStillHigh")
@@ -1331,11 +1328,16 @@ def evaluate(
     known: dict[str, Any] = dict(state["problems"])
     actions: list[dict[str, str]] = []
     alerts: list[str] = []
-    # Until 2026-12-08 the warning about the allowance had one key, whichever allowance it was.
+    # Until 2026-12-08 the warning about the allowance had one key, whichever allowance it was,
+    # and the record did not say which. It was the one that is high now, so the warning goes on
+    # as that one's and is not told a second time. With no reading at this check it keeps its
+    # old name until there is one.
     old = known.pop("usage_high", None)
-    usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
-    for key in usage_warned(usage.get("warned"))[:1] if old else []:
-        known.setdefault(key, old)
+    if old:
+        usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
+        still = obs.get("usageStillHigh") if isinstance(obs.get("usageStillHigh"), list) else []
+        named = usage_warned(usage.get("warned")) or [key for key in still if isinstance(key, str)]
+        known.setdefault(named[0] if named else "usage_high", old)
 
     if obs.get("paused"):
         # Someone is working on the host. Keep what is known, do nothing, and count from nothing

@@ -481,16 +481,55 @@ class Allowances(unittest.TestCase):
         self.assertIn("(Subscription)", seen[0][1][0])
         self.assertNotIn(key, state["problems"])
 
-    def test_the_warning_an_older_watchdog_kept_is_not_told_a_second_time(self):
-        old = {
-            "problems": {"usage_high": {"since": 999_000.0, "count": 40, "alertedAt": 999_000.0, "text": "The agent has used 85% …"}},
-            "usage": {"warned": ["Subscription", "Weekly limit"], "at": 999_900.0},
-        }
+    def test_the_warning_of_the_watchdog_that_ran_until_december_8_is_not_told_a_second_time(self):
+        # Its record, as read from the server before the new one was installed: one key, and
+        # nothing that says which allowance. The first version of this rule looked for a field
+        # that record never had, and would have told the same warning again.
+        told = {"since": 999_000.0, "count": 93, "alertedAt": 999_000.0, "text": "The agent has used 85% …"}
+        old = {"problems": {"usage_high": dict(told)}, "usage": {"at": 999_900.0, "windows": [dict(self.WEEK)]}}
         key = "usage_high:Subscription/Weekly limit"
         seen, state = checks([self.look(self.WEEK, usageStillHigh=[key])] * 2, state=old)
         self.assertEqual(messages(seen), [])
         self.assertEqual(set(state["problems"]), {key})
+        self.assertEqual((state["problems"][key]["since"], state["problems"][key]["count"]), (999_000.0, 95))
+        # A check that could not read the allowance keeps it under its old name, and says nothing.
+        unread = healthy()
+        seen, state = checks([unread, {**unread, "paused": True}, unread], state=old)
+        self.assertEqual(messages(seen), [])
+        self.assertEqual(set(state["problems"]), {"usage_high"})
+        seen, state = checks([self.look(self.WEEK, usageStillHigh=[key])], state=state)
+        self.assertEqual(messages(seen), [])
+        self.assertEqual(set(state["problems"]), {key})
+        # Two are high when the new watchdog first looks: the old warning is the first one's, and
+        # the other is told once as its own.
+        other = "usage_high:Backup/Monthly"
+        both = self.look(self.WEEK, {**self.MONTH, "usedPercent": 95.0}, usageStillHigh=[key, other])
+        seen, state = checks([both, both], state=old)
+        self.assertEqual(len(messages(seen)), 1)
+        self.assertIn("(Backup)", seen[0][1][0])
         self.assertEqual(state["problems"][key]["since"], 999_000.0)
+        self.assertEqual(state["problems"][other]["since"], 1_000_000.0)
+        # Less is used by the time the new watchdog first looks: over, and told once as that.
+        low = self.look({**self.WEEK, "usedPercent": 3.0}, usageStillHigh=[])
+        seen, state = checks([low, low], state=old)
+        self.assertEqual(len(messages(seen)), 1)
+        self.assertIn("Recovered", seen[0][1][0])
+        self.assertEqual(state["problems"], {})
+
+    def test_the_whole_check_carries_that_warning_over(self):
+        now = 1_796_757_500.0
+        window = {"account": "My OpenAI subscription", "label": "5h limit", "usedPercent": 100.0, "resetsAt": now + 90 * 3600}
+        told = {"since": now - 5000, "count": 93, "alertedAt": now - 5000, "text": "The agent has used 100% …"}
+        for usage, answer in (({"at": now - 48, "windows": [window]}, None), ({"at": now - 3600, "windows": [window]}, [window])):
+            state = {"problems": {"usage_high": dict(told)}, "usage": usage}
+            with a_host(state=state, usage=lambda self: answer) as (kept, sent):
+                with mock.patch("watchdog.time.time", return_value=now):
+                    self.assertEqual((main(), main()), (0, 0))
+                    after = json.loads(kept.read_text())
+            self.assertEqual(sent, [], usage)
+            key = "usage_high:My OpenAI subscription/5h limit"
+            self.assertEqual(set(after["problems"]), {key})
+            self.assertEqual(after["problems"][key]["since"], now - 5000)
 
     def test_what_happens_at_the_limit_depends_on_whether_a_second_provider_is_set_up(self):
         text = lambda **more: find_problems(self.look(self.WEEK, **more))["usage_high:Subscription/Weekly limit"]
