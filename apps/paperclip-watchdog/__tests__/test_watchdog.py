@@ -106,6 +106,7 @@ def a_host(state=None, **answers):
             "tailscale_key_days": lambda self: (False, None),
             "connections": lambda self: None,
             "usage": lambda self: None,
+            "waiting_issues": lambda self: None,
             "credentials": lambda self, only=None: {},
             "heartbeat": lambda self, report: None,
             "notify": lambda self, text: sent.append(text) or True,

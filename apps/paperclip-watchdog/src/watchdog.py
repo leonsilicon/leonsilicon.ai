@@ -124,6 +124,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "museLinkUnit": "muse-gadget",
     # How long a daemon may go without working before that counts.
     "daemonStaleMinutes": 10,
+    # The Linear team the agent works for, and the statuses an issue is in only until the agent
+    # takes it up: the Linear sync mentions the agent for them in the issue's channel, and at the
+    # agent's sign that it has the issue moves it to Executing. An issue that stays in one for
+    # this many minutes has nobody working on it, and nothing else says so (2026-12-07: six issues
+    # were due under the usage limit and never started; 2026-12-08: the agent parked one there
+    # itself). An empty list turns the question off.
+    "linearTeam": "LEON",
+    "pickUpStatuses": ["Awaiting Start", "Awaiting Paperclip"],
+    "pickUpWaitMinutes": 60,
 }
 
 MINUTE = 60
@@ -176,6 +185,10 @@ RULES: dict[str, dict[str, int]] = {
     "connection": {"alert": 30, "remind": 7 * 24 * 60 * MINUTE},
     "connections_stale": {"alert": 30, "remind": 7 * 24 * 60 * MINUTE},
     "tailscale_key": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
+    # An issue that waits for the agent and was not taken up. Leon may leave one there, so it is
+    # repeated weekly. So is a status to look in that Linear does not have.
+    "waiting": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
+    "waiting_status": {"alert": 3, "remind": 7 * 24 * 60 * MINUTE},
     # A refusal counts once a second answer has confirmed it (`credential_answers`).
     "credential": {"alert": 2, "remind": 7 * 24 * 60 * MINUTE},
 }
@@ -215,7 +228,8 @@ CREDENTIALS: dict[str, tuple[str, str, str]] = {
     "LINEAR_API_KEY": (
         "linear",
         "Linear",
-        "the Grok box's browser sessions of finished issues are no longer closed",
+        "the Grok box's browser sessions of finished issues are no longer closed, and I can no"
+        " longer see an issue that waits for the agent and was not taken up",
     ),
     "DROPBOX_TASK_MEMORY_REFRESH_TOKEN": (
         "dropbox",
@@ -510,6 +524,28 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
                 f" {effect}. Make a new one and put it there (`/paperclip/leon-plugin/env`), then"
                 " reload the plugin."
             )
+
+    waiting = obs.get("waiting")
+    limit = obs.get("waitingLimit")
+    limit = limit if finite(limit) else 60
+    for issue, wait in sorted(waiting.items() if isinstance(waiting, dict) else []):
+        if not isinstance(wait, dict) or not finite(wait.get("since")):
+            continue
+        if not finite(wait.get("minutes")) or wait["minutes"] < limit:
+            continue
+        problems[f"waiting:{issue}"] = (
+            f"{issue} has been *{wait.get('status')}* since {slack_time(wait.get('since'))}, and the"
+            " agent has not taken it up: when it does, the issue goes to Executing. Nobody is"
+            " working on it and nothing is on its way to start it. A message from you in its"
+            " channel starts it; if it waits for something else, move it to the status that says so."
+        )
+    for name in obs.get("waitingStatusesMissing") or []:
+        problems[f"waiting_status:{name}"] = (
+            f"Linear has no status called “{name}”, where I look for issues that wait for the agent"
+            " and were not taken up. If it was renamed, an issue left in it under its new name is"
+            " not reported. Set `pickUpStatuses` in `/etc/paperclip-watchdog/config.json` to the"
+            " names Linear has now."
+        )
 
     key_days = obs.get("tailscaleKeyDays")
     if isinstance(key_days, (int, float)) and key_days < obs.get("tailscaleKeyLimit", 21):
@@ -887,6 +923,51 @@ def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
     return why if state == "down" else None
 
 
+def waiting_answer(body: Any, statuses: list[str]) -> dict[str, Any] | None:
+    """Linear's answer about the issues in the statuses the agent picks work up from, as
+    {"issues": identifier -> {"status", "changedAt"}, "missing": the statuses Linear lacks}.
+    None when the answer is not one: an error, another shape, or a team it does not know."""
+    data = body.get("data") if isinstance(body, dict) and not body.get("errors") else None
+    try:
+        teams = data["teams"]["nodes"]
+        found = data["issues"]["nodes"]
+        names = [state["name"] for state in teams[0]["states"]["nodes"]]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(found, list) or not all(isinstance(name, str) for name in names):
+        return None
+    issues: dict[str, dict[str, Any]] = {}
+    for issue in found:
+        state = issue.get("state") if isinstance(issue, dict) else None
+        status = state.get("name") if isinstance(state, dict) else None
+        identifier = issue.get("identifier") if isinstance(issue, dict) else None
+        if not isinstance(identifier, str) or status not in statuses:
+            return None
+        issues[identifier[:40]] = {"status": status, "changedAt": iso_time(issue.get("updatedAt"))}
+    return {"issues": issues, "missing": [name for name in statuses if name not in names]}
+
+
+def waiting_since(before: Any, issues: dict[str, dict[str, Any]], now: float) -> dict[str, Any]:
+    """Since when each issue has waited at the latest: identifier -> {"status", "since", "changedAt"}.
+
+    Linear says when an issue last changed, and it entered its status then or before. So an issue
+    has waited at least since its last change, which is what is kept; one whose last change cannot
+    be read has waited since it was first seen so. An issue that has changed since the last answer
+    counts from that change: it may have been taken up and put back in between.
+    """
+    before = before if isinstance(before, dict) else {}
+    since: dict[str, Any] = {}
+    for issue, seen in issues.items():
+        changed = seen.get("changedAt")
+        was = before.get(issue) if isinstance(before.get(issue), dict) else {}
+        same = was.get("status") == seen["status"] and was.get("changedAt") == changed
+        first = was["since"] if same and finite(was.get("since")) else now
+        # A change dated ahead of the clock counts from this look.
+        at = min(changed, first) if finite(changed) else first
+        since[issue] = {"status": seen["status"], "since": at, "changedAt": changed}
+    return since
+
+
 def usage_key(window: dict[str, Any]) -> str:
     """The problem key of one allowance: each has its own warning."""
     return f"usage_high:{window.get('account') or ''}/{window.get('label') or ''}"
@@ -1103,6 +1184,9 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
         )
     if key.startswith("connection:"):
         return isinstance(obs.get("connections"), dict)
+    if key.startswith(("waiting:", "waiting_status:")):
+        # Over when Linear has answered and the issue is no longer there, not when it was not asked.
+        return isinstance(obs.get("waiting"), dict)
     family, _, rest = key.partition(":")
     if family in ("unit", "daemon", "service", "pairing", "crashing"):
         name, _, part = rest.partition("/")
@@ -1159,7 +1243,8 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
 
 def rule_for(key: str) -> dict[str, int]:
     for family in (
-        "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high"
+        "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high",
+        "waiting", "waiting_status",
     ):  # fmt: skip
         if key.startswith(family + ":"):
             return RULES[family]
@@ -1823,6 +1908,29 @@ class Host:
         code, body = self.api("GET", f"/api/companies/{company}/costs/quota-windows", timeout=45)
         return usage_windows(body) if code == 200 else None
 
+    def waiting_issues(self) -> dict[str, Any] | None:
+        """The issues in the statuses the agent picks work up from (`waiting_answer`), asked of
+        Linear with the plugin's key. None when not known. It reads, and changes nothing."""
+        statuses = [str(name) for name in self.config.get("pickUpStatuses") or []]
+        team = str(self.config.get("linearTeam") or "")
+        if not statuses or not team:
+            return {"issues": {}, "missing": []}
+        key = self.plugin_env().get("LINEAR_API_KEY")
+        if not key:
+            return None
+        query = (
+            "query($team: String!, $statuses: [String!]) {"
+            " teams(filter: { key: { eq: $team } }) { nodes { states { nodes { name } } } }"
+            " issues(first: 100, filter: { team: { key: { eq: $team } },"
+            " state: { name: { in: $statuses } } }) { nodes { identifier updatedAt state { name } } } }"
+        )
+        status, body = self.form(
+            "https://api.linear.app/graphql",
+            {"query": query, "variables": {"team": team, "statuses": statuses}},
+            {"Authorization": key, "Content-Type": "application/json"},
+        )
+        return waiting_answer(body, statuses) if status == 200 else None
+
     def tailscale_key_days(self) -> tuple[bool, float | None]:
         """(Whether Tailscale answered, days until the host's key expires or None when it has no
         expiry)."""
@@ -2128,7 +2236,7 @@ class Host:
         error = str(body.get("error") or "")
         return (False, error) if error in SLACK_REFUSED else (None, "")
 
-    def form(self, url: str, fields: dict[str, str] | None, headers: dict[str, str]) -> tuple[int, Any]:
+    def form(self, url: str, fields: dict[str, Any] | None, headers: dict[str, str]) -> tuple[int, Any]:
         """One request to a provider: (HTTP status, parsed body). (0, None) when it did not answer."""
         data = None
         if fields is not None:
@@ -2425,6 +2533,15 @@ def sound_answer(key: str, record: dict[str, Any]) -> bool:
         return absent_or("answers", lambda value: isinstance(value, dict)) and absent_or(
             "again", lambda value: isinstance(value, list)
         )
+    if key == "waiting":
+        return absent_or("missing", lambda value: isinstance(value, list)) and absent_or(
+            "issues",
+            lambda value: isinstance(value, dict)
+            and all(
+                isinstance(entry, dict) and isinstance(entry.get("status"), str) and finite(entry.get("since"))
+                for entry in value.values()
+            ),
+        )
     if key == "usage":
         return absent_or(
             "windows",
@@ -2443,7 +2560,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
     would else not be asked about again until the clock got there."""
     shapes: dict[str, type] = {
         "problems": dict, "repairs": dict, "seen": dict, "slackAuth": dict, "connections": dict,
-        "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict,
+        "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict, "waiting": dict,
         "pendingAlerts": list,
     }  # fmt: skip
     kept = {key: value for key, value in state.items() if isinstance(value, shapes.get(key, object))}
@@ -2456,7 +2573,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
             and all(finite(entry[field]) for field in numbers if field in entry)
             and (key == "repairs" or "since" in entry)
         }
-    for key in ("slackAuth", "connections", "tailscale", "credentials", "usage"):
+    for key in ("slackAuth", "connections", "tailscale", "credentials", "usage", "waiting"):
         record = kept.get(key)
         if not isinstance(record, dict):
             continue
@@ -2557,6 +2674,27 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
         ]
         usage["warned"] = obs["usageStillHigh"]
 
+    # Linear is asked every ten minutes which issues wait for the agent to take them up. How long
+    # each has waited is counted up to that answer and no further: an answer that is an hour old
+    # does not say the issue is still there.
+    waiting = dict(state.get("waiting") or {})
+    if args.status or now - asked_at(waiting, now) >= 10 * MINUTE:
+        found = attempt(host.waiting_issues, None)
+        if found is not None:
+            waiting = {
+                "at": now,
+                "issues": waiting_since(waiting.get("issues"), found["issues"], now),
+                "missing": found["missing"],
+            }
+    if isinstance(waiting.get("issues"), dict):
+        answered = asked_at(waiting, now)
+        obs["waiting"] = {
+            issue: {**entry, "minutes": (answered - float(entry["since"])) / 60}
+            for issue, entry in waiting["issues"].items()
+        }
+        obs["waitingLimit"] = config["pickUpWaitMinutes"]
+        obs["waitingStatusesMissing"] = [str(name) for name in waiting.get("missing") or []]
+
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
@@ -2595,6 +2733,7 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     new_state["tailscale"] = tailscale
     new_state["usage"] = usage
     new_state["credentials"] = credentials
+    new_state["waiting"] = waiting
     new_state["outsideMonitor"] = outside
 
     # Messages that could not be sent wait for the next check. What this check decided is saved
