@@ -39,7 +39,7 @@ export function loadConfig(env: Record<string, string | undefined>): GmailFeedCo
     openaiApiKey: required(env, "OPENAI_API_KEY"),
     feed: {
       channel: (env.GMAIL_FEED_CHANNEL ?? "feed-gmail").trim().replace(/^#/, "") || "feed-gmail",
-      hermesUserId: required(env, "HERMES_SLACK_USER_ID"),
+      paperclipUserId: required(env, "PAPERCLIP_SLACK_USER_ID"),
       invite: (env.FEED_INVITE ?? "")
         .split(",")
         .map((id) => id.trim())
@@ -51,7 +51,7 @@ export function loadConfig(env: Record<string, string | undefined>): GmailFeedCo
       model: env.SCREEN_MODEL?.trim() || "gpt-6-luna",
       timeoutMs: number(env.SCREEN_TIMEOUT_SECONDS, 30) * 1000,
       unsafe: number(env.GMAIL_FEED_UNSAFE_THRESHOLD, DEFAULT_THRESHOLDS.unsafe),
-      // Email's own: 0.9 matched 80% of the old Gmail monitor's alerts while waking Hermes for
+      // Email's own: 0.9 matched 80% of the old Gmail monitor's alerts while waking Paperclip for
       // about a quarter of mail (the screener scores most notifications 0.8 or more).
       wake: number(env.GMAIL_FEED_WAKE_THRESHOLD, DEFAULT_THRESHOLDS.wake),
     },

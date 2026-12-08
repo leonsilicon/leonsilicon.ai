@@ -22,7 +22,7 @@ test("local media names and upload guards match the Go cases", () => {
     "/opt/data/server.PEM": credential,
     "/opt/data/a.key": credential,
     "/opt/data/cert.p12": credential,
-    "/opt/data/mcp-tokens/a.txt": "it is inside Hermes's MCP token store",
+    "/opt/data/mcp-tokens/a.txt": "it is inside an MCP token store",
     "/opt/data/PASSWORDS.txt": credential,
     "/opt/data/id_rsa.pub": credential,
     "/opt/data/x.env.txt": credential,

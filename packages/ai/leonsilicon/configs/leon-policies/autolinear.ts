@@ -23,10 +23,10 @@ const issueScope =
   "for new work, link it to this issue, and let the sync open its own Slack channel.";
 
 /**
- * Where Leon's messages become new issues: his DM with Hermes and project channels (`project-…`,
- * and `watcher-…` for a Watcher project since 2026-11-28). Anywhere else, task channels included,
- * Hermes answers in place. A channel whose name couldn't be read (Hermes then has only its ID) never
- * qualifies.
+ * Where Leon's messages become new issues: his DM with Paperclip and project channels
+ * (`project-…`, and `watcher-…` for a Watcher project since 2026-11-28). Anywhere else, task
+ * channels included, Paperclip answers in place. A channel whose name couldn't be read (Paperclip
+ * then has only its ID) never qualifies.
  */
 export const projectPrefix = "project-";
 export const watcherPrefix = "watcher-";
@@ -42,8 +42,7 @@ export function intakeChannel(channel: string, name: string) {
 
 export function ordinary(event: Message) {
   return !(
-    event._hermes_reaction ||
-    event._hermes_force_process ||
+    event._paperclip_force_process ||
     event.bot_id ||
     (typeof event.client_msg_id === "string" && event.client_msg_id.startsWith(marker + "-"))
   );
@@ -62,7 +61,7 @@ export function answersForSure(event: Message, user: string, bot?: string) {
 export function where(event: Message, channel: string, name: string) {
   const kind = event.channel_type || (channel.startsWith("D") ? "im" : "");
   let place = "a channel";
-  if (kind === "im") place = "a DM with Hermes";
+  if (kind === "im") place = "a DM with Paperclip";
   else if (kind === "mpim") place = "a group DM";
   else if (name && name !== channel) place = "#" + name;
   return event.thread_ts && event.thread_ts !== event.ts ? "a thread in " + place : place;

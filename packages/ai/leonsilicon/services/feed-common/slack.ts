@@ -118,7 +118,7 @@ export function slackBot(token: string, fetchImpl: typeof fetch = fetch): SlackP
       const users = [...new Set(invite.filter(Boolean))];
       if (users.length)
         await call("conversations.invite", { channel: id, users: users.join(","), force: true })
-          // Hermes's slack-auto-join plugin may have joined it already.
+          // The Paperclip plugin's slack_auto_join may have joined it already.
           .catch((error: unknown) => {
             if (!(error instanceof SlackError && error.code === "already_in_channel"))
               note("invite")(error);

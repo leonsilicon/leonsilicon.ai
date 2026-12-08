@@ -15,7 +15,7 @@ export function config(
     disabledFeatures: new Set([
       "agent_threads",
       "autolinear",
-      "hermes22muse",
+      "paperclip22muse",
       "grok_box_browser",
       "slack_auto_join",
     ]),
@@ -62,7 +62,6 @@ export function config(
     beeperHome: dataDir,
     orcaDeviceDir: dataDir,
     autodeployToken: "a".repeat(48),
-    autodeploySlackChannel: "",
     paperclipApiUrl: API,
     paperclipApiKey: "",
     ...overrides,

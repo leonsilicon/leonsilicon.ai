@@ -80,7 +80,7 @@ function setup(t: TestContext, env: Record<string, string> = {}) {
       GMAIL_FEED_GOOGLE_REFRESH_TOKEN: "refresh",
       SLACK_BOT_TOKEN: "xoxb-test",
       OPENAI_API_KEY: "sk-test",
-      HERMES_SLACK_USER_ID: "U1",
+      PAPERCLIP_SLACK_USER_ID: "U1",
       ...env,
     } as never,
   );

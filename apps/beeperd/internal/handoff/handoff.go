@@ -1,10 +1,11 @@
 // Package handoff is the Slack thread every delegated task carries, and the text the daemon adds to
 // a task so the agent that takes it knows where to report.
 //
-// Hermes hands browser work to a Grok bot and other work to Silicon Dot. Each task names the Slack
-// thread Hermes is working in. The agent starts a worker for it called "Task slack:<channel>/<ts>",
-// and that worker talks to Hermes in the thread (Leon's design, 2026-11-21). The daemon appends the
-// instructions itself, so they are the same every time and Hermes can't leave them out.
+// Paperclip hands browser work to a Grok bot and other work to Silicon Dot. Each task names the
+// Slack thread Paperclip is working in. The agent starts a worker for it called
+// "Task slack:<channel>/<ts>", and that worker talks to Paperclip in the thread (Leon's design,
+// 2026-11-21). The daemon appends the instructions itself, so they are the same every time and
+// Paperclip can't leave them out.
 //
 // The blocks are sent to Grok Bot and ChatGPT as Leon, so their wording is his: change it only when
 // he changes a rule.
@@ -51,8 +52,8 @@ func TrimSpace(text string) string {
 	return strings.TrimFunc(text, IsSpace)
 }
 
-// ParseThread checks Hermes's slack_channel and slack_thread_ts arguments, whatever their JSON
-// type. The errors are written for Hermes to read.
+// ParseThread checks the agent's slack_channel and slack_thread_ts arguments, whatever their JSON
+// type. The errors are written for the agent to read.
 func ParseThread(channel, ts any) (SlackThread, error) {
 	c, _ := channel.(string)
 	t, _ := ts.(string)
@@ -98,7 +99,7 @@ func IsDotNetwork(network string) bool {
 	return dotNetworks[network]
 }
 
-// CodexBlock is what follows Hermes's text in every task for Silicon Dot, in Leon's voice like the
+// CodexBlock is what follows Paperclip's text in every task for Silicon Dot, in Leon's voice like the
 // rest.
 func CodexBlock(thread SlackThread) string {
 	id := Identifier(thread)
@@ -108,7 +109,7 @@ func CodexBlock(thread SlackThread) string {
 		"It's a delegated task, so (my standing rule):\n" +
 		"- Start a new Codex session for it, titled exactly \"" + name + "\" (the title tells it where to report), with the task and this whole block in its first message. There is one session per Slack thread: if a session with that exact title is already running, pass this to it instead of starting another.\n" +
 		"- Reply here as soon as it's running, with a real, clickable link to that session.\n" +
-		"- The Codex session does the task and works with Hermes, my assistant, in that Slack thread, with its slack-puppet tools: hermes_thread_send (channel " + thread.Channel + ", thread_ts " + thread.ThreadTS + ", from_bot \"" + name + "\") to post, and hermes_thread_read to wait for answers (its hermes-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Hermes shares any relevant findings from other agents. Hermes coordinates the work and keeps the issue updated."
+		"- The Codex session does the task and works with Paperclip, my assistant, in that Slack thread, with its slack-puppet tools: paperclip_thread_send (channel " + thread.Channel + ", thread_ts " + thread.ThreadTS + ", from_bot \"" + name + "\") to post, and paperclip_thread_read to wait for answers (its paperclip-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Paperclip shares any relevant findings from other agents. Paperclip coordinates the work and keeps the issue updated."
 }
 
 // CodexFollowUp steers the session that already owns the Slack thread.
@@ -118,7 +119,7 @@ func CodexFollowUp(thread SlackThread) string {
 		"Have Codex reply in that Slack thread. If the session is unavailable, report that here."
 }
 
-// GrokBlock is what follows Hermes's text in every task delegated to a Grok bot, in Leon's voice
+// GrokBlock is what follows Paperclip's text in every task delegated to a Grok bot, in Leon's voice
 // like the rest. items names the numbered items it is for when several queued messages go out
 // merged; leave it empty for a message that is one task.
 func GrokBlock(thread SlackThread, items []int) string {
@@ -144,7 +145,7 @@ func GrokBlock(thread SlackThread, items []int) string {
 		"- I retire the task bot after reviewing its final result. Leave the bot intact and wait for Slack replies in this chat."
 }
 
-// GrokFollowUpBlock is what follows Hermes's text when it goes to the thread's task bot itself.
+// GrokFollowUpBlock is what follows Paperclip's text when it goes to the thread's task bot itself.
 func GrokFollowUpBlock(thread SlackThread) string {
 	return "---\nFollow-up for " + Identifier(thread) + ". Reply in this Grok chat. Beeper copies your replies to Slack and brings Slack replies back here. I handle cleanup after reviewing the result."
 }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -28,44 +27,6 @@ const post = (origin: string, path: string, body: string | object, token = beare
     headers: { authorization: `Bearer ${token}` },
   });
 const response = async (res: Response) => [res.status, await res.json()];
-
-void test("the bundled Hermes policy matches main during a legacy broker outage", () => {
-  const require = createRequire(import.meta.url);
-  const path = "apps/hermes-plugin-leon/grok_box_browser/policy.cjs";
-  const { unreachableMessage } = require(root ? resolve(root, path) : `../../../${path}`) as {
-    unreachableMessage(this: void, detail: string, status: object | null, now: number): string;
-  };
-  const lead =
-    "The Grok box browser is unreachable (fixture outage). The Grok Bot cloud computer may have restarted.";
-  const suffix = " Try the browser again in about five minutes, and do other work meanwhile.";
-  const queued =
-    lead +
-    " A repair has been requested; the next message to any Grok bot, or the relay within a minute, sends it." +
-    suffix;
-  for (const status of [
-    null,
-    { result: "ok", detail: "provider detail" },
-    { result: "failed", failures: 1, detail: "provider detail" },
-  ])
-    assert.equal(unreachableMessage("fixture outage", status, now), queued);
-  assert.equal(
-    unreachableMessage("fixture outage", { result: "sent", repairAt: now - 120_000 }, now),
-    lead + " A Grok bot was asked to restart it 2 minute(s) ago." + suffix,
-  );
-  assert.equal(
-    unreachableMessage("fixture outage", { result: "skipped", detail: "fixture busy" }, now),
-    lead +
-      " The last repair couldn't be sent (fixture busy); it is retried every few minutes." +
-      suffix,
-  );
-  assert.equal(
-    unreachableMessage("fixture outage", { failures: 2 }, now),
-    lead +
-      " Automatic repairs through Grok Bot have failed 2 times in a row, so tell " +
-      'Leon the Grok box browser needs him (grok-box-browser README, "After the box restarts"). ' +
-      "Use another way to do the browser work for now.",
-  );
-});
 
 void test("Slack Puppet matches the main Worker with existing credentials and settings", async (t) => {
   const { default: worker } = await app("slack-as-leon");
@@ -97,7 +58,7 @@ void test("Slack Puppet matches the main Worker with existing credentials and se
     SLACK_SESSION_TOKEN: "xoxc-fixture",
     SLACK_SESSION_COOKIE: "fixture-cookie",
     SLACK22GROK_BOT_TOKEN: "fixture-bot",
-    SLACK_HERMES_USER_ID: "UHERMES01",
+    SLACK_PAPERCLIP_USER_ID: "UPAPERCLIP01",
   };
   const check = async (path: string, body: string | object, token?: string) =>
     response(await worker.fetch(post(origin, path, body, token), env));
@@ -165,7 +126,7 @@ void test("Slack Puppet matches the main Worker with existing credentials and se
       body: {
         channel,
         thread_ts: rootTs,
-        text: `<@UHERMES01>\n🤖 *Task slack:${channel}/${rootTs}*: Fixture reply`,
+        text: `<@UPAPERCLIP01>\n🤖 *Task slack:${channel}/${rootTs}*: Fixture reply`,
         parse: "none",
         unfurl_links: "false",
         unfurl_media: "false",
@@ -174,7 +135,7 @@ void test("Slack Puppet matches the main Worker with existing credentials and se
           {
             type: "section",
             block_id: "leonsilicon_agent_post/de1e6a7e-b075-4b22-8807-07e2664317f0",
-            text: { type: "mrkdwn", text: "<@UHERMES01>" },
+            text: { type: "mrkdwn", text: "<@UPAPERCLIP01>" },
           },
           {
             type: "section",
@@ -299,7 +260,7 @@ void test("Slack-to-Linear matches main with connected bindings and relay ingres
     LINEAR_SYNC_SLACK_SIGNING_SECRET: secret,
     LINEAR_ISSUE_METADATA_TOKEN: bearer,
     SLACK_LEON_USER_ID: "ULEON001",
-    SLACK_HERMES_USER_ID: "UHERMES01",
+    SLACK_PAPERCLIP_USER_ID: "UPAPERCLIP01",
     SLACK22GROKBOT: { canReceiveSlack: () => assert.fail("Relay is off") },
     SYNC: { idFromName: () => "sync", get: () => ({ fetch: enqueue }) },
   };

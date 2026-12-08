@@ -262,13 +262,13 @@ export class RelayRuntime {
         if (budget) this.store.put("budget_send", id, budget, "sent", now);
         if (input.budgeted) {
           this.store.put(
-            "hermes_sent",
+            "paperclip_sent",
             JSON.stringify([input.room, eventId]),
             true,
             input.room,
             now,
           );
-          this.store.trimHermes();
+          this.store.trimPaperclipSent();
         }
         input.onReceipt?.(eventId);
       });

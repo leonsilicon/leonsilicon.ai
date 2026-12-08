@@ -7,6 +7,7 @@ import {
   readSnapshot,
   ROUTINE_MISSING_GRACE_MS,
   routineLink,
+  routineName,
   Routines,
   withRoutineLink,
   type MuseSchedule,
@@ -88,7 +89,7 @@ function fakeLinear() {
     team: async () => ({
       id: "team-leon",
       states: [
-        { id: "st-hermes", name: "Awaiting Hermes", type: "started" },
+        { id: "st-paperclip", name: "Awaiting Paperclip", type: "started" },
         { id: "st-done", name: "Done", type: "completed" },
       ],
     }),
@@ -103,7 +104,7 @@ function fakeLinear() {
         url: "",
         description: input.description,
         priority: 0,
-        state: { id: input.stateId, name: "Awaiting Hermes", type: "started" },
+        state: { id: input.stateId, name: "Awaiting Paperclip", type: "started" },
         teamKey: "LEON",
         dueDate: null,
       };
@@ -119,7 +120,7 @@ function setup() {
     config: {
       teamKey: "LEON",
       routineProjectStatus: "Routine",
-      hermesState: "Awaiting Hermes",
+      paperclipState: "Awaiting Paperclip",
       closedProjectTypes: ["completed", "canceled"],
     },
     linear: linear.api,
@@ -180,6 +181,15 @@ test("only repeating schedules are routines, never Muse's heartbeat", () => {
   assert.equal(isRoutine({ id: "x", schedule_key: "runonce@2026-12-01T09:00:00" }), false);
 });
 
+test("a routine's project is named after its title, without the agent's handoff prefix", () => {
+  assert.equal(
+    routineName({ id: "daily", title: "Paperclip handoff: Daily brief" }),
+    "Daily brief",
+  );
+  assert.equal(routineName({ id: "daily", title: "  Weekly review " }), "Weekly review");
+  assert.equal(routineName({ id: "morning_briefing" }), "Morning briefing");
+});
+
 test("a snapshot is read defensively", () => {
   assert.equal(readSnapshot(null), null);
   assert.equal(readSnapshot({ at: "now", schedules: [] }), null);
@@ -230,7 +240,7 @@ test("an unlinked Routine project named like the routine gets the link instead o
   assert.equal(linear.issues.length, 0);
 });
 
-test("a Routine project with no link asks Hermes once, in that project", async () => {
+test("a Routine project with no link asks Paperclip once, in that project", async () => {
   const { linear, routines, advance, now } = setup();
   const taxes = linear.add("Taxes", "Routine");
   linear.add("20261125", "Routine"); // a day's project is dailylinear's, never a routine
@@ -240,7 +250,7 @@ test("a Routine project with no link asks Hermes once, in that project", async (
   const [issue] = linear.issues;
   assert.equal(issue!.title, "Link Taxes to its Muse routine");
   assert.equal(issue!.projectId, taxes.id);
-  assert.equal(issue!.stateId, "st-hermes");
+  assert.equal(issue!.stateId, "st-paperclip");
   assert.match(issue!.description, /tasks\.list/);
 
   advance(10 * 60_000);
@@ -276,7 +286,7 @@ test("a routine that comes back, or is only unreadable, is not raised", async ()
   assert.equal(linear.issues.length, 0);
 });
 
-test("a routine still running after its project left Routine asks Hermes, and no twin is made", async () => {
+test("a routine still running after its project left Routine asks Paperclip, and no twin is made", async () => {
   const { linear, routines, advance, now } = setup();
   await routines.run(snap(now(), heartbeat, briefing));
   const [made] = linear.created;

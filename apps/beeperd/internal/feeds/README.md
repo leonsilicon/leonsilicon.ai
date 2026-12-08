@@ -18,11 +18,11 @@ A model screens each message before posting (`screener.go`, `gpt-6-luna`). Spam 
 
 ## Enable a feed
 
-1. Run `vpx _env-file <name>` and install the result as `/opt/data/beeperd/<name>/env` (mode 600). The keys are `SLACK_BOT_TOKEN`, `OPENAI_API_KEY` and, optionally, `FEED_INVITE`.
+1. Run `vpx _env-file <name>` and install the result as `/paperclip/beeperd/<name>/env` (mode 600). The keys are `SLACK_BOT_TOKEN`, `OPENAI_API_KEY` and, optionally, `FEED_INVITE`.
 2. To limit a feed to particular chats, add `BEEPER_ROOM_IDS` as a comma-separated list of exact Matrix room IDs (`beeperd tool list_conversations '{"network":"whatsapp"}'` lists them). Without it the feed copies every conversation of its network.
 3. Restart the daemon (`beeperd restart`) and check `status.extensions` under the feed's name. A feed can be healthy with an old `last_tick_at` while its journal is idle.
 
-Move a feed's settings file out of its directory and restart the daemon to pause it. Restoring the file resumes from its saved cursor. Keep room IDs and settings on Hermes Cloud.
+Move a feed's settings file out of its directory and restart the daemon to pause it. Restoring the file resumes from its saved cursor. Keep room IDs and settings on the Paperclip host.
 
 ## Test
 

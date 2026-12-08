@@ -1,5 +1,5 @@
-// beeperd is Hermes's Beeper inbox: one small daemon that signs in to Leon's Beeper account as its
-// own encrypted device, copies new messages to Slack as they arrive, and sends for Hermes.
+// beeperd is Paperclip's Beeper inbox: one small daemon that signs in to Leon's Beeper account as
+// its own encrypted device, copies new messages to Slack as they arrive, and sends for Paperclip.
 package main
 
 import (
@@ -24,14 +24,14 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/mcpserver"
 )
 
-const usage = `beeperd: Hermes's Beeper inbox.
+const usage = `beeperd: Paperclip's Beeper inbox.
 
   beeperd daemon                      run the daemon (the MCP adapter starts it; you rarely do)
-  beeperd mcp [service]               stdio MCP server for Hermes: the inbox's tools, or a service's
+  beeperd mcp [service]               stdio MCP server for an agent: the inbox's tools, or a service's
   beeperd status                      JSON health: device, encryption, sync, directory, services
   beeperd start | stop | restart      same device and stores
   beeperd writer-fence engage | release | checkpoint    check or change the durable fence while stopped
-  beeperd tool <name> [json]          run an inbox tool as Hermes would
+  beeperd tool <name> [json]          run an inbox tool as the agent would
   beeperd extension <service> <tool> [json]
   beeperd journal [json]              what sync delivered lately, without text
   beeperd refresh-directory           rebuild the room directory from a full snapshot
@@ -40,7 +40,7 @@ const usage = `beeperd: Hermes's Beeper inbox.
   beeperd verify                      recovery key on stdin; cross-signs the device (daemon stopped)
   beeperd version
 
-The home is $BEEPERD_HOME, else $HERMES_HOME/beeperd, else /opt/data/beeperd.`
+The home is $BEEPERD_HOME, else $PAPERCLIP_HOME/beeperd, else /paperclip/beeperd.`
 
 // stopWait is how long a stop waits for the daemon to go. A feed lets the message in flight finish,
 // and its model call can take half a minute.
@@ -239,8 +239,8 @@ func fail(err error) int {
 	return 1
 }
 
-// runMCP serves MCP on stdio for Hermes. It starts the daemon when Hermes starts and checks on it
-// every minute, so background sync survives gateway restarts and machine restarts.
+// runMCP serves MCP on stdio for an agent. It starts the daemon when the agent starts it and checks
+// on it every minute, so background sync survives agent restarts and machine restarts.
 func runMCP(ctx context.Context, paths inbox.Paths, target daemonclient.Target, args []string) int {
 	server := inbox.Server()
 	extension := ""
@@ -290,7 +290,7 @@ func runMCP(ctx context.Context, paths inbox.Paths, target daemonclient.Target, 
 			time.Sleep(time.Minute)
 		}
 	}()
-	// Hermes closing stdin ends this adapter only; the daemon keeps the device's session.
+	// The agent closing stdin ends this adapter only; the daemon keeps the device's session.
 	if err := mcpserver.Run(ctx, server, call, os.Stdin, os.Stdout); err != nil {
 		return fail(err)
 	}
@@ -328,7 +328,7 @@ func loginFinish(ctx context.Context, paths inbox.Paths, code string) int {
 	if err := json.Unmarshal(data, &pending); err != nil || pending.Request == "" {
 		return fail(errors.New("login.json is unreadable; run beeperd login-start again"))
 	}
-	session, err := inbox.ResumeLogin(pending.Request).Finish(ctx, code, "Hermes Cloud inbox (beeperd)")
+	session, err := inbox.ResumeLogin(pending.Request).Finish(ctx, code, "Paperclip inbox (beeperd)")
 	if err != nil {
 		return fail(err)
 	}

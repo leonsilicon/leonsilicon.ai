@@ -1,10 +1,10 @@
-// Pure logic for grok-box-browser, run from Python through the plugins' bridge (see __init__.py).
+// Pure logic for the Paperclip plugin's Grok box browser (its grok-box-browser.ts).
 
 const ISSUE_CHANNEL = /^leon-(\d+)(?:-|$)/;
 
 /**
- * The browser a Hermes turn gets: one per Linear issue, by its AutoLinear channel (`leon-532-…` →
- * `leon-532`), else one per Slack conversation, else one per Hermes task.
+ * The browser a Paperclip turn gets: one per Linear issue, by its AutoLinear channel
+ * (`leon-532-…` → `leon-532`), else one per Slack conversation, else one per Paperclip task.
  */
 export function taskKey(platform: string, chatName: string, chatId: string, taskId: string) {
   const issue = ISSUE_CHANNEL.exec(chatName.trim().toLowerCase());
@@ -20,7 +20,7 @@ export function taskKey(platform: string, chatName: string, chatId: string, task
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 56);
-  return task ? `hermes-${task}` : "hermes";
+  return task ? `paperclip-${task}` : "paperclip";
 }
 
 /** `leon-532` → `LEON-532`, the Linear issue a task browser belongs to. */
@@ -34,7 +34,7 @@ export function shouldRetire(stateType: string) {
   return stateType === "completed" || stateType === "canceled";
 }
 
-/** Session metadata in the shape Hermes's browser tools cache (`agent/browser_provider.py`). */
+/** Session metadata for a task's browser: its DevTools URL through the loopback forwarder. */
 export function sessionInfo(task: string, localPort: number, ws: string, seeded: number) {
   return {
     session_name: `grok-box-${task}`,
@@ -52,7 +52,7 @@ interface RepairStatus {
 }
 
 /**
- * What Hermes is told when the box can't be reached. The plugin has asked slack22grokbot for a
+ * What Paperclip is told when the box can't be reached. The plugin has asked slack22grokbot for a
  * repair, which a Grok bot runs in the box; `status` is the relay's last word on repairs.
  */
 export function unreachableMessage(detail: string, status: RepairStatus | null, nowMs: number) {
@@ -60,7 +60,7 @@ export function unreachableMessage(detail: string, status: RepairStatus | null, 
   if ((status?.failures ?? 0) >= 2)
     return (
       `${lead} Automatic repairs through Grok Bot have failed ${status?.failures} times in a row, so tell ` +
-      'Leon the Grok box browser needs him (grok-box-browser README, "After the box restarts"). ' +
+      'Leon the Grok box browser needs him (beeperd grokrelay README, "Grok box upkeep"). ' +
       "Use another way to do the browser work for now."
     );
   const minutes = status?.repairAt ? Math.round((nowMs - status.repairAt) / 60_000) : null;

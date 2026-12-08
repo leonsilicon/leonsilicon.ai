@@ -4,7 +4,7 @@
 
 ## Watching issues
 
-A Watching issue is a task waiting to be woken, not a project. Hermes moves the issue itself to Watching (`move watching`) and makes no project for the wait (Leon, 2026-11-28). The decision uses the issue's title, description and AutoLinear workflow details, including `who` and `event`. For a short reply, it also reads the earlier messages in the Slack thread. When there is one clear match, the Waker mentions Hermes in the issue's channel and links the exact source message. It checks the issue again before posting. The ping leaves the issue's status for Hermes or Leon to update through the usual workflow. Ambiguous matches, expired waits, spam and flagged messages stay quiet.
+A Watching issue is a task waiting to be woken, not a project. Paperclip moves the issue itself to Watching (`move watching`) and makes no project for the wait (Leon, 2026-11-28). The decision uses the issue's title, description and AutoLinear workflow details, including `who` and `event`. For a short reply, it also reads the earlier messages in the Slack thread. When there is one clear match, the Waker mentions Paperclip in the issue's channel and links the exact source message. It checks the issue again before posting. The ping leaves the issue's status for Paperclip or Leon to update through the usual workflow. Ambiguous matches, expired waits, spam and flagged messages stay quiet.
 
 ## Watchers
 
@@ -14,8 +14,8 @@ A watcher never picks what it watches (Leon, 2026-11-28). It names no feeds, cha
 
 When no Watching issue matches a message, one decision asks one question per watcher, each with its open cases as choices. Each watcher gets one of four outcomes:
 
-- **Wake, a new case**, when the Waker is at least 90% sure. It opens an issue in the watcher's project, in **Awaiting Hermes**. The title is the message's subject (the bold line of an email copied to `#feed-gmail`), or else its first line. The description links and quotes the source message and copies the watcher's text. slack22linear gives the issue its own channel, and the channel's intro mentions Hermes. Hermes handles the case there and closes it with an Autolinear command. The watcher stays open for the next case.
-- **Wake, a follow-up** in one of the watcher's open cases, such as a reply in the same email thread. The Waker mentions Hermes in that issue's channel with a link, as it does for a Watching match.
+- **Wake, a new case**, when the Waker is at least 90% sure. It opens an issue in the watcher's project, in **Awaiting Paperclip**. The title is the message's subject (the bold line of an email copied to `#feed-gmail`), or else its first line. The description links and quotes the source message and copies the watcher's text. slack22linear gives the issue its own channel, and the channel's intro mentions Paperclip. Paperclip handles the case there and closes it with an Autolinear command. The watcher stays open for the next case.
+- **Wake, a follow-up** in one of the watcher's open cases, such as a reply in the same email thread. The Waker mentions Paperclip in that issue's channel with a link, as it does for a Watching match.
 - **Ask**, when no answer is clear but the chance that the message concerns the watcher is at least 35%. The Waker asks the watcher in its channel ([below](#asking-a-watcher)).
 - **Skip** otherwise.
 
@@ -23,19 +23,19 @@ One message can wake up to three watchers and ask up to two. A Watching issue th
 
 ### Asking a watcher
 
-The Waker hands the question to slack22linear, which asks it in the watcher's `#watcher-…` channel. It posts as its bot under the name **Waker**, and invites the bot to the channel the first time so the bot can read the answers. The question mentions Hermes, links and quotes the message without its mentions, and gives the Waker's best guess when it has one. It ends with the lines Hermes can answer with. Hermes answers as the watcher. It says whether the message concerns the watcher and why, and adds to the project's description what the Waker was missing, so the Waker can tell on its own next time. Then it ends with a line of its own:
+The Waker hands the question to slack22linear, which asks it in the watcher's `#watcher-…` channel. It posts as its bot under the name **Waker**, and invites the bot to the channel the first time so the bot can read the answers. The question mentions Paperclip, links and quotes the message without its mentions, and gives the Waker's best guess when it has one. It ends with the lines Paperclip can answer with. Paperclip answers as the watcher. It says whether the message concerns the watcher and why, and adds to the project's description what the Waker was missing, so the Waker can tell on its own next time. Then it ends with a line of its own:
 
 ```text
-@Waker wake            a new case, with the rest of Hermes's answer under "What the watcher told the Waker"
-@Waker wake LEON-700   a follow-up in that open case of the watcher, with Hermes's answer quoted
+@Waker wake            a new case, with the rest of Paperclip's answer under "What the watcher told the Waker"
+@Waker wake LEON-700   a follow-up in that open case of the watcher, with Paperclip's answer quoted
 @Waker skip            not for this watcher
 ```
 
-Each channel has one open question at a time, and the rest wait their turn. That way an answer always belongs to the open question, and one question's turn never interrupts another's. If the Waker can't read or carry out an answer, it asks again. It does the same when Hermes's turn ends (✅ or ❌) with no answer. After two such reminders the Waker drops the question. So does a question left unanswered for three hours, or one that waited longer than that for its turn. A `@Waker wake` opens the same issue a clear wake would have opened, so the case is never opened twice.
+Each channel has one open question at a time, and the rest wait their turn. That way an answer always belongs to the open question, and one question's turn never interrupts another's. If the Waker can't read or carry out an answer, it asks again. It does the same when Paperclip's turn ends (✅ or ❌) with no answer. After two such reminders the Waker drops the question. So does a question left unanswered for three hours, or one that waited longer than that for its turn. A `@Waker wake` opens the same issue a clear wake would have opened, so the case is never opened twice.
 
 ### Muse runs
 
-Muse reminders and routines use a direct route. Hermes's Slack bot posts each top-level schedule run in `#feed-muse`. The run opens a case in the Watcher whose body contains a `Muse schedule: <id>` line. A single Watcher with `Muse schedule: *` handles runs without a specific match. Each run opens a fresh Awaiting Hermes case, with the same issue ID across Slack retries. A Watcher with a schedule line is still judged against every other feed message. See [Reminders and routines](../../../../../apps/hermes-plugin-leon/hermes22muse/README.md#reminders-and-routines).
+Muse reminders and routines use a direct route. The [Paperclip plugin](../../../../../apps/paperclip-plugin-leon/README.md) posts each top-level schedule run in `#feed-muse` as the Paperclip agent's Slack bot. The run opens a case in the Watcher whose body contains a `Muse schedule: <id>` line. A single Watcher with `Muse schedule: *` handles runs without a specific match. Each run opens a fresh Awaiting Paperclip case, with the same issue ID across Slack retries. A Watcher with a schedule line is still judged against every other feed message.
 
 ## Runtime
 

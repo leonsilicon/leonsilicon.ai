@@ -7,7 +7,7 @@ export const FEATURES = [
   "dropbox_task_memory",
   "gmail",
   "grok_box_browser",
-  "hermes22muse",
+  "paperclip22muse",
   "slack_always_react",
   "slack_as_leon_guard",
   "slack_auto_join",
@@ -26,7 +26,7 @@ export type FeatureName = (typeof FEATURES)[number];
 export const DEFAULT_DATA_DIR = "/paperclip/leon-plugin";
 export const DEFAULT_BEEPER_BIN = "/paperclip/beeperd/bin/beeperd";
 export const DEFAULT_ORCA_DEVICE_DIR = "/paperclip/orca-device";
-export const DEFAULT_ORCA_CLOUD_CLI = "/paperclip/orcahermes/bin/orca";
+export const DEFAULT_ORCA_CLOUD_CLI = "/paperclip/orca/bin/orca";
 export const DEFAULT_ORCA_DEVICE_CLI = "/paperclip/orca-device/bin/orca";
 export const DEFAULT_ORCA_DEVICE_PROFILE = "/paperclip/orca-device/data";
 export const DEFAULT_MUSE_MCP_URL = "http://127.0.0.1:7899/mcp";
@@ -60,7 +60,7 @@ export const TOOL_NAMES = {
   // slack_own_thread_reply
   slackReplyOwnThread: "slack_reply_own_thread",
 
-  // hermes22muse (10 tools)
+  // paperclip22muse (10 tools)
   museHandoff: "muse_handoff",
   museSchedule: "muse_schedule",
   museReply: "muse_reply",
@@ -98,7 +98,7 @@ export const TOOL_NAMES = {
   grokBotRead: "grok_bot_read",
   grokTaskComplete: "grok_task_complete",
 
-  // orcahermes-device (3 tools)
+  // orca-device (3 tools)
   orcaCli: "orca_cli",
   orcaGuide: "orca_guide",
   orcaProjects: "orca_projects",

@@ -18,7 +18,7 @@ import {
 } from "#daily";
 
 const LEON = "U0LEON00001";
-const HERMES = "U0HERMES001";
+const PAPERCLIP = "U0PAPERCLIP1";
 const LINEAR_BOT = "U0LINEARBOT";
 
 /** 15:00 Toronto on 2026-11-21, when dailylinear first runs. */
@@ -265,7 +265,7 @@ function setup(now = NOV_21_AFTERNOON) {
   let state: DailyState = { days: {} };
   const logs: { event: string; fields?: Record<string, unknown> }[] = [];
   const daily = new Daily({
-    config: loadConfig({ SLACK_HERMES_USER_ID: HERMES }),
+    config: loadConfig({ SLACK_PAPERCLIP_USER_ID: PAPERCLIP }),
     linear: linear.api,
     session: slack.session,
     store: {
@@ -285,10 +285,10 @@ function setup(now = NOV_21_AFTERNOON) {
 function before(env: ReturnType<typeof setup>) {
   const { linear, slack } = env;
   const nov20 = linear.add("20261120");
-  nov20.slackChannelId = slack.addChannel("project-2026-11-20", [LINEAR_BOT, LEON, HERMES]).id;
+  nov20.slackChannelId = slack.addChannel("project-2026-11-20", [LINEAR_BOT, LEON, PAPERCLIP]).id;
   slack.sections.find((s) => s.name === "Projects")!.channelIds.push(nov20.slackChannelId);
   const nov21 = linear.add("20261121");
-  nov21.slackChannelId = slack.addChannel("project-2026-11-21", [LINEAR_BOT, LEON, HERMES]).id;
+  nov21.slackChannelId = slack.addChannel("project-2026-11-21", [LINEAR_BOT, LEON, PAPERCLIP]).id;
   slack.stars.add(nov21.slackChannelId);
   return { nov20, nov21 };
 }
@@ -342,7 +342,7 @@ test("at midnight the day gets its project and starred channel, and the day befo
   assert.deepEqual(linear.channelRequests, [{ projectId: nov22.id, name: "project-2026-11-22" }]);
   const channel = channelOf(slack, nov22);
   assert.equal(channel.name, "project-2026-11-22");
-  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, HERMES].sort());
+  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, PAPERCLIP].sort());
   assert.deepEqual([...slack.stars].sort(), [general.id, channel.id].sort());
   assert.equal(slack.sectionOf(channel.id), null);
   assert.ok(slack.stars.has(general.id), "a channel Leon starred himself stays starred");
@@ -508,9 +508,9 @@ test("a date name another channel holds is left alone, and the channel is still 
   assert.ok(slack.stars.has(channel.id));
 });
 
-test("loadConfig needs Hermes's Slack user ID", () => {
-  assert.throws(() => loadConfig({}), /SLACK_HERMES_USER_ID is required/);
-  const config = loadConfig({ SLACK_HERMES_USER_ID: HERMES, SECTION_ORDER: "A,B" });
+test("loadConfig needs Paperclip's Slack user ID", () => {
+  assert.throws(() => loadConfig({}), /SLACK_PAPERCLIP_USER_ID is required/);
+  const config = loadConfig({ SLACK_PAPERCLIP_USER_ID: PAPERCLIP, SECTION_ORDER: "A,B" });
   assert.equal(config.timeZone, "America/Toronto");
   assert.deepEqual(config.sectionOrder, ["A", "B"]);
   assert.equal(config.projectSection, "Projects");

@@ -51,14 +51,14 @@ export interface ProjectAppearance {
 }
 
 /**
- * Hermes's 👀 moved an issue to Executing: the status it had before, and when the move was
+ * Paperclip's 👀 moved an issue to Executing: the status it had before, and when the move was
  * done (ms; null while it's under way). Autolinear uses the previous status for `stay`.
  */
 export interface AckRecord {
   issueId: string;
   fromState: string;
   at: number | null;
-  /** The message Hermes took up, or its thread parent for acknowledgements saved by older versions. */
+  /** The message Paperclip took up, or its thread parent for acknowledgements saved by older versions. */
   messageTs: string | null;
 }
 
@@ -66,7 +66,7 @@ export interface AckRecord {
 export interface CommandMove {
   issueId: string;
   ts: string;
-  by: "hermes" | "leon";
+  by: "paperclip" | "leon";
   fromState: string;
   toState: string;
 }

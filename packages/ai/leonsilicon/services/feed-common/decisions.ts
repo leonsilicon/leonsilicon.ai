@@ -25,9 +25,9 @@ export interface Verdict {
   reason: Reason;
   /** "rules" for a fixed-rule match, "model" for the screener model, "fail-closed" when neither could decide. */
   by: "rules" | "model" | "fail-closed";
-  /** Whether Hermes should be woken for these messages. Always false unless `route` is safe. */
+  /** Whether Paperclip should be woken for these messages. Always false unless `route` is safe. */
   wake: boolean;
-  /** The model's chance that the messages are unsafe, and that Hermes should know about them. */
+  /** The model's chance that the messages are unsafe, and that Paperclip should know about them. */
   pUnsafe?: number;
   pWake?: number;
 }
@@ -132,7 +132,7 @@ const questions = (wake: string | undefined): DecisionCreateParams["questions"] 
 const MAX_MESSAGES = 40;
 
 /**
- * What the screener tells the model about where the messages came from and when Hermes should know
+ * What the screener tells the model about where the messages came from and when Paperclip should know
  * about them. The safety question and its choices are fixed.
  */
 export interface ScreenPrompt {
@@ -218,7 +218,7 @@ export function screenRequest(
 export interface Thresholds {
   /** Held as unsafe when the unsafe reasons together reach this probability. */
   unsafe: number;
-  /** Hermes is woken when the wake question reaches this probability. */
+  /** Paperclip is woken when the wake question reaches this probability. */
   wake: number;
 }
 
@@ -235,7 +235,7 @@ const probability = (value: unknown): number => {
  *
  * The unsafe reasons are added up, so a message the model finds a little bit of several kinds of
  * unsafe is still held. A refusal to judge safety holds the messages too. The wake answer only
- * matters for safe messages; a missing or refused one doesn't wake Hermes.
+ * matters for safe messages; a missing or refused one doesn't wake Paperclip.
  */
 export function verdictFrom(
   decision: Pick<Decision, "answers">,

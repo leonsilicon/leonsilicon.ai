@@ -133,7 +133,7 @@
     },
     {
       "name": "download_attachment",
-      "description": "Download a message's attachment as real, decrypted bytes and save it on Hermes's persistent volume. Returns the file path (open it with your file or vision tools), filename, media type, byte count and SHA-256. Limit 64 MB.",
+      "description": "Download a message's attachment as real, decrypted bytes and save it on the Paperclip host's persistent volume. Returns the file path (open it with your file or vision tools), filename, media type, byte count and SHA-256. Limit 64 MB.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -167,7 +167,7 @@
     },
     {
       "name": "send_message",
-      "description": "Send a text message as Leon in an existing conversation, optionally as a reply to one of its messages (reply_to = that message's event_id). For any Grok Bot request, including follow-ups to an existing job, use grok_bot_send with the task's Slack channel and thread instead. Returns the new event_id, a readback, and the bridge's delivery status when it reports one. If delivery is uncertain it says so; calling again with the same arguments is safe. In Silicon Dot's chats (network chatgpt) every message is a task and needs slack_channel and slack_thread_ts, the Slack task thread from which Hermes opens a Codex conversation. The inbox adds Leon's standing rule, and Dot starts a Codex session titled \"Task slack:<channel>/<thread_ts>\" (returned as codex_session_title) that works with you in that thread through slack-puppet. Its posts carry the Codex session title. Answer it there; don't write the handoff yourself.",
+      "description": "Send a text message as Leon in an existing conversation, optionally as a reply to one of its messages (reply_to = that message's event_id). For any Grok Bot request, including follow-ups to an existing job, use grok_bot_send with the task's Slack channel and thread instead. Returns the new event_id, a readback, and the bridge's delivery status when it reports one. If delivery is uncertain it says so; calling again with the same arguments is safe. In Silicon Dot's chats (network chatgpt) every message is a task and needs slack_channel and slack_thread_ts, the Slack task thread from which Paperclip opens a Codex conversation. The inbox adds Leon's standing rule, and Dot starts a Codex session titled \"Task slack:<channel>/<thread_ts>\" (returned as codex_session_title) that works with you in that thread through slack-puppet. Its posts carry the Codex session title. Answer it there; don't write the handoff yourself.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -211,7 +211,7 @@
     },
     {
       "name": "send_file",
-      "description": "Send a file from Hermes's machine as Leon in an existing conversation, with its filename and media type. Images, video and audio are sent as media unless send_as is \"file\". Up to 50 MB (networks may allow less). Credentials, hidden files and this service's state can't be sent. Returns the event_id and checks the upload by downloading it back.",
+      "description": "Send a file from the Paperclip host as Leon in an existing conversation, with its filename and media type. Images, video and audio are sent as media unless send_as is \"file\". Up to 50 MB (networks may allow less). Credentials, hidden files and this service's state can't be sent. Returns the event_id and checks the upload by downloading it back.",
       "inputSchema": {
         "type": "object",
         "properties": {

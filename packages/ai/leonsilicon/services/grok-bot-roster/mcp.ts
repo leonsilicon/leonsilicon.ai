@@ -238,7 +238,7 @@ export function createHandler(
     if (origin && origin !== config.publicOrigin) return reply(403, { error: "origin_denied" });
     if (path === "/sandbox/ensure") {
       // Wakes Leon's Grok Bot cloud computer when Grok Bot has paused it, as the desktop app does.
-      // grok-box-browser calls this so Hermes's browser in that machine answers. Answers only the
+      // grok-box-browser calls this so Paperclip's browser in that machine answers. Answers only the
       // run state: the descriptor's gateway and port tokens never leave this Worker.
       if (request.method !== "POST") return reply(405, { error: "Use POST" });
       try {

@@ -1,9 +1,9 @@
 import { parseArgs } from "@-/com.npmjs.citty";
 
 /**
- * Autolinear's commands (Leon's rule, 2026-11-23): after every turn in an issue channel, Hermes
- * tells Autolinear what to do with the channel in one line, and nothing moves on Hermes's answer
- * otherwise. Slack runs slash commands only for people, so Hermes writes the line as a mention of
+ * Autolinear's commands (Leon's rule, 2026-11-23): after every turn in an issue channel, Paperclip
+ * tells Autolinear what to do with the channel in one line, and nothing moves on Paperclip's answer
+ * otherwise. Slack runs slash commands only for people, so Paperclip writes the line as a mention of
  * Autolinear's bot; Leon can type the same words after `/autolinear`.
  *
  * ```text
@@ -37,9 +37,9 @@ const moveArgs = { status: { type: "positional" }, ...moveOptions } as const;
 /** Workflow details a `move` may set. */
 export const COMMAND_KEYS = Object.keys(moveOptions) as readonly (keyof typeof moveOptions)[];
 const optionNames = COMMAND_KEYS.map((key) => `\`--${key}\``).join(", ");
-export const AWAITING_HERMES = "Awaiting Hermes";
+export const AWAITING_PAPERCLIP = "Awaiting Paperclip";
 
-/** What Hermes writes after Autolinear's mention (or Leon after `/autolinear`), as Slack mrkdwn. */
+/** What Paperclip writes after Autolinear's mention (or Leon after `/autolinear`), as Slack mrkdwn. */
 export function commandUsage(lead: string): string {
   return [
     `\`${lead} move done\`: only once Leon has said it's done`,
@@ -60,7 +60,7 @@ export function commandUsage(lead: string): string {
 /**
  * The words after Autolinear's mention on the last line of `text` that starts with it, or null when
  * no line does. A mention inside a line, a quote or a code block isn't a command. The mention is
- * Slack's `<@U…>` token, or the plain `@Autolinear` Hermes may copy from what it has read (its Slack
+ * Slack's `<@U…>` token, or the plain `@Autolinear` Paperclip may copy from what it has read (its Slack
  * adapter shows it every mention as `@Name`).
  */
 export function commandLine(text: string, botUserId: string | null): string | null {
@@ -134,8 +134,8 @@ function parseMove(args: string[]): ParsedCommand {
     const value = parsed[key];
     if (value !== undefined) keys[key] = value;
   }
-  if (matchStatus(parsed.status, [AWAITING_HERMES]))
-    return { ok: false, error: "Awaiting Hermes is only available in Linear" };
+  if (matchStatus(parsed.status, [AWAITING_PAPERCLIP]))
+    return { ok: false, error: "Awaiting Paperclip is only available in Linear" };
   return { ok: true, command: { verb: "move", status: parsed.status, keys } };
 }
 

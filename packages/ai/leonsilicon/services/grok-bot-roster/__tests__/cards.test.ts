@@ -209,7 +209,7 @@ test("the primary bot's card goes to the thread its last handoff named", async (
   assert.equal(found!.code, "async (page) => page.goto('https://example.com')");
 });
 
-test("only waiting cards are listed, plus the cards Hermes has on screen", async () => {
+test("only waiting cards are listed, plus the cards the caller has on screen", async () => {
   const { cards } = setup({
     transcripts: {
       [TASK]: [

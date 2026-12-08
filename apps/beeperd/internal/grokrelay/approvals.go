@@ -194,7 +194,7 @@ func (a *approvals) save() {
 	}
 }
 
-// nudge reads now, and keeps reading fast for a while: Hermes just handed a bot work.
+// nudge reads now, and keeps reading fast for a while: the agent just handed a bot work.
 func (a *approvals) nudge() {
 	a.mu.Lock()
 	a.hotUntil = a.now() + cardsAfterSend.Milliseconds()

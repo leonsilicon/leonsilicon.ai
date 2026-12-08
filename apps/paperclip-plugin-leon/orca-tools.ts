@@ -26,7 +26,7 @@ export class OrcaToolsService {
     const cli = this.cliPath();
     if (!existsSync(cli)) {
       return {
-        error: `OrcaHermes Device CLI not found at ${cli}. Complete Tailscale + Orca device pairing on the host.`,
+        error: `Orca Device CLI not found at ${cli}. Complete Tailscale + Orca device pairing on the host.`,
       };
     }
     const args = [...params.args];

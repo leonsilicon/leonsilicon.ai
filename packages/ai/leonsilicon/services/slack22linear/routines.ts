@@ -24,7 +24,7 @@ export interface MuseSchedule {
   cadence?: { kind?: string } | null;
 }
 
-/** What the hermes22muse relay sends: Muse's scheduled tasks as it read them at `at` (ms). */
+/** What the Paperclip plugin sends: Muse's scheduled tasks as it read them at `at` (ms). */
 export interface RoutineSnapshot {
   at: number;
   schedules: MuseSchedule[];
@@ -55,7 +55,7 @@ export type RoutinesLinear = Pick<
 export interface RoutinesDeps {
   config: Pick<
     SyncConfig,
-    "teamKey" | "routineProjectStatus" | "hermesState" | "closedProjectTypes"
+    "teamKey" | "routineProjectStatus" | "paperclipState" | "closedProjectTypes"
   >;
   linear: RoutinesLinear;
   sql: Sql;
@@ -65,7 +65,7 @@ export interface RoutinesDeps {
 
 /** A snapshot older than this when its job runs is out of date: the next one is on its way. */
 export const ROUTINE_SNAPSHOT_MAX_AGE_MS = 30 * 60_000;
-/** A linked routine must be missing from Muse for this long before Hermes is asked about it. */
+/** A linked routine must be missing from Muse for this long before Paperclip is asked about it. */
 export const ROUTINE_MISSING_GRACE_MS = 20 * 60_000;
 
 /** The line in a Routine project's body that links it to its Muse routine. */
@@ -91,9 +91,12 @@ export function isRoutine(schedule: MuseSchedule): boolean {
   return kind !== "runonce";
 }
 
-/** A routine's name for its project: Muse's title, else its ID in words. */
+/**
+ * A routine's name for its project: Muse's title without the `<agent> handoff: ` prefix the agent's
+ * schedules carry (`Paperclip handoff: Daily brief`), else its ID in words.
+ */
 export function routineName(schedule: MuseSchedule): string {
-  const title = schedule.title?.trim().replace(/^Hermes handoff: /, "");
+  const title = schedule.title?.trim().replace(/^[A-Z][a-z]+ handoff: /, "");
   if (title) return title.slice(0, 80);
   const words = schedule.id.replace(/[-_]+/g, " ").trim();
   return (words.charAt(0).toUpperCase() + words.slice(1)).slice(0, 80) || schedule.id;
@@ -115,10 +118,10 @@ export function routineProjectText(schedule: MuseSchedule): { summary: string; c
     summary: `Muse routine · ${cadenceLabel(schedule)}`.slice(0, 255),
     content: [
       `Muse routine: \`${schedule.id}\``,
-      `One of Leon's routines, scheduled in Muse for \`${cadenceLabel(schedule)}\`. Each due run goes through #feed-muse to Hermes.${
+      `One of Leon's routines, scheduled in Muse for \`${cadenceLabel(schedule)}\`. Each due run goes through #feed-muse to Paperclip.${
         file ? ` Its definition is \`${file}\` in Muse's workspace.` : ""
       }`,
-      "Change, pause or stop it in Muse (through Hermes), never only here. While it runs, this project stays in Routine and work about the routine goes in it.",
+      "Change, pause or stop it in Muse (through Paperclip), never only here. While it runs, this project stays in Routine and work about the routine goes in it.",
     ].join("\n\n"),
   };
 }
@@ -165,10 +168,10 @@ interface Problem {
  * `Muse routine: \`<id>\`` line. A routine without a project gets one; an unlinked project with the
  * routine's name gets the link. What needs judgment (a Routine project with no link, a link to a
  * routine Muse no longer has, a routine still running whose project left Routine) becomes an
- * Awaiting Hermes issue in that project, asked once.
+ * Awaiting Paperclip issue in that project, asked once.
  *
- * Muse's schedules come from Hermes Cloud, where the hermes22muse relay reads them from the Muse
- * app every few minutes and posts them through autolinear's Worker to this sync's queue.
+ * Muse's schedules come from the Paperclip plugin, which reads them from the Muse app every few
+ * minutes and posts them through autolinear's Worker to this sync's queue.
  */
 export class Routines {
   readonly #c: RoutinesDeps["config"];
@@ -356,13 +359,13 @@ export class Routines {
     return report;
   }
 
-  /** Asks Hermes about it with an Awaiting Hermes issue in the project, once per problem. */
+  /** Asks Paperclip about it with an Awaiting Paperclip issue in the project, once per problem. */
   async #raise(problem: Problem): Promise<boolean> {
     const done = `raised:${problem.key}`;
     if (this.#get(done)) return false;
     const team = await this.#team();
-    const state = team.states.find((s) => s.name === this.#c.hermesState);
-    if (!state) throw new Error(`no ${this.#c.hermesState} status in ${this.#c.teamKey}`);
+    const state = team.states.find((s) => s.name === this.#c.paperclipState);
+    if (!state) throw new Error(`no ${this.#c.paperclipState} status in ${this.#c.teamKey}`);
     try {
       await this.#linear.createIssue({
         id: await stableUuid(`routine-problem:${problem.key}`),

@@ -315,13 +315,13 @@ test("dedicated Grok threads use the Grok bot for posts and edits and filter its
     { maxPerHour: 30, maxWaitSeconds: 150, blockedUsers: [] },
     slack,
     memoryRateStore(),
-    { hermesUserId: "UHERMES", botWriters: { grok } },
+    { paperclipUserId: "UPAPERCLIP", botWriters: { grok } },
   );
   const root = "1794500000.000000";
   messages.get(TODO)!.push({
     ts: root,
-    user: "UHERMES",
-    bot_id: "BHERMES",
+    user: "UPAPERCLIP",
+    bot_id: "BPAPERCLIP",
     text: "Grok Bot conversation",
     blocks: [{ block_id: "leonsilicon_agent_thread/grok" }],
   });
@@ -339,19 +339,18 @@ test("dedicated Grok threads use the Grok bot for posts and edits and filter its
   assert.deepEqual(wrote, ["chat.postMessage", "chat.update"]);
 });
 
-test("Hermes's gateway notices never reach a Grok bot or a Codex session as a reply", async () => {
+test("Paperclip's gateway notices never reach a Grok bot or a Codex session as a reply", async () => {
   const { service, messages } = setup();
   const root = "1794500000.000000";
   messages.get(TODO)!.push({ ts: root, user: LEON, text: "Task" });
   const thread = { channel: TODO, threadTs: root };
-  const hermes = { user: "U0HERMES001", bot_id: "B0HERMES01", bot_profile: { name: "Hermes" } };
+  const paperclip = {
+    user: "U0PAPERCLIP",
+    bot_id: "B0PAPERCLIP",
+    bot_profile: { name: "Paperclip" },
+  };
+  // When a turn is queued, waiting for a retry or has failed, and the messages it missed.
   const notices = [
-    ":zap: Interrupting current task. I'll respond to your message shortly.",
-    "⚡ Interrupting current task (3 min elapsed). I'll respond to your message shortly.",
-    ":hourglass_flowing_sand: Queued for the next turn. I'll respond once the current task finishes.",
-    "⏩ Steered into current run. Your message arrives after the next tool call.",
-    "↪️ Redirected current run. I'll adjust using your correction.",
-    // Paperclip's Slack gateway, when a turn is queued, waiting for a retry or has failed.
     ":hourglass_flowing_sand: I couldn't start on this yet: Paperclip's plugin host was restarting. Your message is queued and I'll run it as soon as Paperclip recovers.",
     ":hourglass_flowing_sand: I can't answer yet: the model provider's usage limit was reached. Paperclip will try again around <!date^1796663585^{time}|17:13 UTC>, and I'll post the answer here.",
     "⏳ I hit a temporary problem: the run failed. Paperclip will try again shortly, and I'll post the answer here.",
@@ -365,34 +364,34 @@ test("Hermes's gateway notices never reach a Grok bot or a Codex session as a re
     messages.get(TODO)!.push({
       ts: `1794500001.${String(index).padStart(6, "0")}`,
       thread_ts: root,
-      ...hermes,
+      ...paperclip,
       text,
     }),
   );
   messages.get(TODO)!.push({
     ts: "1794500002.000000",
     thread_ts: root,
-    ...hermes,
-    text: "Interrupting current task is fine; check iCloud Photos next.",
+    ...paperclip,
+    text: "I hit a temporary problem with iCloud Photos; check it next.",
   });
   messages.get(TODO)!.push({
     ts: "1794500003.000000",
     thread_ts: root,
     user: LEON,
-    text: ":zap: Interrupting current task, Leon typed this",
+    text: ":zap: I can't answer yet, Leon typed this",
   });
   const page = await service.grokThread({ ...thread, after: root });
   assert.deepEqual(
     page.replies.map(({ text }) => text),
     [
-      "Interrupting current task is fine; check iCloud Photos next.",
-      ":zap: Interrupting current task, Leon typed this",
+      "I hit a temporary problem with iCloud Photos; check it next.",
+      ":zap: I can't answer yet, Leon typed this",
     ],
   );
   assert.equal(page.cursor, "1794500003.000000");
 });
 
-test("Hermes's progress replies stay visible in Slack without answering or waking an agent", async () => {
+test("Paperclip's progress replies stay visible in Slack without answering or waking an agent", async () => {
   const { service, messages } = setup();
   const thread = { channel: TODO, threadTs: ROOT };
   const conversation = messages.get(TODO)!;
@@ -407,12 +406,12 @@ test("Hermes's progress replies stay visible in Slack without answering or wakin
     },
     "codex",
   );
-  const hermes = { user: HERMES, bot_id: "B0HERMES01", thread_ts: ROOT };
+  const paperclip = { user: PAPERCLIP, bot_id: "B0PAPERCLIP", thread_ts: ROOT };
   const progress = {
-    ...hermes,
+    ...paperclip,
     ts: "1794500001.000000",
     text: "Grok Bot is waiting for approval.",
-    blocks: [{ block_id: "hermes-task-progress-note/acef102a-e54c-4a65-b809-bbc77f117dcd" }],
+    blocks: [{ block_id: "paperclip-task-progress-note/acef102a-e54c-4a65-b809-bbc77f117dcd" }],
   };
   conversation.push(progress);
   assert.deepEqual(await service.grokThread({ ...thread, after: codex.ts }), {
@@ -425,7 +424,11 @@ test("Hermes's progress replies stay visible in Slack without answering or wakin
   assert.equal(pending.answered, false);
   assert.equal(pending.waited_seconds, 5);
 
-  const instruction = { ...hermes, ts: "1794500002.000000", text: "To Grok Bot: Check the date." };
+  const instruction = {
+    ...paperclip,
+    ts: "1794500002.000000",
+    text: "To Grok Bot: Check the date.",
+  };
   const decision = { user: LEON, thread_ts: ROOT, ts: "1794500003.000000", text: "Go ahead." };
   conversation.push(instruction, decision);
   const page = await service.grokThread({ ...thread, after: progress.ts });
@@ -690,10 +693,10 @@ test("loadConfig needs the blocked-users list, which has no built-in default", (
   assert.deepEqual(loadConfig({ ...base, SLACK_AS_LEON_BLOCKED_USERS: "" }).blockedUsers, []);
 });
 
-const HERMES = "U0HERMES001";
+const PAPERCLIP = "U0PAPERCLIP";
 const ROOT = "1794499999.000001";
 
-/** A Slack where Hermes answers a Grok bot's post in its thread at once. */
+/** A Slack where Paperclip answers a Grok bot's post in its thread at once. */
 function grokSetup(overrides: { grokMaxPerHour?: number } = {}) {
   const clock = { t: 0 };
   const fake = fakeSlack(clock);
@@ -704,9 +707,9 @@ function grokSetup(overrides: { grokMaxPerHour?: number } = {}) {
       fake.messages.get(TODO)!.push({
         ts: `${1794500000 + Math.floor(clock.t / 1000) + 5}.500000`,
         thread_ts: String(params.thread_ts),
-        user: HERMES,
-        bot_id: "B0HERMES01",
-        bot_profile: { name: "Captain Claude" },
+        user: PAPERCLIP,
+        bot_id: "B0PAPERCLIP",
+        bot_profile: { name: "Paperclip" },
         text: "Got it, go ahead.",
       });
     return out;
@@ -731,16 +734,16 @@ function grokSetup(overrides: { grokMaxPerHour?: number } = {}) {
 
 const NAME = `Task slack:${TODO}/${ROOT}`;
 
-test("Grok bot posts carry a second marker group that Hermes's own posts never use", () => {
+test("Grok bot posts carry a second marker group that Paperclip's own posts never use", () => {
   const grok = newClientMsgId("grok");
   assert.match(grok, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.ok(grok.startsWith(`${CLIENT_MSG_ID_PREFIX}-${GROK_BOT_GROUP}-`));
-  assert.ok(isMarked(grok), "still skipped by everything that skips Hermes's posts");
+  assert.ok(isMarked(grok), "still skipped by everything that skips Paperclip's posts");
   assert.ok(isGrokBotPost(grok));
   for (let i = 0; i < 5000; i++) assert.ok(!isGrokBotPost(newClientMsgId()));
 });
 
-test("a Grok bot posts a labelled, marked reply in its task thread and waits for Hermes", async () => {
+test("a Grok bot posts a labelled, marked reply in its task thread and waits for Paperclip", async () => {
   const { service, calls } = grokSetup();
   const result = await service.send(
     { channel: "#todo", thread_ts: ROOT, text: "Starting: the task.", from_bot: NAME },
@@ -753,13 +756,13 @@ test("a Grok bot posts a labelled, marked reply in its task thread and waits for
   assert.equal(result.answered, true);
   assert.deepEqual(
     result.replies.map((r) => [r.from, r.author, r.text]),
-    [["bot", "Captain Claude", "Got it, go ahead."]],
+    [["bot", "Paperclip", "Got it, go ahead."]],
   );
-  // Read back by the bot, its own post is "you"; read by Hermes, it is a Grok bot's.
+  // Read back by the bot, its own post is "you"; read by Paperclip, it is a Grok bot's.
   const mine = await service.read({ channel: TODO, ts: result.ts, after: ROOT }, "grok");
   assert.equal(mine.replies[0]?.from, "you");
-  const hermes = await service.read({ channel: TODO, ts: result.ts, after: ROOT });
-  assert.equal(hermes.replies[0]?.from, "grok_bot");
+  const paperclip = await service.read({ channel: TODO, ts: result.ts, after: ROOT });
+  assert.equal(paperclip.replies[0]?.from, "grok_bot");
 });
 
 test("Grok bots post only in channel threads, without mentions, under their own name", async () => {
@@ -780,14 +783,14 @@ test("Grok bots post only in channel threads, without mentions, under their own 
 
 test("Grok bots read only their own posts' threads and count against their own hourly limit", async () => {
   const { service } = grokSetup({ grokMaxPerHour: 1 });
-  const hermesPost = await service.send({ channel: "#todo", text: "note", thread_ts: ROOT });
-  await assert.rejects(service.read({ channel: TODO, ts: hermesPost.ts }, "grok"), Refused);
+  const paperclipPost = await service.send({ channel: "#todo", text: "note", thread_ts: ROOT });
+  await assert.rejects(service.read({ channel: TODO, ts: paperclipPost.ts }, "grok"), Refused);
   await service.send({ channel: "#todo", thread_ts: ROOT, text: "one", from_bot: NAME }, "grok");
   await assert.rejects(
     service.send({ channel: "#todo", thread_ts: ROOT, text: "two", from_bot: NAME }, "grok"),
     /Grok bots have posted 1/,
   );
-  // Hermes's own allowance is untouched.
+  // Paperclip's own allowance is untouched.
   await service.send({ channel: "#todo", text: "still fine", thread_ts: ROOT });
 });
 
@@ -813,10 +816,10 @@ test("the Grok token gets only the thread tools and their instructions", async (
   const grokList = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, grokToken);
   assert.deepEqual(
     grokList.result.tools.map((t) => t.name),
-    ["hermes_thread_send", "hermes_thread_read"],
+    ["paperclip_thread_send", "paperclip_thread_read"],
   );
   const grokInit = await rpc({ jsonrpc: "2.0", id: 2, method: "initialize" }, grokToken);
-  assert.match(grokInit.result.instructions, /talk to Hermes/);
+  assert.match(grokInit.result.instructions, /talk to Paperclip/);
   const refused = await rpc(
     {
       jsonrpc: "2.0",
@@ -827,12 +830,12 @@ test("the Grok token gets only the thread tools and their instructions", async (
     grokToken,
   );
   assert.equal(refused.error?.code, -32602);
-  const hermesList = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" }, token);
-  assert.ok(hermesList.result.tools.some((t) => t.name === "slack_send_as_leon"));
-  assert.ok(!hermesList.result.tools.some((t) => t.name === "hermes_thread_send"));
+  const paperclipList = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/list" }, token);
+  assert.ok(paperclipList.result.tools.some((t) => t.name === "slack_send_as_leon"));
+  assert.ok(!paperclipList.result.tools.some((t) => t.name === "paperclip_thread_send"));
 });
 
-test("loadConfig takes an optional Grok token that must differ from Hermes's", () => {
+test("loadConfig takes an optional Grok token that must differ from Paperclip's", () => {
   const base = {
     SLACK_AS_LEON_MCP_TOKEN: "t".repeat(40),
     SLACK_SESSION_TOKEN: "xoxc-session",

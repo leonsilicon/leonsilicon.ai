@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { slackPermalink } from "@-/ai.leonsilicon.configs.hermes-mirrors/slack";
+import { slackPermalink } from "@-/ai.leonsilicon.configs.leon-policies/slack";
 import { childEnv } from "#child-env";
 import type { SlackWebClient } from "#slack-client";
 
@@ -300,7 +300,7 @@ export class CodexRelay {
   constructor(opts: {
     dataDir: string;
     beeperBin: string;
-    // Without it beeperd looks in /opt/data/beeperd (Hermes Cloud's path), which doesn't exist here.
+    // Without it beeperd looks in its default home, /opt/data/beeperd, which doesn't exist here.
     beeperHome: string;
     log: (level: "info" | "warn" | "error", msg: string) => void;
   }) {

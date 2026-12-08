@@ -60,7 +60,7 @@ export async function setupGo(
       seq: 5,
       rev: 5,
       text:
-        "/workspace/hermes-browsers/box; umask 077; printf %s '" +
+        "/workspace/paperclip-browsers/box; umask 077; printf %s '" +
         setupMarkers.token +
         "' > ../token",
     }),

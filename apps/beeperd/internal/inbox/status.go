@@ -8,7 +8,7 @@ import (
 )
 
 // Status is the inbox's health: device, encryption, sync, directory, recent sends, limits and what
-// isn't supported. Hermes reads it through inbox_status.
+// isn't supported. The Paperclip agent reads it through inbox_status.
 func (ib *Inbox) Status(ctx context.Context) map[string]any {
 	ib.mu.Lock()
 	state, stateError, session, core := ib.state, ib.stateError, ib.session, ib.core

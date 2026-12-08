@@ -4,9 +4,8 @@ name: Deploy
 # grok-bot-roster, grokbot22zami, kvm-pilot, landing, paperclip-watchdog, slack-as-leon / slack-puppet, slack22linear) whose code
 # changed since the last successful run on main, and publishes the Todoist Automations on every run. CI
 # calls this after its checks pass on a push to main; it can also be run by hand (Actions → Deploy → Run
-# workflow) for all or chosen Workers. Hermes plugins deploy through their mirrors instead: Sync Hermes
-# plugin mirrors publishes them after CI, and the autodeploy plugin on Hermes Cloud installs each new
-# mirror commit. The rest of what runs on Hermes Cloud is deployed by hand (DEVELOPMENT.md).
+# workflow) for all or chosen Workers, or to delete a Worker that is no longer in the repository
+# (`retire`). What runs on the Paperclip host is deployed by hand (DEVELOPMENT.md).
 #
 # Secrets live in the `production` environment, which only main can use: CLOUDFLARE_API_TOKEN (an
 # account-owned token: Workers Scripts edit, Workers Routes edit on leonsilicon.ai, Account Settings read,
@@ -20,9 +19,13 @@ on:
   workflow_dispatch:
     inputs:
       workers:
-        description: "Workers to deploy: all, or a comma-separated list (autolinear, cronometer, dailylinear, feedwaker, gmail2slack, grok-bot-roster, grokbot22zami, kvm-pilot, landing, orcahermes-reference, paperclip-watchdog, slack-as-leon, slack22linear)"
+        description: "Workers to deploy: all, or a comma-separated list (autolinear, cronometer, dailylinear, feedwaker, gmail2slack, grok-bot-roster, grokbot22zami, kvm-pilot, landing, paperclip-watchdog, slack-as-leon, slack22linear)"
         required: true
         default: all
+      retire:
+        description: "Instead of deploying, delete this Worker from Cloudflare (one that is no longer in the repository), with its routes and Custom Domains"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ permissions:
 
 jobs:
   plan:
+    if: ${{ !inputs.retire }}
     runs-on: ubuntu-latest
     outputs:
       workers: ${{ steps.plan.outputs.workers }}
@@ -115,6 +119,7 @@ jobs:
   # overwrites an edit made in Todoist since (pull it into the repo first to keep it). Automations
   # that aren't in the repo are left alone, with a warning. Nothing it logs holds the private values.
   todoist-automations:
+    if: ${{ !inputs.retire }}
     runs-on: ubuntu-latest
     environment: production
     concurrency:
@@ -130,3 +135,31 @@ jobs:
           node-version: "24"
           cache: true
       - run: node packages/ai/leonsilicon/configs/todoist-automations/_todoist-automations.ts push --yes
+
+  # Deletes a Worker the repository no longer has. It refuses a name that still has a deploy task, so
+  # it can't take down a live Worker by mistake.
+  retire:
+    if: ${{ inputs.retire }}
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      RETIRE: ${{ inputs.retire }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+      - name: Check the name
+        run: |
+          if ! printf '%s' "$RETIRE" | grep -Eq '^[a-z0-9][a-z0-9-]*$'; then
+            echo "::error title=Not deleted::'$RETIRE' is not a Worker name."
+            exit 1
+          fi
+          if grep -Eq "\"deploy:$RETIRE\"" vite.config.ts || git grep -q "\"name\": *\"$RETIRE\"" -- '*wrangler.jsonc'; then
+            echo "::error title=Not deleted::$RETIRE is still deployed from this repository."
+            exit 1
+          fi
+      - run: vpx wrangler delete "$RETIRE"

@@ -7,7 +7,6 @@ import type {
 } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { autodeploy as autodeployPolicy } from "@-/ai.leonsilicon.configs.leon-policies";
 import type { LeonPluginConfig } from "#config";
-import type { SlackWebClient } from "#slack-client";
 
 export interface DeployRecord {
   id: string;
@@ -32,17 +31,14 @@ function bearerMatches(authHeader: string | undefined, expected: string): boolea
 
 export class AutodeployService {
   private readonly config: LeonPluginConfig;
-  private readonly slack: SlackWebClient;
   private readonly deploysDir: string;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
 
   constructor(opts: {
     config: LeonPluginConfig;
-    slack: SlackWebClient;
     log: (level: "info" | "warn" | "error", msg: string) => void;
   }) {
     this.config = opts.config;
-    this.slack = opts.slack;
     this.log = opts.log;
     this.deploysDir = path.join(opts.config.dataDir, "autodeploy", "deploys");
     mkdirSync(this.deploysDir, { recursive: true, mode: 0o700 });
@@ -85,16 +81,6 @@ export class AutodeployService {
     } catch {
       return null;
     }
-  }
-
-  async notifyWorkerRestart(lines: string[], logPath: string): Promise<void> {
-    if (!this.config.autodeploySlackChannel || !this.slack.token) return;
-    const msg = autodeployPolicy.workerMessage(lines, logPath);
-    if (!msg) return;
-    await this.slack.postMessage({
-      channel: this.config.autodeploySlackChannel,
-      text: msg,
-    });
   }
 
   async handleDeployGet(input: PluginApiRequestInput): Promise<PluginApiResponse> {

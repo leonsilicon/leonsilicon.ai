@@ -1,6 +1,6 @@
-// Package mcpserver is the stdio MCP server Hermes starts. It holds no Matrix state: every call goes
-// to the daemon, so any number of Hermes processes can run one while the crypto store keeps a single
-// writer. It speaks the small part of MCP that tools need.
+// Package mcpserver is the stdio MCP server `beeperd mcp` runs for an agent. It holds no Matrix
+// state: every call goes to the daemon, so any number of processes can run one while the crypto
+// store keeps a single writer. It speaks the small part of MCP that tools need.
 package mcpserver
 
 import (
@@ -118,7 +118,7 @@ func answer(ctx context.Context, server host.Server, call CallFunc, req rpcReque
 	}
 }
 
-// toolResult shapes a tool's answer as MCP wants it: the JSON as text Hermes reads, and the same
+// toolResult shapes a tool's answer as MCP wants it: the JSON as text the agent reads, and the same
 // object as structured content.
 func toolResult(result map[string]any, err error) map[string]any {
 	if err != nil {

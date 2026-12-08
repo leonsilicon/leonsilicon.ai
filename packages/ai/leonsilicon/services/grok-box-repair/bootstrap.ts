@@ -1,7 +1,9 @@
 import type { BrokerRelease } from "@-/ai.leonsilicon.services.beeper-contracts";
 
 export const enrollmentPath = "/box/enroll";
-const mirror = "https://raw.githubusercontent.com/leonsiliconAI/hermes-plugin-leon";
+// The box files are in this public repository, served at the release commit.
+const source = "https://raw.githubusercontent.com/leonsilicon/leonsilicon.ai";
+const boxPath = "apps/grok-box-browser/box";
 const encoder = new TextEncoder();
 
 export interface Enrollment {
@@ -86,12 +88,12 @@ export function setupCommand(grant: Enrollment, bearer: string) {
   return [
     "bash -euo pipefail <<'SETUP'",
     "umask 077",
-    "export GBB_HOME=/workspace/hermes-browsers",
+    "export GBB_HOME=/workspace/paperclip-browsers",
     'mkdir -p "$GBB_HOME/box"',
     'stage=$(mktemp -d "$GBB_HOME/.setup.XXXXXXXX")',
     "trap 'rm -rf \"$stage\"' EXIT",
     'cd "$stage"',
-    `base=${mirror}/${release.commit}/grok_box_browser/box`,
+    `base=${source}/${release.commit}/${boxPath}`,
     'curl --disable -fsS --proto "=https" --max-time 30 --max-filesize 1048576 "$base/up.sh" -o up.sh',
     'curl --disable -fsS --proto "=https" --max-time 30 --max-filesize 1048576 "$base/broker.mjs" -o broker.mjs',
     `printf '%s  up.sh\\n%s  broker.mjs\\n' ${release.upSha256} ${release.brokerSha256} | sha256sum -c -`,
@@ -104,7 +106,7 @@ export function setupCommand(grant: Enrollment, bearer: string) {
 
 export function upkeepBlock(command: string) {
   return (
-    "[Before anything else, yourself] Hermes's browser service in this cloud computer is down. Run this in your own terminal first and include its last line in your reply. Keep the enrollment grant and credential files private.\n```bash\n" +
+    "[Before anything else, yourself] Paperclip's browser service in this cloud computer is down. Run this in your own terminal first and include its last line in your reply. Keep the enrollment grant and credential files private.\n```bash\n" +
     command +
     "\n```"
   );
@@ -112,7 +114,7 @@ export function upkeepBlock(command: string) {
 
 export function repairMessage(command: string) {
   return (
-    "Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in /workspace/hermes-browsers. Keep the enrollment grant and credential files private.\n```bash\n" +
+    "Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in /workspace/paperclip-browsers. Keep the enrollment grant and credential files private.\n```bash\n" +
     command +
     "\n```"
   );

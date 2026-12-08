@@ -216,7 +216,7 @@ func TestAButtonSaysWhichCardAndChoice(t *testing.T) {
 	c := questionCard(nil)
 	first := buttonsOf(pendingCardMessage(&c, cardsOwner))[0]
 	mustEqual(t, readCardAction(first["action_id"].(string), first["value"].(string)), cardAction{Kind: "option", Key: cardsKey, Option: "o0"})
-	mustEqual(t, readCardAction("hermes_approve_once", first["value"].(string)).Kind, "unknown")
+	mustEqual(t, readCardAction("paperclip_approve_once", first["value"].(string)).Kind, "unknown")
 	mustEqual(t, readCardAction("grok_bot_card_option_0", "not json").Kind, "unknown")
 	mustEqual(t, answeredOutcome(&c, "o0", false), "Ask 1Password again (from Slack)")
 	mustEqual(t, answeredOutcome(&c, "submit", true), "Sent from Slack")

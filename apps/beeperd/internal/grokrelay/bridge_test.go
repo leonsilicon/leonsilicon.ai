@@ -182,7 +182,7 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 		{ID: "2", Name: handoff.TaskName(wrongThread)},
 	}}
 	slack := &fakeSlack{t: t, fail: true, replies: []slackReply{
-		{TS: "1795280002.001000", From: "bot", Author: "Captain Claude", UserID: "UHERMES", Files: []string{}, Text: " to grok bot:  Please check page 2."},
+		{TS: "1795280002.001000", From: "bot", Author: "Captain Claude", UserID: "UPAPERCLIP", Files: []string{}, Text: " to grok bot:  Please check page 2."},
 		{TS: "1795280002.002000", From: "leon", Author: "Leon", Files: []string{}, Text: "Include the date."},
 		{TS: "1795280002.003000", From: "codex", Author: "Codex", Files: []string{}, Text: "Check the release URL."},
 		{TS: "1795280002.004000", From: "bot", Author: "Muse", Files: []string{}, Text: "To Grok Bot: Can you verify the page?"},
@@ -195,12 +195,12 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 	issues := &fakeIssues{byChannel: map[string]taskIssue{taskThread.Channel: issue}}
 	var logged []string
 	options := bridgeOptions{
-		stateFile:    filepath.Join(t.TempDir(), "state.json"),
-		now:          func() int64 { return clock },
-		hermesUserID: "UHERMES",
-		journal:      journal,
-		services:     bridgeServices{slack: slack, roster: roster, issues: issues},
-		backend:      chats,
+		stateFile:       filepath.Join(t.TempDir(), "state.json"),
+		now:             func() int64 { return clock },
+		paperclipUserID: "UPAPERCLIP",
+		journal:         journal,
+		services:        bridgeServices{slack: slack, roster: roster, issues: issues},
+		backend:         chats,
 		log: func(event string, fields map[string]any) {
 			if event != "slack22grokbot_route_error" {
 				logged = append(logged, event+" "+asJSON(t, fields))
@@ -224,7 +224,7 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 	mustEqual(t, failures[taskBotName], "response lost")
 	mustEqual(t, failures[handoff.TaskName(wrongThread)], "thread_not_found")
 	wantSends := []struct{ chat, text string }{
-		// Hermes's reply goes out as Leon's own message, without "To Grok Bot:".
+		// Paperclip's reply goes out as Leon's own message, without "To Grok Bot:".
 		{"!grok:test", "Please check page 2."},
 		{"!grok:test", "Include the date."},
 		{"!grok:test", "Slack reply from Codex (collaborator):\nCheck the release URL."},
@@ -278,7 +278,7 @@ func TestRoutesByTheFullBotNameRetriesAcrossRestartsMirrorsEditsAndRetiresOnlyTh
 	owner := entry(3, "Slack reply copied into Grok", true)
 	owner.EventID = "$owner"
 	entries = append(entries, owner)
-	// Hermes is done with the bot while its issue is still open (Leon's rule, 2026-11-30): it copies
+	// Paperclip is done with the bot while its issue is still open (Leon's rule, 2026-11-30): it copies
 	// what the bot still has for Slack, and stays.
 	result, err := bridge.complete(ctx, taskThread)
 	if err != nil {
@@ -397,7 +397,7 @@ func TestALongSlackReplyGoesToGrokInPartsWithItsFiles(t *testing.T) {
 	ctx := context.Background()
 	long := strings.Repeat("é", 8001)
 	slack := &fakeSlack{t: t, replies: []slackReply{
-		{TS: "1795280002.001000", From: "hermes", Author: "Leon", Text: long, Files: []string{"https://files.test/a.png"}},
+		{TS: "1795280002.001000", From: "paperclip", Author: "Leon", Text: long, Files: []string{"https://files.test/a.png"}},
 		{TS: "1795280002.002000", From: "bot", Author: "  Some\n  Bot ", Text: "", Files: []string{"report.pdf"}},
 		{TS: "1795280002.003000", From: "leon", Author: "Leon", Text: " \n "},
 	}}

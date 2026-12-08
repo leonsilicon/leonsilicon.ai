@@ -1,8 +1,7 @@
 interface SlackEvent {
   user?: string;
   thread_ts?: string;
-  _hermes_reaction?: boolean;
-  _hermes_force_process?: boolean;
+  _paperclip_force_process?: boolean;
 }
 
 /**
@@ -17,7 +16,7 @@ export function shouldReplyFlat(
   isBot: () => boolean,
   autolinearBot = "",
 ): boolean {
-  if (isDm || !event.user || event._hermes_reaction || event._hermes_force_process) return false;
+  if (isDm || !event.user || event._paperclip_force_process) return false;
   if (event.thread_ts && event.thread_ts !== ts) return false;
   return (autolinearBot !== "" && event.user === autolinearBot) || !isBot();
 }

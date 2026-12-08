@@ -128,13 +128,13 @@ test("a status matches without regard to case, with or without Awaiting", () => 
   assert.equal("[AWAITING: Apple App Review] ship it".replace(AWAITING_PREFIX, ""), "ship it");
 });
 
-test("Awaiting Hermes is only available in Linear", () => {
-  for (const words of ["move hermes", "move Awaiting Hermes", "MOVE “Awaiting  HERMES”."])
+test("Awaiting Paperclip is only available in Linear", () => {
+  for (const words of ["move paperclip", "move Awaiting Paperclip", "MOVE “Awaiting  PAPERCLIP”."])
     assert.deepEqual(parseCommand(words), {
       ok: false,
-      error: "Awaiting Hermes is only available in Linear",
+      error: "Awaiting Paperclip is only available in Linear",
     });
-  assert.doesNotMatch(commandUsage("@Autolinear"), /move hermes/i);
+  assert.doesNotMatch(commandUsage("@Autolinear"), /move paperclip/i);
 });
 
 test("Events API rejects a signed nondecimal timestamp", async () => {

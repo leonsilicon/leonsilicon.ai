@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Token-protected Streamable HTTP front for rollecode/cronometer-mcp on Leon's Mac mini.
 
-Cloud agents (Grok Bots, Hermes Cloud) can't spawn a stdio server, so this
+Cloud agents (Grok Bots) can't spawn a stdio server, so this
 process serves rollecode/cronometer-mcp's tools over HTTP:
 
     https://cronometer.leonsilicon.ai (ai-edge Worker -> ai-gateway on the mini)

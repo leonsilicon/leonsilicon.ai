@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { hermes22muse } from "@-/ai.leonsilicon.configs.leon-policies";
+import { paperclip22muse } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
 import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
@@ -12,12 +12,14 @@ import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
 
-const CALLER = "hermes22muse";
+const CALLER = "paperclip22muse";
 const STAMP = `⟦via muse-mcp · from ${CALLER}⟧ `;
 const HISTORY_LIMIT = 50;
-const TITLE_PREFIX = "Hermes handoff: ";
+const TITLE_PREFIX = "Paperclip handoff: ";
+// Schedules made by an earlier agent carry its own name in the prefix, so any one-word name counts.
+const HANDOFF_TITLE = /^[A-Z][a-z]+ handoff: /;
 const TRIGGER_PROMPT =
-  "Acknowledge this scheduled trigger with the exact text 'Hermes handoff due'. Use no tools and take no other action.";
+  "Acknowledge this scheduled trigger with the exact text 'Paperclip handoff due'. Use no tools and take no other action.";
 const SCHEDULE_ID_RE = /^[A-Za-z0-9_.-]{1,200}$/;
 const RUN_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
 // Paperclip's Tool Gateway times out after 10 seconds by default. Leave time
@@ -60,15 +62,15 @@ function scheduleRequestText(title: string, when?: string, scheduleId?: string):
 }
 
 // Muse chat IDs must be UUIDs: Muse answers HTTP 400 for anything else (the
-// 2026-12-01 port used "h_<hex>" and no handoff reached Muse). Same scheme as
-// Hermes's relay.operation_id, so a request keeps its side chat across both.
+// 2026-12-01 port used "h_<hex>" and no handoff reached Muse). A UUIDv5 in the
+// URL namespace, so the same parts always give the same ID.
 const URL_NAMESPACE = Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function operationId(...parts: string[]): string {
   const bytes = createHash("sha1")
     .update(URL_NAMESPACE)
-    .update("hermes22muse/" + parts.join("/"))
+    .update("paperclip22muse/" + parts.join("/"))
     .digest()
     .subarray(0, 16);
   bytes[6] = (bytes[6]! & 0x0f) | 0x50;
@@ -160,15 +162,15 @@ class MuseMcpClient {
 
   async ensureRegistered(chatId: string): Promise<void> {
     const current = await this.callTool("muse_directory_get", { chat: chatId });
-    const action = hermes22muse.directoryRegistration(current);
+    const action = paperclip22muse.directoryRegistration(current);
     if ("error" in action && action.error) throw new Error(action.error);
     if (!("revision" in action) || !action.revision) return;
     const setRes = await this.callTool("muse_directory_set", {
       chat_id: chatId,
       base_revision: action.revision,
-      name: `Hermes ${chatId}`,
+      name: `Paperclip ${chatId}`,
       kind: "side",
-      purpose: "Linked to a Hermes Slack handoff",
+      purpose: "Linked to a Paperclip Slack handoff",
       from: CALLER,
     });
     if (!setRes.ok) throw new Error("side chat registration failed");
@@ -195,7 +197,7 @@ class MuseMcpClient {
       snapshot_seconds: 3,
       from: CALLER,
     });
-    return hermes22muse.mcpPendingApprovals(res);
+    return paperclip22muse.mcpPendingApprovals(res);
   }
 
   async history(chatId: string) {
@@ -204,7 +206,7 @@ class MuseMcpClient {
       limit: HISTORY_LIMIT,
       from: CALLER,
     });
-    const parsed = hermes22muse.history(res, chatId, HISTORY_LIMIT);
+    const parsed = paperclip22muse.history(res, chatId, HISTORY_LIMIT);
     if ("error" in parsed && parsed.error) throw new Error(parsed.error);
     return parsed as {
       messages: { id: string; role: string; text: string }[];
@@ -246,11 +248,10 @@ export class MuseService {
     this.mcp = new MuseMcpClient(opts.config.museMcpUrl, opts.config.museMcpSecret);
     this.getActiveTurn = opts.getActiveTurn;
     this.log = opts.log;
-    this.dataDir = path.join(opts.config.dataDir, "hermes22muse");
+    this.dataDir = path.join(opts.config.dataDir, "paperclip22muse");
     mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
 
     this.db = new DatabaseSync(path.join(this.dataDir, "relay.db"));
-    this.migrateLegacyHermesSchema();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS handoffs (
@@ -351,7 +352,7 @@ export class MuseService {
         this.db.exec("ROLLBACK");
         throw err;
       }
-      this.log("info", `hermes22muse: re-keyed handoff ${row.id} → ${id}`);
+      this.log("info", `paperclip22muse: re-keyed handoff ${row.id} → ${id}`);
       moved.push({ id, channel: row.channel, root: row.root });
     }
     return moved;
@@ -362,84 +363,6 @@ export class MuseService {
     return new Set(rows.map((r) => String(r.name ?? "")).filter(Boolean));
   }
 
-  private migrateLegacyHermesSchema(): void {
-    const handoffCols = this.tableColumns("handoffs");
-    if (handoffCols.size > 0 && !handoffCols.has("next_poll")) {
-      this.db.exec(`
-        BEGIN;
-        ALTER TABLE handoffs RENAME TO handoffs_hermes_legacy;
-        CREATE TABLE handoffs (
-          id TEXT PRIMARY KEY,
-          team TEXT NOT NULL,
-          channel TEXT NOT NULL,
-          request TEXT NOT NULL,
-          root TEXT,
-          actor TEXT NOT NULL,
-          busy INTEGER NOT NULL DEFAULT 0,
-          polled REAL NOT NULL DEFAULT 0,
-          changed REAL NOT NULL DEFAULT 0,
-          next_poll REAL NOT NULL DEFAULT 0,
-          approvals_count INTEGER,
-          approvals_checked REAL NOT NULL DEFAULT 0,
-          approvals_wanted REAL NOT NULL DEFAULT 0
-        );
-        INSERT OR IGNORE INTO handoffs(
-          id, team, channel, request, root, actor, busy, polled, changed,
-          next_poll, approvals_count, approvals_checked, approvals_wanted
-        )
-        SELECT
-          id, COALESCE(team, ''), COALESCE(channel, ''), COALESCE(request, ''), root,
-          COALESCE(actor, ''), COALESCE(busy, 0), COALESCE(polled, 0), COALESCE(changed, 0),
-          COALESCE(due, 0), approvals, COALESCE(approvals_at, 0), COALESCE(approvals_wanted, 0)
-        FROM handoffs_hermes_legacy;
-        COMMIT;
-      `);
-      this.log("info", "hermes22muse: migrated legacy handoffs table");
-    }
-
-    const inboundCols = this.tableColumns("inbound");
-    if (inboundCols.size > 0 && !inboundCols.has("handoff_id")) {
-      this.db.exec(`
-        BEGIN;
-        ALTER TABLE inbound RENAME TO inbound_hermes_legacy;
-        CREATE TABLE inbound (
-          handoff_id TEXT NOT NULL,
-          ts TEXT NOT NULL,
-          text TEXT NOT NULL,
-          attempted INTEGER NOT NULL DEFAULT 0,
-          receipt TEXT,
-          due REAL NOT NULL DEFAULT 0,
-          PRIMARY KEY (handoff_id, ts)
-        );
-        INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, receipt, due)
-        SELECT handoff, ts, COALESCE(text, ''), COALESCE(attempted, 0), receipt, 0
-        FROM inbound_hermes_legacy;
-        COMMIT;
-      `);
-      this.log("info", "hermes22muse: migrated legacy inbound table");
-    }
-
-    const transcriptCols = this.tableColumns("transcript");
-    if (transcriptCols.size > 0 && !transcriptCols.has("handoff_id")) {
-      this.db.exec(`
-        BEGIN;
-        ALTER TABLE transcript RENAME TO transcript_hermes_legacy;
-        CREATE TABLE transcript (
-          handoff_id TEXT NOT NULL,
-          msg_id TEXT NOT NULL,
-          role TEXT NOT NULL,
-          text TEXT NOT NULL,
-          PRIMARY KEY (handoff_id, msg_id)
-        );
-        INSERT OR IGNORE INTO transcript(handoff_id, msg_id, role, text)
-        SELECT handoff, id, role, text
-        FROM transcript_hermes_legacy;
-        COMMIT;
-      `);
-      this.log("info", "hermes22muse: migrated legacy transcript table");
-    }
-  }
-
   start(): void {
     for (const moved of this.rekeyed.splice(0)) {
       if (!moved.root || !this.slack.token) continue;
@@ -447,7 +370,7 @@ export class MuseService {
         .postMessage({
           channel: moved.channel,
           thread_ts: moved.root,
-          text: `Side chat (corrected): ${hermes22muse.sideChat(moved.id)}`,
+          text: `Side chat (corrected): ${paperclip22muse.sideChat(moved.id)}`,
           unfurl_links: false,
         })
         .catch(() => undefined);
@@ -480,7 +403,7 @@ export class MuseService {
     if (!this.hasMuseApp()) {
       return {
         error:
-          "Muse app gateway (museweb) is not signed in yet. Copy muse-login.json and museweb.py to /paperclip/leon-plugin/hermes22muse/.",
+          "Muse app gateway (museweb) is not signed in yet. Copy muse-login.json and museweb.py to /paperclip/leon-plugin/paperclip22muse/.",
       };
     }
     const runner = `
@@ -570,7 +493,7 @@ elif action == "file":
       !turn.thread_id
     ) {
       // Open a new Task Progress card in this issue channel
-      const rendered = hermes22muse.progressMessage(turn.chat_id, null, "", [], "", "", 1) as {
+      const rendered = paperclip22muse.progressMessage(turn.chat_id, null, "", [], "", "", 1) as {
         text: string;
         blocks: unknown[];
       };
@@ -610,7 +533,7 @@ elif action == "file":
   }
 
   async onPeerReportEdit(channel: string, event: Record<string, unknown>): Promise<void> {
-    const parsed = hermes22muse.peerReport(event);
+    const parsed = paperclip22muse.peerReport(event);
     if (!parsed) return;
     const card = this.db.prepare("SELECT * FROM task_progress WHERE channel = ?").get(channel) as
       | {
@@ -662,7 +585,7 @@ elif action == "file":
     turn: SlackTurnContext,
     finalText: string,
   ): Promise<{ handled: boolean; postedTs?: string }> {
-    if (!hermes22muse.publishTaskAnswer(finalText)) return { handled: false };
+    if (!paperclip22muse.publishTaskAnswer(finalText)) return { handled: false };
     const card = this.db
       .prepare("SELECT * FROM task_progress WHERE channel = ?")
       .get(turn.chat_id) as { root_ts: string; revision: number } | undefined;
@@ -672,13 +595,13 @@ elif action == "file":
     if (turn.is_top_level_follow_up) return { handled: false };
 
     // Answers mentioning Leon MUST go out as a new channel message so Slack notifies him (2026-11-27)
-    if (hermes22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
+    if (paperclip22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
       const res = await this.slack.postMessage({
         channel: turn.chat_id,
         text: markdownToSlack(finalText),
       });
       const postedTs = typeof res.ts === "string" ? res.ts : undefined;
-      const note = hermes22muse.pingedOwnerNote(turn.chat_id, postedTs);
+      const note = paperclip22muse.pingedOwnerNote(turn.chat_id, postedTs);
       this.db
         .prepare(
           "UPDATE task_progress SET answer = ?, notice = '', revision = revision + 1 WHERE channel = ?",
@@ -718,7 +641,7 @@ elif action == "file":
     // Until there is an answer, the card says why there isn't one yet.
     const answer = markdownToSlack(card.answer || card.notice);
     const answerParts = splitSlackMrkdwn(answer, 2800);
-    const rendered = hermes22muse.progressMessage(
+    const rendered = paperclip22muse.progressMessage(
       channel,
       null,
       card.summary,
@@ -768,7 +691,7 @@ elif action == "file":
     }
 
     if (turn?.is_top_level_follow_up) {
-      return { ok: false, message: hermes22muse.followUpProgress() };
+      return { ok: false, message: paperclip22muse.followUpProgress() };
     }
 
     const card = this.db.prepare("SELECT * FROM task_progress WHERE channel = ?").get(channel) as
@@ -954,7 +877,7 @@ elif action == "file":
         const rows = this.db
           .prepare("SELECT role, text FROM transcript WHERE handoff_id = ? ORDER BY rowid ASC")
           .all(id) as { role: string; text: string }[];
-        return hermes22muse.answerRows(
+        return paperclip22muse.answerRows(
           job ? { busy: Boolean(job.busy), polled: job.polled, changed: job.changed } : undefined,
           firstInbound?.receipt ?? undefined,
           rows,
@@ -993,7 +916,7 @@ elif action == "file":
         this.db.prepare("UPDATE handoffs SET next_poll = 0 WHERE id = ?").run(id);
       },
       logHandoff: (ch: string, msg: string, job: string) => {
-        this.log("info", `hermes22muse: handoff ${job} for ${ch}/${msg}`);
+        this.log("info", `paperclip22muse: handoff ${job} for ${ch}/${msg}`);
       },
       now: () => performance.now() / 1000,
       clock: () => Date.now() / 1000,
@@ -1035,7 +958,7 @@ elif action == "file":
     runId?: string,
   ): Promise<unknown> {
     const session = await this.resolveTurnForTool(params, runId);
-    return hermes22muse.runTool(
+    return paperclip22muse.runTool(
       this.mcp.available() ? this.toolHost() : undefined,
       "handoff",
       { task: params.task },
@@ -1060,7 +983,7 @@ elif action == "file":
     try {
       const task = scheduleRequestText(params.title, params.when, params.schedule_id);
       const owner = this.config.slackOwnerUserId;
-      const turn = hermes22muse.slackTurn(await this.resolveTurnForTool(params, runId), owner);
+      const turn = paperclip22muse.slackTurn(await this.resolveTurnForTool(params, runId), owner);
       if (!turn) return { error: "muse_schedule only accepts Leon's own Slack requests." };
       if (!this.mcp.available() || !this.hasMuseApp()) {
         return {
@@ -1073,7 +996,7 @@ elif action == "file":
       let starting = this.startingSchedules.get(id);
       if (!starting && !this.lookupHandoff(id)) {
         const host = this.toolHost();
-        const texts = hermes22muse.handoffTexts(task, channel, message, id);
+        const texts = paperclip22muse.handoffTexts(task, channel, message, id);
         starting = host
           .create(
             team,
@@ -1104,7 +1027,7 @@ elif action == "file":
     runId?: string,
   ): Promise<unknown> {
     const session = this.getActiveTurn(runId);
-    return hermes22muse.runTool(
+    return paperclip22muse.runTool(
       this.mcp.available() ? this.toolHost() : undefined,
       "reply",
       { text: params.text, handoff: params.handoff },
@@ -1120,7 +1043,7 @@ elif action == "file":
     runId?: string,
   ): Promise<unknown> {
     const session = this.getActiveTurn(runId);
-    return hermes22muse.runTool(
+    return paperclip22muse.runTool(
       this.mcp.available() ? this.toolHost() : undefined,
       "wait",
       { handoff: params.handoff },
@@ -1134,7 +1057,7 @@ elif action == "file":
   async approvals(handoff?: string): Promise<unknown> {
     const raw = await this.callMuseWeb("call", { method: "egress.approvals", params: {} });
     if (raw && typeof raw === "object" && "error" in raw) return raw;
-    return hermes22muse.approvalList(raw, handoff);
+    return paperclip22muse.approvalList(raw, handoff);
   }
 
   async approve(params: {
@@ -1144,7 +1067,7 @@ elif action == "file":
   }): Promise<unknown> {
     const raw = await this.callMuseWeb("call", { method: "egress.approvals", params: {} });
     if (raw && typeof raw === "object" && "error" in raw) return raw;
-    const plan = hermes22muse.approvalDecide(
+    const plan = paperclip22muse.approvalDecide(
       raw,
       params.approval_id,
       params.decision,
@@ -1159,7 +1082,7 @@ elif action == "file":
   }
 
   appMethods(query = ""): unknown {
-    return hermes22muse.methodSearch(this.loadRoutes(), query);
+    return paperclip22muse.methodSearch(this.loadRoutes(), query);
   }
 
   async appCall(params: {
@@ -1167,13 +1090,13 @@ elif action == "file":
     params?: Record<string, unknown>;
     leon_confirmed?: boolean;
   }): Promise<unknown> {
-    const blocked = hermes22muse.methodGuard(params.method, Boolean(params.leon_confirmed));
+    const blocked = paperclip22muse.methodGuard(params.method, Boolean(params.leon_confirmed));
     if (blocked) return { error: blocked };
     const raw = await this.callMuseWeb("call", {
       method: params.method,
       params: params.params ?? {},
     });
-    return hermes22muse.clipAnswer(raw, 28_000);
+    return paperclip22muse.clipAnswer(raw, 28_000);
   }
 
   async downloadFile(filePath: string): Promise<unknown> {
@@ -1202,7 +1125,7 @@ elif action == "file":
         const job = this.lookupHandoff(entry.handoff_id);
         if (!job) continue;
         try {
-          await hermes22muse.sendInbound(
+          await paperclip22muse.sendInbound(
             {
               register: (id) => this.mcp.ensureRegistered(id),
               exists: (id) => this.mcp.exists(id),
@@ -1231,7 +1154,7 @@ elif action == "file":
             .run(Date.now() / 1000 + 15, entry.handoff_id, entry.ts);
           this.log(
             "warn",
-            `hermes22muse: inbound send failed (${err instanceof Error ? err.message : String(err)})`,
+            `paperclip22muse: inbound send failed (${err instanceof Error ? err.message : String(err)})`,
           );
         }
       }
@@ -1266,7 +1189,7 @@ elif action == "file":
               .all(h.id) as { receipt: string }[]
           ).map((r) => r.receipt);
 
-          const plan = hermes22muse.collectPlan(
+          const plan = paperclip22muse.collectPlan(
             hist.messages,
             existing,
             posted,
@@ -1274,7 +1197,6 @@ elif action == "file":
             hist.full,
             hist.busy,
             Boolean(h.busy),
-            STAMP,
           );
 
           for (const row of plan.rows) {
@@ -1320,7 +1242,7 @@ elif action == "file":
 
           const updatedChanged = plan.activity ? Date.now() / 1000 : h.changed;
           const idleSec = Math.max(0, Date.now() / 1000 - updatedChanged);
-          const delay = hermes22muse.pollDelay(idleSec, hist.busy, 1e12);
+          const delay = paperclip22muse.pollDelay(idleSec, hist.busy, 1e12);
           this.db
             .prepare(
               "UPDATE handoffs SET busy = ?, polled = ?, changed = ?, next_poll = ? WHERE id = ?",
@@ -1338,7 +1260,7 @@ elif action == "file":
             .run(Date.now() / 1000 + 20, h.id);
           this.log(
             "warn",
-            `hermes22muse: poll failed for ${h.id} (${err instanceof Error ? err.message : String(err)})`,
+            `paperclip22muse: poll failed for ${h.id} (${err instanceof Error ? err.message : String(err)})`,
           );
         }
       }
@@ -1384,13 +1306,13 @@ elif action == "file":
         const cadence = s.cadence as { kind?: string } | undefined;
         const key = typeof s.schedule_key === "string" ? s.schedule_key : "";
         const runOnce = cadence?.kind === "runonce" || key.startsWith("runonce@");
-        const triggerOnly = rawTitle.startsWith(TITLE_PREFIX) ? 1 : 0;
+        const triggerOnly = HANDOFF_TITLE.test(rawTitle) ? 1 : 0;
         if (s.is_heartbeat || s.mode === "heartbeat" || (runOnce && !triggerOnly)) {
           this.db.prepare("DELETE FROM muse_schedules WHERE id = ?").run(job);
           continue;
         }
         const title =
-          rawTitle.replace(TITLE_PREFIX, "").trim().replace(/\s+/g, " ").slice(0, 200) || job;
+          rawTitle.replace(HANDOFF_TITLE, "").trim().replace(/\s+/g, " ").slice(0, 200) || job;
         const kind = runOnce ? "reminder" : "routine";
         this.db
           .prepare(

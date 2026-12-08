@@ -179,7 +179,7 @@ export class GrokBoxBrowserService {
     const file = path.join(this.sharedDir, "repair-request.json");
     const temporary = path.join(this.sharedDir, `repair-request.${randomUUID()}.tmp`);
     try {
-      // The local handoff uses the same Unix-millisecond `at` field as Hermes.
+      // beeperd's keeper reads the request's `at` in Unix milliseconds.
       writeFileSync(temporary, JSON.stringify({ at: Date.now(), detail }, null, 2), {
         mode: 0o600,
       });

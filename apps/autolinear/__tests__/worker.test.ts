@@ -14,7 +14,7 @@ const env = {
   SLACK_SESSION_TOKEN: "xoxc-test",
   SLACK_SESSION_COOKIE: "xoxd-test",
   SLACK_LEON_USER_ID: "ULEON",
-  SLACK_HERMES_USER_ID: "UHERMES",
+  SLACK_PAPERCLIP_USER_ID: "UPAPERCLIP",
 };
 
 interface Outside {

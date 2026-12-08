@@ -11,7 +11,7 @@ import (
 )
 
 // tools.json is the MCP contract: tool names, schemas, descriptions and the server's instructions.
-// The descriptions are what Hermes reads, so they say what each tool can't do, and they change only
+// The descriptions are what the Paperclip agent reads, so they say what each tool can't do, and they change only
 // when Leon changes a rule.
 //
 //go:embed tools.json
@@ -49,7 +49,7 @@ type Caller struct {
 	// handoff to a Grok room.
 	GrokRelay bool
 	// DirectoryMaxAgeMS lets `list_conversations` with `refresh` reuse a directory rebuild that
-	// started this recently. Services ask about once a minute each; Hermes's own request is exact.
+	// started this recently. Services ask about once a minute each; the agent's own request is exact.
 	DirectoryMaxAgeMS int64
 }
 

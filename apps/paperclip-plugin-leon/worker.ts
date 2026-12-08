@@ -133,11 +133,11 @@ async function startRuntime(
     log,
   });
   const orca = new OrcaToolsService(config);
-  const autodeploy = new AutodeployService({ config, slack: gateway.slack, log });
+  const autodeploy = new AutodeployService({ config, log });
 
   runDetached(() => {
     gateway.start();
-    if (!config.disabledFeatures.has("hermes22muse")) muse.start();
+    if (!config.disabledFeatures.has("paperclip22muse")) muse.start();
     if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
     if (!config.disabledFeatures.has("grok_box_browser")) grokBox.start();
   });
@@ -391,7 +391,7 @@ function registerTools(ctx: PluginContext): void {
     );
   }
 
-  // OrcaHermes Device CLI (3)
+  // Orca Device CLI (3)
   reg(TOOL_NAMES.orcaCli, "Run Orca CLI", (p) =>
     runtime!.orca.runCli({
       args: Array.isArray(p.args) ? p.args.map(String) : [],

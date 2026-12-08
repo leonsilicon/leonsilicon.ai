@@ -382,7 +382,7 @@ function fixture() {
       roster: grokAdmin(upstream("https://grok.invalid")),
       issues: () => linearIssues(upstream("https://linear.invalid")),
       team,
-      hermesUserId: "U000HERMES",
+      paperclipUserId: "U000PAPERCLIP",
       enabled: true,
       approvals: {
         async tick() {
@@ -558,8 +558,8 @@ test("Go relay route starts a separate task, waits on journal edits, reads attri
   assert.ok("messages" in read);
   assert.deepEqual(
     read.messages.map((line) => line.from),
-    [taskName(f.thread), "Leon", "Hermes (as Leon)"].sort((a, b) => {
-      const labels = [taskName(f.thread), "Hermes (as Leon)", "Leon"];
+    [taskName(f.thread), "Leon", "Paperclip (as Leon)"].sort((a, b) => {
+      const labels = [taskName(f.thread), "Paperclip (as Leon)", "Leon"];
       return labels.indexOf(a) - labels.indexOf(b);
     }),
   );
@@ -622,10 +622,10 @@ test("Go mirror and forward cursors recover missed wakes, dropped acknowledgemen
   const replies = [
     reply(1, { from: "leon", text: "To Grok Bot: leon direction" }),
     reply(2, {
-      from: "hermes",
+      from: "paperclip",
       text: "⚡ Interrupting current task. I'll respond to your message shortly.",
     }),
-    reply(3, { userId: "U000HERMES", text: "To GROK BOT: hermes direction" }),
+    reply(3, { userId: "U000PAPERCLIP", text: "To GROK BOT: paperclip direction" }),
     reply(4, { from: "codex", text: "codex response" }),
     reply(5, { text: "x".repeat(8_000) + "y", files: ["https://files.test/offline"] }),
     reply(6, { from: "grok", text: "own mirror" }),
@@ -645,7 +645,7 @@ test("Go mirror and forward cursors recover missed wakes, dropped acknowledgemen
     f.sends.slice(0, 3).map((s) => s.text),
     [
       "leon direction",
-      "hermes direction",
+      "paperclip direction",
       "Slack reply from Codex (collaborator):\ncodex response",
     ],
   );
@@ -780,7 +780,7 @@ test("tool names, schemas, instructions and authenticated MCP text envelope foll
   assert.equal(
     grokCatalog.instructions,
     golden.instructions.replace(
-      "It runs on Hermes Cloud, inside the Beeper inbox, and needs none of Leon's computers.",
+      "It runs on the Paperclip host, inside the Beeper inbox, and needs none of Leon's computers.",
       "It runs on Cloudflare Workers and uses the Beeper inbox service.",
     ),
   );

@@ -22,13 +22,13 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
 )
 
-// The relay queues handoffs for busy Grok bots and applies Hermes's hourly send budget.
+// The relay queues handoffs for busy Grok bots and applies the agent's hourly send budget.
 
 const (
-	// keepSent is how many message IDs are remembered as Hermes's.
+	// keepSent is how many message IDs are remembered as Paperclip's.
 	keepSent = 2000
 	maxText  = 8000
-	// maxWaitSeconds stays under Hermes Cloud's 180 s MCP timeout.
+	// maxWaitSeconds stays under a 180 s MCP tool timeout.
 	maxWaitSeconds = 150
 	// quietAfterReply: after a reply, wait this long for follow-up messages.
 	quietAfterReply = 20 * time.Second
@@ -57,7 +57,7 @@ type taskBridge interface {
 }
 
 type relayOptions struct {
-	// stateDir holds hermes-sent.json, outbox.json and budget.json; one process at a time.
+	// stateDir holds paperclip-sent.json, outbox.json and budget.json; one process at a time.
 	stateDir string
 	backend  backend
 	log      logFunc
@@ -95,8 +95,8 @@ type relay struct {
 
 	// mu guards the fields below. It is never held across a call to Beeper, Slack or the journal.
 	mu sync.Mutex
-	// sentLog is the chat and message ID of everything Hermes sent, so reads can tell Hermes from
-	// Leon.
+	// sentLog is the chat and message ID of everything Paperclip sent, so reads can tell Paperclip
+	// from Leon.
 	sentLog []sentEntry
 	sentIDs map[string]bool
 	// outbox is the messages waiting for busy bots, sent merged by the flusher.
@@ -134,7 +134,7 @@ func newRelay(options relayOptions) *relay {
 	}
 	r := &relay{
 		relayOptions: options,
-		sentFile:     filepath.Join(options.stateDir, "hermes-sent.json"),
+		sentFile:     filepath.Join(options.stateDir, "paperclip-sent.json"),
 		outboxFile:   filepath.Join(options.stateDir, "outbox.json"),
 		budgetFile:   filepath.Join(options.stateDir, "budget.json"),
 		sentIDs:      map[string]bool{},
@@ -193,7 +193,7 @@ func (r *relay) stop() {
 	r.flusher.Wait()
 }
 
-// remember notes a message ID as Hermes's. The caller holds mu.
+// remember notes a message ID as Paperclip's. The caller holds mu.
 func (r *relay) remember(chatID, id, at string) error {
 	key := chatID + " " + id
 	if r.sentIDs[key] {
@@ -234,7 +234,7 @@ func (r *relay) bots(ctx context.Context, refresh bool) ([]listedBot, error) {
 	return listed, nil
 }
 
-// match finds the bot Hermes means: by its whole name, by its name without " bot", or by a part of
+// match finds the bot the agent means: by its whole name, by its name without " bot", or by a part of
 // the name that only one bot has.
 func match(all []listedBot, want string) *bot {
 	var partial []*bot
@@ -327,7 +327,7 @@ func (r *relay) recent(ctx context.Context, chatID string, now int64) (list []me
 	return list, false, err
 }
 
-// shapedMessage is a message as Hermes reads it.
+// shapedMessage is a message as the agent reads it.
 type shapedMessage struct {
 	From      string `json:"from"`
 	Text      string `json:"text"`
@@ -345,7 +345,7 @@ func (r *relay) shape(list []message, botName string) []shapedMessage {
 		if entry.IsSender {
 			from = "Leon"
 			if r.sentIDs[entry.ChatID+" "+entry.ID] {
-				from = "Hermes (as Leon)"
+				from = "Paperclip (as Leon)"
 			}
 		}
 		shaped[index] = shapedMessage{From: from, Text: entry.Text, Timestamp: entry.Timestamp, SortKey: entry.SortKey, Type: entry.Type}
@@ -353,7 +353,7 @@ func (r *relay) shape(list []message, botName string) []shapedMessage {
 	return shaped
 }
 
-// post posts one message, counts it against the budget, and remembers its ID as Hermes's.
+// post posts one message, counts it against the budget, and remembers its ID as Paperclip's.
 func (r *relay) post(ctx context.Context, chatID, text, key string, urgent bool) (string, error) {
 	id, err := r.backend.send(ctx, chatID, text, key)
 	if err != nil {
@@ -392,7 +392,7 @@ func (r *relay) budgetNow() budgetReport {
 }
 
 // budgetFor is the budget a send is judged by. approval is Leon's own words allowing more, when
-// Hermes passes them: they extend a budget that is used up.
+// the agent passes them: they extend a budget that is used up.
 func (r *relay) budgetFor(approval any) (status budgetReport, extended bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -521,7 +521,7 @@ func (r *relay) send(ctx context.Context, args map[string]any) (map[string]any, 
 	}
 	urgent := args["urgent"] == true
 	// Every task carries its Slack thread, and the bot makes a task bot that works there with
-	// Hermes; the instructions for that go after Hermes's own text (see the handoff package).
+	// Paperclip; the instructions for that go after Paperclip's own text (see the handoff package).
 	requested, err := handoff.ParseThread(args["slack_channel"], args["slack_thread_ts"])
 	if err != nil {
 		return nil, err

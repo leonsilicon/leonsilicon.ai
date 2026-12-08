@@ -48,8 +48,8 @@ export async function reply(
     );
   if (root.user !== userId && (!botId || root.bot_id !== botId))
     return error(
-      `the top message of ${channel}:${thread} was not posted by Hermes's bot (${userId}); ` +
-        "this tool only replies in threads Hermes started",
+      `the top message of ${channel}:${thread} was not posted by Paperclip's bot (${userId}); ` +
+        "this tool only replies in threads Paperclip started",
     );
 
   const stamp = host.now();

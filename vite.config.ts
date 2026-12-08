@@ -34,12 +34,7 @@ export default defineConfig({
   },
   lint: {
     ...flatcap.configs.oxlint,
-    ignorePatterns: [
-      "apps/hermes-plugin-*/policy.cjs",
-      "apps/hermes-plugin-*/*/policy.cjs",
-      "apps/paperclip-plugin-leon/dist/**",
-      "**/bridge.cjs",
-    ],
+    ignorePatterns: ["apps/paperclip-plugin-leon/dist/**"],
     options: { typeAware: true, typeCheck: true },
     overrides: [
       {
@@ -52,10 +47,7 @@ export default defineConfig({
   fmt: {
     ignorePatterns: [
       "patches.gen/**",
-      "apps/hermes-plugin-*/policy.cjs",
-      "apps/hermes-plugin-*/*/policy.cjs",
       "apps/paperclip-plugin-leon/dist/**",
-      "**/bridge.cjs",
       "**/@fixtures/**",
       // beeperd's tool contracts and test data were recorded from the TypeScript it replaced, and
       // its tests compare against them byte for byte.
@@ -97,13 +89,11 @@ export default defineConfig({
           `${ai}/configs/cloudflare/__tests__/*.test.ts`,
           `${ai}/configs/deploy-targets/__tests__/*.test.ts`,
           `${ai}/configs/env-file/__tests__/*.test.ts`,
-          `${ai}/configs/hermes-mirrors/__tests__/*.test.ts`,
           `${ai}/configs/patching/codemods/unsnooze/__tests__/*.test.ts`,
           `${ai}/configs/patching/generator/__tests__/*.test.ts`,
           `${ai}/configs/silicon-dot/agents-vault/__tests__/*.test.ts`,
-          `${ai}/configs/silicon-dot/hermes-thread/__tests__/*.test.ts`,
+          `${ai}/configs/silicon-dot/paperclip-thread/__tests__/*.test.ts`,
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
-          "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/autolinear/__tests__/*.test.ts",
@@ -111,15 +101,12 @@ export default defineConfig({
           "apps/gmail2slack/__tests__/*.test.ts",
           "apps/cronometer/__tests__/*.test.ts",
           "apps/kvm-pilot/__tests__/*.test.ts",
+          "apps/grok-box-browser/__tests__/*.test.mjs",
           "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
         ].join(" "),
       },
       typecheck: { command: "tsc --noEmit" },
-      "build:hermes-plugins": {
-        cache: false,
-        command: `node ${ai}/configs/hermes-mirrors/_build-hermes-plugins.ts`,
-      },
       "build:paperclip-plugin": {
         cache: false,
         command: "vp -C apps/paperclip-plugin-leon pack",
@@ -139,7 +126,7 @@ export default defineConfig({
         cache: false,
         command: "go -C apps/beeperd vet -tags=goolm ./...",
       },
-      // dist/beeperd.tgz for Hermes Cloud: one static linux/amd64 binary.
+      // dist/beeperd.tgz for the Paperclip host: one static linux/amd64 binary.
       "build:beeperd": {
         cache: false,
         command: "node apps/beeperd/_build-beeperd.ts",
@@ -222,10 +209,6 @@ export default defineConfig({
           "cd apps/landing",
           "wrangler deploy -c wrangler.jsonc",
         ].join(" && "),
-      },
-      "deploy:orcahermes-reference": {
-        cache: false,
-        command: "vp build && wrangler deploy -c apps/orcahermes-reference/wrangler.jsonc",
       },
       "deploy:slack-as-leon": {
         cache: false,

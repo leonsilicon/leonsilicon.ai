@@ -1,6 +1,6 @@
 # @-apps/grok-bot-roster
 
-Runs the [Grok Bot admin](../../packages/ai/leonsilicon/services/grok-bot-roster/README.md) as a Cloudflare Worker at `https://grokbot-admin.leonsilicon.ai` (live since 2026-11-21; it was `grok-bot-roster.leonsilicon.ai` for its first hours). Leon's Grok Bot bots reach it as the `grokbot-admin` server in his account-wide MCP config, and Hermes reaches its [card endpoints](../../packages/ai/leonsilicon/services/grok-bot-roster/README.md#cards) to show a bot's approvals and secret forms in Slack.
+Runs the [Grok Bot admin](../../packages/ai/leonsilicon/services/grok-bot-roster/README.md) as a Cloudflare Worker at `https://grokbot-admin.leonsilicon.ai` (live since 2026-11-21; it was `grok-bot-roster.leonsilicon.ai` for its first hours). Leon's Grok Bot bots reach it as the `grokbot-admin` server in his account-wide MCP config, and slack22grokbot reaches its [card endpoints](../../packages/ai/leonsilicon/services/grok-bot-roster/README.md#cards) to show a bot's approvals and secret forms in Slack.
 
 | Setting      | Where                                                                                                                                                                   |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -14,7 +14,7 @@ Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster` (typecheck,
 
 ## Health
 
-`GET /healthz` answers `{ session: "ok" }`, or 503 with `signed_out` when the sign-in has expired or was revoked. Hermes, or a bot, gets the same news as a tool error.
+`GET /healthz` answers `{ session: "ok" }`, or 503 with `signed_out` when the sign-in has expired or was revoked. The Paperclip agent, or a bot, gets the same news as a tool error.
 
 ## Signing in again
 

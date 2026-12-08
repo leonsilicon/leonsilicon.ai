@@ -139,7 +139,7 @@ func TestRefusedUploadReasons(t *testing.T) {
 		private    = "it is inside beeper-inbox's private state"
 		hidden     = "hidden files and folders (such as .env or .ssh) can't be sent"
 		credential = "the filename looks like a credential or configuration file"
-		tokens     = "it is inside Hermes's MCP token store"
+		tokens     = "it is inside an MCP token store"
 	)
 	for path, want := range map[string]string{
 		"/opt/data/.env":                         hidden,

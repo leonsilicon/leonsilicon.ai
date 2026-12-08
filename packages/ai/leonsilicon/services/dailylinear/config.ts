@@ -6,8 +6,8 @@ export interface DailyConfig {
   teamKey: string;
   /** Whose midnight starts a day, and whose calendar names it. */
   timeZone: string;
-  /** Hermes's Slack user ID: invited to every day's channel. Leon's session joins him itself. */
-  hermesUserId: string;
+  /** Paperclip's Slack user ID: invited to every day's channel. Leon's session joins him itself. */
+  paperclipUserId: string;
   /**
    * The project status a new day's project starts in, by name: In Progress, since its day has
    * begun. Until 2026-11-25 it was Backlog, which Leon then turned into Routine (his routines).
@@ -34,12 +34,12 @@ const list = (value: string | undefined, fallback: string[]) =>
         .filter(Boolean);
 
 export function loadConfig(env: Record<string, string | undefined>): DailyConfig {
-  const hermesUserId = env.SLACK_HERMES_USER_ID?.trim();
-  if (!hermesUserId) throw new Error("SLACK_HERMES_USER_ID is required");
+  const paperclipUserId = env.SLACK_PAPERCLIP_USER_ID?.trim();
+  if (!paperclipUserId) throw new Error("SLACK_PAPERCLIP_USER_ID is required");
   return {
     teamKey: env.LINEAR_TEAM_KEY ?? "LEON",
     timeZone: env.TIME_ZONE ?? "America/Toronto",
-    hermesUserId,
+    paperclipUserId,
     projectStatus: env.DAY_PROJECT_STATUS ?? "In Progress",
     doneStatus: env.DAY_DONE_STATUS ?? "Completed",
     closedProjectTypes: list(env.CLOSED_PROJECT_TYPES, ["completed", "canceled"]),

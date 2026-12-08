@@ -1047,7 +1047,7 @@ export class Cards {
   }
 
   /**
-   * The cards waiting for Leon, plus the current state of each card in `track` (the ones Hermes has
+   * The cards waiting for Leon, plus the current state of each card in `track` (the ones the caller has
    * on screen). Reads the transcript of every bot that worked lately or has a tracked card.
    */
   async list(track: string[] = [], scoped = false, exact?: string): Promise<CardList> {
@@ -1134,7 +1134,7 @@ export class Cards {
         cards.push(card);
       }
     }
-    // One line per poll that found something: how many cards wait, and how many Hermes has shown.
+    // One line per poll that found something: how many cards wait, and how many the caller has shown.
     if (cards.length)
       this.log("cards", {
         waiting: cards.filter((card) => card.state === "pending").length,

@@ -58,12 +58,12 @@ interface Env {
   SYNC: DurableObjectNamespace;
   /** The Vite build of www/ (dist/www): this Worker's page is www/ai/leonsilicon/autolinear/index.html. */
   ASSETS: Assets;
-  /** Bearer token Hermes's autolinear plugin sends. */
+  /** Bearer token the Paperclip plugin sends. */
   AUTOLINEAR_TOKEN: string;
   /**
    * Signing secret of the autolinear Slack app, whose user events (Leon's messages) start intakes
-   * before Hermes asks, and whose `/autolinear` command comes to /slack/commands. Until it's set,
-   * /slack/events answers only Slack's URL check.
+   * before the Paperclip plugin asks, and whose `/autolinear` command comes to /slack/commands.
+   * Until it's set, /slack/events answers only Slack's URL check.
    */
   AUTOLINEAR_SLACK_SIGNING_SECRET?: string;
   /** Personal API key of the Linear account issues are created as (slack22linear's). */
@@ -95,7 +95,7 @@ const KEEP_MS = 24 * 3600_000;
 
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
-/** The request body, checked: what Hermes's plugin sends about one of Leon's messages. */
+/** The request body, checked: what the Paperclip plugin sends about one of Leon's messages. */
 function readMessage(body: Record<string, unknown> | null): IntakeMessage | null {
   if (!body) return null;
   const message: IntakeMessage = {
@@ -128,20 +128,20 @@ function readMessage(body: Record<string, unknown> | null): IntakeMessage | null
 const session = (env: Env) =>
   sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE });
 
-/** Isolate-wide: Leon's DM with Hermes and channel names, for reading Slack's events. */
-let hermesDm: Promise<string | null> | null = null;
+/** Isolate-wide: Leon's DM with Paperclip and channel names, for reading Slack's events. */
+let paperclipDm: Promise<string | null> | null = null;
 const channelNames = new Map<string, string | null>();
 
 function eventLookups(env: Env, config: AutolinearConfig): EventLookups {
   return {
-    hermesDmId: () =>
-      config.hermesDmId
-        ? Promise.resolve(config.hermesDmId)
-        : (hermesDm ??= session(env)("conversations.open", { users: config.hermesUserId })
+    paperclipDmId: () =>
+      config.paperclipDmId
+        ? Promise.resolve(config.paperclipDmId)
+        : (paperclipDm ??= session(env)("conversations.open", { users: config.paperclipUserId })
             .then((r) => (r.channel as { id: string }).id)
             .catch((error: unknown) => {
-              hermesDm = null;
-              log("hermes_dm_lookup_failed", { error: String(error) });
+              paperclipDm = null;
+              log("paperclip_dm_lookup_failed", { error: String(error) });
               return null;
             })),
     channelName: async (id) => {
@@ -169,8 +169,8 @@ function startIntake(env: Env, message: IntakeMessage): Promise<Response> {
   );
 }
 
-/** Whether a request carries the token Hermes's plugins send. */
-function fromHermes(request: Request, env: Env): boolean {
+/** Whether a request carries the token the Paperclip plugin sends. */
+function fromPaperclip(request: Request, env: Env): boolean {
   return (
     Boolean(env.AUTOLINEAR_TOKEN) &&
     request.headers.get("authorization") === `Bearer ${env.AUTOLINEAR_TOKEN}`
@@ -224,25 +224,25 @@ export default {
       return json({ ok, ...checks }, ok ? 200 : 503);
     }
 
-    // Hermes's autolinear plugin, the moment one of Leon's messages reaches it.
+    // The Paperclip plugin, the moment one of Leon's messages reaches it.
     if (request.method === "POST" && url.pathname === "/intake") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!fromPaperclip(request, env)) return json({ error: "unauthorized" }, 401);
       const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
       const message = readMessage(body);
       if (!message) return json({ error: "channel, ts and user are required" }, 400);
       return startIntake(env, message);
     }
 
-    // Leon's routines as Muse has them, from the hermes22muse relay on Hermes Cloud every few
-    // minutes. slack22linear's queue keeps the Routine projects in step with them.
+    // Leon's routines as Muse has them, from the Paperclip plugin's Muse relay every 10 minutes.
+    // slack22linear's queue keeps the Routine projects in step with them.
     if (request.method === "GET" && url.pathname === "/routine-channels") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!fromPaperclip(request, env)) return json({ error: "unauthorized" }, 401);
       return env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
         new Request("https://sync/routine-channels"),
       );
     }
     if (request.method === "POST" && url.pathname === "/routines") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!fromPaperclip(request, env)) return json({ error: "unauthorized" }, 401);
       const snapshot = readSnapshot(await request.json().catch(() => null));
       if (!snapshot) return json({ error: "at and schedules are required" }, 400);
       const queued = await env.SYNC.get(env.SYNC.idFromName("sync")).fetch(
@@ -259,20 +259,20 @@ export default {
       return queued.ok ? json({ queued: true }) : json({ error: "couldn't queue it" }, 502);
     }
 
-    // The hermes22muse relay on Hermes Cloud, about every minute while Hermes runs turns: the
-    // channels they're in. slack22linear reminds Hermes about a turn it took up (👀) that never
-    // ended once its channel stops showing up here, as after a gateway restart.
+    // The Paperclip plugin's Slack gateway, every minute while Paperclip runs turns: the channels
+    // they're in. slack22linear reminds Paperclip about a turn it took up (👀) that never ended once
+    // its channel stops showing up here, as after a gateway restart.
     if (request.method === "POST" && url.pathname === "/turns") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!fromPaperclip(request, env)) return json({ error: "unauthorized" }, 401);
       const turns = readTurns(await request.json().catch(() => null));
       if (!turns) return json({ error: "channels are required" }, 400);
       return queueSync(env, { id: `turns:${crypto.randomUUID()}`, kind: "turns", payload: turns });
     }
 
-    // The hermes22muse relay: Muse answered a handoff that no running Hermes turn will read.
-    // slack22linear's Autolinear bot asks Hermes in the handoff's thread, once per answer.
+    // Muse answered a handoff that no running turn will read. slack22linear's Autolinear bot asks
+    // Paperclip in the handoff's thread, once per answer. The Paperclip plugin doesn't send it.
     if (request.method === "POST" && url.pathname === "/muse-answer") {
-      if (!fromHermes(request, env)) return json({ error: "unauthorized" }, 401);
+      if (!fromPaperclip(request, env)) return json({ error: "unauthorized" }, 401);
       const body = (await request.json().catch(() => null)) as { id?: unknown } | null;
       const answer = readMuseAnswer(body);
       if (!answer || typeof body?.id !== "string" || !/^[\w:.-]{1,200}$/.test(body.id))
@@ -281,8 +281,8 @@ export default {
       return queueSync(env, { id: `muse-answer:${body.id}`, kind: "muse-answer", payload: answer });
     }
 
-    // Leon's /autolinear: the commands Hermes gives Autolinear by mention, for the issue channel he
-    // types it in. slack22linear's queue carries it out and answers him privately.
+    // Leon's /autolinear: the commands Paperclip gives Autolinear by mention, for the issue channel
+    // he types it in. slack22linear's queue carries it out and answers him privately.
     if (request.method === "POST" && url.pathname === "/slack/commands") {
       const body = await request.text();
       if (!env.AUTOLINEAR_SLACK_SIGNING_SECRET) return json({ error: "not configured" }, 503);
@@ -325,8 +325,8 @@ export default {
     }
 
     // The autolinear Slack app's user events: every message in Leon's DMs and public channels. One
-    // of his that Hermes is sure to answer starts its intake now, before Hermes has even seen it;
-    // Hermes's own call then finds it running or done. Slack gets its answer at once.
+    // of his that Paperclip is sure to answer starts its intake now, before Paperclip has even seen
+    // it; the plugin's own call then finds it running or done. Slack gets its answer at once.
     if (request.method === "POST" && url.pathname === "/slack/events") {
       const body = await request.text();
       const payload = JSON.parse(body) as {

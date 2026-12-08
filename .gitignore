@@ -11,6 +11,3 @@ __pycache__/
 dist/
 .wrangler/
 .env.local
-
-/apps/hermes-plugin-*/_bridge.py
-/apps/hermes-plugin-*/bridge.cjs

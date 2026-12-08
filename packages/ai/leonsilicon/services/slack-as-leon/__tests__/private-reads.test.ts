@@ -64,7 +64,7 @@ test("missing scoped settings leave the legacy Slack Puppet path and credentials
   assert.equal(await disabled(h.request(markerPath, markerToken, {})), undefined);
   assert.equal(await h.reads(h.request("/mcp", codexToken, { method: "tools/list" })), undefined);
   assert.equal(
-    (await h.reads(h.request(codexPath, "legacy-hermes-token", { thread: h.target })))?.status,
+    (await h.reads(h.request(codexPath, "legacy-mcp-token", { thread: h.target })))?.status,
     401,
   );
   assert.equal((await h.reads(h.request(markerPath, codexToken, {})))?.status, 401);
@@ -88,10 +88,10 @@ test("Codex read verifies the dedicated Slack root and classifies workspace bot,
     bot_id: "BCODEX",
     blocks: [{ block_id: "leonsilicon_agent_post/de1e6a7e-c0de-reply" }],
   });
-  h.reply({ bot_id: "BHERMES", text: "⚡ Interrupting current task. I'll respond shortly." });
+  h.reply({ bot_id: "BPAPERCLIP", text: "⏳ I hit a temporary problem: the run failed." });
   const progress = h.reply({
-    bot_id: "BHERMES",
-    blocks: [{ block_id: "hermes-task-progress-note/1" }],
+    bot_id: "BPAPERCLIP",
+    blocks: [{ block_id: "paperclip-task-progress-note/1" }],
   });
 
   const response = await h.reads(

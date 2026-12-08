@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-gadget_root=/opt/data/muse-gadget
+gadget_root=${MUSE_GADGET_HOME:-/paperclip/muse-gadget}
 mkdir -p -m 700 "$gadget_root" "$gadget_root/state" "$gadget_root/state/incoming"
 exec > "$gadget_root/install.log" 2>&1
 trap 'printf "failed (%s)\n" "$?" > "$gadget_root/install-status"' ERR
@@ -27,14 +27,14 @@ ensure_source sdk https://github.com/facebookincubator/muse-gadget-sdk.git fbfe3
 ensure_source muse-mcp https://github.com/niclydon/muse-mcp.git 43299b2f4270e8994eff3978a72d1345abf93e4d
 
 if command -v uv >/dev/null 2>&1; then
-  [[ -x "$gadget_root/venv/bin/python" ]] || uv venv "$gadget_root/venv"
-  uv pip install --python "$gadget_root/venv/bin/python" -r "$gadget_root/muse-mcp/requirements.txt" "$gadget_root/sdk/linux" uvicorn
+  [[ -x "$gadget_root/.venv/bin/python" ]] || uv venv "$gadget_root/.venv"
+  uv pip install --python "$gadget_root/.venv/bin/python" -r "$gadget_root/muse-mcp/requirements.txt" "$gadget_root/sdk/linux" uvicorn
 else
-  [[ -x "$gadget_root/venv/bin/python" ]] || python3 -m venv "$gadget_root/venv"
-  "$gadget_root/venv/bin/python" -m pip install -r "$gadget_root/muse-mcp/requirements.txt" "$gadget_root/sdk/linux" uvicorn
+  [[ -x "$gadget_root/.venv/bin/python" ]] || python3 -m venv "$gadget_root/.venv"
+  "$gadget_root/.venv/bin/python" -m pip install -r "$gadget_root/muse-mcp/requirements.txt" "$gadget_root/sdk/linux" uvicorn
 fi
-"$gadget_root/venv/bin/python" -c 'import musegadget, mcp, uvicorn'
-"$gadget_root/venv/bin/python" - "$gadget_root" <<'PY'
+"$gadget_root/.venv/bin/python" -c 'import musegadget, mcp, uvicorn'
+"$gadget_root/.venv/bin/python" - "$gadget_root" <<'PY'
 from pathlib import Path
 import secrets
 import sys

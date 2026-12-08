@@ -15,7 +15,7 @@ type message struct {
 	ChatID string
 	// SortKey orders the messages of a chat. It is also the cursor grok_bot_read takes.
 	SortKey string
-	// IsSender is true for Leon's account: Leon himself, or Hermes writing as him.
+	// IsSender is true for Leon's account: Leon himself, or Paperclip writing as him.
 	IsSender bool
 	// Text is plain text.
 	Text      string
@@ -76,7 +76,7 @@ const historyMax = 20
 
 var bridgeFailed = regexp.MustCompile(`(?i)fail`)
 
-// inboxBackend is the relay's reads and sends through Hermes's Beeper inbox: Matrix, with no Beeper
+// inboxBackend is the relay's reads and sends through the daemon's Beeper inbox: Matrix, with no Beeper
 // Desktop. With the inbox's journal it follows chats live.
 type inboxBackend struct {
 	tool    toolFunc
@@ -95,7 +95,7 @@ func records(value any) []map[string]any {
 }
 
 // bots pages through the Grok network's one-to-one chats. Numbers go to the inbox's tools as
-// float64, the type a JSON call from Hermes carries.
+// float64, the type a JSON call from the agent carries.
 func (b *inboxBackend) bots(ctx context.Context, refresh bool) ([]bot, error) {
 	bots := []bot{}
 	offset := 0.0

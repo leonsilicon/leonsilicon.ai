@@ -14,7 +14,7 @@ type Table =
   | "outbox"
   | "budget_send"
   | "budget_extension"
-  | "hermes_sent"
+  | "paperclip_sent"
   | "operation"
   | "jobs";
 
@@ -44,7 +44,7 @@ export class RelayStore {
         "outbox",
         "budget_send",
         "budget_extension",
-        "hermes_sent",
+        "paperclip_sent",
         "operation",
         "jobs",
       ];
@@ -156,9 +156,9 @@ export class RelayStore {
     });
   }
 
-  trimHermes() {
+  trimPaperclipSent() {
     this.storage.exec(
-      "DELETE FROM hermes_sent WHERE id IN (SELECT id FROM hermes_sent ORDER BY at DESC, id DESC LIMIT 100 OFFSET 2000)",
+      "DELETE FROM paperclip_sent WHERE id IN (SELECT id FROM paperclip_sent ORDER BY at DESC, id DESC LIMIT 100 OFFSET 2000)",
     );
   }
 

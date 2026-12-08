@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const MAX_IMAGES = 3;
-const MAX_IMAGE_EDGE = 1568; // Hermes re-embeds anything larger at this long edge anyway
+const MAX_IMAGE_EDGE = 1568; // Claude scales anything larger down to this long edge anyway
 const IMAGE_FILE = /\.(png|jpe?g)$/i;
 const TMP_ROOTS = [
   os.tmpdir(),
@@ -23,8 +23,8 @@ export interface ImageContent {
   mimeType: "image/jpeg" | "image/png";
 }
 
-// Pillow, for hosts without sips (Hermes Cloud's Linux): resize to the given width (or fit the long
-// edge) and save as JPEG.
+// Pillow, for hosts without sips (the Paperclip host's Linux): resize to the given width (or fit the
+// long edge) and save as JPEG.
 const PILLOW = `import sys
 from PIL import Image
 src, out, width, edge = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
@@ -34,7 +34,7 @@ if width > 0:
 else:
     im.thumbnail((edge, edge))
 im.save(out, "JPEG", quality=72)`;
-const PYTHONS = ["/opt/hermes/.venv/bin/python", "python3"];
+const PYTHONS = ["python3"];
 
 /** Writes a JPEG of `src` to `out`, `width` wide (0 = fit MAX_IMAGE_EDGE). False when no converter works. */
 async function toJpeg(src: string, out: string, width: number): Promise<boolean> {

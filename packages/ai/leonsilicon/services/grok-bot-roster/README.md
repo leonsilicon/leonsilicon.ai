@@ -65,7 +65,7 @@ The shapes and calls were read from Grok Bot 1.3.0's desktop app on 2026-11-30 a
 
 ## Waking the cloud computer
 
-`POST /sandbox/ensure` with the same bearer token calls `GrokBotService/EnsureSandBox`, as the desktop app does, and answers only `{ runState }`. Grok Bot pauses Leon's cloud computer when no bot is running; [grok-box-browser](../../../../../apps/hermes-plugin-leon/grok_box_browser/README.md) calls this so Hermes's Chrome in that machine answers. The descriptor's gateway, VNC and port tokens stay in the Worker.
+`POST /sandbox/ensure` with the same bearer token calls `GrokBotService/EnsureSandBox`, as the desktop app does, and answers only `{ runState }`. Grok Bot pauses Leon's cloud computer when no bot is running, so the [Paperclip plugin](../../../../../apps/paperclip-plugin-leon/README.md) calls this before it uses [grok-box-browser](../../../../../apps/grok-box-browser/README.md), the Chrome in that machine. The descriptor's gateway, VNC and port tokens stay in the Worker.
 
 ## API
 

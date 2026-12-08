@@ -22,9 +22,9 @@ export interface PostVerdict {
 
 export interface PostOptions {
   verdict: PostVerdict;
-  /** Hermes's user ID when the post should wake it. */
+  /** Paperclip's user ID when the post should wake it. */
   mention: string | null;
-  /** Why Hermes wasn't woken, for a safe post without a mention. */
+  /** Why Paperclip wasn't woken, for a safe post without a mention. */
   quiet: string;
   /** The Gmail address, for links that open in the right account. */
   mailbox: string;
@@ -245,7 +245,7 @@ export function emailPost(email: Email, options: PostOptions): Post {
   else if (verdict.route !== "safe")
     foot = [
       "",
-      `_No automatic wake. If this is a mistake, tell Hermes in Slack to look at Gmail message \`${escapeSlack(email.id)}\`._`,
+      `_No automatic wake. If this is a mistake, tell Paperclip in Slack to look at Gmail message \`${escapeSlack(email.id)}\`._`,
     ];
 
   // Room for the body in the post itself, after the header, footer and a "continued" line.
@@ -277,7 +277,7 @@ export function emailPost(email: Email, options: PostOptions): Post {
 
 /** Posted once in the feed channel when Gmail has been unreachable for a while, and on recovery. */
 export function outageText(since: number, error: string): string {
-  return `⚠️ *The Gmail2Slack can't read Gmail* since ${when(since)} (${escapeSlack(error.slice(0, 200))}). Emails that arrive meanwhile will be copied once it can. If Gmail access was revoked, Hermes's own Gmail access is down too.`;
+  return `⚠️ *The Gmail2Slack can't read Gmail* since ${when(since)} (${escapeSlack(error.slice(0, 200))}). Emails that arrive meanwhile will be copied once it can. If Gmail access was revoked, the Paperclip plugin's Gmail tools are down too.`;
 }
 
 export function recoveredText(since: number): string {

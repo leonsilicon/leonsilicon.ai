@@ -3,7 +3,7 @@
  * watches: the [Waker](../waker/README.md) reads every feed message and decides for itself which
  * watchers it concerns. A watcher's job is to give the Waker as much context as it can up front, in
  * its project. When the Waker can't tell, it asks the watcher in the watcher's `#watcher-…` channel.
- * Hermes answers there as the watcher and ends with a line for the Waker:
+ * Paperclip answers there as the watcher and ends with a line for the Waker:
  *
  * ```text
  * @Waker wake            a new case for the watcher
@@ -109,7 +109,7 @@ export function parseWakerReply(words: string): ParsedWakerReply {
   }
 }
 
-/** The lines Hermes can end its answer with, as Slack mrkdwn. */
+/** The lines Paperclip can end its answer with, as Slack mrkdwn. */
 export function wakerUsage(guess: string | null = null): string {
   const example = guess && guess !== "new" ? guess : "LEON-700";
   return [
@@ -131,7 +131,7 @@ export function quietMentions(text: string): string {
 }
 
 /** The Waker's question in the watcher's channel. `quote` is the message's start, as an mrkdwn quote. */
-export function wakerQuestion(ask: WakerAsk, hermesUserId: string, quote: string): string {
+export function wakerQuestion(ask: WakerAsk, paperclipUserId: string, quote: string): string {
   const guess =
     ask.guess === "new"
       ? "My best guess is a new case."
@@ -139,7 +139,7 @@ export function wakerQuestion(ask: WakerAsk, hermesUserId: string, quote: string
         ? `My best guess is a follow-up in ${ask.guess}.`
         : "";
   return [
-    `<@${hermesUserId}> Is this message for this watcher? I can't tell from its project's description.`,
+    `<@${paperclipUserId}> Is this message for this watcher? I can't tell from its project's description.`,
     `<${ask.permalink}|The message in #${ask.source.name}>:`,
     quote,
     guess,

@@ -21,9 +21,9 @@ export interface SlackMessageEvent {
   files?: (SlackFileRef & Record<string, unknown>)[];
 }
 
-/** What reading an event needs to look up: Leon's DM with Hermes, and a channel's name. */
+/** What reading an event needs to look up: Leon's DM with Paperclip, and a channel's name. */
 export interface EventLookups {
-  hermesDmId(): Promise<string | null>;
+  paperclipDmId(): Promise<string | null>;
   channelName(channelId: string): Promise<string | null>;
 }
 
@@ -31,11 +31,11 @@ const SLACK_TS = /^\d{10}\.\d{6}$/;
 const MENTION = /<@([UW][A-Z0-9]+)/g;
 
 /**
- * The cheap checks, no lookups: is this event one of Leon's messages that Hermes is sure to answer?
- * His own words (not a bot's, not an agent's post as him, not an edit or a join), no command, and no
- * mention of anyone but Hermes (Hermes ignores messages addressed to someone else). Returns where it
- * is: his DM, or a public channel (Hermes is in every one). Anything else, a private channel or a
- * group DM included, waits for Hermes's own call.
+ * The cheap checks, no lookups: is this event one of Leon's messages that Paperclip is sure to
+ * answer? His own words (not a bot's, not an agent's post as him, not an edit or a join), no
+ * command, and no mention of anyone but Paperclip (Paperclip ignores messages addressed to someone
+ * else). Returns where it is: his DM, or a public channel (Paperclip is in every one). Anything
+ * else, a private channel or a group DM included, waits for the Paperclip plugin's own call.
  */
 export function fastPathKind(
   event: SlackMessageEvent | undefined,
@@ -50,17 +50,17 @@ export function fastPathKind(
   if (config.skipChannels.includes(event.channel)) return null;
   const text = event.text ?? "";
   if (/^\s*[/!]/.test(text)) return null;
-  for (const [, user] of text.matchAll(MENTION)) if (user !== config.hermesUserId) return null;
+  for (const [, user] of text.matchAll(MENTION)) if (user !== config.paperclipUserId) return null;
   if (event.channel_type === "im") return "dm";
   if (event.channel_type === "channel") return "channel";
   return null;
 }
 
 /**
- * The intake for an event's message, or null when Hermes's own call should decide instead: the
- * cheap checks above, then the lookups. A DM must be the one with Hermes; a channel must be a project
- * channel (`project-…`, or `watcher-…` for a Watcher project). Anywhere else, task channels included,
- * Hermes answers in place.
+ * The intake for an event's message, or null when the Paperclip plugin's own call should decide
+ * instead: the cheap checks above, then the lookups. A DM must be the one with Paperclip; a channel
+ * must be a project channel (`project-…`, or `watcher-…` for a Watcher project). Anywhere else,
+ * task channels included, Paperclip answers in place.
  */
 export async function messageFromEvent(
   event: SlackMessageEvent | undefined,
@@ -72,8 +72,8 @@ export async function messageFromEvent(
   const channel = event.channel!;
   let place: string;
   if (kind === "dm") {
-    if (channel !== (await lookups.hermesDmId())) return null;
-    place = "a DM with Hermes";
+    if (channel !== (await lookups.paperclipDmId())) return null;
+    place = "a DM with Paperclip";
   } else {
     const name = await lookups.channelName(channel);
     // Leon 2026-11-26: of channels, only project channels start issues. Since 2026-11-28 a Watcher

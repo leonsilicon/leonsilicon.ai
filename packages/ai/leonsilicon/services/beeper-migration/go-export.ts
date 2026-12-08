@@ -55,7 +55,7 @@ async function jsonFile(path: string): Promise<JsonValue | undefined> {
 
 const feedSettings = ["BEEPER_ROOM_IDS", "FEED_INVITE"] as const;
 const grokSettings = [
-  "SLACK_HERMES_USER_ID",
+  "SLACK_PAPERCLIP_USER_ID",
   "SLACK_LEON_USER_ID",
   "SLACK_AS_LEON_PUBLIC_ORIGIN",
   "GROK_BOT_ROSTER_PUBLIC_ORIGIN",
@@ -184,7 +184,7 @@ async function readGrokFiles(source: string, repair?: string) {
 function isProvisioning(text: JsonValue | undefined) {
   return (
     typeof text === "string" &&
-    text.includes("/workspace/hermes-browsers/box") &&
+    /\/workspace\/[a-z]+-browsers\/box/.test(text) &&
     text.includes("umask 077; printf %s") &&
     text.includes("../token")
   );

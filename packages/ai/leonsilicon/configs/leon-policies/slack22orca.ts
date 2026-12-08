@@ -137,7 +137,7 @@ export function delegation(request: Request, owner: string, targets: string[], l
     return { error: "Use a registered Orca repository name or its canonical Git remote." };
   return {
     prompt:
-      "This task was delegated by Hermes from Slack. Your user-visible messages will be relayed " +
+      "This task was delegated by Paperclip from Slack. Your user-visible messages will be relayed " +
       "into the original Slack thread as you work. Keep progress and the final result useful for " +
       "that audience, and keep secrets out of your messages.\n\n" +
       "Slack request: " +

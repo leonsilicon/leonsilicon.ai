@@ -1732,7 +1732,7 @@ class Host:
         if home and "beeperd" in running:
             code, out = run(
                 ["docker", "exec", "-u", "node", "-e", f"BEEPERD_HOME={home}"]
-                + ["-e", "HERMES_HOME=/paperclip", self.container, f"{home}/bin/beeperd", "status"],
+                + ["-e", "PAPERCLIP_HOME=/paperclip", self.container, f"{home}/bin/beeperd", "status"],
                 timeout=20,
             )
             try:

@@ -8,14 +8,14 @@ export interface SyncConfig {
   channelNameMax: number;
   /** Leon's Slack user ID: invited to every channel and mentioned when an issue needs him. */
   leonUserId: string;
-  /** Hermes's Slack bot user ID: invited to every channel and mentioned to wake it. */
-  hermesUserId: string;
+  /** Paperclip's Slack bot user ID: invited to every channel and mentioned to wake it. */
+  paperclipUserId: string;
   /** Sidebar sections in order, top to bottom. Each is named exactly after a Linear status. */
   sectionOrder: string[];
   /** Statuses that mention Leon when an issue moves into them. */
   mentionLeonStates: string[];
-  /** Statuses that mention Hermes when an issue moves into them, so it picks the issue up. */
-  pingHermesStates: string[];
+  /** Statuses that mention Paperclip when an issue moves into them, so it picks the issue up. */
+  pingPaperclipStates: string[];
   /** Linear state types that close an issue; its channel is archived. */
   closedStateTypes: string[];
   /** The status whose issues wait for a `start` date, and where they go when it arrives. */
@@ -29,24 +29,24 @@ export interface SyncConfig {
   triggerState: string;
   triggerExpiredTarget: string;
   /**
-   * Hermes's reaction (Slack's name, no colons) to Leon's message when it takes it up (👀). The
-   * issue moves to `hermesAckState` at once, so the sidebar shows Hermes has it (`Sync.onHermesAck`).
+   * Paperclip's reaction (Slack's name, no colons) to Leon's message when it takes it up (👀). The
+   * issue moves to `paperclipAckState` at once, so the sidebar shows Paperclip has it (`Sync.onPaperclipAck`).
    */
-  hermesAckReaction: string;
-  hermesAckState: string;
+  paperclipAckReaction: string;
+  paperclipAckState: string;
   /**
-   * Where an issue in `hermesAckState` goes when its lease ends with nothing working on it
+   * Where an issue in `paperclipAckState` goes when its lease ends with nothing working on it
    * (`Sync.onLeaseEnded`): to someone who will see it.
    */
   leaseEndedTarget: string;
   /** The status autolinear opens new issues in. `stay` never puts an issue back in it. */
   intakeState: string;
   /**
-   * Hermes's reactions (Slack's names, no colons) to the message it took up once its turn is over
+   * Paperclip's reactions (Slack's names, no colons) to the message it took up once its turn is over
    * (✅), or once its turn failed (❌).
    */
-  hermesAnsweredReaction: string;
-  hermesFailedReaction: string;
+  paperclipAnsweredReaction: string;
+  paperclipFailedReaction: string;
   /**
    * Autolinear's bot user, whose mention starts a command (`#command`). When null, only a
    * plain-text `@Autolinear` line is read as a command and bot reminders are unavailable.
@@ -68,10 +68,10 @@ export interface SyncConfig {
   /** Linear project status types that close a project; its channel is archived. */
   closedProjectTypes: string[];
   /**
-   * The status that asks Hermes to pick an issue up. Issues the sync opens for Hermes start in it:
+   * The status that asks Paperclip to pick an issue up. Issues the sync opens for Paperclip start in it:
    * a Watcher's new case, a Routine project that needs a look.
    */
-  hermesState: string;
+  paperclipState: string;
   /**
    * The project status of Leon's routines (Leon's rule, 2026-11-25): each project in it is one
    * routine Muse runs on a schedule, linked by a `Muse routine: <id>` line in its body.
@@ -97,7 +97,7 @@ export const DEFAULT_SECTION_ORDER = [
   "Awaiting Leon",
   "Awaiting Clarification",
   "Watching",
-  "Awaiting Hermes",
+  "Awaiting Paperclip",
   "Awaiting Init",
   "Awaiting Start",
   "Executing",
@@ -114,7 +114,7 @@ function required(env: Record<string, string | undefined>, name: string): string
 /**
  * The statuses the sync moves an issue into or waits in. Each must exist in Linear: a move into a
  * status that is not there fails for good (2026-12-07: the team had no Awaiting Start, and six
- * issues never started). `sectionOrder`, `mentionLeonStates` and `pingHermesStates` are left out,
+ * issues never started). `sectionOrder`, `mentionLeonStates` and `pingPaperclipStates` are left out,
  * because they only react to the status an issue already has.
  */
 export function statusesInUse(config: SyncConfig): string[] {
@@ -124,10 +124,10 @@ export function statusesInUse(config: SyncConfig): string[] {
       config.dateTarget,
       config.triggerState,
       config.triggerExpiredTarget,
-      config.hermesAckState,
+      config.paperclipAckState,
       config.leaseEndedTarget,
       config.intakeState,
-      config.hermesState,
+      config.paperclipState,
     ]),
   ];
 }
@@ -167,22 +167,22 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     channelPrefix: env.CHANNEL_PREFIX ?? teamKey.toLowerCase(),
     channelNameMax: Number(env.CHANNEL_NAME_MAX ?? "60"),
     leonUserId: required(env, "SLACK_LEON_USER_ID"),
-    hermesUserId: required(env, "SLACK_HERMES_USER_ID"),
+    paperclipUserId: required(env, "SLACK_PAPERCLIP_USER_ID"),
     sectionOrder: list(env.SECTION_ORDER, DEFAULT_SECTION_ORDER),
     mentionLeonStates: list(env.MENTION_LEON_STATES, ["Awaiting Leon", "Awaiting Clarification"]),
-    pingHermesStates: list(env.PING_HERMES_STATES, ["Awaiting Hermes", "Awaiting Start"]),
+    pingPaperclipStates: list(env.PING_PAPERCLIP_STATES, ["Awaiting Paperclip", "Awaiting Start"]),
     closedStateTypes: list(env.CLOSED_STATE_TYPES, ["completed", "canceled", "duplicate"]),
     dateState: env.DATE_STATE ?? "Awaiting Date",
     dateTarget: env.DATE_TARGET ?? "Awaiting Start",
     triggerState: env.TRIGGER_STATE ?? "Watching",
     triggerExpiredTarget:
       env.TRIGGER_EXPIRED_TARGET ?? env.LISTENER_EXPIRED_TARGET ?? "Awaiting Leon",
-    hermesAckReaction: env.HERMES_ACK_REACTION ?? "eyes",
-    hermesAckState: env.HERMES_ACK_STATE ?? "Executing",
+    paperclipAckReaction: env.PAPERCLIP_ACK_REACTION ?? "eyes",
+    paperclipAckState: env.PAPERCLIP_ACK_STATE ?? "Executing",
     leaseEndedTarget: env.LEASE_ENDED_TARGET ?? "Awaiting Leon",
     intakeState: env.INTAKE_STATE ?? "Awaiting Init",
-    hermesAnsweredReaction: env.HERMES_ANSWERED_REACTION ?? "white_check_mark",
-    hermesFailedReaction: env.HERMES_FAILED_REACTION ?? "x",
+    paperclipAnsweredReaction: env.PAPERCLIP_ANSWERED_REACTION ?? "white_check_mark",
+    paperclipFailedReaction: env.PAPERCLIP_FAILED_REACTION ?? "x",
     autolinearUserId: env.AUTOLINEAR_BOT_USER_ID?.trim() || null,
     timeZone: env.TIME_ZONE ?? "America/Toronto",
     feedChannel: (env.LINEAR_FEED_CHANNEL ?? "feed-linear").replace(/^#/, ""),
@@ -190,7 +190,7 @@ export function loadConfig(env: Record<string, string | undefined>): SyncConfig 
     watcherSection: env.WATCHER_SECTION ?? "Watchers",
     watcherChannelPrefix: env.WATCHER_CHANNEL_PREFIX ?? "watcher-",
     closedProjectTypes: list(env.CLOSED_PROJECT_TYPES, ["completed", "canceled"]),
-    hermesState: env.HERMES_STATE ?? "Awaiting Hermes",
+    paperclipState: env.PAPERCLIP_STATE ?? "Awaiting Paperclip",
     routineProjectStatus: env.ROUTINE_PROJECT_STATUS ?? "Routine",
     watcherProjectStatus: env.WATCHER_PROJECT_STATUS ?? "Watcher",
   };

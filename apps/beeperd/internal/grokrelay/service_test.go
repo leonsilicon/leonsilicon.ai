@@ -196,12 +196,12 @@ const fullSettings = `SLACK_AS_LEON_PUBLIC_ORIGIN=https://slack.test
 SLACK_AS_LEON_MCP_TOKEN=slack-token
 GROK_BOT_ROSTER_PUBLIC_ORIGIN=https://admin.test
 GROK_BOT_ROSTER_MCP_TOKEN=admin-token
-SLACK_HERMES_USER_ID=UHERMES
+SLACK_PAPERCLIP_USER_ID=UPAPERCLIP
 `
 
-// testService is the service with the outside world replaced: Hermes lives in hermesHome, and
+// testService is the service with the outside world replaced: Paperclip lives in paperclipHome, and
 // nothing reaches the network or runs a command unless the test says how.
-func testService(hermesHome string, client httpDoer, box boxDeps) *service {
+func testService(paperclipHome string, client httpDoer, box boxDeps) *service {
 	now := func() int64 { return time.Now().UnixMilli() }
 	if box.now == nil {
 		box.now = now
@@ -210,8 +210,8 @@ func testService(hermesHome string, client httpDoer, box boxDeps) *service {
 		now:    now,
 		client: client,
 		getenv: func(key string) string {
-			if key == "HERMES_HOME" {
-				return hermesHome
+			if key == "PAPERCLIP_HOME" {
+				return paperclipHome
 			}
 			return ""
 		},
@@ -239,7 +239,7 @@ func mustCall(t *testing.T, running host.Running, name string, args map[string]a
 	return result
 }
 
-// asJSON is a result as Hermes receives it.
+// asJSON is a result as the agent receives it.
 func asJSON(t *testing.T, value any) string {
 	t.Helper()
 	data, err := json.Marshal(value)
@@ -271,7 +271,7 @@ func TestTheServiceIsTheMCPServerTheTypeScriptExtensionServed(t *testing.T) {
 	if want := []string{"grok_bots", "grok_bot_send", "grok_task_complete", "grok_bot_read"}; !reflect.DeepEqual(names, want) {
 		t.Errorf("tools = %v, want %v", names, want)
 	}
-	// Nothing of tools.json is lost on the way to Hermes: the server says exactly what the file says.
+	// Nothing of tools.json is lost on the way to the agent: the server says exactly what the file says.
 	var written, served any
 	if err := json.Unmarshal(serverJSON, &written); err != nil {
 		t.Fatal(err)
@@ -340,12 +340,12 @@ func TestSettingsThatAreIncompleteAreAProblemInTheStatusAndTheLog(t *testing.T) 
 func TestTheBoxSettingsAreNotReadFromTheRelaysOwnSettingsFile(t *testing.T) {
 	h := newFakeHost(t)
 	h.writeSettings(t, "GROK_BOX_BROWSER_TOKEN=tok\nGROK_BOX_TS_OAUTH_CLIENT_ID=cid\n")
-	hermesHome := t.TempDir()
-	running := start(t, testService(hermesHome, &scriptedHTTP{}, boxDeps{}), h)
+	paperclipHome := t.TempDir()
+	running := start(t, testService(paperclipHome, &scriptedHTTP{}, boxDeps{}), h)
 	defer running.Stop()
 	mustEqual(t, running.Status()["grokBox"].(map[string]any)["configured"], any(false))
-	// Hermes's own .env is where the plugin and the keeper both look. It is read again each time.
-	if err := os.WriteFile(filepath.Join(hermesHome, ".env"), []byte("GROK_BOX_BROWSER_TOKEN=tok\n"), 0o600); err != nil {
+	// Paperclip's own .env is where the plugin and the keeper both look. It is read again each time.
+	if err := os.WriteFile(filepath.Join(paperclipHome, ".env"), []byte("GROK_BOX_BROWSER_TOKEN=tok\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	mustEqual(t, running.Status()["grokBox"].(map[string]any)["configured"], any(true))
@@ -449,7 +449,7 @@ func TestTheStartedRelayHandsOffWaitsThroughTheJournalMirrorsToSlackAndStops(t *
 		mustEqual(t, answer.Budget, budgetUse{Used: 1, Limit: 25})
 		mustEqual(t, answer.Note, "The bot may still send more. Call grok_bot_read with this cursor to check later.")
 
-		// It went out through the inbox's send_message, with the handoff after Hermes's text, and
+		// It went out through the inbox's send_message, with the handoff after Paperclip's text, and
 		// nothing that says who is calling.
 		sends := h.sends()
 		mustEqual(t, len(sends), 1)
@@ -457,7 +457,7 @@ func TestTheStartedRelayHandsOffWaitsThroughTheJournalMirrorsToSlackAndStops(t *
 		mustEqual(t, sends[0]["text"], any("open the dashboard and export the report\n\n"+taskBlock))
 		mustMatch(t, sends[0]["idempotency_key"].(string), `^send-`)
 		mustEqual(t, len(sends[0]), 3)
-		// Slack was asked whether the thread exists, with the channel as Hermes named it.
+		// Slack was asked whether the thread exists, with the channel as Paperclip named it.
 		mustEqual(t, client.asked("/slack22grokbot/thread")[0].body, `{"channel":"#leon-42-fix","threadTs":"1795280000.123456"}`)
 
 		// The parent bot makes the task bot, and the next cycle copies what it says to Slack.
@@ -509,11 +509,11 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 	synctest.Test(t, func(t *testing.T) {
 		h := newFakeHost(t)
 		h.writeSettings(t, fullSettings)
-		hermesHome := t.TempDir()
-		if err := os.WriteFile(filepath.Join(hermesHome, ".env"), []byte("GROK_BOX_BROWSER_TOKEN=tok\n"), 0o600); err != nil {
+		paperclipHome := t.TempDir()
+		if err := os.WriteFile(filepath.Join(paperclipHome, ".env"), []byte("GROK_BOX_BROWSER_TOKEN=tok\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		pluginBox := filepath.Join(hermesHome, "plugins/leon/grok_box_browser/box")
+		sourceBox := filepath.Join(paperclipHome, "grok-box-source/apps/grok-box-browser/box")
 		box := boxDeps{
 			exec: func(_ context.Context, file string, _ []string) (string, error) {
 				if file == "git" {
@@ -524,13 +524,13 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 			// The broker is down.
 			nc: func(context.Context, *boxSettings, string, time.Duration) string { return "" },
 			readFile: func(path string) ([]byte, error) {
-				if filepath.Dir(path) == pluginBox {
+				if filepath.Dir(path) == sourceBox {
 					return []byte(filepath.Base(path)), nil
 				}
 				return os.ReadFile(path)
 			},
 		}
-		running := start(t, testService(hermesHome, bridgeHTTP(func() []rosterBot { return nil }), box), h)
+		running := start(t, testService(paperclipHome, bridgeHTTP(func() []rosterBot { return nil }), box), h)
 		defer running.Stop()
 
 		mustCall(t, running, "grok_bot_send", task(map[string]any{"bot": "Task Bot", "text": "export the report", "wait_seconds": 0.0}))
@@ -539,7 +539,7 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 
 		// Older Paperclip workers write requestedAt. The relay still sends the setup to the parent
 		// bot within a minute and publishes the status the plugin reads.
-		shared := filepath.Join(hermesHome, "grok-box-browser")
+		shared := filepath.Join(paperclipHome, "grok-box-browser")
 		if err := os.MkdirAll(shared, 0o755); err != nil {
 			t.Fatal(err)
 		}

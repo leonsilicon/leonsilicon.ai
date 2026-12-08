@@ -6,7 +6,7 @@
     <meta name="robots" content="noindex" />
     <meta
       name="description"
-      content="Turns eligible Slack messages to Hermes into Linear issues and gives each conversation a dedicated Slack channel."
+      content="Turns eligible Slack messages to Paperclip into Linear issues and gives each conversation a dedicated Slack channel."
     />
     <title>AutoLinear · autolinear.leonsilicon.ai</title>
   </head>
@@ -25,8 +25,8 @@
           <p class="host">autolinear.leonsilicon.ai</p>
           <h1>AutoLinear</h1>
           <p class="summary">
-            Turns eligible Slack messages to Hermes into Linear issues and gives each conversation a
-            dedicated Slack channel.
+            Turns eligible Slack messages to Paperclip into Linear issues and gives each
+            conversation a dedicated Slack channel.
           </p>
           <div class="hero-actions">
             <a class="primary" href="#setup">Setup guide <span aria-hidden="true">↓</span></a>
@@ -36,11 +36,13 @@
           </div>
         </div>
         <ol class="flow" role="list" aria-label="Service flow">
-          <li><strong>Message to Hermes</strong><small>Slack event or Hermes plugin</small></li>
+          <li>
+            <strong>Message to Paperclip</strong><small>Slack event or Paperclip plugin</small>
+          </li>
           <li><strong>AutoLinear intake</strong><small>One Durable Object per message</small></li>
           <li>
             <strong>Issue and Slack channel</strong
-            ><small>Hermes continues the conversation there</small>
+            ><small>Paperclip continues the conversation there</small>
           </li>
         </ol>
       </div>
@@ -49,22 +51,22 @@
         <h2>How it works</h2>
         <div class="guide-body">
           <p>
-            A signed Slack event can start intake as soon as Leon sends a message. The Hermes plugin
-            also calls <code>POST /intake</code> when Hermes handles it. Both paths use the same
-            message ID, so concurrent requests and retries share one result.
+            A signed Slack event can start intake as soon as Leon sends a message. The Paperclip
+            plugin also calls <code>POST /intake</code> when it handles the message. Both paths use
+            the same message ID, so concurrent requests and retries share one result.
           </p>
           <p>
             The Worker creates an issue in <strong>Awaiting Init</strong>, opens a channel and
             copies the message there. It edits the original to link to the new channel, then
             <a href="https://linear-slack.leonsilicon.ai/">slack22linear</a> manages the channel.
-            Hermes replies there, or answers in place if intake fails.
+            Paperclip replies there, or answers in place if intake fails.
           </p>
           <p>
-            Every turn Hermes finishes in an issue channel ends with a line for the
+            Every turn Paperclip finishes in an issue channel ends with a line for the
             <strong>Autolinear</strong> bot, such as <code>@Autolinear move done</code>,
             <code>@Autolinear move leon</code> or <code>@Autolinear stay</code>. Only that line
-            moves the issue. When a turn ends without one, Autolinear reminds Hermes, twice at most,
-            then tells Leon. Leon can give the same commands with <code>/autolinear</code>.
+            moves the issue. When a turn ends without one, Autolinear reminds Paperclip, twice at
+            most, then tells Leon. Leon can give the same commands with <code>/autolinear</code>.
           </p>
         </div>
       </section>
@@ -107,18 +109,15 @@
               the bot's token and user ID.
             </li>
             <li>
-              <strong>Enable Hermes.</strong>
+              <strong>Enable Paperclip.</strong>
               <a
-                href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/hermes-plugin-leon/autolinear/README.md#install"
-                >Install the AutoLinear plugin</a
-              >, set <code>AUTOLINEAR_TOKEN</code> and <code>AUTOLINEAR_USER_ID</code>, and keep the
-              <a
-                href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/hermes-plugin-leon/slack_as_leon_guard/README.md"
-                >Slack puppet guard</a
-              >
-              enabled. Set <code>AUTOLINEAR_URL</code> to your Worker’s <code>/intake</code> if you
-              use a different hostname. Send Hermes a test message outside an issue channel to
-              verify the setup.
+                href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/paperclip-plugin-leon/README.md#deploy"
+                >Install the Paperclip plugin</a
+              >, set <code>AUTOLINEAR_TOKEN</code> and <code>AUTOLINEAR_USER_ID</code> in its env
+              file, and keep its <code>autolinear</code> and
+              <code>slack_as_leon_guard</code> features enabled. Set <code>AUTOLINEAR_URL</code> to
+              your Worker’s <code>/intake</code> if you use a different hostname. Send Paperclip a
+              test message outside an issue channel to verify the setup.
             </li>
           </ol>
         </div>

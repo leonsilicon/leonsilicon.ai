@@ -44,12 +44,12 @@ export function codexHandoff(channelInput: unknown, rootInput: unknown, followUp
       title +
       '" (the title tells it where to report), with the task and this whole block in its first message. There is one session per Slack thread: if a session with that exact title is already running, pass this to it instead of starting another.\n' +
       "- Reply here as soon as it's running, with a real, clickable link to that session.\n" +
-      "- The Codex session does the task and works with Hermes, my assistant, in that Slack thread, with its slack-puppet tools: hermes_thread_send (channel " +
+      "- The Codex session does the task and works with Paperclip, my assistant, in that Slack thread, with its slack-puppet tools: paperclip_thread_send (channel " +
       channel +
       ", thread_ts " +
       root +
       ', from_bot "' +
       title +
-      '") to post, and hermes_thread_read to wait for answers (its hermes-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Hermes shares any relevant findings from other agents. Hermes coordinates the work and keeps the issue updated.';
+      '") to post, and paperclip_thread_read to wait for answers (its paperclip-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Paperclip shares any relevant findings from other agents. Paperclip coordinates the work and keeps the issue updated.';
   return { channel, root, title, identifier, block };
 }

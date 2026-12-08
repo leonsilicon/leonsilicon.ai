@@ -50,7 +50,7 @@ export interface DayRecord {
   name: string;
   /** `YYYY-MM-DD`. */
   day: string;
-  /** The channel last settled: named `project-YYYY-MM-DD`, with Leon and Hermes in it. */
+  /** The channel last settled: named `project-YYYY-MM-DD`, with Leon and Paperclip in it. */
   channelId: string | null;
   /** When dailylinear last asked Linear for the channel (ms). */
   requestedAt: number | null;
@@ -130,7 +130,7 @@ interface ChannelInfo {
 
 /**
  * Makes each day's Linear project at midnight and gets it its Slack channel: has Linear's Slack app
- * create `project-YYYY-MM-DD` at once, puts Leon and Hermes in it and stars it in Leon's sidebar.
+ * create `project-YYYY-MM-DD` at once, puts Leon and Paperclip in it and stars it in Leon's sidebar.
  * Then marks the days before done in Linear and archives their channels. Every run does whatever is
  * still missing, so running it again is always safe.
  */
@@ -320,7 +320,7 @@ export class Daily {
 
   /**
    * Gets an open day's project its channel and settles it once: named `project-YYYY-MM-DD`, with
-   * Leon and Hermes in it. "off" when Linear's project channels are off.
+   * Leon and Paperclip in it. "off" when Linear's project channels are off.
    */
   async #settleChannel(project: LinearProject, state: DailyState): Promise<"off" | void> {
     const day = projectDay(project.name)!;
@@ -346,7 +346,7 @@ export class Daily {
       "already_in_channel",
     ]);
     await tolerate(
-      this.#session("conversations.invite", { channel: channelId, users: this.#c.hermesUserId }),
+      this.#session("conversations.invite", { channel: channelId, users: this.#c.paperclipUserId }),
       ["already_in_channel", "cant_invite_self"],
     );
     rec.channelId = channelId;

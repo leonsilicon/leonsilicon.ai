@@ -4,11 +4,11 @@ import { loadConfig } from "#config";
 import { messageFromEvent, type SlackMessageEvent } from "#events";
 
 const LEON = "U0LEON00001";
-const HERMES = "U0HERMES001";
-const DM = "D0HERMESDM1";
+const PAPERCLIP = "U0PAPERCLIP";
+const DM = "D0PAPERDM01";
 const config = loadConfig({
   SLACK_LEON_USER_ID: LEON,
-  SLACK_HERMES_USER_ID: HERMES,
+  SLACK_PAPERCLIP_USER_ID: PAPERCLIP,
   AUTOLINEAR_SKIP_CHANNELS: "C0SKIPPED01",
 });
 const names: Record<string, string> = {
@@ -20,7 +20,7 @@ const names: Record<string, string> = {
 };
 const asked: string[] = [];
 const lookups = {
-  hermesDmId: async () => {
+  paperclipDmId: async () => {
     asked.push("dm");
     return DM;
   },
@@ -35,20 +35,20 @@ const event = (overrides: SlackMessageEvent = {}): SlackMessageEvent => ({
   channel: DM,
   channel_type: "im",
   user: LEON,
-  text: `<@${HERMES}> can you check rogers`,
+  text: `<@${PAPERCLIP}> can you check rogers`,
   ts: "1794000000.000001",
   client_msg_id: "6a1c7d1e-0000-4000-8000-000000000001",
   ...overrides,
 });
 
-test("Leon's message in his DM with Hermes, or in a public channel, starts at once", async () => {
+test("Leon's message in his DM with Paperclip, or in a public channel, starts at once", async () => {
   assert.deepEqual(await messageFromEvent(event({ blocks: [] }), config, lookups), {
     channel: DM,
     ts: "1794000000.000001",
     threadTs: null,
     user: LEON,
-    text: `<@${HERMES}> can you check rogers`,
-    where: "a DM with Hermes",
+    text: `<@${PAPERCLIP}> can you check rogers`,
+    where: "a DM with Paperclip",
     blocks: [],
   });
   const reply = await messageFromEvent(
@@ -84,10 +84,10 @@ test("Leon's message in his DM with Hermes, or in a public channel, starts at on
   assert.equal(watcher?.where, "#watcher-content-sponsorships");
 });
 
-test("anything Hermes might not answer waits for Hermes's own call, mostly without a lookup", async () => {
+test("anything Paperclip might not answer waits for the plugin's own call, mostly without a lookup", async () => {
   asked.length = 0;
   const cheap: SlackMessageEvent[] = [
-    event({ user: HERMES }), // someone else
+    event({ user: PAPERCLIP }), // someone else
     event({ bot_id: "B1" }), // a bot
     event({ client_msg_id: "de1e6a7e-1111-4000-8000-000000000001" }), // an agent's post as Leon
     event({ subtype: "message_changed" }), // an edit
@@ -96,7 +96,7 @@ test("anything Hermes might not answer waits for Hermes's own call, mostly witho
     event({ text: "!stop" }),
     event({ text: "ask <@U0SOMEONE1> about it" }), // addressed to someone else
     event({ channel_type: "mpim" }),
-    event({ channel_type: "group", channel: "G0PRIVATE01" }), // private: Hermes may not be in it
+    event({ channel_type: "group", channel: "G0PRIVATE01" }), // private: Paperclip may not be in it
     event({ channel: "C0SKIPPED01", channel_type: "channel" }),
     event({ ts: "not-a-ts" }),
     { type: "reaction_added" },

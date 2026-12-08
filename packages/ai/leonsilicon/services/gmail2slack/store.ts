@@ -12,7 +12,7 @@ export interface QueuedMessage {
   id: string;
   attempts: number;
   firstSeen: number;
-  /** Found by a backfill rather than as it arrived, so it never wakes Hermes. */
+  /** Found by a backfill rather than as it arrived, so it never wakes Paperclip. */
   backfill: boolean;
   /** The screener's verdict once there is one, as JSON, so a retry doesn't ask again. */
   verdict: string | null;

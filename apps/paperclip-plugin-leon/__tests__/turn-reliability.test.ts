@@ -619,7 +619,7 @@ test("the Task Progress card says why there is no answer yet, until there is one
     ":hourglass_flowing_sand: I can't answer yet: the model provider's usage limit was reached.";
   assert.equal(await muse.onTaskTurnNotice(turn, notice), true);
   assert.equal(call.mock.calls.at(-1)?.arguments[0], "chat.update");
-  assert.equal(cardText(), `*Update from Hermes*\n${notice}`);
+  assert.equal(cardText(), `*Update from Paperclip*\n${notice}`);
   // No command for Autolinear hides in a notice.
   assert.doesNotMatch(cardText(), /<@|^@/m);
 
@@ -628,7 +628,7 @@ test("the Task Progress card says why there is no answer yet, until there is one
 
   await muse.onTaskTurnNotice(turn, notice);
   await muse.onTaskTurnFinished(turn, "It is due Sunday.");
-  assert.equal(cardText(), "*Update from Hermes*\nIt is due Sunday.");
+  assert.equal(cardText(), "*Update from Paperclip*\nIt is due Sunday.");
 
   // Once the card has an answer it keeps it; the gateway posts a later notice as a message.
   const updates = call.mock.calls.length;

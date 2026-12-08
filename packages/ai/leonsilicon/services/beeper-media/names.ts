@@ -62,6 +62,6 @@ export function refusedUploadReason(realPath: string, stateDir: string): string 
   if (credentialName.test(segments.at(-1) ?? "")) {
     return "the filename looks like a credential or configuration file";
   }
-  if (segments.includes("mcp-tokens")) return "it is inside Hermes's MCP token store";
+  if (segments.includes("mcp-tokens")) return "it is inside an MCP token store";
   return null;
 }

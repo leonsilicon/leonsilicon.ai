@@ -11,7 +11,7 @@ import {
   botClient,
   commandLine,
   deliverRelayWake,
-  hermesCommandContent,
+  paperclipCommandContent,
   wakerLine,
   IssueMetadata,
   LINEAR_WEBHOOK_PATH,
@@ -99,7 +99,7 @@ interface Env {
   SLACK_RELAY_ALLOW_RETIREMENT?: string;
   SLACK22GROKBOT?: SlackThreadWakeSink;
   BEEPER_SLACK_EVENTS?: SlackThreadWakeSink;
-  /** Bot token of the Autolinear Slack app, which asks Hermes for commands. Optional. */
+  /** Bot token of the Autolinear Slack app, which asks Paperclip for commands. Optional. */
   AUTOLINEAR_SLACK_BOT_TOKEN?: string;
   /** Leon's Slack web session, for his sidebar sections. Optional: without it, sections are skipped. */
   SLACK_SESSION_TOKEN?: string;
@@ -160,23 +160,23 @@ async function enqueue(env: Env, id: string, kind: string, payload: unknown): Pr
 }
 
 /**
- * Slack events worth queueing: people's messages and edits in channels, Hermes's messages and edits
- * with a command for Autolinear or an answer for the Waker, and Hermes's 👀, ✅ and ❌ on messages
+ * Slack events worth queueing: people's messages and edits in channels, Paperclip's messages and edits
+ * with a command for Autolinear or an answer for the Waker, and Paperclip's 👀, ✅ and ❌ on messages
  * (the sync checks where).
  */
 function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConfig): boolean {
   if (event?.type === "reaction_added")
     return (
-      event.user === config.hermesUserId &&
+      event.user === config.paperclipUserId &&
       (event.item as { type?: string } | undefined)?.type === "message" &&
-      (event.reaction === config.hermesAckReaction ||
-        event.reaction === config.hermesAnsweredReaction ||
-        event.reaction === config.hermesFailedReaction)
+      (event.reaction === config.paperclipAckReaction ||
+        event.reaction === config.paperclipAnsweredReaction ||
+        event.reaction === config.paperclipFailedReaction)
     );
   if (!event || event.type !== "message") return false;
   if (event.channel_type !== "channel" && event.channel_type !== "group") return false;
-  const hermesCommand = (message: Partial<SlackMessageEvent>) => {
-    const content = hermesCommandContent(message);
+  const paperclipCommand = (message: Partial<SlackMessageEvent>) => {
+    const content = paperclipCommandContent(message);
     return (
       content !== null &&
       (commandLine(content.text, config.autolinearUserId) !== null ||
@@ -184,14 +184,14 @@ function wantedSlackEvent(event: SlackEventPayload | undefined, config: SyncConf
     );
   };
   if (event.subtype === "message_changed") {
-    // People's edits, and Hermes's edits with a command (it can stream a reply by editing it).
+    // People's edits, and Paperclip's edits with a command (it can stream a reply by editing it).
     const edited = event.message;
-    if (edited?.user === config.hermesUserId) return hermesCommand(edited);
+    if (edited?.user === config.paperclipUserId) return paperclipCommand(edited);
     return !edited?.bot_id;
   }
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "thread_broadcast")
     return false;
-  if (event.user === config.hermesUserId) return hermesCommand(event);
+  if (event.user === config.paperclipUserId) return paperclipCommand(event);
   return !event.bot_id;
 }
 
@@ -480,7 +480,7 @@ export class SyncObject {
       const reader = this.#session() ?? botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN);
       const source = await feedMessage(event, reader, this.#feedChannels);
       if (!source) return json({ queued: false });
-      const run = museRun(source, raw, this.#env.SLACK_HERMES_USER_ID);
+      const run = museRun(source, raw, this.#env.SLACK_PAPERCLIP_USER_ID);
       if (run) source.museRun = run;
       const binding = this.#env.WAKER;
       const key = run
@@ -542,7 +542,7 @@ export class SyncObject {
       });
     }
     // autolinear's hand-over of a channel it opened, through its binding to this Durable Object
-    // (the Worker above never routes a request here). Answers once the bot and Hermes are in.
+    // (the Worker above never routes a request here). Answers once the bot and Paperclip are in.
     if (url.pathname === "/adopt") {
       const adoption = (await request.json()) as Adoption;
       this.#botUserId ??= (await botClient(this.#env.LINEAR_SYNC_SLACK_BOT_TOKEN)("auth.test"))
@@ -577,7 +577,7 @@ export class SyncObject {
       } catch (error) {
         checks.projects = String(error);
       }
-      // Autolinear's bot asks Hermes for its commands; its user ID must be the one Hermes mentions.
+      // Autolinear's bot asks Paperclip for its commands; its user ID must be the one Paperclip mentions.
       const autolinearToken = this.#env.AUTOLINEAR_SLACK_BOT_TOKEN;
       if (!autolinearToken) checks.autolinear = "missing";
       else
@@ -700,7 +700,7 @@ function wakerFor(
     // the Waker isn't sure about is asked in its channel, through the sync's queue.
     watchers: {
       status: config.watcherProjectStatus,
-      hermesState: config.hermesState,
+      paperclipState: config.paperclipState,
       closedStateTypes: config.closedStateTypes,
       linear,
       ask: async (ask: WakerAsk) => {
@@ -719,7 +719,7 @@ function wakerFor(
         ? sessionClient({ token: env.SLACK_SESSION_TOKEN, cookie: env.SLACK_SESSION_COOKIE })
         : null,
     bot: botClient(env.LINEAR_SYNC_SLACK_BOT_TOKEN),
-    hermesUserId: config.hermesUserId,
+    paperclipUserId: config.paperclipUserId,
     teamKey: config.teamKey,
     state: config.triggerState,
     timeZone: config.timeZone,

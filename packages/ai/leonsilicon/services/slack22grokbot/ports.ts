@@ -44,7 +44,7 @@ export interface RelayPorts {
   box?: RelayBox;
   clock: Clock;
   team: string;
-  hermesUserId?: string;
+  paperclipUserId?: string;
   enabled: boolean;
   report?: (reason: string, context?: JsonObject) => void;
 }

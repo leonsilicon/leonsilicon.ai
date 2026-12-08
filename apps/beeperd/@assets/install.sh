@@ -1,12 +1,13 @@
 #!/bin/sh
 # Installs the beeperd release unpacked next to this script into $BEEPERD_HOME (default
-# $HERMES_HOME/beeperd, i.e. /opt/data/beeperd on Hermes Cloud), keeping the previous binary as
-# bin/beeperd.prev. The device, its crypto store, the journal and the services' settings live beside
-# bin/ and are never touched here. With --restart it restarts a running daemon on the new binary.
+# $PAPERCLIP_HOME/beeperd, i.e. /paperclip/beeperd on the Paperclip host), keeping the previous
+# binary as bin/beeperd.prev. The device, its crypto store, the journal and the services' settings
+# live beside bin/ and are never touched here. With --restart it restarts a running daemon on the
+# new binary.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-home=${BEEPERD_HOME:-${HERMES_HOME:-/opt/data}/beeperd}
+home=${BEEPERD_HOME:-${PAPERCLIP_HOME:-/paperclip}/beeperd}
 
 (cd "$here" && sha256sum --quiet -c SHA256SUMS)
 "$here/beeperd" version >/dev/null

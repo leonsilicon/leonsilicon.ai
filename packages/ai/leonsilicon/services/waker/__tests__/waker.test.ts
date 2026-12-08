@@ -23,7 +23,7 @@ const DESTINATION = "C34567890";
 const TS = "1795521000.000002";
 const ROOT_TS = "1795521000.000001";
 const LINK = "https://example.slack.com/archives/C01234567/p1795521000000002";
-const HERMES = "U01234567";
+const PAPERCLIP = "U01234567";
 
 const message: FeedMessage = {
   channel: SOURCE,
@@ -128,7 +128,7 @@ function setup(answer = "LEON-1", confidence = 0.98, candidates = [issue]) {
     teamKey: "LEON",
     state: "Awaiting Trigger",
     timeZone: "America/Toronto",
-    hermesUserId: HERMES,
+    paperclipUserId: PAPERCLIP,
   });
   return {
     trigger,
@@ -173,7 +173,7 @@ test("accepts new bot messages and replies, and skips edits and held channels", 
     ":wastebasket: *Spam* (promotion, by screener) · from someone",
     "[Spam · promotion] WhatsApp contact · whatsapp · Alice",
     "_Continued (2 of 3)_\n> continued email text",
-    "*New email* from someone · _copied late, Hermes not woken_",
+    "*New email* from someone · _copied late, Paperclip not woken_",
   ])
     assert.equal(feedEvent({ ...event, text }), null);
 });
@@ -192,7 +192,7 @@ test("matches a fresh reply using its thread and posts one link to the mapped is
   assert.doesNotMatch(input, /A later reply/);
   await trigger.deliver(message, delivery, false);
   assert.equal(posts.length, 1);
-  assert.match(String(posts[0]!.text), new RegExp(`<@${HERMES}> I found a possible match`));
+  assert.match(String(posts[0]!.text), new RegExp(`<@${PAPERCLIP}> I found a possible match`));
   assert.equal(posts[0]!.username, "Waker");
   assert.ok(String(posts[0]!.text).includes(`<${LINK}|#feed-gmail>`));
   assert.ok(!String(posts[0]!.text).includes(message.text));
@@ -262,7 +262,7 @@ const inquiry: FeedMessage = {
   name: "feed-gmail",
   ts: TS,
   threadTs: null,
-  text: `<@${HERMES}> *New email* from Brand Partnerships <deals@brand.example>\n*Paid collab with Brand for your TikTok*\nto leon · Nov 25, 4:10 PM EST · <https://mail.google.com/x|open in Gmail>\n\nHi Leon, we'd love to sponsor a TikTok. What are your rates?`,
+  text: `<@${PAPERCLIP}> *New email* from Brand Partnerships <deals@brand.example>\n*Paid collab with Brand for your TikTok*\nto leon · Nov 25, 4:10 PM EST · <https://mail.google.com/x|open in Gmail>\n\nHi Leon, we'd love to sponsor a TikTok. What are your rates?`,
   files: [],
 };
 
@@ -358,10 +358,10 @@ function watcherSetup(
     teamKey: "LEON",
     state: "Awaiting Trigger",
     timeZone: "America/Toronto",
-    hermesUserId: HERMES,
+    paperclipUserId: PAPERCLIP,
     watchers: {
       status: "Watcher",
-      hermesState: "Awaiting Hermes",
+      paperclipState: "Awaiting Paperclip",
       closedStateTypes: ["completed", "canceled", "duplicate"],
       ...(options.ask === false
         ? {}
@@ -386,7 +386,7 @@ function watcherSetup(
         projectText: async (id: string) => all().find((w) => w.id === id) ?? null,
         team: async () => ({
           id: "team-leon",
-          states: [{ id: "state-hermes", name: "Awaiting Hermes", type: "started" }],
+          states: [{ id: "state-paperclip", name: "Awaiting Paperclip", type: "started" }],
         }),
         createIssue: async (input: NewIssue) => {
           if (created.some((c) => c.id === input.id)) throw new Error("Entity already exists");
@@ -408,7 +408,7 @@ function watcherSetup(
   };
 }
 
-test("a message a watcher is clearly for opens a new Awaiting Hermes issue in the watcher's project", async () => {
+test("a message a watcher is clearly for opens a new Awaiting Paperclip issue in the watcher's project", async () => {
   const { trigger, decisions, created, posts } = watcherSetup(["wake"]);
   const [delivery, ...rest] = await trigger.select(inquiry);
   assert.deepEqual(rest, []);
@@ -423,13 +423,13 @@ test("a message a watcher is clearly for opens a new Awaiting Hermes issue in th
   assert.match(delivery.description, /> Hi Leon, we'd love to sponsor a TikTok/);
   assert.match(delivery.description, /Never offer Instagram/);
   assert.ok(delivery.description.includes(`(${LINK})`));
-  assert.doesNotMatch(delivery.description, new RegExp(HERMES));
+  assert.doesNotMatch(delivery.description, new RegExp(PAPERCLIP));
 
   await trigger.deliver(inquiry, delivery, false);
   await trigger.deliver(inquiry, delivery, true);
   assert.equal(created.length, 1);
   assert.equal(created[0]!.projectId, WATCHER.id);
-  assert.equal(created[0]!.stateId, "state-hermes");
+  assert.equal(created[0]!.stateId, "state-paperclip");
   assert.equal(created[0]!.id, delivery.issueId);
   assert.deepEqual(posts, []);
 });
@@ -561,21 +561,21 @@ test("adding a Muse schedule link preserves a Watcher's other cases", async () =
   assert.equal(delivery.watcherId, watcher.id);
 });
 
-test("only a top-level #feed-muse run from Hermes can select a scheduled Watcher", () => {
+test("only a top-level #feed-muse run from Paperclip can select a scheduled Watcher", () => {
   const source = {
     ...inquiry,
     name: "feed-muse",
     text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
   };
-  const bot = { user: HERMES, bot_id: "B01234567" };
-  assert.deepEqual(museRun(source, bot, HERMES), { scheduleId: "tripod", runId: "run-1" });
-  assert.equal(museRun(source, { user: HERMES }, HERMES), undefined);
-  assert.equal(museRun(source, { ...bot, user: "U98765432" }, HERMES), undefined);
-  assert.equal(museRun({ ...source, threadTs: ROOT_TS }, bot, HERMES), undefined);
-  assert.equal(museRun({ ...source, name: "feed-gmail" }, bot, HERMES), undefined);
+  const bot = { user: PAPERCLIP, bot_id: "B01234567" };
+  assert.deepEqual(museRun(source, bot, PAPERCLIP), { scheduleId: "tripod", runId: "run-1" });
+  assert.equal(museRun(source, { user: PAPERCLIP }, PAPERCLIP), undefined);
+  assert.equal(museRun(source, { ...bot, user: "U98765432" }, PAPERCLIP), undefined);
+  assert.equal(museRun({ ...source, threadTs: ROOT_TS }, bot, PAPERCLIP), undefined);
+  assert.equal(museRun({ ...source, name: "feed-gmail" }, bot, PAPERCLIP), undefined);
 });
 
-test("a Muse run prefers its linked Watcher and opens one Hermes case across Slack retries", async () => {
+test("a Muse run prefers its linked Watcher and opens one Paperclip case across Slack retries", async () => {
   const linked = {
     ...WATCHER,
     content: "Muse schedule: `tripod`\n\nRemind Leon to bring the tripod.",
@@ -603,7 +603,7 @@ test("a Muse run prefers its linked Watcher and opens one Hermes case across Sla
   await trigger.deliver(source, delivery, false);
   await trigger.deliver(source, retry, true);
   assert.equal(created.length, 1);
-  assert.equal(created[0]!.stateId, "state-hermes");
+  assert.equal(created[0]!.stateId, "state-paperclip");
   assert.equal(decisions.length, 0);
 
   const [unmatched] = await trigger.select({

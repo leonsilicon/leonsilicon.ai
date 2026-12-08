@@ -18,7 +18,7 @@ export function skipFeedItem(text: string): boolean {
   return (
     /^(?:🗑️?\s+|🚫\s+|:[\w+-]+:\s+)?\*(?:Spam|Flagged unsafe)\*\s+\(/.test(header) ||
     /^\[(?:Spam|Flagged) · |^_Continued \(\d+ of \d+\)_/.test(header) ||
-    /^\*New email\* .* · _copied late, Hermes not woken_$/.test(header)
+    /^\*New email\* .* · _copied late, [A-Z][a-z]+ not woken_$/.test(header)
   );
 }
 
@@ -35,17 +35,17 @@ export interface FeedMessage extends FeedEvent {
   museRun?: { scheduleId: string; runId: string };
 }
 
-/** Only Hermes's own top-level posts in #feed-muse carry scheduled runs. */
+/** Only Paperclip's own top-level posts in #feed-muse carry scheduled runs. */
 export function museRun(
   source: FeedMessage,
   event: Record<string, unknown>,
-  hermesUserId: unknown,
+  paperclipUserId: unknown,
 ): FeedMessage["museRun"] {
   if (
     source.name !== "feed-muse" ||
     source.threadTs ||
-    !hermesUserId ||
-    event.user !== hermesUserId ||
+    !paperclipUserId ||
+    event.user !== paperclipUserId ||
     typeof event.bot_id !== "string" ||
     !event.bot_id
   )

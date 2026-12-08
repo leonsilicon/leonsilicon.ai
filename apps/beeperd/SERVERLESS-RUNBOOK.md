@@ -22,7 +22,7 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 ## Stage 2 merge and connect
 
 1. Complete and review the [Stage 1 shadow comparison](https://github.com/leonsilicon/leonsilicon.ai/blob/leonsilicon/beeper-stage1-shadow/beeper-shadow/apps/beeperd/SERVERLESS-RUNBOOK.md). Keep the inbox in shadow and the Go daemon as the sole writer. Record the Stage 1 inbox version and the exact shadow generation, device and pusher identities. Keep both GitHub release variables `BEEPER_CONNECTED_RELEASE` and `BEEPER_SLACK_INGRESS_RELEASE` absent.
-2. Review Stage 2 against the resulting `main` before merging. Run the deploy planner with production's current settings. For every selected existing Worker, compare production-shaped HTTP responses and outbound requests, schedules, secrets, bindings, DO storage and the legacy static asset bytes. Replay the legacy Hermes and Paperclip plugin paths and the no-argument Grok box repair. Verify dry runs of the existing, connected and inert profiles, and the assembled shadow and cutover fixtures. Record and resolve differences before approving the merge. This is a separate review from Stage 1. Merge Stage 2 only after the comparison and this merge-safety check, and before switching on any consumer.
+2. Review Stage 2 against the resulting `main` before merging. Run the deploy planner with production's current settings. For every selected existing Worker, compare production-shaped HTTP responses and outbound requests, schedules, secrets, bindings, DO storage and the legacy static asset bytes. Replay the legacy Paperclip plugin paths and the no-argument Grok box repair. Verify dry runs of the existing, connected and inert profiles, and the assembled shadow and cutover fixtures. Record and resolve differences before approving the merge. This is a separate review from Stage 1. Merge Stage 2 only after the comparison and this merge-safety check, and before switching on any consumer.
 3. Verify production's deploy token and the operator provisioning token have the required account grants. Provision the private attachments bucket, both queues and lifecycle rules. Verify the actual queue names, empty consumer inventories, and private bucket policy by account-side readback.
 
    ```sh
@@ -114,7 +114,7 @@ export_go() {
    git rev-parse HEAD
    ```
 
-   Securely transfer the archive to the approved old host. Set `BEEPERD_RELEASE` to its absolute path and `BEEPERD_RELEASE_SHA256` to the recorded digest. Inventory every output producer and supervisor, including both MCP watchdogs, Paperclip and Hermes gateways, Socket Mode, and direct CLI callers. Quiesce them and settle known in-flight effects. Keep the Worker in shadow. On the old host set `OLD_SOCKET` to the old daemon's resolved socket. With its existing binary stop it and confirm the process is gone before installing. Preserve the same `GO_HOME`, session, crypto database and pickle key. The release installer retains the previous binary as `bin/beeperd.prev`.
+   Securely transfer the archive to the approved old host. Set `BEEPERD_RELEASE` to its absolute path and `BEEPERD_RELEASE_SHA256` to the recorded digest. Inventory every output producer and supervisor, including the MCP watchdogs, the Paperclip gateway, Socket Mode, and direct CLI callers. Quiesce them and settle known in-flight effects. Keep the Worker in shadow. On the old host set `OLD_SOCKET` to the old daemon's resolved socket. With its existing binary stop it and confirm the process is gone before installing. Preserve the same `GO_HOME`, session, crypto database and pickle key. The release installer retains the previous binary as `bin/beeperd.prev`.
 
    ```sh
    stop_checked || exit 1
@@ -180,7 +180,7 @@ export_go() {
 
    Supply `BEEPER_INBOX_BRIDGE_ROOMS` as a JSON map from approved room IDs to the normalized `network`, joined `bridge` user, trusted state `sender`, `stateKey` and `type`. Confirm these values independently. Supply `BEEPER_FEED_SLACK_TEAM` and a destination map in `BEEPER_FEED_SLACK_DESTINATIONS_JSON` with the exact `channel` ID and `private` flag for each enabled feed. The authenticated inbox `POST /admin/feed/deliveries` uses the private feed binding. Use `{"feed":"whatsapp2slack","action":"inspect"}` or `{"feed":"whatsapp2slack","action":"resolve","eventId":"$…","ts":"…"}` while fenced. Use a null timestamp only after confirming no post and draining in-flight effects. Configure the matching marker-only bearer on Slack Puppet and the relay. Keep any ambiguous Slack card answer parked. Pin the reviewed box broker artifact and confirm that the parent room supports verified encryption before enabling its enrollment path.
 
-6. **Leon in person** authorizes ordinary agent writes and the first real send separately. Set `BEEPER_INBOX_AGENT_WRITES=1` and add the agent bearer in an authorized deployment. Configure Paperclip's effective saved `beeperRemoteMcp` and its env file. Verify both inherited Hermes subprocess environments. Keep their `inbox` and `grok` names with the installed `remote_stdio.py` adapter. After the first send, check the exact Matrix ID, bridge verdict and second-device delivery.
+6. **Leon in person** authorizes ordinary agent writes and the first real send separately. Set `BEEPER_INBOX_AGENT_WRITES=1` and add the agent bearer in an authorized deployment. Configure Paperclip's effective saved `beeperRemoteMcp` and its env file. After the first send, check the exact Matrix ID, bridge verdict and second-device delivery.
 7. **Leon in person** authorizes switching the Grok app from Socket Mode to HTTPS interactivity and the first card answer. Provision the separately revocable Worker bot token for the intended app and verify its signing key, team, app and owner. Configure the dedicated relay, roster and receipt credentials, `SLACK_PUPPET_RELAY_TEAM`, exact `SLACK_PUPPET_GROK_THREAD_PINS`, approved Grok bridge room pins and the independent account limit in `BEEPER_GROK_RESERVATIONS_PER_HOUR`. Pin additional routes independently before authorizing their use. Keep box enrollment disabled until its broker and Tailscale scopes are verified. After validating the receiver and intended consumer, set `SLACK_RELAY_TEAM_ID` in the release environment. Set `BEEPER_SLACK_INGRESS_RELEASE=enabled` and dispatch Deploy on `main` for `slack22linear`. This upload activates the relay at the same time as the connected receiver code. Confirm signed events, legacy Linear processing and Slack ACKs. Set `SLACK_RELAY_ALLOW_RETIREMENT=true` only when the authoritative Grok retirement read is authorized. Verify the three Linear account-data scopes and a full daily refresh before expanding.
 
    For Grok, verify the scoped roster exposes provider action versions and exact card reads before opening approvals. If enabling exact browser assignment approval, provision `SLACK22GROKBOT_BROWSER_APPROVALS` with the approved assignment hashes before enabling Grok. Existing-task follow-ups use the already verified Slack task route.
@@ -314,7 +314,7 @@ Use this procedure after the old writer was fenced, an import started or an outp
    assert([image, home, backup, ...producers, ...(repair ? [repair] : [])].every(isAbsolute));
    const names = [...["discord", "instagram", "linkedin", "reddit", "wechat", "whatsapp", "x"]
      .map((network) => `${network}2slack/state.json`),
-     "slack22grokbot/slack22grokbot.json", ...["outbox", "budget", "hermes-sent", "approvals",
+     "slack22grokbot/slack22grokbot.json", ...["outbox", "budget", "paperclip-sent", "approvals",
        "grok-box", "repair-request", "repair-status"].map((name) => `slack22grokbot/state/${name}.json`)];
    const removedPath = join(image, "removed-state.json");
    const removed = existsSync(removedPath) ? JSON.parse(readFileSync(removedPath, "utf8")) : [];
@@ -376,7 +376,7 @@ Use this procedure after the old writer was fenced, an import started or an outp
    vpx _env-file slack22grokbot-legacy > "$PRIVATE_RUN/slack22grokbot.env"
    ```
 
-5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in both agent gateways and verify Hermes's two subprocesses inherit it. Require the Worker off with its transfer revoked, empty `effects.downstream`, and resolved receipts before releasing the old fence. With the old daemon and clients still quiesced, release its fence using the same installed binary and home.
+5. Set Paperclip's effective saved `beeperRemoteMcp` to false and clear the remote setting in its env files. Set `BEEPER_REMOTE_MCP=0` in the Paperclip gateway. Require the Worker off with its transfer revoked, empty `effects.downstream`, and resolved receipts before releasing the old fence. With the old daemon and clients still quiesced, release its fence using the same installed binary and home.
 
    ```sh
    stop_checked || exit 1

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { slackReply } from "#policy";
 
-const reply = (text: string, from = "hermes") =>
+const reply = (text: string, from = "paperclip") =>
   slackReply({
     ts: "1796663585.000100",
     from,

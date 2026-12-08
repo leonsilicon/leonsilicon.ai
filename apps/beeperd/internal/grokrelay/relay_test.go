@@ -440,19 +440,19 @@ func TestWaitsForTheReplyAndReturnsItAsItFinallyReads(t *testing.T) {
 	})
 }
 
-func TestReadTellsHermessMessagesFromLeonsAndPagesByCursor(t *testing.T) {
+func TestReadTellsPaperclipsMessagesFromLeonsAndPagesByCursor(t *testing.T) {
 	w := setup(t)
 	w.add("c-task", true, "typed by Leon himself", 400*time.Second)
 	w.add("c-task", false, "An answer to Leon.", 390*time.Second)
-	mustSend(t, w.relay, task(map[string]any{"bot": "Task Bot", "text": "from Hermes", "wait_seconds": 0.0}))
-	w.add("c-task", false, "An answer to Hermes.", 0)
+	mustSend(t, w.relay, task(map[string]any{"bot": "Task Bot", "text": "from Paperclip", "wait_seconds": 0.0}))
+	w.add("c-task", false, "An answer to Paperclip.", 0)
 	all := mustRead(t, w.relay, map[string]any{"bot": "task"})
 	lines := all["messages"].([]shapedMessage)
-	if want := []string{"Leon", "Task Bot", "Hermes (as Leon)", "Task Bot"}; !reflect.DeepEqual(froms(lines), want) {
+	if want := []string{"Leon", "Task Bot", "Paperclip (as Leon)", "Task Bot"}; !reflect.DeepEqual(froms(lines), want) {
 		t.Fatalf("from = %v, want %v", froms(lines), want)
 	}
 	later := mustRead(t, w.relay, map[string]any{"bot": "Task Bot", "after": lines[2].SortKey})
-	if got := texts(later["messages"].([]shapedMessage)); !reflect.DeepEqual(got, []string{"An answer to Hermes."}) {
+	if got := texts(later["messages"].([]shapedMessage)); !reflect.DeepEqual(got, []string{"An answer to Paperclip."}) {
 		t.Errorf("after the cursor: %v", got)
 	}
 	_, err := w.relay.read(context.Background(), map[string]any{"bot": "Task Bot", "after": "26965"})
@@ -840,7 +840,7 @@ func TestStateFilesKeepTheTypeScriptShapesAndStayPrivate(t *testing.T) {
 	// Empty lists are lists, never null: the TypeScript relay would trip over null.
 	mustEqual(t, len(budget["urgent"].([]any)), 0)
 	mustEqual(t, len(budget["extensions"].([]any)), 0)
-	sent := decode("hermes-sent.json").([]any)[0].(map[string]any)
+	sent := decode("paperclip-sent.json").([]any)[0].(map[string]any)
 	mustEqual(t, sent["chatID"], any("c-linear"))
 	mustMatch(t, sent["id"].(string), `^\$e`)
 	mustMatch(t, sent["at"].(string), `Z$`)
@@ -848,7 +848,7 @@ func TestStateFilesKeepTheTypeScriptShapesAndStayPrivate(t *testing.T) {
 	reopened := w.open()
 	mustEqual(t, reopened.budgetNow().used, 1)
 	mustEqual(t, len(reopened.queued("c-task")), 1)
-	mustEqual(t, froms(mustRead(t, reopened, map[string]any{"bot": "Linear Bot"})["messages"].([]shapedMessage))[0], "Hermes (as Leon)")
+	mustEqual(t, froms(mustRead(t, reopened, map[string]any{"bot": "Linear Bot"})["messages"].([]shapedMessage))[0], "Paperclip (as Leon)")
 }
 
 func TestPastAUsedUpBudgetFiveUrgentSendsAnHourStillGoOut(t *testing.T) {

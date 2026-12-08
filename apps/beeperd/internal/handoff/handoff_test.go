@@ -67,9 +67,9 @@ func TestTheBlockTellsTheBotToSpawnTheTaskBotAndHowItTalksToLeon(t *testing.T) {
 	mustMatch(t, block, `Beeper copies each reply to Slack thread slack:C0TASKS001/1795280000\.123456`)
 	mustMatch(t, block, `mine as my own messages, anyone else's starting with their name`)
 	mustMatch(t, block, `I retire the task bot`)
-	// Hermes writes to the bot as Leon (his rule, 2026-11-27): the block doesn't name it.
-	if strings.Contains(block, "Hermes") || strings.Contains(GrokFollowUpBlock(t1), "Hermes") {
-		t.Error("a Grok block names Hermes")
+	// Paperclip writes to the bot as Leon (his rule, 2026-11-27): the block doesn't name it.
+	if strings.Contains(block, "Paperclip") || strings.Contains(GrokFollowUpBlock(t1), "Paperclip") {
+		t.Error("a Grok block names Paperclip")
 	}
 }
 

@@ -110,27 +110,14 @@
         "@-/ai.leonsilicon.services.grok-bot-roster": "workspace:*",
       },
     },
+    "apps/grok-box-browser": {
+      "name": "@-apps/grok-box-browser",
+    },
     "apps/grokbot22zami": {
       "name": "@-apps/grokbot22zami",
       "dependencies": {
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
         "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*",
-      },
-    },
-    "apps/hermes-plugin-autodeploy": {
-      "name": "@-/com.leonsilicon.hermes.plugins.autodeploy",
-      "version": "2.0.0",
-      "devDependencies": {
-        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
-        "vite-plus": "1.5.0",
-      },
-    },
-    "apps/hermes-plugin-leon": {
-      "name": "@-/com.leonsilicon.hermes.plugins.leon",
-      "version": "1.0.0",
-      "devDependencies": {
-        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
-        "vite-plus": "1.5.0",
       },
     },
     "apps/kvm-pilot": {
@@ -154,27 +141,20 @@
         "@-/ai.leonsilicon.services.orca-bridge": "workspace:*",
       },
     },
-    "apps/orcahermes-device": {
-      "name": "@-apps/orcahermes-device",
+    "apps/orca-device": {
+      "name": "@-apps/orca-device",
       "bin": {
-        "_build-orcahermes-device": "./_build-orcahermes-device.ts",
-        "_orcahermes-device": "./_orcahermes-device.ts",
+        "_build-orca-device": "./_build-orca-device.ts",
+        "_orca-device": "./_orca-device.ts",
       },
       "dependencies": {
-        "@-/ai.leonsilicon.services.orcahermes-device": "workspace:*",
-      },
-    },
-    "apps/orcahermes-reference": {
-      "name": "@-apps/orcahermes-reference",
-      "dependencies": {
-        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.orca-device": "workspace:*",
       },
     },
     "apps/paperclip-plugin-leon": {
       "name": "@-apps/paperclip-plugin-leon",
       "version": "1.0.0",
       "dependencies": {
-        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
         "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
         "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
         "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",
@@ -247,27 +227,9 @@
         "varlock": "catalog:",
       },
     },
-    "packages/ai/leonsilicon/configs/hermes-mirrors": {
-      "name": "@-/ai.leonsilicon.configs.hermes-mirrors",
-      "version": "1.0.0",
-      "bin": {
-        "_build-hermes-plugins": "./_build-hermes-plugins.ts",
-        "_deploy-hermes": "./_deploy-hermes.ts",
-        "_sync-hermes-mirrors": "./_sync-hermes-mirrors.ts",
-      },
-      "dependencies": {
-        "@-/com.npmjs.vscode-jsonrpc": "workspace:*",
-      },
-      "devDependencies": {
-        "vite-plus": "catalog:",
-      },
-    },
     "packages/ai/leonsilicon/configs/leon-policies": {
       "name": "@-/ai.leonsilicon.configs.leon-policies",
       "version": "1.0.0",
-      "dependencies": {
-        "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
-      },
     },
     "packages/ai/leonsilicon/configs/patching/codemods/unsnooze": {
       "name": "@-/ai.leonsilicon.configs.patching.codemods.unsnooze",
@@ -292,13 +254,13 @@
         "_install-agents-vault": "./_install-agents-vault.ts",
       },
     },
-    "packages/ai/leonsilicon/configs/silicon-dot/hermes-thread": {
-      "name": "@-/ai.leonsilicon.configs.silicon-dot.hermes-thread",
+    "packages/ai/leonsilicon/configs/silicon-dot/paperclip-thread": {
+      "name": "@-/ai.leonsilicon.configs.silicon-dot.paperclip-thread",
       "version": "1.1.0",
       "bin": {
-        "_hermes-thread": "./_hermes-thread.ts",
-        "_hermes-thread-mcp": "./_hermes-thread-mcp.ts",
-        "_install-hermes-thread": "./_install-hermes-thread.ts",
+        "_install-paperclip-thread": "./_install-paperclip-thread.ts",
+        "_paperclip-thread": "./_paperclip-thread.ts",
+        "_paperclip-thread-mcp": "./_paperclip-thread-mcp.ts",
       },
     },
     "packages/ai/leonsilicon/configs/todoist-automations": {
@@ -527,8 +489,8 @@
         "@-/com.npmjs.zod": "workspace:*",
       },
     },
-    "packages/ai/leonsilicon/services/orcahermes-device": {
-      "name": "@-/ai.leonsilicon.services.orcahermes-device",
+    "packages/ai/leonsilicon/services/orca-device": {
+      "name": "@-/ai.leonsilicon.services.orca-device",
       "version": "0.1.0",
       "dependencies": {
         "@-/ai.leonsilicon.services.orca-bridge": "workspace:*",
@@ -785,15 +747,6 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
-    "www/ai/leonsilicon/orcahermes": {
-      "name": "@-apps/ai.leonsilicon.orcahermes",
-    },
-    "www/ai/leonsilicon/orcahermes-device": {
-      "name": "@-apps/ai.leonsilicon.orcahermes-device",
-    },
-    "www/ai/leonsilicon/orcahermes-supervisor": {
-      "name": "@-apps/ai.leonsilicon.orcahermes-supervisor",
-    },
     "www/ai/leonsilicon/paperclip-watchdog": {
       "name": "@-apps/ai.leonsilicon.paperclip-watchdog",
       "dependencies": {
@@ -854,8 +807,6 @@
 
     "@-/ai.leonsilicon.configs.env-file": ["@-/ai.leonsilicon.configs.env-file@workspace:packages/ai/leonsilicon/configs/env-file"],
 
-    "@-/ai.leonsilicon.configs.hermes-mirrors": ["@-/ai.leonsilicon.configs.hermes-mirrors@workspace:packages/ai/leonsilicon/configs/hermes-mirrors"],
-
     "@-/ai.leonsilicon.configs.leon-policies": ["@-/ai.leonsilicon.configs.leon-policies@workspace:packages/ai/leonsilicon/configs/leon-policies"],
 
     "@-/ai.leonsilicon.configs.patching.codemods.unsnooze": ["@-/ai.leonsilicon.configs.patching.codemods.unsnooze@workspace:packages/ai/leonsilicon/configs/patching/codemods/unsnooze"],
@@ -864,7 +815,7 @@
 
     "@-/ai.leonsilicon.configs.silicon-dot.agents-vault": ["@-/ai.leonsilicon.configs.silicon-dot.agents-vault@workspace:packages/ai/leonsilicon/configs/silicon-dot/agents-vault"],
 
-    "@-/ai.leonsilicon.configs.silicon-dot.hermes-thread": ["@-/ai.leonsilicon.configs.silicon-dot.hermes-thread@workspace:packages/ai/leonsilicon/configs/silicon-dot/hermes-thread"],
+    "@-/ai.leonsilicon.configs.silicon-dot.paperclip-thread": ["@-/ai.leonsilicon.configs.silicon-dot.paperclip-thread@workspace:packages/ai/leonsilicon/configs/silicon-dot/paperclip-thread"],
 
     "@-/ai.leonsilicon.configs.todoist-automations": ["@-/ai.leonsilicon.configs.todoist-automations@workspace:packages/ai/leonsilicon/configs/todoist-automations"],
 
@@ -914,7 +865,7 @@
 
     "@-/ai.leonsilicon.services.orca-bridge": ["@-/ai.leonsilicon.services.orca-bridge@workspace:packages/ai/leonsilicon/services/orca-bridge"],
 
-    "@-/ai.leonsilicon.services.orcahermes-device": ["@-/ai.leonsilicon.services.orcahermes-device@workspace:packages/ai/leonsilicon/services/orcahermes-device"],
+    "@-/ai.leonsilicon.services.orca-device": ["@-/ai.leonsilicon.services.orca-device@workspace:packages/ai/leonsilicon/services/orca-device"],
 
     "@-/ai.leonsilicon.services.reddit2slack": ["@-/ai.leonsilicon.services.reddit2slack@workspace:packages/ai/leonsilicon/services/reddit2slack"],
 
@@ -937,10 +888,6 @@
     "@-/ai.leonsilicon.testing.beeper-integrations": ["@-/ai.leonsilicon.testing.beeper-integrations@workspace:packages/ai/leonsilicon/testing/beeper-integrations"],
 
     "@-/ai.leonsilicon.testing.matrix-homeserver": ["@-/ai.leonsilicon.testing.matrix-homeserver@workspace:packages/ai/leonsilicon/testing/matrix-homeserver"],
-
-    "@-/com.leonsilicon.hermes.plugins.autodeploy": ["@-/com.leonsilicon.hermes.plugins.autodeploy@workspace:apps/hermes-plugin-autodeploy"],
-
-    "@-/com.leonsilicon.hermes.plugins.leon": ["@-/com.leonsilicon.hermes.plugins.leon@workspace:apps/hermes-plugin-leon"],
 
     "@-/com.npmjs.citty": ["@-/com.npmjs.citty@workspace:packages/com/npmjs/citty"],
 
@@ -990,12 +937,6 @@
 
     "@-apps/ai.leonsilicon.linear-slack": ["@-apps/ai.leonsilicon.linear-slack@workspace:www/ai/leonsilicon/linear-slack"],
 
-    "@-apps/ai.leonsilicon.orcahermes": ["@-apps/ai.leonsilicon.orcahermes@workspace:www/ai/leonsilicon/orcahermes"],
-
-    "@-apps/ai.leonsilicon.orcahermes-device": ["@-apps/ai.leonsilicon.orcahermes-device@workspace:www/ai/leonsilicon/orcahermes-device"],
-
-    "@-apps/ai.leonsilicon.orcahermes-supervisor": ["@-apps/ai.leonsilicon.orcahermes-supervisor@workspace:www/ai/leonsilicon/orcahermes-supervisor"],
-
     "@-apps/ai.leonsilicon.paperclip-watchdog": ["@-apps/ai.leonsilicon.paperclip-watchdog@workspace:www/ai/leonsilicon/paperclip-watchdog"],
 
     "@-apps/ai.leonsilicon.slack-as-leon": ["@-apps/ai.leonsilicon.slack-as-leon@workspace:www/ai/leonsilicon/slack-as-leon"],
@@ -1022,6 +963,8 @@
 
     "@-apps/grok-bot-roster": ["@-apps/grok-bot-roster@workspace:apps/grok-bot-roster"],
 
+    "@-apps/grok-box-browser": ["@-apps/grok-box-browser@workspace:apps/grok-box-browser"],
+
     "@-apps/grokbot22zami": ["@-apps/grokbot22zami@workspace:apps/grokbot22zami"],
 
     "@-apps/kvm-pilot": ["@-apps/kvm-pilot@workspace:apps/kvm-pilot"],
@@ -1032,9 +975,7 @@
 
     "@-apps/orca-bridge": ["@-apps/orca-bridge@workspace:apps/orca-bridge"],
 
-    "@-apps/orcahermes-device": ["@-apps/orcahermes-device@workspace:apps/orcahermes-device"],
-
-    "@-apps/orcahermes-reference": ["@-apps/orcahermes-reference@workspace:apps/orcahermes-reference"],
+    "@-apps/orca-device": ["@-apps/orca-device@workspace:apps/orca-device"],
 
     "@-apps/paperclip-plugin-leon": ["@-apps/paperclip-plugin-leon@workspace:apps/paperclip-plugin-leon"],
 

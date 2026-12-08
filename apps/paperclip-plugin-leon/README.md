@@ -1,10 +1,10 @@
 # @-apps/paperclip-plugin-leon
 
-Paperclip plugin (`leonsilicon.leon`) porting every feature of Leon's Hermes Cloud setup onto Paperclip (`@paperclipai/plugin-sdk`).
+Paperclip plugin (`leonsilicon.leon`, on `@paperclipai/plugin-sdk`) that connects the Paperclip agent to Leon's Slack and gives it his tools.
 
-## What it ports
+## What it does
 
-Reuses the shared TypeScript policies from [`apps/hermes-plugin-leon`](../hermes-plugin-leon/README.md) and [`apps/hermes-plugin-autodeploy`](../hermes-plugin-autodeploy/README.md) natively inside a single Paperclip plugin worker (no Python bridge):
+Runs the shared TypeScript policies of [`@-/ai.leonsilicon.configs.leon-policies`](../../packages/ai/leonsilicon/configs/leon-policies/README.md) inside a single Paperclip plugin worker:
 
 - **Slack Socket Mode gateway** dispatching into Paperclip agent sessions (`ctx.agents.sessions`), with:
   - `autolinear` (`POST /intake` + Linear issue channel move + `@Autolinear` status prompt)
@@ -67,13 +67,15 @@ The gateway needs `LEON_PAPERCLIP_API_KEY` in `/paperclip/leon-plugin/env` for a
 
 ## Configuration
 
-Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. Leave `slackSocketModeEnabled: false` until Hermes Cloud's Slack gateway is stopped so Slack Socket Mode does not split events.
+Set instance config in Paperclip Settings → Plugins → `leonsilicon.leon`, or place runtime secrets in `/paperclip/leon-plugin/env` (`0600`) on the Paperclip persistent volume. `slackSocketModeEnabled` (or `LEON_SLACK_SOCKET_MODE=true`) connects the Slack gateway. Only one gateway may connect, because Slack splits events between connections.
+
+The Muse relay (`paperclip22muse`) keeps its state in `/paperclip/leon-plugin/paperclip22muse` (`relay.db`, and `muse-login.json` for the Muse app) and reads `PAPERCLIP22MUSE_MCP_URL`, `PAPERCLIP22MUSE_MCP_SECRET`, `PAPERCLIP22MUSE_PYTHON_BIN`, `PAPERCLIP22MUSE_WEB_SCRIPT` and `PAPERCLIP22MUSE_ROUTES_JSON` from the env file. `LEON_PLUGIN_DISABLED` lists features to switch off by name, such as `paperclip22muse` or `slack_catch_up`.
 
 The Slack bot needs `files:read` for uploaded images. The gateway downloads images from the original Slack message and gives the agent local files to inspect on its first turn, including after AutoLinear moves the message. The agent and plugin worker need a shared local filesystem. Each turn can load up to 20 MiB of images. The gateway removes the temporary files when the turn ends.
 
 ## Gmail
 
-The Gmail tools use the Gmail REST API with the same `gmail.readonly` grant Hermes and Gmail2Slack use. Supply `GMAIL_FEED_GOOGLE_CLIENT_ID`, `GMAIL_FEED_GOOGLE_CLIENT_SECRET`, and `GMAIL_FEED_GOOGLE_REFRESH_TOKEN` from Infisical's `/gmail-feed` in the private plugin env file. The tool handlers require the configured company and primary agent to match the calling run.
+The Gmail tools use the Gmail REST API with the same `gmail.readonly` grant Gmail2Slack uses. Supply `GMAIL_FEED_GOOGLE_CLIENT_ID`, `GMAIL_FEED_GOOGLE_CLIENT_SECRET`, and `GMAIL_FEED_GOOGLE_REFRESH_TOKEN` from Infisical's `/gmail-feed` in the private plugin env file. The tool handlers require the configured company and primary agent to match the calling run.
 
 Enable the four Gmail tools (`gmail_search`, `gmail_get_thread`, `gmail_get_message`, `gmail_download_attachment`) for the primary agent in the Paperclip Tool Gateway, document them in the agent's `AGENTS.md` / `MEMORY.md` (replacing any legacy `$GAPI` or "Gmail isn't connected" note), and verify with a search, thread lookup, and message read. Search accepts standard Gmail queries and returns snippets, labels, and `next_cursor`. Pass it unchanged as the string `cursor` with the same query, page size, and spam/trash setting. Continue until `next_cursor` is null, including when a page is empty. The plugin keeps the Gmail API page token in the worker. If a cursor expires, for example after a worker restart, restart the query without a cursor and deduplicate by message ID. The response lists messages that disappeared during the metadata lookup in `unavailable_message_ids`.
 
@@ -89,7 +91,7 @@ Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Once
 
 Set `GROK_BOX_BROWSER_TOKEN` to the broker bearer token. The plugin uses the Orca device's userspace Tailscale at `/paperclip/orca-device/tailscale` by default. Set `GROK_BOX_TAILSCALE` and `GROK_BOX_TAILSCALE_SOCKET` for a different binary or socket. Use `grok_box_browser_status` to check broker connectivity and repair status.
 
-Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08: every 2.6 minutes, for 23 to 38 seconds, day and night). A browser call that meets a freeze returns `pending: true` with `retry_after_seconds` inside the Tool Gateway's 10-second deadline, and the agent calls again. The failed call starts a watch that wakes and probes the box every 2 seconds, so the next call finds it ready, and the plugin log records how long each outage lasted (`the box answers again after N s`). Only a box that stays out of reach for 2 minutes gets a repair request, once per outage. `grok_box_browser_status` reports `outOfReachSeconds`. In the box, the broker restarts its tailscaled at each thaw, because a thawed sandbox has a new network address and tailscaled's old connections stay dead for a minute or two ([grok-box-browser](../hermes-plugin-leon/grok_box_browser/README.md#when-the-sandbox-is-frozen)).
+Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08: every 2.6 minutes, for 23 to 38 seconds, day and night). A browser call that meets a freeze returns `pending: true` with `retry_after_seconds` inside the Tool Gateway's 10-second deadline, and the agent calls again. The failed call starts a watch that wakes and probes the box every 2 seconds, so the next call finds it ready, and the plugin log records how long each outage lasted (`the box answers again after N s`). Only a box that stays out of reach for 2 minutes gets a repair request, once per outage. `grok_box_browser_status` reports `outOfReachSeconds`. In the box, the broker restarts its tailscaled at each thaw, because a thawed sandbox has a new network address and tailscaled's old connections stay dead for a minute or two.
 
 ## Remote Beeper and Grok
 

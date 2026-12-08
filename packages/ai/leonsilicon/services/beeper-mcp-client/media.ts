@@ -59,7 +59,7 @@ export function uploadRefusal(realPath: string, stateDir: string): string {
   if (credentialName.test(segments.at(-1) ?? "")) {
     return "the filename looks like a credential or configuration file";
   }
-  return segments.includes("mcp-tokens") ? "it is inside Hermes's MCP token store" : "";
+  return segments.includes("mcp-tokens") ? "it is inside an MCP token store" : "";
 }
 
 export class BeeperFiles {

@@ -23,7 +23,6 @@ test("the Workers are the apps with a wrangler.jsonc, each with a deploy task", 
     "grokbot22zami",
     "kvm-pilot",
     "landing",
-    "orcahermes-reference",
     "paperclip-watchdog",
     "slack-as-leon",
     "slack22grokbot",
@@ -97,7 +96,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grokbot22zami",
     "kvm-pilot",
     "landing",
-    "orcahermes-reference",
     "paperclip-watchdog",
     "slack-as-leon",
     "slack22grokbot",
@@ -115,7 +113,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grokbot22zami",
     "kvm-pilot",
     "landing",
-    "orcahermes-reference",
     "paperclip-watchdog",
     "slack-as-leon",
     "slack22grokbot",
@@ -133,7 +130,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grokbot22zami",
     "kvm-pilot",
     "landing",
-    "orcahermes-reference",
     "paperclip-watchdog",
     "slack-as-leon",
     "slack22grokbot",
@@ -150,14 +146,14 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "feedwaker",
     "slack22linear",
   ]);
-  // Things that don't run on Cloudflare: the mini, Hermes, docs and tests.
+  // Things that don't run on Cloudflare: the Paperclip host, docs and tests.
   assert.deepEqual(affected("apps/beeperd/main.go"), []);
   assert.deepEqual(affected("apps/beeperd/internal/inbox/inbox.go"), []);
   assert.deepEqual(
     affected("apps/beeper-inbox/__tests__/assembly.test.ts", "apps/beeperd/SERVERLESS.md"),
     [],
   );
-  assert.deepEqual(affected("apps/hermes-plugin-leon/slack_as_leon_guard/__init__.py"), []);
+  assert.deepEqual(affected("apps/orca-device/_orca-device.ts"), []);
   assert.deepEqual(affected("README.md", "apps/slack-as-leon/README.md"), []);
   assert.deepEqual(
     affected("packages/ai/leonsilicon/services/slack-as-leon/__tests__/service.test.ts"),
@@ -286,8 +282,8 @@ test("Grok's legacy env contains the full daemon configuration and the Worker us
     "SLACK22GROKBOT_SLACK_BOT_TOKEN",
     "SLACK_AS_LEON_MCP_TOKEN",
     "SLACK_AS_LEON_PUBLIC_ORIGIN",
-    "SLACK_HERMES_USER_ID",
     "SLACK_LEON_USER_ID",
+    "SLACK_PAPERCLIP_USER_ID",
   ]);
   const worker = tag("slack22grokbot");
   for (const key of [

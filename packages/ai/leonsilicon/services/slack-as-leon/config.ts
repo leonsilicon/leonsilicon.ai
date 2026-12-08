@@ -11,18 +11,18 @@ export interface SlackAsLeonConfig {
   maxPerHour: number;
   /** Users nobody may reach through this service: no DM, no mention (Silicon Dot, in practice). */
   blockedUsers: readonly string[];
-  /** Longest a call may wait for a reply: stays under Hermes Cloud's 180 s MCP timeout. */
+  /** Longest a call may wait for a reply: stays under a 180 s MCP tool timeout. */
   maxWaitSeconds: number;
   /**
-   * Bearer token Leon's Grok Bot bots send to talk to Hermes in Slack threads (40+ characters).
-   * Without it, only Hermes's token works.
+   * Bearer token Leon's Grok Bot bots send to talk to Paperclip in Slack threads (40+ characters).
+   * Without it, only Paperclip's token works.
    */
   grokToken?: string;
-  /** Most posts per rolling hour from Grok bots, counted apart from Hermes's. */
+  /** Most posts per rolling hour from Grok bots, counted apart from Paperclip's. */
   grokMaxPerHour: number;
   /**
-   * Bearer token Codex sessions (started by Silicon Dot on Leon's MacBook) send to talk to Hermes in
-   * Slack threads (40+ characters). Without it, Codex can't connect.
+   * Bearer token Codex sessions (started by Silicon Dot on Leon's MacBook) send to talk to
+   * Paperclip in Slack threads (40+ characters). Without it, Codex can't connect.
    */
   codexToken?: string;
   /** Most posts per rolling hour from Codex sessions. */
@@ -45,7 +45,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): S
   if (!sessionToken.startsWith("xoxc-"))
     throw new Error("SLACK_SESSION_TOKEN must be Leon's xoxc- web session token");
   if (!cookie) throw new Error("SLACK_SESSION_COOKIE (the d cookie) is required");
-  // Silicon Dot (ChatGPT) acts on Leon's own messages, so Hermes must keep using its own channel
+  // Silicon Dot (ChatGPT) acts on Leon's own messages, so Paperclip must keep using its own channel
   // there. Its ID is private, so it comes from the environment; an empty list allows everyone.
   const blocked = env.SLACK_AS_LEON_BLOCKED_USERS;
   if (blocked === undefined)

@@ -11,9 +11,9 @@ const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
   apiVersion: 1,
   version: PLUGIN_VERSION,
-  displayName: "Leon (Hermes Setup Port)",
+  displayName: "Leon",
   description:
-    "Full port of Leon's Hermes Cloud setup: Slack Socket Mode gateway (autolinear, always-react, flat-replies, as-leon-guard, auto-join, lost-turns, agent-threads), read-only Gmail, Dropbox task memory, Muse side chats & app client, Orca delegation, Grok box browser, Beeper/Grok/Orca daemon tool bridges, and CI autodeploy.",
+    "Leon's Paperclip setup: Slack Socket Mode gateway (autolinear, always-react, flat-replies, as-leon-guard, auto-join, lost-turns, agent-threads), read-only Gmail, Dropbox task memory, Muse side chats & app client, Orca delegation, Grok box browser, Beeper/Grok/Orca daemon tool bridges, and CI autodeploy.",
   author: "Leon Si",
   categories: ["connector", "automation"],
   capabilities: [
@@ -67,7 +67,7 @@ const manifest: PaperclipPluginManifestV1 = {
         title: "Enable Slack Socket Mode",
         default: false,
         description:
-          "Connect to Slack Socket Mode. Keep false until Hermes Cloud's Slack gateway is stopped to avoid splitting events.",
+          "Connect to Slack Socket Mode. Slack splits events between connections, so only one gateway may connect.",
       },
       beeperRemoteMcp: {
         type: "boolean",
@@ -298,7 +298,7 @@ const manifest: PaperclipPluginManifestV1 = {
       },
     },
 
-    // ── hermes22muse (10) ────────────────────────────────────────────────────
+    // ── paperclip22muse (10) ─────────────────────────────────────────────────
     {
       name: TOOL_NAMES.museHandoff,
       displayName: "Muse: Handoff",
@@ -798,12 +798,12 @@ const manifest: PaperclipPluginManifestV1 = {
       },
     },
 
-    // ── orcahermes-device (3) ────────────────────────────────────────────────
+    // ── orca-device (3) ──────────────────────────────────────────────────────
     {
       name: TOOL_NAMES.orcaCli,
       displayName: "Orca: Run CLI",
       description:
-        "Run an Orca CLI command against Mac mini (default) or --environment MacBook over Tailscale via orcahermes-device.",
+        "Run an Orca CLI command against Mac mini (default) or --environment MacBook over Tailscale via orca-device.",
       parametersSchema: {
         type: "object",
         properties: {

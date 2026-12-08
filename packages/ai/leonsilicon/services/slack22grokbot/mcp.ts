@@ -8,7 +8,7 @@ import catalog from "#catalog" with { type: "json" };
 import type { ToolSnapshot } from "#tools";
 
 const oldDeployment =
-  "It runs on Hermes Cloud, inside the Beeper inbox, and needs none of Leon's computers.";
+  "It runs on the Paperclip host, inside the Beeper inbox, and needs none of Leon's computers.";
 export const grokCatalog = {
   ...catalog,
   instructions: catalog.instructions.replace(

@@ -1,0 +1,6 @@
+{
+  "name": "@-apps/grok-box-browser",
+  "private": true,
+  "description": "The broker and setup script that run in Leon's Grok Bot cloud computer: one Chrome per task, driven by the Paperclip agent over the tailnet.",
+  "type": "module"
+}

@@ -13,7 +13,7 @@ import type { Route } from "#runtime";
 import type { RelayStore } from "#store";
 
 const bridgeFile = "slack22grokbot/slack22grokbot.json";
-const sentFile = "slack22grokbot/state/hermes-sent.json";
+const sentFile = "slack22grokbot/state/paperclip-sent.json";
 const outboxFile = "slack22grokbot/state/outbox.json";
 const budgetFile = "slack22grokbot/state/budget.json";
 
@@ -133,7 +133,7 @@ export function importLegacy(
         check(typeof id === "string" && id.startsWith("$"));
         const roomId = room(chatID);
         const millis = at(stamp);
-        store.put("hermes_sent", JSON.stringify([roomId, id]), { at: millis }, roomId, millis);
+        store.put("paperclip_sent", JSON.stringify([roomId, id]), { at: millis }, roomId, millis);
       }
       const budget = object(files[budgetFile]);
       const remainingUrgent = list(budget.urgent).map(at);
@@ -242,7 +242,7 @@ export function exportLegacy(store: RelayStore): LegacyFiles {
       retired: rows(store, "retired").map(({ id }) => id),
     },
     [outboxFile]: Object.fromEntries(queue),
-    [sentFile]: rows(store, "hermes_sent").map(({ id, at }) => {
+    [sentFile]: rows(store, "paperclip_sent").map(({ id, at }) => {
       const [chatID, eventId] = JSON.parse(id) as [string, string];
       return { chatID, id: eventId, at: iso(at) };
     }),

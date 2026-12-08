@@ -391,7 +391,7 @@ func MediaKind(contentType, sendAs string) string {
 var credentialName = regexp.MustCompile(`(?i)(token|secret|credential|password|passwd|private[-_]?key|id_rsa|id_ed25519|\.pem$|\.key$|\.p12$|config\.ya?ml|auth\.json|\.env)`)
 
 // RefusedUploadReason says why send_file refuses a path, when it does, so a steered agent can't mail
-// out Hermes's own credentials: hidden files and directories (.env, .ssh, .config), this service's
+// out its own credentials: hidden files and directories (.env, .ssh, .config), this service's
 // state, and names that look like secrets. realPath and stateDir are resolved paths.
 func RefusedUploadReason(realPath, stateDir string) (reason string, refused bool) {
 	if realPath == stateDir || strings.HasPrefix(realPath, stateDir+"/") {
@@ -405,7 +405,7 @@ func RefusedUploadReason(realPath, stateDir string) (reason string, refused bool
 		return "the filename looks like a credential or configuration file", true
 	}
 	if slices.Contains(segments, "mcp-tokens") {
-		return "it is inside Hermes's MCP token store", true
+		return "it is inside an MCP token store", true
 	}
 	return "", false
 }

@@ -100,8 +100,8 @@ async function threadContext(read: SlackCall, source: FeedMessage): Promise<stri
 export interface WatcherOptions {
   /** The project status of a watcher: `Watcher`. */
   status: string;
-  /** Where a watcher's new issue starts, so slack22linear pings Hermes in its channel. */
-  hermesState: string;
+  /** Where a watcher's new issue starts, so slack22linear pings Paperclip in its channel. */
+  paperclipState: string;
   /** Issue state types that close an issue: a closed case gets no follow-ups. */
   closedStateTypes: string[];
   linear: Pick<
@@ -126,12 +126,12 @@ export interface WakerOptions {
   /** The status of issues waiting for a feed message to wake them: Watching. */
   state: string;
   timeZone: string;
-  hermesUserId: string;
+  paperclipUserId: string;
   /** Without it, only Watching issues are matched. */
   watchers?: WatcherOptions | null;
 }
 
-/** A link to the message, posted in an issue's channel for Hermes. */
+/** A link to the message, posted in an issue's channel for Paperclip. */
 export interface WatcherDelivery {
   kind?: "notify";
   issueId: string;
@@ -284,7 +284,7 @@ export function caseDescription(
     }`,
     ...(said ? [`### What the watcher told the Waker\n\n${quoted(said, NOTE_CHARS)}`] : []),
     source.museRun
-      ? "Hermes, handle this due run here. Muse has already supplied the trigger. Keep the existing schedule and close this case when the work is done."
+      ? "Paperclip, handle this due run here. Muse has already supplied the trigger. Keep the existing schedule and close this case when the work is done."
       : "Handle this case here. The watcher stays open for the next one.",
   ].join("\n\n");
 }
@@ -633,7 +633,7 @@ export class Waker {
   async deliver(source: FeedMessage, delivery: Delivery, retry: boolean): Promise<void> {
     if (delivery.kind === "spawn") return this.#spawn(delivery);
     if (delivery.kind === "ask") return this.#options.watchers?.ask?.(delivery);
-    const { bot, linear, channelFor, hermesUserId } = this.#options;
+    const { bot, linear, channelFor, paperclipUserId } = this.#options;
     // Named before the rename to the Waker (2026-11-28), so a retry across it finds its first post.
     const clientMsgId = await stableUuid(`autotrigger:${source.channel}:${source.ts}`);
     if (retry && delivery.startedAt !== undefined) {
@@ -685,7 +685,7 @@ export class Waker {
     await tolerate(
       bot("chat.postMessage", {
         channel,
-        text: `<@${hermesUserId}> ${found}`,
+        text: `<@${paperclipUserId}> ${found}`,
         username: WAKER_NAME,
         client_msg_id: clientMsgId,
         metadata: JSON.stringify({ event_type: "waker", event_payload: { id: clientMsgId } }),
@@ -732,8 +732,8 @@ export class Waker {
   }
 
   /**
-   * Opens the watcher's new issue in Awaiting Hermes, in the watcher's project. slack22linear then
-   * gives it a channel and its intro mentions Hermes, who handles the case there. The issue's ID
+   * Opens the watcher's new issue in Awaiting Paperclip, in the watcher's project. slack22linear then
+   * gives it a channel and its intro mentions Paperclip, who handles the case there. The issue's ID
    * comes from the watcher and the message, so a retry can't open a second one.
    */
   async #spawn(spawn: WatcherSpawn): Promise<void> {
@@ -742,9 +742,9 @@ export class Waker {
     const watcher = await side.linear.projectText(spawn.watcherId);
     if (!watcher || watcher.gone || watcher.status.name !== side.status) return;
     const team = await side.linear.team(this.#options.teamKey);
-    const state = team?.states.find((s) => s.name === side.hermesState);
+    const state = team?.states.find((s) => s.name === side.paperclipState);
     if (!team || !state)
-      throw new Error(`no ${side.hermesState} status in ${this.#options.teamKey}`);
+      throw new Error(`no ${side.paperclipState} status in ${this.#options.teamKey}`);
     try {
       await side.linear.createIssue({
         id: spawn.issueId,

@@ -11,12 +11,8 @@ import sys
 import threading
 
 # Where this launcher is installed: /paperclip/muse-gadget on the Paperclip host (its unit sets
-# MUSE_GADGET_HOME), /opt/data/muse-gadget on Hermes Cloud.
-ROOT = Path(
-    os.environ.get("MUSE_GADGET_HOME")
-    or os.environ.get("HERMES_MUSE_GADGET_DIR")
-    or Path(__file__).resolve().parent
-)
+# MUSE_GADGET_HOME).
+ROOT = Path(os.environ.get("MUSE_GADGET_HOME") or Path(__file__).resolve().parent)
 STATE = ROOT / "state"
 HOST, PORT = "127.0.0.1", 7899
 # How long a stopping launcher lets the link finish its step. A token refresh takes 15 s at most.
@@ -111,7 +107,7 @@ def _scoped_live_from_events(events, chat_id):
 
 
 def configure_muse_mcp(muse_mcp):
-    # hermes22muse sends Muse the user's own words, so this private server leaves out muse-mcp's
+    # paperclip22muse sends Muse the user's own words, so this private server leaves out muse-mcp's
     # provenance stamp ("⟦via muse-mcp · from …⟧ ") on everything it sends.
     muse_mcp._stamped = lambda caller, text: text
     # Muse's approvals.snapshot lists pending approvals for every chat in the account; count only
@@ -240,7 +236,7 @@ async def main():
         identity=identity.load_or_create(),
         executor=NoHostCommands(),
         sdk_token=sdk_token,
-        display_name="Hermes Cloud",
+        display_name="Paperclip",
         guide=None,
     )
     app = muse_mcp._OriginSecretGuard(muse_mcp.mcp.streamable_http_app(

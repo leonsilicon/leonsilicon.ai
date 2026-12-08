@@ -93,7 +93,7 @@ type Connection struct {
 	Rooms      int     `json:"rooms"`
 }
 
-// ToolError is a refused tool call: a code Hermes can act on and a message written for it.
+// ToolError is a refused tool call: a code the agent can act on and a message written for it.
 type ToolError struct {
 	Code    string
 	Message string

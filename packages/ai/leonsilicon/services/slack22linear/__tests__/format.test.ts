@@ -182,13 +182,13 @@ test("linearToSlack converts Markdown to mrkdwn", () => {
 });
 
 test("slackToLinear converts mrkdwn, mentions and links to Markdown", () => {
-  const names: Record<string, string> = { U1: "Leon", U2: "Hermes" };
+  const names: Record<string, string> = { U1: "Leon", U2: "Paperclip" };
   assert.equal(
     slackToLinear(
-      "*yes* _please_ ~no~ <@U1> ask <@U2|hermes> in <#C1|general> <https://a.com|site> <https://b.com> &lt;3 `*raw* &amp;`\n• item",
+      "*yes* _please_ ~no~ <@U1> ask <@U2|paperclip> in <#C1|general> <https://a.com|site> <https://b.com> &lt;3 `*raw* &amp;`\n• item",
       (id) => names[id] ?? id,
     ),
-    "**yes** *please* ~~no~~ @Leon ask @Hermes in #general [site](https://a.com) https://b.com <3 `*raw* &`\n- item",
+    "**yes** *please* ~~no~~ @Leon ask @Paperclip in #general [site](https://a.com) https://b.com <3 `*raw* &`\n- item",
   );
 });
 

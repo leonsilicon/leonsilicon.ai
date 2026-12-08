@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Builds dist/beeperd.tgz for Hermes Cloud: one static linux/amd64 binary, with its checksums and
- * installer. Needs Go (any version that can fetch the toolchain go.mod names) and a C compiler that
+ * Builds dist/beeperd.tgz for the Paperclip host: one static linux/amd64 binary, with its checksums
+ * and installer. Needs Go (any version that can fetch the toolchain go.mod names) and a C compiler that
  * links against musl, because SQLite is C: `x86_64-linux-musl-gcc` on a Mac (`brew install
  * FiloSottile/musl-cross/musl-cross`), `musl-gcc` on Linux (`apt install musl-tools`), or whatever
  * $BEEPERD_CC names. Run from anywhere:

@@ -24,7 +24,7 @@ export interface SlackFileRef {
   permalink?: string;
 }
 
-/** One of Leon's Slack messages, as Hermes received it. */
+/** One of Leon's Slack messages, as Paperclip received it. */
 export interface IntakeMessage {
   channel: string;
   ts: string;
@@ -35,7 +35,7 @@ export interface IntakeMessage {
   text: string;
   blocks?: unknown[];
   files?: SlackFileRef[];
-  /** Where Leon wrote it, in words: `a DM with Hermes`, `#general`, `a thread in #feed-gmail`. */
+  /** Where Leon wrote it: `a DM with Paperclip`, `#general`, `a thread in #feed-gmail`. */
   where: string;
 }
 
@@ -44,7 +44,7 @@ export type IntakeResult =
       ok: true;
       issue: { id: string; identifier: string; url: string };
       channel: { id: string; name: string };
-      /** The copy of Leon's message in the channel, which Hermes answers in his place. */
+      /** The copy of Leon's message in the channel, which Paperclip answers in his place. */
       ts: string;
       /** Where Leon wrote it, in words. */
       source: string;
@@ -97,13 +97,13 @@ export interface IntakeDeps {
 
 /**
  * Makes one of Leon's Slack messages a Linear issue with its own channel (Leon's rule, 2026-11-21:
- * every message gets one at once, and Hermes answers it there). Only what Leon sees is on the way:
+ * every message gets one at once, and Paperclip answers there). Only what Leon sees is on the way:
  *
  * 1. Creates the issue in Awaiting Init, one request: the team and status IDs come from config or
  *    a cache, and the title and description from the message itself.
  * 2. Creates its public channel `leon-<n>-<first words>` as Leon, so he is in it already.
  * 3. Posts a copy in the new channel and hands the channel to slack22linear in parallel.
- *    The copy carries slack-as-leon's marker, so Hermes handles it through its plugin.
+ *    The copy carries slack-as-leon's marker, so Paperclip handles it through its plugin.
  * 4. Once the copy is saved, replaces the original message with the channel link and detaches
  *    the files from the original.
  *
@@ -130,10 +130,10 @@ export class Intake {
     if (msg.user !== c.leonUserId) return { ok: false, skipped: "not_leon" };
     if (new RegExp(`^(?:a thread in )?#${c.channelPrefix}-\\d+(?:-|$)`).test(msg.where))
       return { ok: false, skipped: "issue_channel" };
-    // Leon 2026-11-26: only his DM with Hermes and project channels start issues. A reply in a
-    // task channel whose name Hermes couldn't read arrives as "a channel" and stays there. A
+    // Leon 2026-11-26: only his DM with Paperclip and project channels start issues. A reply in a
+    // task channel whose name Paperclip couldn't read arrives as "a channel" and stays there. A
     // Watcher project's channel is `watcher-…` since 2026-11-28.
-    if (!/^(?:a thread in )?(?:a DM with Hermes|#project-|#watcher-)/.test(msg.where))
+    if (!/^(?:a thread in )?(?:a DM with Paperclip|#project-|#watcher-)/.test(msg.where))
       return { ok: false, skipped: "not_project_channel" };
 
     const p = await this.#d.progress.get();
@@ -289,16 +289,16 @@ export class Intake {
     const c = this.#d.config;
     const known = new Map([
       [c.leonUserId, "Leon"],
-      [c.hermesUserId, "Hermes"],
+      [c.paperclipUserId, "Paperclip"],
     ]);
     const ids = [...new Set([...msg.text.matchAll(/<@([UW][A-Z0-9]+)/g)].map((m) => m[1]!))];
     await Promise.all(
       ids.filter((id) => !known.has(id)).map(async (id) => known.set(id, await this.#nameOf(id))),
     );
     const toMarkdown = (text: string) => slackToLinear(text, (id) => known.get(id) ?? id).trim();
-    // "@Hermes can you…" is titled "can you…": the mention is how he talks to Hermes, not the task.
+    // "@Paperclip can you…" is titled "can you…": the mention is how he talks to it, not the task.
     const untagged = msg.text.replace(
-      new RegExp(`<@${c.hermesUserId}(?:\\|[^>]*)?>[,:]?\\s*`, "g"),
+      new RegExp(`<@${c.paperclipUserId}(?:\\|[^>]*)?>[,:]?\\s*`, "g"),
       "",
     );
     const first = msg.files?.[0];
@@ -383,7 +383,7 @@ export class Intake {
 
   async #fileIds(msg: IntakeMessage): Promise<string[]> {
     let files = msg.files ?? [];
-    // Older Hermes plugins send file names and links without IDs.
+    // The Paperclip plugin sends file names and links without IDs.
     if (files.some((file) => !file.id)) {
       const source = await this.#slackMessage(msg.channel, msg.ts, msg.threadTs);
       files = source?.files ?? [];

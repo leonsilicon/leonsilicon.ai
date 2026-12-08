@@ -26,11 +26,12 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/host"
 )
 
-// The box keeper keeps grok-box-browser (apps/hermes-plugin-leon/grok_box_browser) set up in the Grok Bot
-// cloud computer. Every Grok bot runs in that machine, so while its broker is down the relay adds
-// the verified setup command to the next message it sends a bot. When Hermes's browser finds the
-// box down and no message is going out, the plugin leaves a repair request and the keeper sends the
-// setup to the parent bot on its own, at most once an hour.
+// The box keeper keeps grok-box-browser set up in the Grok Bot cloud computer. Its box files are in
+// apps/grok-box-browser/box of this repository, which boxMirror serves. Every Grok bot runs in that
+// machine, so while its broker is down the relay adds the verified setup command to the next
+// message it sends a bot. When Paperclip's browser finds the box down and no message is going out,
+// the plugin leaves a repair request and the keeper sends the setup to the parent bot on its own,
+// at most once an hour.
 
 const (
 	healthCacheMS = 60_000
@@ -43,7 +44,7 @@ const (
 	retryAfterMS  = 5 * 60_000
 	healthTimeout = 8 * time.Second
 	// Grok Bot's sandbox is frozen for about half a minute every few minutes, and answers nothing
-	// until it has thawed and its tailscaled has reconnected (grok_box_browser README, "When the
+	// until it has thawed and its tailscaled has reconnected (grok-box-browser README, "When the
 	// sandbox is frozen"). So one unanswered check says nothing: the box is down only when it stays
 	// silent through reachTries checks, reachPause apart, which outlasts a freeze.
 	reachTries = 6
@@ -59,10 +60,12 @@ const (
 	// commandTimeout bounds one git or tailscale command, and one call to the Tailscale API.
 	commandTimeout = 20 * time.Second
 	commandOutput  = 4 << 20
-	boxMirror      = "https://raw.githubusercontent.com/leonsiliconAI/hermes-plugin-leon"
-	repairBot      = "Grok Bot"
-	tailscaleAPI   = "https://api.tailscale.com"
-	healthRequest  = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+	boxMirror      = "https://raw.githubusercontent.com/leonsilicon/leonsilicon.ai"
+	// boxPath is where the box files are, in this repository and in the box source checkout.
+	boxPath       = "apps/grok-box-browser/box"
+	repairBot     = "Grok Bot"
+	tailscaleAPI  = "https://api.tailscale.com"
+	healthRequest = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
 	// joinKeyRequest asks for a one-time key that joins the tailnet as tag:grok-box, good for an hour.
 	joinKeyRequest = `{"description":"grok-box repair","expirySeconds":3600,"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":false,"preauthorized":true,"tags":["tag:grok-box"]}}}}`
 )
@@ -83,22 +86,22 @@ type boxSettings struct {
 	socket      string
 	oauthID     string
 	oauthSecret string
-	// pluginDir is Hermes's install of the plugin, whose box files the setup pins.
-	pluginDir string
+	// sourceDir is the sparse checkout of this repository whose box files the setup pins.
+	sourceDir string
 	// shared is where the plugin and the keeper leave each other the repair request and status.
 	shared string
 }
 
-// loadBoxSettings reads the settings from Hermes's own .env (the plugin reads the same keys), or
-// returns nil when they are unset. getenv is the daemon's environment.
+// loadBoxSettings reads the settings from $GROK_BOX_ENV_FILE, else $PAPERCLIP_HOME/.env (the plugin
+// reads the same keys), or returns nil when they are unset. getenv is the daemon's environment.
 func loadBoxSettings(getenv func(string) string) *boxSettings {
-	hermesHome := getenv("HERMES_HOME")
-	if hermesHome == "" {
-		hermesHome = "/opt/data"
+	paperclipHome := getenv("PAPERCLIP_HOME")
+	if paperclipHome == "" {
+		paperclipHome = "/paperclip"
 	}
 	envFile := getenv("GROK_BOX_ENV_FILE")
 	if envFile == "" {
-		envFile = filepath.Join(hermesHome, ".env")
+		envFile = filepath.Join(paperclipHome, ".env")
 	}
 	data, err := os.ReadFile(envFile)
 	if err != nil {
@@ -123,16 +126,16 @@ func loadBoxSettings(getenv func(string) string) *boxSettings {
 		token:       token,
 		host:        setting("GROK_BOX_BROWSER_HOST", "grok-box"),
 		port:        formatNumber(jsNumber(port)),
-		tailscale:   setting("GROK_BOX_TAILSCALE", filepath.Join(hermesHome, "orca-device/tailscale/bin/tailscale")),
-		socket:      setting("GROK_BOX_TAILSCALE_SOCKET", filepath.Join(hermesHome, "orca-device/tailscale/tailscaled.sock")),
+		tailscale:   setting("GROK_BOX_TAILSCALE", filepath.Join(paperclipHome, "orca-device/tailscale/bin/tailscale")),
+		socket:      setting("GROK_BOX_TAILSCALE_SOCKET", filepath.Join(paperclipHome, "orca-device/tailscale/tailscaled.sock")),
 		oauthID:     setting("GROK_BOX_TS_OAUTH_CLIENT_ID", ""),
 		oauthSecret: setting("GROK_BOX_TS_OAUTH_CLIENT_SECRET", ""),
-		pluginDir:   filepath.Join(hermesHome, "plugins/leon/grok_box_browser"),
-		shared:      filepath.Join(hermesHome, "grok-box-browser"),
+		sourceDir:   filepath.Join(paperclipHome, "grok-box-source"),
+		shared:      filepath.Join(paperclipHome, "grok-box-browser"),
 	}
 }
 
-// release is the installed plugin's commit and the sha256 of its box files.
+// release is the box source's commit and the sha256 of its box files.
 type release struct {
 	commit string
 	up     string
@@ -142,7 +145,8 @@ type release struct {
 }
 
 // setupCommand is the setup a bot runs in its terminal: download the pinned box files, check them,
-// run up.sh. joinKey is empty unless the box has to join the tailnet again.
+// run up.sh. GBB_HOME names the box's home for up.sh and the broker. joinKey is empty unless the box
+// has to join the tailnet again.
 func setupCommand(pinned release, token, joinKey string) string {
 	key := ""
 	if joinKey != "" {
@@ -150,8 +154,9 @@ func setupCommand(pinned release, token, joinKey string) string {
 	}
 	return strings.Join([]string{
 		"bash -euo pipefail <<'SETUP'",
-		"mkdir -p /workspace/hermes-browsers/box && cd /workspace/hermes-browsers/box",
-		"base=" + boxMirror + "/" + pinned.commit + "/grok_box_browser/box",
+		"export GBB_HOME=/workspace/paperclip-browsers",
+		"mkdir -p /workspace/paperclip-browsers/box && cd /workspace/paperclip-browsers/box",
+		"base=" + boxMirror + "/" + pinned.commit + "/" + boxPath,
 		`curl -fsSLO "$base/up.sh"; curl -fsSLO "$base/broker.mjs"`,
 		`printf '%s  up.sh\n%s  broker.mjs\n' ` + pinned.up + " " + pinned.broker + " | sha256sum -c -",
 		"umask 077; printf %s '" + token + "' > ../token" + key,
@@ -163,7 +168,7 @@ func setupCommand(pinned release, token, joinKey string) string {
 // upgradeMessage is the parent bot's message when the box runs another broker than the installed one.
 func upgradeMessage(command string) string {
 	return strings.Join([]string{
-		"Run this in your own cloud computer's terminal and reply with only its last five lines. It updates my browser service in /workspace/hermes-browsers to its current version. Don't print the token or key files.",
+		"Run this in your own cloud computer's terminal and reply with only its last five lines. It updates my browser service in /workspace/paperclip-browsers to its current version. Don't print the token or key files.",
 		"```bash",
 		command,
 		"```",
@@ -173,7 +178,7 @@ func upgradeMessage(command string) string {
 // upkeepBlock is put before a message's own text while the box is down.
 func upkeepBlock(command string) string {
 	return strings.Join([]string{
-		"[Before anything else, yourself] Hermes's browser service in this cloud computer is down. Run this in your own terminal first and include its last line in your reply. Don't print the token or key files.",
+		"[Before anything else, yourself] Paperclip's browser service in this cloud computer is down. Run this in your own terminal first and include its last line in your reply. Don't print the token or key files.",
 		"```bash",
 		command,
 		"```",
@@ -183,7 +188,7 @@ func upkeepBlock(command string) string {
 // repairMessage is the parent bot's message when only the repair is needed.
 func repairMessage(command string) string {
 	return strings.Join([]string{
-		"Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in /workspace/hermes-browsers. Don't print the token or key files.",
+		"Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in /workspace/paperclip-browsers. Don't print the token or key files.",
 		"```bash",
 		command,
 		"```",
@@ -356,22 +361,22 @@ func boxOnline(ctx context.Context, settings *boxSettings, deps boxDeps) (online
 	return false, true
 }
 
-// installedRelease is the installed plugin's commit and the sha256 of its box files, which the
-// mirror serves at that commit.
+// installedRelease is the box source's commit and the sha256 of its box files, which boxMirror
+// serves at that commit.
 func installedRelease(ctx context.Context, settings *boxSettings, deps boxDeps) (release, error) {
-	head, err := deps.exec(ctx, "git", []string{"-C", settings.pluginDir, "rev-parse", "HEAD"})
+	head, err := deps.exec(ctx, "git", []string{"-C", settings.sourceDir, "rev-parse", "HEAD"})
 	if err != nil {
 		return release{}, err
 	}
 	pinned := release{commit: handoff.TrimSpace(head)}
 	if !fullCommit.MatchString(pinned.commit) {
-		return release{}, errors.New("the leon plugin isn't installed from its mirror")
+		return release{}, errors.New("the box source isn't a git checkout")
 	}
 	for _, file := range []struct {
 		name string
 		sum  *string
 	}{{"up.sh", &pinned.up}, {"broker.mjs", &pinned.broker}} {
-		data, err := deps.readFile(filepath.Join(settings.pluginDir, "box", file.name))
+		data, err := deps.readFile(filepath.Join(settings.sourceDir, boxPath, file.name))
 		if err != nil {
 			return release{}, err
 		}
@@ -454,8 +459,8 @@ type keeperState struct {
 	UpgradeTries int    `json:"upgradeTries,omitempty"`
 }
 
-// repairStatus is repair-status.json: what the plugin tells Hermes when its browser can't reach the
-// box.
+// repairStatus is repair-status.json: what the plugin tells Paperclip when its browser can't reach
+// the box.
 type repairStatus struct {
 	RepairAt *int64  `json:"repairAt"`
 	Failures int     `json:"failures"`
@@ -505,7 +510,7 @@ func (k *boxKeeper) pause(ctx context.Context, wait time.Duration) bool {
 type boxKeeper struct {
 	stateFile string
 	log       logFunc
-	// settings reads Hermes's .env again each time, so a change there needs no restart.
+	// settings reads the settings file again each time, so a change there needs no restart.
 	settings func() *boxSettings
 	deps     boxDeps
 
@@ -553,7 +558,7 @@ func (k *boxKeeper) save(settings *boxSettings) error {
 	if err != nil {
 		return err
 	}
-	// The plugin reads this file from Hermes's side, so it keeps ordinary permissions, unlike the
+	// The plugin reads this file from its own side, so it keeps ordinary permissions, unlike the
 	// keeper's own state.
 	if err := os.MkdirAll(settings.shared, 0o777); err != nil {
 		return err
@@ -742,7 +747,7 @@ func (k *boxKeeper) repairOnRequest(ctx context.Context, settings *boxSettings, 
 	return k.save(settings)
 }
 
-// upgrade sends the setup when the box answers with another broker than the installed plugin's:
+// upgrade sends the setup when the box answers with another broker than the box source's:
 // up.sh replaces a running broker whose build differs from its broker.mjs. Nothing else brings a
 // new broker.mjs into the box while the old one keeps answering.
 func (k *boxKeeper) upgrade(ctx context.Context, settings *boxSettings, send func(ctx context.Context, bot, text string) error) error {

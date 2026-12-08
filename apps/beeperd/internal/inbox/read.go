@@ -340,7 +340,7 @@ func (ib *Inbox) DownloadAttachment(ctx context.Context, args map[string]any) (m
 		"event_id":     eventID,
 		"sender":       message.Sender.UserID,
 		"timestamp":    nil,
-		"note":         "Saved on Hermes's persistent volume; open it with your file or vision tools at this path.",
+		"note":         "Saved on the Paperclip host's persistent volume; open it with your file or vision tools at this path.",
 	}
 	if file.ContentType != nil {
 		out["content_type"] = *file.ContentType

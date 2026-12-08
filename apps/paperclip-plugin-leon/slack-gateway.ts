@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import {
   autolinear,
-  hermes22muse,
+  paperclip22muse,
   slackAlwaysReact,
   slackAsLeonGuard,
   slackAutoJoin,
@@ -559,7 +559,7 @@ export class SlackGateway {
       );
     }
 
-    if (this.config.autolinearToken && !this.isDisabled("hermes22muse")) {
+    if (this.config.autolinearToken && !this.isDisabled("paperclip22muse")) {
       this.turnsHeartbeatTimer = setInterval(() => void this.reportActiveTurns(), 60_000);
     }
   }
@@ -1210,7 +1210,7 @@ export class SlackGateway {
       return;
     }
 
-    // 4. slack_as_leon_guard: drop Hermes/autolinear posts as Leon; label Grok/Codex agent reports
+    // 4. slack_as_leon_guard: drop Paperclip's and autolinear's posts as Leon; label agent reports
     let isAgentReport = false;
     if (!this.isDisabled("slack_as_leon_guard")) {
       const decision = slackAsLeonGuard.prefilter(event, event);
@@ -1220,7 +1220,7 @@ export class SlackGateway {
       if (decision.action === "label") {
         isAgentReport = true;
         if (decision.label?.text) event.text = decision.label.text;
-        event._hermes_force_process = true;
+        event._paperclip_force_process = true;
       }
     }
 
@@ -1500,7 +1500,7 @@ export class SlackGateway {
     let followed = false;
     let imageDir: string | undefined;
     try {
-      // Optional hermes22muse Task Progress opening / routing metadata
+      // Optional paperclip22muse Task Progress opening / routing metadata
       let taskProgressInfo:
         | Awaited<ReturnType<NonNullable<SlackGatewayHooks["onStartTaskThread"]>>>
         | undefined;
@@ -1510,7 +1510,7 @@ export class SlackGateway {
         turnContext.is_top_level_follow_up = taskProgressInfo.followUp;
       }
 
-      // Build complete turn prompt preserving all Hermes context blocks
+      // Build the complete turn prompt from every context block
       const contextBlocks: string[] = [];
       const recovery = this.pendingRecoveryNote(convKey);
       if (recovery) contextBlocks.push(recovery);
@@ -1548,8 +1548,8 @@ export class SlackGateway {
         );
       }
 
-      if (!this.isDisabled("hermes22muse") && this.config.slackOwnerUserId) {
-        const guide = hermes22muse.guideForTurn(
+      if (!this.isDisabled("paperclip22muse") && this.config.slackOwnerUserId) {
+        const guide = paperclip22muse.guideForTurn(
           turnContext,
           this.config.slackOwnerUserId,
           taskProgressInfo?.existingHandoff,

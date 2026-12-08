@@ -25,7 +25,7 @@ interface Env {
   LINEAR_SYNC_SLACK_BOT_TOKEN: string;
   OPENAI_API_KEY: string;
   SLACK_LEON_USER_ID: string;
-  SLACK_HERMES_USER_ID: string;
+  SLACK_PAPERCLIP_USER_ID: string;
   SLACK_SESSION_TOKEN?: string;
   SLACK_SESSION_COOKIE?: string;
   [key: string]: unknown;
@@ -39,7 +39,7 @@ const SETTINGS = [
   "LINEAR_SYNC_ADMIN_TOKEN",
   "LINEAR_SYNC_SLACK_BOT_TOKEN",
   "SLACK_LEON_USER_ID",
-  "SLACK_HERMES_USER_ID",
+  "SLACK_PAPERCLIP_USER_ID",
   "SYNC",
 ];
 /** How long one answer of the health check is kept, so asking it often costs the services nothing. */
@@ -88,7 +88,7 @@ async function health(env: Env, now: number): Promise<Record<string, string>> {
         linear.projectStatuses(),
       ]);
       if (!team) return "no such team";
-      statuses = statusCheck([config.triggerState, config.hermesState], team.states);
+      statuses = statusCheck([config.triggerState, config.paperclipState], team.states);
       if (!projectStatuses.some((status) => status.name === config.watcherProjectStatus))
         statuses =
           statuses === "ok"
@@ -169,7 +169,7 @@ export default {
       linear,
       watchers: {
         status: config.watcherProjectStatus,
-        hermesState: config.hermesState,
+        paperclipState: config.paperclipState,
         closedStateTypes: config.closedStateTypes,
         linear,
       },
@@ -193,7 +193,7 @@ export default {
       teamKey: config.teamKey,
       state: config.triggerState,
       timeZone: config.timeZone,
-      hermesUserId: config.hermesUserId,
+      paperclipUserId: config.paperclipUserId,
     });
     return Response.json(await waker.select(source, { askWatchers: true }));
   },

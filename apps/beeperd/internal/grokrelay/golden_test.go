@@ -10,10 +10,13 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/envfile"
 )
 
-// What the relay sends to Grok and tells Hermes must stay what the TypeScript relay wrote, byte for
+// What the relay sends to Grok and tells the agent must stay what the TypeScript relay wrote, byte for
 // byte. testdata/text.json holds the output of policy.ts, grok-box.ts and inbox-backend.ts at commit
-// 296f66e for the inputs it lists, and testdata/parse-env.json what Node's util.parseEnv (v26) makes
-// of some settings files: the relay's own, and Hermes's .env.
+// 296f66e for the inputs it lists, except that the Grok box setup now sets GBB_HOME, uses
+// /workspace/paperclip-browsers and downloads the box files from apps/grok-box-browser/box of
+// leonsilicon/leonsilicon.ai.
+// testdata/parse-env.json holds what Node's util.parseEnv (v26) makes of some settings files: the
+// relay's own, and the Grok box settings file.
 
 func readTestdata(t *testing.T, name string, into any) {
 	t.Helper()

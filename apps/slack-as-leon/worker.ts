@@ -20,7 +20,7 @@ interface KVNamespace {
 interface Env {
   /** The Vite build of www/ (dist/www): this Worker's page is www/ai/leonsilicon/slack-as-leon/index.html. */
   ASSETS: Assets;
-  /** One key per post, expiring after an hour: the hourly limits (`post:` Hermes, `grok:` Grok bots, `codex:` Codex sessions). */
+  /** One key per post, expiring after an hour: the hourly limits (`post:` Paperclip, `grok:` Grok bots, `codex:` Codex sessions). */
   RATE: KVNamespace;
   SLACK_AS_LEON_MCP_TOKEN: string;
   SLACK_SESSION_TOKEN: string;
@@ -34,7 +34,7 @@ interface Env {
   SLACK_AS_LEON_CODEX_MAX_PER_HOUR?: string;
   SLACK22GROK_BOT_TOKEN?: string;
   SLACK22CODEX_BOT_TOKEN?: string;
-  SLACK_HERMES_USER_ID?: string;
+  SLACK_PAPERCLIP_USER_ID?: string;
   SLACK_PUPPET_RELAY_TEAM?: string;
   SLACK_PUPPET_CODEX_TEAM?: string;
   SLACK_PUPPET_CODEX_READ_TOKEN?: string;
@@ -70,7 +70,7 @@ function build(env: Env): (request: Request) => Promise<Response> {
       grok: env.SLACK22GROK_BOT_TOKEN ? botClient(env.SLACK22GROK_BOT_TOKEN) : undefined,
       codex: env.SLACK22CODEX_BOT_TOKEN ? botClient(env.SLACK22CODEX_BOT_TOKEN) : undefined,
     },
-    hermesUserId: env.SLACK_HERMES_USER_ID,
+    paperclipUserId: env.SLACK_PAPERCLIP_USER_ID,
     relayTeam: env.SLACK_PUPPET_RELAY_TEAM,
   });
   return createHandler(

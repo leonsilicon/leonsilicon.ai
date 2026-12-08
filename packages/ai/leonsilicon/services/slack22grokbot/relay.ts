@@ -72,7 +72,7 @@ export class GrokRelayCore {
         "outbox",
         "budget_send",
         "budget_extension",
-        "hermes_sent",
+        "paperclip_sent",
       ])
         this.store.storage.exec("DELETE FROM " + table);
       this.store.delete("relay_meta", "start");
@@ -442,7 +442,7 @@ export class GrokRelayCore {
       case "prune":
         this.store.prune("budget_send", this.now() - 86_400_000);
         this.store.prune("budget_extension", this.now() - 86_400_000);
-        this.store.trimHermes();
+        this.store.trimPaperclipSent();
         this.runtime.schedule(
           "prune",
           "",

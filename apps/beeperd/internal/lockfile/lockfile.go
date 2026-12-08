@@ -1,6 +1,6 @@
-// Package lockfile is the store's single-writer guarantee across processes. Hermes runs many
-// processes (the gateway, cron runs, dashboard chats), each of which may start the daemon; whoever
-// holds this lock is the only one that opens the crypto store.
+// Package lockfile is the store's single-writer guarantee across processes. Many processes (the
+// systemd unit, the Paperclip plugin's tool calls, an operator's commands) may start the daemon;
+// whoever holds this lock is the only one that opens the crypto store.
 package lockfile
 
 import (

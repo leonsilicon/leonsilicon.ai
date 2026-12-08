@@ -38,9 +38,9 @@ import {
 import type { WakerAsk } from "#wake";
 
 const LEON = "U0LEON00001";
-const HERMES = "U0HERMES001";
+const PAPERCLIP = "U0PAPERCLIP1";
 const BOT = "U0SYNCBOT1";
-/** Autolinear's bot, which Hermes tells what to do with a channel. */
+/** Autolinear's bot, which Paperclip tells what to do with a channel. */
 const AUTO = "U0AUTOLIN01";
 /** Linear's own Slack app, which creates and owns project channels. */
 const LINEAR_BOT = "U0LINEARBOT";
@@ -51,7 +51,7 @@ const STATES: LinearIssue["state"][] = [
   "Awaiting Date:unstarted",
   "Awaiting Start:unstarted",
   "Executing:started",
-  "Awaiting Hermes:started",
+  "Awaiting Paperclip:started",
   "Awaiting Leon:started",
   "Watching:started",
   "Done:completed",
@@ -127,7 +127,7 @@ function fakeLinear(makeChannel: MakeChannel, now: () => number = Date.now) {
         body: input.body,
         issueId: input.issueId,
         parentId: input.parentId ?? null,
-        authorName: "Hermes",
+        authorName: "Paperclip",
         authorAvatar: null,
       });
     },
@@ -285,7 +285,11 @@ function fakeSlack() {
               name: "leon",
               profile: {
                 display_name:
-                  params.user === LEON ? "Leon" : params.user === HERMES ? "Hermes" : "Someone",
+                  params.user === LEON
+                    ? "Leon"
+                    : params.user === PAPERCLIP
+                      ? "Paperclip"
+                      : "Someone",
               },
             },
           };
@@ -523,7 +527,7 @@ function fakeSlack() {
       name,
       private: true,
       archived: false,
-      members: new Set([LEON, HERMES]),
+      members: new Set([LEON, PAPERCLIP]),
       topic: "",
     };
     channels.push(c);
@@ -607,7 +611,7 @@ function setup(now = Date.UTC(2026, 10, 18, 20, 0), extra: Partial<SyncDeps> = {
   const sync = new Sync({
     config: loadConfig({
       SLACK_LEON_USER_ID: LEON,
-      SLACK_HERMES_USER_ID: HERMES,
+      SLACK_PAPERCLIP_USER_ID: PAPERCLIP,
       AUTOLINEAR_BOT_USER_ID: AUTO,
     }),
     store,
@@ -656,7 +660,7 @@ test("a new issue gets a public channel, an intro and its status section", async
   const channel = slack.channels[0]!;
   assert.equal(channel.name, "leon-380-stop-san-francisco-optometry-email-reminders");
   assert.equal(channel.private, false);
-  assert.deepEqual([...channel.members].sort(), [AUTO, BOT, HERMES, LEON].sort());
+  assert.deepEqual([...channel.members].sort(), [AUTO, BOT, PAPERCLIP, LEON].sort());
   assert.equal(channel.topic, "");
   assert.equal(slack.sectionOf(channel.id), "Awaiting Start");
   const intro = slack.posts[0]!;
@@ -667,7 +671,7 @@ test("a new issue gets a public channel, an intro and its status section", async
   assert.match(intro.text, /\*Goal\*\n\*Stop\* them\./);
   assert.match(
     intro.text,
-    new RegExp(`<@${HERMES}> LEON-380 is now Awaiting Start: please pick it up\\.`),
+    new RegExp(`<@${PAPERCLIP}> LEON-380 is now Awaiting Start: please pick it up\\.`),
   );
 
   // A redelivered webhook changes nothing.
@@ -772,14 +776,14 @@ test("comments mirror both ways, threads included, without echoing", async () =>
     body: "Need a **St. George** lead.",
     issueId: issue.id,
     parentId: null,
-    authorName: "Hermes",
+    authorName: "Paperclip",
     authorAvatar: "https://a/h.png",
   });
   await sync.run("linear", commentHook("c1"));
   const mirrored = slack.posts.at(-1)!;
   assert.deepEqual(
     [mirrored.text, mirrored.username, mirrored.thread_ts],
-    ["Need a *St. George* lead.", "Hermes", undefined],
+    ["Need a *St. George* lead.", "Paperclip", undefined],
   );
 
   // Slack → Linear: Leon answers in that message's thread.
@@ -807,7 +811,7 @@ test("comments mirror both ways, threads included, without echoing", async () =>
     body: "Thanks, updating.",
     issueId: issue.id,
     parentId: "c1",
-    authorName: "Hermes",
+    authorName: "Paperclip",
     authorAvatar: null,
   });
   await sync.run("linear", commentHook("c2"));
@@ -851,7 +855,7 @@ test("bots, system messages and unmapped channels stay out of Linear", async () 
   await sync.run("linear", issueHook("issue-9", "create"));
   const channel = slack.channels[0]!.id;
   for (const event of [
-    { type: "message", channel, ts: "1.1", bot_id: "B1", text: "[FROM HERMES] update" },
+    { type: "message", channel, ts: "1.1", bot_id: "B1", text: "[FROM PAPERCLIP] update" },
     { type: "message", channel, ts: "1.2", user: LEON, subtype: "channel_join", text: "joined" },
     {
       type: "message",
@@ -869,19 +873,19 @@ test("bots, system messages and unmapped channels stay out of Linear", async () 
 
 const eyes = (channel: string, overrides: Record<string, unknown> = {}) => ({
   type: "reaction_added",
-  user: HERMES,
+  user: PAPERCLIP,
   reaction: "eyes",
   item_user: LEON,
   item: { type: "message", channel, ts: "1794100000.000001" },
   ...overrides,
 });
 
-/** Hermes's own post, as its Slack app sends it: a bot message under its user, often in a thread. */
-const hermesSays = (channel: string, text: string, overrides: Record<string, unknown> = {}) => ({
+/** Paperclip's own post, as its Slack app sends it: a bot message under its user, often in a thread. */
+const paperclipSays = (channel: string, text: string, overrides: Record<string, unknown> = {}) => ({
   type: "message",
   channel,
-  user: HERMES,
-  bot_id: "B0HERMES01",
+  user: PAPERCLIP,
+  bot_id: "B0PAPERCLIP1",
   text,
   ts: "1794100100.000001",
   thread_ts: "1794100000.000001",
@@ -898,7 +902,7 @@ test("a Linear comment that pings Leon pings him in Slack and moves nothing", as
       body,
       issueId: issue.id,
       parentId: null,
-      authorName: "Hermes",
+      authorName: "Paperclip",
       authorAvatar: null,
     });
 
@@ -912,15 +916,15 @@ test("a Linear comment that pings Leon pings him in Slack and moves nothing", as
   assert.equal(linear.updates.length, 0);
 });
 
-test("Hermes's posts move nothing without a command, its pings to Leon included", async () => {
+test("Paperclip's posts move nothing without a command, its pings to Leon included", async () => {
   const { linear, slack, sync, clock, drain } = setup();
   const issue = linear.addIssue(9, "x", "Executing");
   await sync.run("linear", issueHook(issue.id, "create"));
   const channel = slack.channels[0]!.id;
   for (const event of [
-    hermesSays(channel, "Working on it."),
-    hermesSays(channel, `<@${LEON}> please reauthorize the connector`),
-    hermesSays(channel, `Done on my side. <@${LEON}|leon>, can you confirm?`, {
+    paperclipSays(channel, "Working on it."),
+    paperclipSays(channel, `<@${LEON}> please reauthorize the connector`),
+    paperclipSays(channel, `Done on my side. <@${LEON}|leon>, can you confirm?`, {
       ts: "3.3",
       subtype: "thread_broadcast",
     }),
@@ -929,12 +933,12 @@ test("Hermes's posts move nothing without a command, its pings to Leon included"
       subtype: "message_changed",
       channel,
       ts: "5.9",
-      message: { ts: "5.1", user: HERMES, bot_id: "B0HERMES01", text: `<@${LEON}> look` },
+      message: { ts: "5.1", user: PAPERCLIP, bot_id: "B0PAPERCLIP1", text: `<@${LEON}> look` },
     },
-    hermesSays(channel, `<@${HERMES}> note to self`),
-    hermesSays(channel, `I'll tell <@${AUTO}> later`),
-    hermesSays(channel, `<@${AUTO}> move done`, { subtype: "channel_join" }),
-    hermesSays("C-unmapped", `<@${AUTO}> move done`),
+    paperclipSays(channel, `<@${PAPERCLIP}> note to self`),
+    paperclipSays(channel, `I'll tell <@${AUTO}> later`),
+    paperclipSays(channel, `<@${AUTO}> move done`, { subtype: "channel_join" }),
+    paperclipSays("C-unmapped", `<@${AUTO}> move done`),
     {
       type: "message",
       channel,
@@ -957,7 +961,7 @@ test("Hermes's posts move nothing without a command, its pings to Leon included"
   await drain();
   assert.equal(issue.state.name, "Executing");
   assert.equal(linear.updates.length, 0);
-  assert.equal(linear.created.length, 0, "Hermes's posts aren't mirrored to Linear");
+  assert.equal(linear.created.length, 0, "Paperclip's posts aren't mirrored to Linear");
   assert.equal(slack.reactions.length, 0);
 });
 
@@ -1078,7 +1082,7 @@ test("a due time in the title sets Linear's due date and posts in #feed-linear o
   await drain();
   const feed = slack.channels.find((c) => c.name === "feed-linear")!;
   assert.equal(feed.private, false);
-  assert.deepEqual([...feed.members].sort(), [BOT, HERMES, LEON].sort());
+  assert.deepEqual([...feed.members].sort(), [BOT, PAPERCLIP, LEON].sort());
   const post = slack.posts.find((m) => m.channel === feed.id)!;
   assert.equal(
     post.text,
@@ -1249,8 +1253,8 @@ test("an open project gets a channel from Linear's Slack app, filed under Projec
   assert.equal(channel.private, false);
   assert.deepEqual(
     [...channel.members].sort(),
-    [LINEAR_BOT, LEON, HERMES].sort(),
-    "Hermes is invited; the sync's own bot stays out",
+    [LINEAR_BOT, LEON, PAPERCLIP].sort(),
+    "Paperclip is invited; the sync's own bot stays out",
   );
   assert.equal(slack.sectionOf(channel.id), "Projects");
   assert.equal(store.project(project.id)!.channelId, channel.id);
@@ -1270,7 +1274,7 @@ test("a project that already has a Linear channel is adopted, and Leon joins it"
   await sync.run("linear", projectHook(project.id));
 
   assert.equal(linear.channelRequests.length, 0);
-  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, HERMES].sort());
+  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, PAPERCLIP].sort());
   assert.equal(slack.sectionOf(channel.id), "Projects");
 });
 
@@ -1339,7 +1343,7 @@ test("a Watcher project's channel is watcher-…, filed in Watchers below Projec
   assert.equal(channel.name, "watcher-content-sponsorships");
   assert.equal(slack.sectionOf(channel.id), "Watchers");
   assert.deepEqual(slack.order(), ["Projects", "Watchers"]);
-  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, HERMES].sort());
+  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, PAPERCLIP].sort());
   assert.equal(store.project(watcher.id)!.section, "Watchers");
 
   // A redelivered webhook renames nothing.
@@ -1532,13 +1536,13 @@ test("a day's project is left to dailylinear: no channel request, no section, no
   assert.equal(linear.channelRequests.length, 0, "dailylinear asks for the day's channel");
   assert.equal(day.slackChannelId, null);
 
-  // Once dailylinear's channel exists, the sync only makes sure Leon and Hermes are in it.
+  // Once dailylinear's channel exists, the sync only makes sure Leon and Paperclip are in it.
   const channel = slack.addLinearChannel("project-2026-11-19", []);
   day.slackChannelId = channel.id;
   day.color = "#f2c94c";
   slack.stars.add(channel.id);
   await sync.run("linear", projectHook(day.id));
-  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, HERMES].sort());
+  assert.deepEqual([...channel.members].sort(), [LINEAR_BOT, LEON, PAPERCLIP].sort());
   assert.equal(store.project(day.id)!.channelId, channel.id);
   assert.deepEqual(store.projectAppearances(), [
     { channelId: channel.id, color: "#f2c94c", icon: null },
@@ -1574,13 +1578,16 @@ test("closing a day's project archives its channel", async () => {
 
 test("loadConfig needs both Slack user IDs, which have no built-in defaults", () => {
   assert.throws(
-    () => loadConfig({ SLACK_HERMES_USER_ID: HERMES }),
+    () => loadConfig({ SLACK_PAPERCLIP_USER_ID: PAPERCLIP }),
     /SLACK_LEON_USER_ID is required/,
   );
-  assert.throws(() => loadConfig({ SLACK_LEON_USER_ID: LEON }), /SLACK_HERMES_USER_ID is required/);
-  const config = loadConfig({ SLACK_LEON_USER_ID: LEON, SLACK_HERMES_USER_ID: HERMES });
+  assert.throws(
+    () => loadConfig({ SLACK_LEON_USER_ID: LEON }),
+    /SLACK_PAPERCLIP_USER_ID is required/,
+  );
+  const config = loadConfig({ SLACK_LEON_USER_ID: LEON, SLACK_PAPERCLIP_USER_ID: PAPERCLIP });
   assert.equal(config.leonUserId, LEON);
-  assert.equal(config.hermesUserId, HERMES);
+  assert.equal(config.paperclipUserId, PAPERCLIP);
 });
 
 // ── autolinear's issues ──────────────────────────────────────────────────────
@@ -1622,7 +1629,7 @@ test("autolinear's issue waits for its channel's hand-over instead of getting a 
   assert.ok(store.timer(`adopt-wait:${issue.id}`) === null, "a queued job, not a timer");
 
   await sync.adopt(adoption);
-  assert.deepEqual([...channel.members].sort(), [AUTO, BOT, HERMES, LEON].sort());
+  assert.deepEqual([...channel.members].sort(), [AUTO, BOT, PAPERCLIP, LEON].sort());
   const invites = slack.calls.filter((c) => c.method === "conversations.invite");
   assert.equal(invites.length, 1, "one invite for all three");
   assert.equal(store.issueByChannel(channel.id)?.issueId, issue.id);
@@ -1665,7 +1672,7 @@ test("an adopted reply brings its thread's first message; a project channel's me
   const project = linear.addProject("Taxes 2026", "In Progress:started");
   await sync.run("linear", projectHook(project.id, "create"));
   const projectChannel = slack.channels.find((c) => c.id === project.slackChannelId)!;
-  const root = slack.say(projectChannel.id, HERMES, "File the T4 *now* or wait for the slip?");
+  const root = slack.say(projectChannel.id, PAPERCLIP, "File the T4 *now* or wait for the slip?");
   const { issue, channel, adoption } = await autolinearIssue(t);
 
   await sync.adopt({
@@ -1680,13 +1687,13 @@ test("an adopted reply brings its thread's first message; a project channel's me
   assert.equal(
     update.description,
     "**Leon in Slack** (a DM): hi\n\n" +
-      `In reply to **Hermes** ([thread](https://leonsilicon.slack.com/archives/${projectChannel.id}/p${root.ts.replace(".", "")})):\n\n` +
+      `In reply to **Paperclip** ([thread](https://leonsilicon.slack.com/archives/${projectChannel.id}/p${root.ts.replace(".", "")})):\n\n` +
       "> File the T4 **now** or wait for the slip?",
   );
   assert.equal(slack.posts.filter((p) => p.channel === channel.id).length, 0);
 });
 
-// ── Hermes's answers ─────────────────────────────────────────────────────────
+// ── Paperclip's answers ──────────────────────────────────────────────────────
 
 const tsAt = (ms: number) => (ms / 1000).toFixed(6);
 
@@ -1704,12 +1711,15 @@ async function leonWrites(t: ReturnType<typeof setup>, channel: string, text: st
   return ts;
 }
 
-/** Hermes posts in the channel now, at the top of it. */
-const hermesPosts = (t: ReturnType<typeof setup>, channel: string, text: string) =>
-  t.sync.run("slack", hermesSays(channel, text, { ts: tsAt(t.clock.now), thread_ts: undefined }));
+/** Paperclip posts in the channel now, at the top of it. */
+const paperclipPosts = (t: ReturnType<typeof setup>, channel: string, text: string) =>
+  t.sync.run(
+    "slack",
+    paperclipSays(channel, text, { ts: tsAt(t.clock.now), thread_ts: undefined }),
+  );
 
-/** Hermes reacts to a message, then any jobs due after the settle time run. */
-async function hermesReacts(
+/** Paperclip reacts to a message, then any jobs due after the settle time run. */
+async function paperclipReacts(
   t: ReturnType<typeof setup>,
   channel: string,
   ts: string,
@@ -1730,7 +1740,7 @@ async function issueChannel(t: ReturnType<typeof setup>, status = "Awaiting Init
 const autolinearReactions = (t: ReturnType<typeof setup>, ts: string) =>
   t.slack.reactions.filter((r) => r.by === "autolinear" && r.ts === ts).map((r) => r.name);
 
-test("Hermes's 👀 files the channel under Executing and reacts on Leon's message", async () => {
+test("Paperclip's 👀 files the channel under Executing and reacts on Leon's message", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   assert.equal(t.slack.sectionOf(channel.id), "Awaiting Init");
@@ -1783,11 +1793,11 @@ test("the Linear webhook retries the automatic move reaction on the exact Slack 
   assert.deepEqual(autolinearReactions(t, parent.ts), []);
 });
 
-test("an explicit move to Executing in an edited Hermes reply is silent", async () => {
+test("an explicit move to Executing in an edited Paperclip reply is silent", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const parent = t.slack.say(channel.id, LEON, "Original message");
-  const reply = t.slack.say(channel.id, HERMES, "Working on it", { thread_ts: parent.ts });
+  const reply = t.slack.say(channel.id, PAPERCLIP, "Working on it", { thread_ts: parent.ts });
   const posts = t.slack.posts.length;
   await t.sync.run("slack", {
     type: "message",
@@ -1807,9 +1817,9 @@ test("a retried closing command archives the channel silently", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
   const text = `<@${AUTO}> move done`;
-  const { ts } = t.slack.say(channel.id, HERMES, text);
+  const { ts } = t.slack.say(channel.id, PAPERCLIP, text);
   const posts = t.slack.posts.length;
-  const job: CommandJob = { channel: channel.id, ts, text, by: "hermes" };
+  const job: CommandJob = { channel: channel.id, ts, text, by: "paperclip" };
   t.slack.failures.push(
     { who: "bot", method: "conversations.archive", code: "ratelimited" },
     { who: "leon", method: "conversations.archive", code: "ratelimited" },
@@ -1827,8 +1837,8 @@ test("a retried closing command archives the channel silently", async () => {
   assert.equal(t.store.commandMove(issue.id), null);
 });
 
-/** Hermes's command for Autolinear, at the end of a post of its own, read once the settle time has passed. */
-async function hermesCommands(
+/** Paperclip's command for Autolinear, at the end of a post of its own, read once the settle time has passed. */
+async function paperclipCommands(
   t: ReturnType<typeof setup>,
   channel: string,
   line: string,
@@ -1836,7 +1846,7 @@ async function hermesCommands(
 ) {
   const ts = tsAt(t.clock.now);
   const text = `${answer ? `${answer}\n\n` : ""}<@${AUTO}> ${line}`;
-  await t.sync.run("slack", hermesSays(channel, text, { ts, thread_ts: undefined }));
+  await t.sync.run("slack", paperclipSays(channel, text, { ts, thread_ts: undefined }));
   t.clock.now += COMMAND_SETTLE_MS;
   await t.drain();
   return ts;
@@ -1846,16 +1856,16 @@ async function hermesCommands(
 const autolinearPosts = (t: ReturnType<typeof setup>, from = 0) =>
   t.slack.posts.slice(from).filter((p) => p.user === AUTO);
 
-test("Hermes can finish without a reminder and still move the issue with a command", async () => {
+test("Paperclip can finish without a reminder and still move the issue with a command", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const thanks = await leonWrites(t, channel.id, "thanks");
-  await hermesReacts(t, channel.id, thanks, "eyes");
-  assert.equal(issue.state.name, "Executing", "👀 still shows Hermes has it");
+  await paperclipReacts(t, channel.id, thanks, "eyes");
+  assert.equal(issue.state.name, "Executing", "👀 still shows Paperclip has it");
   t.clock.now += 2000;
-  await hermesPosts(t, channel.id, "You're welcome.");
+  await paperclipPosts(t, channel.id, "You're welcome.");
   const posts = t.slack.posts.length;
-  await hermesReacts(t, channel.id, thanks);
+  await paperclipReacts(t, channel.id, thanks);
   assert.equal(issue.state.name, "Executing", "the answer alone moves nothing");
   assert.equal(channel.archived, false);
   assert.equal(t.slack.posts.length, posts);
@@ -1866,21 +1876,21 @@ test("Hermes can finish without a reminder and still move the issue with a comma
   assert.ok(!t.logs.some(([event]) => event === "unknown_job"));
 
   t.clock.now += 5000;
-  const command = await hermesCommands(t, channel.id, "move done", "Nothing left here.");
+  const command = await paperclipCommands(t, channel.id, "move done", "Nothing left here.");
   assert.equal(issue.state.name, "Done");
   assert.equal(channel.archived, true);
   assert.deepEqual(autolinearReactions(t, command), []);
   assert.equal(t.slack.posts.length, posts);
 });
 
-test("Hermes moves an issue and updates workflow details without renaming it", async () => {
+test("Paperclip moves an issue and updates workflow details without renaming it", async () => {
   let t = setup();
   let { issue, channel } = await issueChannel(t);
   let message = await leonWrites(t, channel.id, "switch me to rogers once the deal is back");
-  await hermesReacts(t, channel.id, message, "eyes");
+  await paperclipReacts(t, channel.id, message, "eyes");
   t.clock.now += 3000;
   const posts = t.slack.posts.length;
-  const command = await hermesCommands(
+  const command = await paperclipCommands(
     t,
     channel.id,
     "move watching --event “Rogers BYOD deal” --stop 2026-12-01.",
@@ -1893,43 +1903,43 @@ test("Hermes moves an issue and updates workflow details without renaming it", a
   assert.equal(t.slack.sectionOf(channel.id), "Watching");
   assert.equal(t.store.timer(`timer:${issue.id}`), DEC_1);
   assert.deepEqual(autolinearReactions(t, command), []);
-  await hermesReacts(t, channel.id, message);
+  await paperclipReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t, posts).length, 0, "the turn said what to do");
 
-  // Back where it was before Hermes's 👀, keys kept, with `move watching` alone.
+  // Back where it was before Paperclip's 👀, keys kept, with `move watching` alone.
   t.clock.now += 60_000;
   message = await leonWrites(t, channel.id, "any update?");
-  await hermesReacts(t, channel.id, message, "eyes");
+  await paperclipReacts(t, channel.id, message, "eyes");
   assert.equal(issue.state.name, "Executing");
-  await hermesCommands(t, channel.id, "move watching", "Not yet.");
+  await paperclipCommands(t, channel.id, "move watching", "Not yet.");
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { event: "Rogers BYOD deal", stop: "2026-12-01" });
 
   // Changing who is responsible keeps the task's identity.
-  await hermesCommands(t, channel.id, 'move "Watching" who="Rogers support"');
+  await paperclipCommands(t, channel.id, 'move "Watching" who="Rogers support"');
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers support" });
   assert.equal(t.store.timer(`timer:${issue.id}`), null);
-  const sameStatus = await hermesCommands(t, channel.id, 'move trigger who="Rogers billing"');
+  const sameStatus = await paperclipCommands(t, channel.id, 'move trigger who="Rogers billing"');
   assert.deepEqual(autolinearReactions(t, sameStatus), []);
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers billing" });
   assert.deepEqual(JSON.parse(t.issueMetadata.snapshot())[0].meta, { who: "Rogers billing" });
 
-  await hermesCommands(t, channel.id, 'move trigger event="Rogers deal" stop=2026-12-01');
+  await paperclipCommands(t, channel.id, 'move trigger event="Rogers deal" stop=2026-12-01');
   assert.deepEqual(issueWorkflow(issue), { event: "Rogers deal", stop: "2026-12-01" });
   assert.equal(t.store.timer(`timer:${issue.id}`), DEC_1);
 
-  await hermesCommands(t, channel.id, "move date start=2026-12-01T09:00:00-05:00");
+  await paperclipCommands(t, channel.id, "move date start=2026-12-01T09:00:00-05:00");
   assert.equal(issue.state.name, "Awaiting Date");
   assert.deepEqual(issueWorkflow(issue), { start: "2026-12-01T09:00:00-05:00" });
   assert.equal(issue.title, "testing autolinear");
   assert.equal(channel.name, "leon-427-testing-autolinear");
 
-  // Hermes can hand the issue to Leon silently.
+  // Paperclip can hand the issue to Leon silently.
   t = setup();
   ({ issue, channel } = await issueChannel(t));
   const priorPosts = t.slack.posts.length;
-  const handoff = await hermesCommands(t, channel.id, "move leon", "Plan B saves $8 a month.");
+  const handoff = await paperclipCommands(t, channel.id, "move leon", "Plan B saves $8 a month.");
   assert.equal(issue.state.name, "Awaiting Leon");
   assert.equal(t.slack.posts.length, priorPosts);
   assert.deepEqual(autolinearReactions(t, handoff), []);
@@ -1938,17 +1948,17 @@ test("Hermes moves an issue and updates workflow details without renaming it", a
 test("older wait commands also move to Watching", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  await hermesCommands(t, channel.id, 'move others who="Rogers support"');
+  await paperclipCommands(t, channel.id, 'move others who="Rogers support"');
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers support" });
-  await hermesCommands(t, channel.id, 'move "Awaiting Listener" event=deal stop=2026-12-01');
+  await paperclipCommands(t, channel.id, 'move "Awaiting Listener" event=deal stop=2026-12-01');
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { event: "deal", stop: "2026-12-01" });
   // Watching was Awaiting Trigger until 2026-11-28.
-  await hermesCommands(t, channel.id, 'move "Awaiting Trigger" who="Rogers billing"');
+  await paperclipCommands(t, channel.id, 'move "Awaiting Trigger" who="Rogers billing"');
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { who: "Rogers billing" });
-  await hermesCommands(t, channel.id, "move watch event=deal stop=2026-12-01");
+  await paperclipCommands(t, channel.id, "move watch event=deal stop=2026-12-01");
   assert.equal(issue.state.name, "Watching");
   assert.deepEqual(issueWorkflow(issue), { event: "deal", stop: "2026-12-01" });
 });
@@ -1956,9 +1966,9 @@ test("older wait commands also move to Watching", async () => {
 test("a watching command requires an external response or a complete timed event", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  await hermesCommands(t, channel.id, "move watching");
+  await paperclipCommands(t, channel.id, "move watching");
   assert.match(autolinearPosts(t).at(-1)!.text, /needs `--who` or both `--event` and `--stop`/);
-  await hermesCommands(t, channel.id, "move trigger who=Rogers event=deal stop=2026-12-01");
+  await paperclipCommands(t, channel.id, "move trigger who=Rogers event=deal stop=2026-12-01");
   assert.match(
     autolinearPosts(t).at(-1)!.text,
     /accepts either `--who` or both `--event` and `--stop`/,
@@ -1967,7 +1977,7 @@ test("a watching command requires an external response or a complete timed event
   assert.deepEqual(issueWorkflow(issue), {});
 });
 
-test("stay keeps the status, and a command in an edit is read once Hermes stops editing, once", async () => {
+test("stay keeps the status, and a command in an edit is read once Paperclip stops editing, once", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Watching");
   const message = await leonWrites(t, channel.id, "how's the migration going?");
@@ -1978,9 +1988,9 @@ test("stay keeps the status, and a command in an edit is read once Hermes stops 
     subtype: "message_changed",
     channel: channel.id,
     ts: tsAt(t.clock.now + 1),
-    message: { ts, user: HERMES, bot_id: "B0HERMES01", text },
+    message: { ts, user: PAPERCLIP, bot_id: "B0PAPERCLIP1", text },
   });
-  await t.sync.run("slack", hermesSays(channel.id, "Halfway", { ts, thread_ts: undefined }));
+  await t.sync.run("slack", paperclipSays(channel.id, "Halfway", { ts, thread_ts: undefined }));
   t.clock.now += 1000;
   await t.sync.run("slack", edit(`Halfway there.\n<@${AUTO}> st`));
   t.clock.now += 1000;
@@ -1999,7 +2009,7 @@ test("stay keeps the status, and a command in an edit is read once Hermes stops 
   t.clock.now += COMMAND_SETTLE_MS;
   await t.drain();
   assert.equal(issue.state.name, "Watching");
-  await hermesReacts(t, channel.id, message);
+  await paperclipReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t).length, 0);
 });
 
@@ -2014,7 +2024,7 @@ for (const layout of ["legacy text", "Slack blocks"]) {
       t.clock.now += 1000;
       const revision = tsAt(t.clock.now);
       const sections = layout === "legacy text" ? ["*Task progress*", reports] : [reports];
-      if (answer) sections.push(`*Update from Hermes*\n${answer}`);
+      if (answer) sections.push(`*Update from Paperclip*\n${answer}`);
       if (continuation) sections.push(continuation);
       const text = sections.filter(Boolean).join("\n\n");
       const section = (body: string) => ({
@@ -2028,13 +2038,13 @@ for (const layout of ["legacy text", "Slack blocks"]) {
         ts: revision,
         message: {
           ts,
-          user: HERMES,
+          user: PAPERCLIP,
           text: layout === "Slack blocks" ? text.replace(/\n+/g, " ") : text,
           ...(layout === "Slack blocks" && {
             blocks: [
               {
                 type: "rich_text",
-                block_id: `hermes-task-progress/${answer ? "answer/" : ""}${revision}`,
+                block_id: `paperclip-task-progress/${answer ? "answer/" : ""}${revision}`,
               },
               ...sections.filter(Boolean).map(section),
             ],
@@ -2047,7 +2057,7 @@ for (const layout of ["legacy text", "Slack blocks"]) {
     const assigned = `The report is being checked.\n<@${AUTO}> move executing`;
     const first = edit(assigned);
     await t.sync.run("slack", first);
-    await hermesReacts(t, channel.id, source);
+    await paperclipReacts(t, channel.id, source);
     assert.equal(issue.state.name, "Executing");
     assert.equal(autolinearPosts(t).length, 0, "the answer already gave a command");
     const updates = t.linear.updates.length;
@@ -2066,9 +2076,9 @@ for (const layout of ["legacy text", "Slack blocks"]) {
         channel: channel.id,
         ts: tsAt(t.clock.now + 1),
         thread_ts: ts,
-        user: HERMES,
+        user: PAPERCLIP,
         text: `I found the old command:\n<@${AUTO}> move done`,
-        blocks: [{ block_id: "hermes-task-progress-note/example" }],
+        blocks: [{ block_id: "paperclip-task-progress-note/example" }],
       });
       t.clock.now += COMMAND_SETTLE_MS;
       await t.drain();
@@ -2098,35 +2108,35 @@ test("a command that doesn't work is answered under it, and reminders stop after
   const message = await leonWrites(t, channel.id, "remind me about rogers");
   const posts = t.slack.posts.length;
   t.clock.now += 2000;
-  const lion = await hermesCommands(t, channel.id, "move lion");
+  const lion = await paperclipCommands(t, channel.id, "move lion");
   const [answer] = autolinearPosts(t, posts);
   assert.equal(answer!.thread_ts, lion);
   assert.ok(
     answer!.text.startsWith(
-      `<@${HERMES}> I couldn't do that: no status is called "lion"; use one of Awaiting Init,`,
+      `<@${PAPERCLIP}> I couldn't do that: no status is called "lion"; use one of Awaiting Init,`,
     ),
     answer!.text,
   );
   assert.equal(issue.state.name, "Awaiting Init");
   // The turn ending adds no message to the command error.
-  await hermesReacts(t, channel.id, message);
+  await paperclipReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t, posts).length, 1);
 
-  await hermesCommands(t, channel.id, "move trigger event=deal");
+  await paperclipCommands(t, channel.id, "move trigger event=deal");
   assert.equal(
     autolinearPosts(t, posts).at(-1)!.text.split("\n")[0],
-    `<@${HERMES}> I couldn't do that: *Watching* needs \`--stop\`.`,
+    `<@${PAPERCLIP}> I couldn't do that: *Watching* needs \`--stop\`.`,
   );
   assert.equal(autolinearPosts(t, posts).length, MAX_REMINDERS);
 
   // The limit is reached: Leon is told, once, and Autolinear stops asking.
-  await hermesCommands(t, channel.id, "move date start=tomorrow");
-  await hermesCommands(t, channel.id, "frobnicate");
+  await paperclipCommands(t, channel.id, "move date start=tomorrow");
+  await paperclipCommands(t, channel.id, "frobnicate");
   const told = autolinearPosts(t, posts).slice(MAX_REMINDERS);
   assert.deepEqual(
     told.map((p) => p.text),
     [
-      `<@${LEON}> Hermes still hasn't told me what to do with LEON-427 after ${MAX_REMINDERS} reminders, so it stays *Awaiting Init*.`,
+      `<@${LEON}> Paperclip still hasn't told me what to do with LEON-427 after ${MAX_REMINDERS} reminders, so it stays *Awaiting Init*.`,
     ],
   );
   assert.equal(issue.state.name, "Awaiting Init");
@@ -2134,7 +2144,7 @@ test("a command that doesn't work is answered under it, and reminders stop after
   // Leon writing again starts the count over.
   t.clock.now += 60_000;
   await leonWrites(t, channel.id, "hello?");
-  const retry = await hermesCommands(t, channel.id, "move lion");
+  const retry = await paperclipCommands(t, channel.id, "move lion");
   assert.equal(autolinearPosts(t, posts).at(-1)!.thread_ts, retry);
 });
 
@@ -2142,7 +2152,7 @@ test("a turn the gateway stopped running gets a reminder; one that ends or is re
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const question = await leonWrites(t, channel.id, "is keto bad for my cholesterol?");
-  await hermesReacts(t, channel.id, question, "eyes");
+  await paperclipReacts(t, channel.id, question, "eyes");
   const posts = t.slack.posts.length;
 
   // The gateway reports a turn running here about every minute: the timer keeps moving on.
@@ -2163,7 +2173,7 @@ test("a turn the gateway stopped running gets a reminder; one that ends or is re
   assert.equal(more.length, 0);
   assert.ok(
     reminder!.text.startsWith(
-      `<@${HERMES}> Your turn on <https://app.slack.com/archives/${channel.id}/p${question.replace(".", "")}|this message> never ended: no :white_check_mark: or :x:, and your gateway hasn't been running a turn here for 5 minutes, so it was most likely cut off.`,
+      `<@${PAPERCLIP}> Your turn on <https://app.slack.com/archives/${channel.id}/p${question.replace(".", "")}|this message> never ended: no :white_check_mark: or :x:, and your gateway hasn't been running a turn here for 5 minutes, so it was most likely cut off.`,
     ),
     reminder!.text,
   );
@@ -2174,11 +2184,11 @@ test("a turn the gateway stopped running gets a reminder; one that ends or is re
   await t.drain();
   assert.equal(autolinearPosts(t, posts).length, 1, "once per turn");
 
-  // Hermes's turn on the reminder ends with a command: nothing more is owed.
-  await hermesReacts(t, channel.id, reminder!.ts, "eyes");
+  // Paperclip's turn on the reminder ends with a command: nothing more is owed.
+  await paperclipReacts(t, channel.id, reminder!.ts, "eyes");
   t.clock.now += 3000;
-  await hermesCommands(t, channel.id, "move leon", "Here's what Muse found.");
-  await hermesReacts(t, channel.id, reminder!.ts);
+  await paperclipCommands(t, channel.id, "move leon", "Here's what Muse found.");
+  await paperclipReacts(t, channel.id, reminder!.ts);
   t.clock.now += 2 * STUCK_MS;
   await t.drain();
   assert.equal(issue.state.name, "Awaiting Leon");
@@ -2192,7 +2202,7 @@ test("a gateway that stopped reporting its turns gets no reminder; the lease dec
   const { issue, channel } = await issueChannel(t);
   await t.sync.run("turns", { channels: [] });
   const question = await leonWrites(t, channel.id, "submit the helpdesk request");
-  await hermesReacts(t, channel.id, question, "eyes");
+  await paperclipReacts(t, channel.id, question, "eyes");
   const posts = t.slack.posts.length;
   t.clock.now += STUCK_MS;
   await t.drain();
@@ -2208,10 +2218,10 @@ test("a turn that ends, or that Leon wrote after, is never overdue", async () =>
   const t = setup();
   const { channel } = await issueChannel(t);
   const first = await leonWrites(t, channel.id, "log my lunch");
-  await hermesReacts(t, channel.id, first, "eyes");
+  await paperclipReacts(t, channel.id, first, "eyes");
   t.clock.now += 3000;
-  await hermesCommands(t, channel.id, "move done", "Logged.");
-  await hermesReacts(t, channel.id, first);
+  await paperclipCommands(t, channel.id, "move done", "Logged.");
+  await paperclipReacts(t, channel.id, first);
   t.clock.now += 2 * STUCK_MS;
   await t.drain();
   assert.equal(autolinearPosts(t).length, 0, "the turn ended");
@@ -2219,7 +2229,7 @@ test("a turn that ends, or that Leon wrote after, is never overdue", async () =>
   const t2 = setup();
   const other = await issueChannel(t2);
   const older = await leonWrites(t2, other.channel.id, "book the dentist");
-  await hermesReacts(t2, other.channel.id, older, "eyes");
+  await paperclipReacts(t2, other.channel.id, older, "eyes");
   t2.clock.now += 1000;
   await leonWrites(t2, other.channel.id, "actually, next week");
   t2.clock.now += 2 * STUCK_MS;
@@ -2227,11 +2237,11 @@ test("a turn that ends, or that Leon wrote after, is never overdue", async () =>
   assert.equal(autolinearPosts(t2).length, 0, "his newer message's turn counts");
 });
 
-test("Muse's unread answer gets Hermes asked in the handoff's thread", async () => {
+test("Muse's unread answer gets Paperclip asked in the handoff's thread", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const question = await leonWrites(t, channel.id, "is keto bad for my cholesterol?");
-  await hermesReacts(t, channel.id, question, "eyes");
+  await paperclipReacts(t, channel.id, question, "eyes");
   const handoff = "a65e4fb8-2606-50ee-9c8c-79817beda442";
   const answer = readMuseAnswer({
     channel: channel.id,
@@ -2246,7 +2256,7 @@ test("Muse's unread answer gets Hermes asked in the handoff's thread", async () 
   assert.equal(ask!.thread_ts, question, "in the handoff's thread");
   assert.ok(
     ask!.text.startsWith(
-      `<@${HERMES}> Muse answered handoff \`${handoff}\` (https://muse.ai/thread/${handoff}), but none of your turns has read the answer`,
+      `<@${PAPERCLIP}> Muse answered handoff \`${handoff}\` (https://muse.ai/thread/${handoff}), but none of your turns has read the answer`,
     ),
     ask!.text,
   );
@@ -2258,7 +2268,7 @@ test("Muse's unread answer gets Hermes asked in the handoff's thread", async () 
   await t.sync.run("muse-answer", answer);
   const last = autolinearPosts(t, posts).at(-1)!;
   assert.ok(
-    last.text.startsWith(`<@${LEON}> Hermes still hasn't told me what to do with LEON-427`),
+    last.text.startsWith(`<@${LEON}> Paperclip still hasn't told me what to do with LEON-427`),
   );
   assert.equal(issue.state.name, "Executing");
 
@@ -2290,13 +2300,13 @@ test("a failed turn leaves the issue in Executing without a reminder", async () 
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const message = await leonWrites(t, channel.id, "book the dentist");
-  await hermesReacts(t, channel.id, message, "eyes");
-  await hermesReacts(t, channel.id, message, "x");
+  await paperclipReacts(t, channel.id, message, "eyes");
+  await paperclipReacts(t, channel.id, message, "x");
   assert.equal(issue.state.name, "Executing");
   assert.equal(autolinearPosts(t).length, 0);
 });
 
-test("Leon's message that never reached Hermes is handed to it once the gateway reports again", async () => {
+test("Leon's message that never reached Paperclip is handed to it once the gateway reports again", async () => {
   // LEON-494, 2026-11-26: "mark as done" at 12:02 ET came while the gateway was down for 20
   // minutes; Slack never sent it again, so nothing answered it.
   const t = setup();
@@ -2324,7 +2334,7 @@ test("Leon's message that never reached Hermes is handed to it once the gateway 
   assert.equal(handoff!.thread_ts, undefined, "at the top of the channel");
   assert.ok(
     handoff!.text.startsWith(
-      `<@${HERMES}> Leon wrote <https://app.slack.com/archives/${channel.id}/p${message.replace(".", "")}|this message> here 21 minutes ago, and it never reached you:`,
+      `<@${PAPERCLIP}> Leon wrote <https://app.slack.com/archives/${channel.id}/p${message.replace(".", "")}|this message> here 21 minutes ago, and it never reached you:`,
     ),
     handoff!.text,
   );
@@ -2335,12 +2345,12 @@ test("Leon's message that never reached Hermes is handed to it once the gateway 
   assert.equal(autolinearPosts(t, posts).length, 1);
 });
 
-test("a message Hermes took up, a thread reply and a command aren't handed over", async () => {
+test("a message Paperclip took up, a thread reply and a command aren't handed over", async () => {
   const t = setup();
   const { channel } = await issueChannel(t);
   await t.sync.run("turns", { channels: [] });
   const seen = await leonWrites(t, channel.id, "log my lunch");
-  await hermesReacts(t, channel.id, seen, "eyes");
+  await paperclipReacts(t, channel.id, seen, "eyes");
   t.clock.now += 1000;
   await t.sync.run("slack", {
     type: "message",
@@ -2360,7 +2370,7 @@ test("a message Hermes took up, a thread reply and a command aren't handed over"
   assert.equal(autolinearPosts(t).filter((p) => p.text.includes("never reached you")).length, 0);
 });
 
-test("of two messages that never reached Hermes, the newer is handed over", async () => {
+test("of two messages that never reached Paperclip, the newer is handed over", async () => {
   const t = setup();
   const { channel } = await issueChannel(t);
   await t.sync.run("turns", { channels: [] });
@@ -2378,40 +2388,32 @@ test("of two messages that never reached Hermes, the newer is handed over", asyn
   assert.ok(handoffs[0]!.text.includes("anything else he wrote here"));
 });
 
-test("Autolinear rejects a handoff to Hermes without changing the issue", async () => {
+test("Autolinear rejects a handoff to Paperclip without changing the issue", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
   const posts = t.slack.posts.length;
-  const ts = await hermesCommands(t, channel.id, "move hermes", "I'll pick this up next.");
+  const ts = await paperclipCommands(t, channel.id, "move paperclip", "I'll pick this up next.");
   const [reply] = t.slack.posts.slice(posts);
   assert.equal(t.slack.posts.length, posts + 1);
   assert.equal(reply!.user, AUTO);
   assert.equal(reply!.thread_ts, ts);
-  assert.match(reply!.text, /Awaiting Hermes is only available in Linear/);
+  assert.match(reply!.text, /Awaiting Paperclip is only available in Linear/);
   assert.equal(issue.state.name, "Executing");
   assert.equal(t.linear.updates.length, 0);
 
-  await hermesCommands(t, channel.id, "move executing", "I handed this off.");
+  await paperclipCommands(t, channel.id, "move executing", "I handed this off.");
   assert.equal(issue.state.name, "Executing");
   assert.equal(t.slack.posts.length, posts + 1);
 });
 
-test("a queued continuation from an earlier deployment is discarded", async () => {
-  const t = setup();
-  const { channel } = await issueChannel(t, "Awaiting Hermes");
-  const posts = t.slack.posts.length;
-  await t.sync.run("resume-hermes", { channel: channel.id, ts: "1794000000.000001" });
-  assert.equal(t.slack.posts.length, posts);
-});
-
-test("a handoff in Linear pings Hermes and starts Executing when Hermes takes it up", async () => {
+test("a handoff in Linear pings Paperclip and starts Executing when Paperclip takes it up", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
-  issue.state = state("Awaiting Hermes");
+  issue.state = state("Awaiting Paperclip");
   await t.sync.run("linear", issueHook(issue.id));
   const ping = t.slack.posts.at(-1)!;
   assert.equal(ping.user, BOT);
-  assert.ok(ping.text.includes(`<@${HERMES}>`));
+  assert.ok(ping.text.includes(`<@${PAPERCLIP}>`));
   await t.sync.run(
     "slack",
     eyes(channel.id, {
@@ -2424,14 +2426,14 @@ test("a handoff in Linear pings Hermes and starts Executing when Hermes takes it
   assert.deepEqual(autolinearReactions(t, ping.ts), ["gear"]);
 });
 
-test("Hermes can finish its turn on a bot's ping without a reminder", async () => {
+test("Paperclip can finish its turn on a bot's ping without a reminder", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Awaiting Date");
-  // slack22linear pings Hermes when the issue's start comes (Awaiting Start).
+  // slack22linear pings Paperclip when the issue's start comes (Awaiting Start).
   issue.state = state("Awaiting Start");
   await t.sync.run("linear", issueHook(issue.id));
   const ping = t.slack.posts.at(-1)!;
-  assert.ok(ping.text.includes(`<@${HERMES}>`));
+  assert.ok(ping.text.includes(`<@${PAPERCLIP}>`));
   t.clock.now += 60_000;
   await t.sync.run(
     "slack",
@@ -2465,10 +2467,10 @@ test("Leon's /autolinear moves the issue and answers him privately", async () =>
   assert.deepEqual(t.responses, [
     { url: "https://hooks.slack.com/commands/1", text: "LEON-427 is now *Watching*." },
   ]);
-  // Hermes's reply adds no public acknowledgement of Leon's command.
+  // Paperclip's reply adds no public acknowledgement of Leon's command.
   t.clock.now += 2000;
-  await hermesPosts(t, channel.id, "Okay.");
-  await hermesReacts(t, channel.id, message);
+  await paperclipPosts(t, channel.id, "Okay.");
+  await paperclipReacts(t, channel.id, message);
   assert.equal(autolinearPosts(t).length, 0);
 
   await t.sync.run("command", slash("move nowhere", channel.id, 2));
@@ -2485,7 +2487,7 @@ test("Autolinear's bot is invited when it isn't in an older channel", async () =
   const t = setup();
   const { channel } = await issueChannel(t);
   channel.members.delete(AUTO);
-  await hermesCommands(t, channel.id, "move nowhere");
+  await paperclipCommands(t, channel.id, "move nowhere");
   assert.ok(channel.members.has(AUTO));
   assert.equal(autolinearPosts(t).length, 1);
 });
@@ -2521,7 +2523,7 @@ test("Executing is a lease: once nothing works on an issue, it goes to Leon", as
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const question = await leonWrites(t, channel.id, "is keto bad for my cholesterol?");
-  await hermesReacts(t, channel.id, question, "eyes");
+  await paperclipReacts(t, channel.id, question, "eyes");
   assert.equal(issue.state.name, "Executing");
 
   // A turn the gateway reports running holds the issue, however long it takes.
@@ -2568,17 +2570,17 @@ test("agents' posts and `move executing --until` hold the lease; Autolinear's po
   const t = setup();
   const { issue, channel } = await issueChannel(t);
   const ask = await leonWrites(t, channel.id, "post my keyboard on marketplaces");
-  await hermesReacts(t, channel.id, ask, "eyes");
+  await paperclipReacts(t, channel.id, ask, "eyes");
   t.clock.now += 3000;
-  const command = await hermesCommands(
+  const command = await paperclipCommands(
     t,
     channel.id,
     "move executing --until 3h",
     "Grok is checking prices.",
   );
-  await hermesReacts(t, channel.id, ask);
+  await paperclipReacts(t, channel.id, ask);
   const lease = t.store.timer(`lease:${issue.id}`)!;
-  assert.equal(lease, t.clock.now - ANSWER_SETTLE_MS + 3 * 3600_000, "as long as Hermes said");
+  assert.equal(lease, t.clock.now - ANSWER_SETTLE_MS + 3 * 3600_000, "as long as Paperclip said");
 
   t.clock.now = lease - 60_000;
   await t.drain();
@@ -2620,7 +2622,7 @@ test("agents' posts and `move executing --until` hold the lease; Autolinear's po
   // A bare `move executing` holds for an hour.
   const t2 = setup();
   const other = await issueChannel(t2);
-  await hermesCommands(t2, other.channel.id, "move executing", "Handed to Codex.");
+  await paperclipCommands(t2, other.channel.id, "move executing", "Handed to Codex.");
   assert.equal(other.issue.state.name, "Executing");
   assert.equal(t2.store.timer(`lease:${other.issue.id}`), t2.clock.now + EXECUTING_MS);
 });
@@ -2628,7 +2630,7 @@ test("agents' posts and `move executing --until` hold the lease; Autolinear's po
 test("lease expiry retries the reaction on the edited progress card without posting to Slack", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t);
-  const { ts } = t.slack.say(channel.id, HERMES, "*Task progress*", { ts: tsAt(t.clock.now) });
+  const { ts } = t.slack.say(channel.id, PAPERCLIP, "*Task progress*", { ts: tsAt(t.clock.now) });
   t.clock.now += 1000;
   const revision = tsAt(t.clock.now);
   await t.sync.run("slack", {
@@ -2637,8 +2639,8 @@ test("lease expiry retries the reaction on the edited progress card without post
     channel: channel.id,
     message: {
       ts,
-      user: HERMES,
-      text: `*Task progress*\n\n*Update from Hermes*\n<@${AUTO}> move executing --until 45m`,
+      user: PAPERCLIP,
+      text: `*Task progress*\n\n*Update from Paperclip*\n<@${AUTO}> move executing --until 45m`,
       edited: { ts: revision },
     },
   });
@@ -2672,22 +2674,22 @@ test("lease expiry retries the reaction on the edited progress card without post
 test("`--until` must be soon and goes with Executing only", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Executing");
-  await hermesCommands(t, channel.id, "move executing --until 25h");
-  await hermesCommands(t, channel.id, "move done --until 2h");
+  await paperclipCommands(t, channel.id, "move executing --until 25h");
+  await paperclipCommands(t, channel.id, "move done --until 2h");
   const [far, wrong] = autolinearPosts(t);
   assert.ok(far!.text.includes("`--until` can be at most 24 hours away"), far!.text);
   assert.ok(wrong!.text.includes("`--until` goes with *Executing* only"), wrong!.text);
   assert.equal(issue.state.name, "Executing");
 });
 
-test("stay after Hermes's 👀 goes back to the wait before it; with none, it's refused", async () => {
+test("stay after Paperclip's 👀 goes back to the wait before it; with none, it's refused", async () => {
   const t = setup();
   const { issue, channel } = await issueChannel(t, "Awaiting Leon");
   const note = await leonWrites(t, channel.id, "always send conclusions in the main thread");
-  await hermesReacts(t, channel.id, note, "eyes");
+  await paperclipReacts(t, channel.id, note, "eyes");
   assert.equal(issue.state.name, "Executing");
   t.clock.now += 3000;
-  await hermesCommands(t, channel.id, "stay", "Understood. Saved as a standing rule.");
+  await paperclipCommands(t, channel.id, "stay", "Understood. Saved as a standing rule.");
   assert.equal(issue.state.name, "Awaiting Leon", "back where it was before the 👀");
   assert.equal(autolinearPosts(t).length, 0);
   assert.equal(t.store.timer(`lease:${issue.id}`), null);
@@ -2696,9 +2698,9 @@ test("stay after Hermes's 👀 goes back to the wait before it; with none, it's 
   const t2 = setup();
   const fresh = await issueChannel(t2);
   const ask = await leonWrites(t2, fresh.channel.id, "forward this email");
-  await hermesReacts(t2, fresh.channel.id, ask, "eyes");
+  await paperclipReacts(t2, fresh.channel.id, ask, "eyes");
   t2.clock.now += 3000;
-  await hermesCommands(t2, fresh.channel.id, "stay");
+  await paperclipCommands(t2, fresh.channel.id, "stay");
   assert.equal(fresh.issue.state.name, "Executing");
   const [why] = autolinearPosts(t2);
   assert.ok(why!.text.includes("(it was *Awaiting Init* before your :eyes:)"), why!.text);
@@ -2732,7 +2734,7 @@ const wakerAsk = (n: number, watcherId: string, guess: string | null = "new"): W
     ts: `1794000500.00000${n}`,
     threadTs: null,
     name: "feed-gmail",
-    text: `<@${HERMES}> *New email* from Meta <noreply@meta.example>\nYour payout account update ${n}, cc <@${LEON}> <!channel>`,
+    text: `<@${PAPERCLIP}> *New email* from Meta <noreply@meta.example>\nYour payout account update ${n}, cc <@${LEON}> <!channel>`,
     files: [],
   },
   permalink: `https://leonsilicon.slack.com/archives/C0FEEDGMAIL/p179400050000000${n}`,
@@ -2749,14 +2751,14 @@ function watcherChannel() {
       },
     },
   });
-  const channel = t.slack.addLinearChannel("watcher-meta-payout-migration", [LEON, HERMES]);
+  const channel = t.slack.addLinearChannel("watcher-meta-payout-migration", [LEON, PAPERCLIP]);
   const watcher = t.linear.addProject("Meta payout migration", "Watcher:backlog");
   watcher.slackChannelId = channel.id;
   const wakerPosts = () => t.slack.posts.filter((p) => p.channel === channel.id && p.by === "bot");
-  /** Hermes answers at the top of the watcher's channel; the sync reads it once it settles. */
-  const hermesAnswers = async (text: string) => {
+  /** Paperclip answers at the top of the watcher's channel; the sync reads it once it settles. */
+  const paperclipAnswers = async (text: string) => {
     t.clock.now += 1_000;
-    await hermesPosts(t, channel.id, text);
+    await paperclipPosts(t, channel.id, text);
     t.clock.now += COMMAND_SETTLE_MS;
     await t.drain();
   };
@@ -2766,7 +2768,7 @@ function watcherChannel() {
     watcher,
     answers,
     wakerPosts,
-    hermesAnswers,
+    paperclipAnswers,
     failWith: (value: string | null) => {
       problem = value;
     },
@@ -2785,7 +2787,7 @@ test("the Waker asks a watcher one question at a time in its channel, and acts o
   const [question, ...queued] = t.wakerPosts();
   assert.deepEqual(queued, []);
   assert.equal(question!.username, "Waker");
-  assert.ok(question!.text.startsWith(`<@${HERMES}> Is this message for this watcher?`));
+  assert.ok(question!.text.startsWith(`<@${PAPERCLIP}> Is this message for this watcher?`));
   assert.ok(
     question!.text.includes(`<${wakerAsk(1, t.watcher.id).permalink}|The message in #feed-gmail>`),
   );
@@ -2796,7 +2798,7 @@ test("the Waker asks a watcher one question at a time in its channel, and acts o
   assert.match(question!.text, /`@Waker wake`/);
   assert.match(question!.text, /`@Waker skip`/);
 
-  await t.hermesAnswers("Yes: this is Meta answering our payout case.\n\n@Waker wake");
+  await t.paperclipAnswers("Yes: this is Meta answering our payout case.\n\n@Waker wake");
   assert.deepEqual(t.answers, [
     {
       ask: wakerAsk(1, t.watcher.id),
@@ -2808,7 +2810,7 @@ test("the Waker asks a watcher one question at a time in its channel, and acts o
   assert.match(second.text, /My best guess is a follow-up in LEON-700\./);
   assert.match(second.text, /`@Waker wake LEON-700`/);
 
-  await t.hermesAnswers("It's the same case.\n*@Waker* wake leon-700.");
+  await t.paperclipAnswers("It's the same case.\n*@Waker* wake leon-700.");
   assert.deepEqual(t.answers[1]!.reply, { case: "LEON-700", note: "It's the same case." });
   assert.equal(t.wakerPosts().length, 2);
   assert.equal(t.store.openWakerAsk(t.channel.id), null);
@@ -2819,18 +2821,18 @@ test("the Waker asks again for an answer it can't read or carry out, then gives 
   await t.sync.run("linear", projectHook(t.watcher.id));
   await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id));
 
-  await t.hermesAnswers("Not sure.\n@Waker maybe");
+  await t.paperclipAnswers("Not sure.\n@Waker maybe");
   assert.match(t.wakerPosts()[1]!.text, /I couldn't read that: `maybe` isn't an answer/);
   assert.deepEqual(t.answers, []);
 
   t.failWith("LEON-9 isn't an open case of this watcher");
-  await t.hermesAnswers("@Waker wake LEON-9");
+  await t.paperclipAnswers("@Waker wake LEON-9");
   assert.match(
     t.wakerPosts()[2]!.text,
     /I couldn't do that: LEON-9 isn't an open case of this watcher\./,
   );
 
-  await t.hermesAnswers("@Waker wake LEON-9");
+  await t.paperclipAnswers("@Waker wake LEON-9");
   assert.equal(t.wakerPosts().length, 3);
   assert.ok(t.logs.some(([event]) => event === "waker_gave_up"));
   assert.equal(t.store.openWakerAsk(t.channel.id), null);
@@ -2842,11 +2844,11 @@ test("a turn that ends without an answer gets one reminder, `skip` asks nothing 
   await t.sync.run("waker-ask", wakerAsk(1, t.watcher.id));
   const question = t.wakerPosts()[0]!;
 
-  // Hermes's ✅ on the question, with no `@Waker` line since it.
-  await hermesReacts(t, t.channel.id, question.ts);
+  // Paperclip's ✅ on the question, with no `@Waker` line since it.
+  await paperclipReacts(t, t.channel.id, question.ts);
   assert.match(t.wakerPosts()[1]!.text, /I didn't find your answer to my question\./);
 
-  await t.hermesAnswers("Not about Meta payouts: a different Meta product.\n@Waker skip");
+  await t.paperclipAnswers("Not about Meta payouts: a different Meta product.\n@Waker skip");
   assert.deepEqual(t.answers, []);
   assert.ok(
     t.logs.some(([event, fields]) => event === "waker_answered" && fields?.answer === "skip"),
@@ -2859,7 +2861,7 @@ test("a turn that ends without an answer gets one reminder, `skip` asks nothing 
   assert.ok(t.logs.some(([event]) => event === "waker_ask_expired"));
   assert.equal(t.store.openWakerAsk(t.channel.id), null);
   // A line written after the question expired answers nothing.
-  await t.hermesAnswers("@Waker wake");
+  await t.paperclipAnswers("@Waker wake");
   assert.deepEqual(t.answers, []);
 });
 

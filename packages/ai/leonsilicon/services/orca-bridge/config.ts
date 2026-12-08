@@ -12,15 +12,15 @@ export interface OrcaBridgeConfig {
   workingDirectory: string;
   /** Saved Orca environments `--environment` may name; without one, calls go to this machine's Orca. */
   environments: readonly string[];
-  /** Longest a single call may take: stays under Hermes Cloud's 180 s MCP timeout. */
+  /** Longest a single call may take: stays under the agent's 180 s MCP timeout. */
   maxCallMs: number;
   /** Environment for orca-mcp's tools (ORCA_MCP_ROOTS, ORCA_MCP_CLIENT, ORCA_BIN). */
   env: NodeJS.ProcessEnv;
   /**
-   * Where these tools run: on the mini (this bridge, the default), or on Hermes Cloud's own Orca
-   * device (`@-/ai.leonsilicon.services.orcahermes-device`), which reaches both Macs directly.
+   * Where these tools run: on the mini (this bridge, the default), or on the Paperclip host's own
+   * Orca device (`@-/ai.leonsilicon.services.orca-device`), which reaches both Macs directly.
    */
-  host?: "mini" | "hermes-cloud";
+  host?: "mini" | "paperclip-host";
 }
 
 export const DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca";
@@ -41,6 +41,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): OrcaBridgeConf
       .map((e) => e.trim())
       .filter(Boolean),
     maxCallMs: Number(env.ORCA_BRIDGE_MAX_CALL_MS ?? 170_000),
-    env: { ...env, ORCA_MCP_CLIENT: env.ORCA_MCP_CLIENT ?? "hermes-cloud" },
+    env: { ...env, ORCA_MCP_CLIENT: env.ORCA_MCP_CLIENT ?? "paperclip-host" },
   };
 }

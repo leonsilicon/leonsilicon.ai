@@ -58,8 +58,8 @@ func Run(options Options) int {
 		return daemonclient.ExitAlreadyOwned
 	}
 	defer lock.Release()
-	// The daemon shares a 4 GB machine with Hermes and needs little: collect early, and treat 64 MB
-	// as the point to collect hard (a soft limit; a burst may pass it).
+	// The daemon shares its machine with the Paperclip agent and needs little: collect early, and
+	// treat 64 MB as the point to collect hard (a soft limit; a burst may pass it).
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(64 << 20)
 	_ = host.WriteJSONAtomic(paths.DaemonInfo, map[string]any{

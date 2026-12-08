@@ -9,7 +9,7 @@ import type { SlackPoster } from "@-/ai.leonsilicon.services.feed-common";
 import { GIVE_UP_MS, Store, type Sql } from "#store";
 
 const T0 = Date.parse("2026-11-19T18:00:00Z");
-const HERMES = "UHERMES";
+const PAPERCLIP = "UPAPERCLIP";
 
 function sqlite(): Sql {
   const db = new DatabaseSync(":memory:");
@@ -124,7 +124,7 @@ function setup(screen: (text: string) => Promise<Verdict> = async () => safe(tru
   };
   const config: FeedConfig = {
     channel: "feed-gmail",
-    hermesUserId: HERMES,
+    paperclipUserId: PAPERCLIP,
     invite: ["ULEON"],
     wake: "screened",
     maxBody: 40_000,
@@ -171,7 +171,7 @@ test("the first poll only records where to start; later mail is posted once, in 
 
   assert.equal(slack.posts.length, 2);
   assert.ok(slack.posts.every((p) => p.channel === "C_FEED-GMAIL"));
-  assert.match(slack.posts[0].text, /^<@UHERMES> \*New email\* from a@x.org\n\*subject m1\*/);
+  assert.match(slack.posts[0].text, /^<@UPAPERCLIP> \*New email\* from a@x.org\n\*subject m1\*/);
   assert.match(slack.posts[1].text, /Skipped the inbox, Updates, Receipts/);
   assert.deepEqual(slack.created, ["feed-gmail"]);
 
@@ -205,9 +205,9 @@ test("spam and flagged mail stay labeled in the Gmail feed without a mention", a
   assert.match(by("s")?.text ?? "", /Gmail filed it as spam/);
   assert.match(by("p")?.text ?? "", /Flagged unsafe/);
   assert.match(by("r")?.text ?? "", /Spam/);
-  assert.match(by("q")?.text ?? "", /Hermes not woken/);
-  assert.match(by("u")?.text ?? "", /^<@UHERMES>/);
-  assert.doesNotMatch(by("me")?.text ?? "", /<@/, "Leon's own mail never wakes Hermes");
+  assert.match(by("q")?.text ?? "", /Paperclip not woken/);
+  assert.match(by("u")?.text ?? "", /^<@UPAPERCLIP>/);
+  assert.doesNotMatch(by("me")?.text ?? "", /<@/, "Leon's own mail never wakes Paperclip");
   assert.equal(slack.posts.filter((p) => p.text.includes("<@")).length, 1);
 });
 
@@ -346,7 +346,7 @@ test("expired history catches up by date; a long Gmail outage is announced once,
   assert.match(notices()[1].text, /can read Gmail again/);
 });
 
-test("a backfill is posted oldest first and never wakes Hermes", async () => {
+test("a backfill is posted oldest first and never wakes Paperclip", async () => {
   const { feed, gmail, slack } = setup(async () => safe(true));
   await feed.poll();
   gmail.messages.set("a", mail("a", ["INBOX"]));

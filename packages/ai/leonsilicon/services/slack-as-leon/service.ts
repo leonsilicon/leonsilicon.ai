@@ -36,10 +36,10 @@ export interface SentRecord {
 export interface Reply {
   ts: string;
   /**
-   * "you" for the caller's own posts through this service; "hermes" (Hermes posting as Leon),
+   * "you" for the caller's own posts through this service; "paperclip" (Paperclip posting as Leon),
    * "grok_bot" or "codex" (an agent posting as Leon) for the others; then "leon", "bot" or "person".
    */
-  from: "you" | "hermes" | "grok_bot" | "codex" | "leon" | "bot" | "person";
+  from: "you" | "paperclip" | "grok_bot" | "codex" | "leon" | "bot" | "person";
   author: string;
   userId?: string;
   text: string;
@@ -70,7 +70,7 @@ export interface Conversation {
   /** Latest ts seen; pass it as `after` to get only newer messages. */
   cursor: string;
   waited_seconds: number;
-  /** True once someone other than Leon has answered (for an agent: Hermes, or Leon himself). */
+  /** True once someone other than Leon has answered (for an agent: Paperclip, or Leon himself). */
   answered: boolean;
 }
 
@@ -91,12 +91,12 @@ export interface ServiceOptions {
   pollMs?: number;
   /** How long an answer must stay unchanged before a wait returns it. */
   settleMs?: number;
-  /** Counts Grok bots' posts, apart from Hermes's (default: in memory). */
+  /** Counts Grok bots' posts, apart from Paperclip's (default: in memory). */
   grokRate?: RateStore;
   /** Counts Codex sessions' posts (default: in memory). */
   codexRate?: RateStore;
   botWriters?: Partial<Record<Agent, SlackCall | undefined>>;
-  hermesUserId?: string;
+  paperclipUserId?: string;
   relayTeam?: string;
 }
 
@@ -166,27 +166,26 @@ function botMessage(text: string, marker: string, mention: string) {
 }
 
 /**
- * What Hermes's gateway posts about itself rather than to anyone: the acknowledgement when a message
- * reaches a busy session ("⚡ Interrupting current task. I'll respond to your message shortly.", or
- * queued, steered, redirected, draining) and its working heartbeat, each opening with an emoji that
- * Slack may spell as a `:shortcode:`. Handed to a Grok bot or a Codex session as Hermes's reply,
- * one makes the agent stop and wait for Hermes, and spend a run saying so (Leon, 2026-11-25:
- * "don't do this"). Paperclip's Slack gateway adds its own, when a turn is queued, waiting for a
- * retry or has failed: the notices in apps/paperclip-plugin-leon/turn-failures.ts.
+ * What Paperclip's Slack gateway posts about itself rather than to anyone: the notices when a turn
+ * is queued, waiting for a retry or has failed, and the list of messages it missed (the notices in
+ * apps/paperclip-plugin-leon/turn-failures.ts), each opening with an emoji that Slack may spell as
+ * a `:shortcode:`. Handed to a Grok bot or a Codex session as Paperclip's reply, one makes the
+ * agent stop and wait for Paperclip, and spend a run saying so (Leon, 2026-11-25: "don't do this").
  */
 const GATEWAY_NOTICE =
-  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:Interrupting current task|Queued for the next turn|Steered into current run|Redirected current run|Subagent working|Compressing context|Gateway (?:restarting|shutting down|is )|Working —|Agent is running|Another turn is still running|Turn setup stalled|Still starting this turn|This agent is draining|I couldn['’]t (?:start on this yet|answer this|complete this)|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run|Slack messages I missed)/u;
+  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:I couldn['’]t (?:start on this yet|answer this|complete this)|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run|Slack messages I missed)/u;
 
-/** A bot's post that is one of Hermes's gateway notices, never an answer. */
+/** A bot's post that is one of Paperclip's gateway notices, never an answer. */
 export const isGatewayNotice = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
   !raw.files?.length &&
   GATEWAY_NOTICE.test(raw.text ?? "");
 
-/** Hermes leaves these replies in Slack for Leon. They do not ask a delegated agent to act. */
+/** Paperclip leaves these replies in Slack for Leon. They do not ask a delegated agent to act. */
 export const isTaskProgressNote = (raw: RawMessage): boolean =>
   Boolean(raw.bot_id || raw.subtype === "bot_message") &&
-  (raw.blocks?.some((block) => block.block_id?.startsWith("hermes-task-progress-note/")) ?? false);
+  (raw.blocks?.some((block) => block.block_id?.startsWith("paperclip-task-progress-note/")) ??
+    false);
 
 const CONVERSATION_ID = /^[CGD][A-Z0-9]{6,}$/;
 const USER_ID = /^[UW][A-Z0-9]{6,}$/;
@@ -219,7 +218,7 @@ export class SlackAsLeon {
   readonly #rate: RateStore;
   readonly #agentRates: Record<Agent, RateStore>;
   readonly #botWriters: NonNullable<ServiceOptions["botWriters"]>;
-  readonly #hermesMention: string;
+  readonly #paperclipMention: string;
   readonly #relayTeam?: string;
   #leon?: Promise<string>;
 
@@ -234,8 +233,8 @@ export class SlackAsLeon {
     this.#rate = rate;
     this.#botWriters = options.botWriters ?? {};
     this.#relayTeam = options.relayTeam;
-    this.#hermesMention = /^[UW][A-Z0-9]+$/.test(options.hermesUserId ?? "")
-      ? `<@${options.hermesUserId}>`
+    this.#paperclipMention = /^[UW][A-Z0-9]+$/.test(options.paperclipUserId ?? "")
+      ? `<@${options.paperclipUserId}>`
       : "";
     this.#agentRates = {
       grok: options.grokRate ?? memoryRateStore(),
@@ -268,11 +267,11 @@ export class SlackAsLeon {
   }
 
   /**
-   * Posts as Leon. For Hermes (the default) anywhere Leon can, waiting for a bot it addresses. For an
-   * agent (a Grok bot or a Codex session) only as a reply in a channel thread, labelled with its
-   * name and marked so Hermes answers it, waiting for that answer.
+   * Posts as Leon. For Paperclip (the default) anywhere Leon can, waiting for a bot it addresses.
+   * For an agent (a Grok bot or a Codex session) only as a reply in a channel thread, labelled with
+   * its name and marked so Paperclip answers it, waiting for that answer.
    */
-  async send(args: SendArgs, poster: Poster = "hermes"): Promise<SendResult> {
+  async send(args: SendArgs, poster: Poster = "paperclip"): Promise<SendResult> {
     const raw = String(args.text ?? "").trim();
     if (!raw) throw new Refused("text is empty");
     if (raw.length > MAX_TEXT)
@@ -283,7 +282,7 @@ export class SlackAsLeon {
     if (threadTs && !TS.test(threadTs))
       throw new Refused("thread_ts must be a Slack message ts such as 1794360293.700699");
 
-    const agent: Agent | null = poster === "hermes" ? null : poster;
+    const agent: Agent | null = poster === "paperclip" ? null : poster;
     const fromBot = String(args.from_bot ?? "")
       .replace(/[*_~`<>]/g, "")
       .replace(/\s+/g, " ")
@@ -301,7 +300,7 @@ export class SlackAsLeon {
         );
       if (/<[@!#][^>]*>/.test(raw))
         throw new Refused(
-          "You can't mention people, bots or channels here; Hermes reads the whole thread without a mention",
+          "You can't mention people, bots or channels here; Paperclip reads the whole thread without a mention",
         );
     }
 
@@ -341,7 +340,7 @@ export class SlackAsLeon {
     const posted = await (bot || this.#slack)("chat.postMessage", {
       channel: target.channel,
       text,
-      ...(bot ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
+      ...(bot ? botMessage(text, clientMsgId, this.#paperclipMention) : {}),
       thread_ts: threadTs,
       client_msg_id: clientMsgId,
     });
@@ -390,15 +389,15 @@ export class SlackAsLeon {
 
   async read(
     args: ReadArgs,
-    poster: Poster = "hermes",
+    poster: Poster = "paperclip",
   ): Promise<Conversation & { ok: true; channel: string; ts: string }> {
     const channel = String(args.channel ?? "").trim();
     const ts = String(args.ts ?? "").trim();
     const record = await this.#lookup(channel, ts);
     // An agent reads only the threads of its own kind's posts.
-    if (poster !== "hermes" && (!record || agentOf(record.clientMsgId) !== poster))
+    if (poster !== "paperclip" && (!record || agentOf(record.clientMsgId) !== poster))
       throw new Refused(
-        `${channel}:${ts} isn't one of your posts. Reading starts from your own post: post first with hermes_thread_send (in a shell, hermes-thread send), which returns the ts to read from, then read with that ts.`,
+        `${channel}:${ts} isn't one of your posts. Reading starts from your own post: post first with paperclip_thread_send (in a shell, paperclip-thread send), which returns the ts to read from, then read with that ts.`,
       );
     if (!record)
       throw new Refused(
@@ -427,8 +426,8 @@ export class SlackAsLeon {
         return { channel, cursor: args.after, replies: [], archived: true };
       if (args.after === undefined) {
         const dedicated = Boolean(
-          this.#hermesMention &&
-          `<@${scope.root.user}>` === this.#hermesMention &&
+          this.#paperclipMention &&
+          `<@${scope.root.user}>` === this.#paperclipMention &&
           scope.root.blocks?.some((block) => block.block_id === "leonsilicon_agent_thread/grok"),
         );
         return {
@@ -455,8 +454,8 @@ export class SlackAsLeon {
       if (root?.ts !== args.threadTs || (root.thread_ts && root.thread_ts !== root.ts))
         throw new Refused("Use the exact timestamp of the Slack thread's first message");
       const dedicated = Boolean(
-        this.#hermesMention &&
-        `<@${root.user}>` === this.#hermesMention &&
+        this.#paperclipMention &&
+        `<@${root.user}>` === this.#paperclipMention &&
         root.blocks?.some((block) => block.block_id === "leonsilicon_agent_thread/grok"),
       );
       const archived =
@@ -579,7 +578,7 @@ export class SlackAsLeon {
         ts: slackTs,
         text,
         parse: "none",
-        ...(bot ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
+        ...(bot ? botMessage(text, clientMsgId, this.#paperclipMention) : {}),
       });
       return { ts: slackTs };
     }
@@ -589,7 +588,7 @@ export class SlackAsLeon {
     const posted = await (writer || this.#slack)("chat.postMessage", {
       channel,
       text,
-      ...(writer ? botMessage(text, clientMsgId, this.#hermesMention) : {}),
+      ...(writer ? botMessage(text, clientMsgId, this.#paperclipMention) : {}),
       thread_ts: args.threadTs,
       client_msg_id: clientMsgId,
       parse: "none",
@@ -852,7 +851,7 @@ export class SlackAsLeon {
     for (const { raw, topLevel } of found.values()) {
       if (raw.subtype && !["bot_message", "thread_broadcast", "file_share"].includes(raw.subtype))
         continue;
-      if (isGatewayNotice(raw) || (poster !== "hermes" && isTaskProgressNote(raw))) continue;
+      if (isGatewayNotice(raw) || (poster !== "paperclip" && isTaskProgressNote(raw))) continue;
       out.push(await this.#shape(raw, leon, topLevel, poster));
     }
     return out.sort((a, b) => (later(a.ts, b.ts) ? 1 : -1));
@@ -870,7 +869,7 @@ export class SlackAsLeon {
     let user: SlackUser | undefined;
     if (raw.user && !raw.bot_id) user = await this.directory.user(raw.user);
     const marker = trustedMarker ? messageMarker(raw) : undefined;
-    const kind: Poster | null = agentOf(marker) ?? (isMarked(marker) ? "hermes" : null);
+    const kind: Poster | null = agentOf(marker) ?? (isMarked(marker) ? "paperclip" : null);
     if (kind === poster) {
       from = "you";
       author = raw.bot_id ? "you" : "you (sent as Leon)";
@@ -880,9 +879,9 @@ export class SlackAsLeon {
     } else if (kind === "codex") {
       from = "codex";
       author = raw.bot_id ? "Codex" : "a Codex session (sent as Leon)";
-    } else if (kind === "hermes") {
-      from = "hermes";
-      author = "Hermes (sent as Leon)";
+    } else if (kind === "paperclip") {
+      from = "paperclip";
+      author = "Paperclip (sent as Leon)";
     } else if (raw.user === leon && !raw.bot_id && (trustedMarker || !raw.app_id)) {
       from = "leon";
       author = "Leon";
@@ -920,13 +919,13 @@ export class SlackAsLeon {
   ): Promise<Conversation> {
     const start = this.#now();
     const deadline = start + waitSeconds * 1000;
-    // Hermes waits for a bot or a person; an agent waits for Hermes, or for Leon himself.
+    // Paperclip waits for a bot or a person; an agent waits for Paperclip, or for Leon himself.
     const answered = (replies: Reply[]) =>
       replies.some(
         (r) =>
           r.from === "bot" ||
           r.from === "person" ||
-          (poster !== "hermes" && (r.from === "leon" || r.from === "hermes")),
+          (poster !== "paperclip" && (r.from === "leon" || r.from === "paperclip")),
       );
     const signature = (replies: Reply[]) =>
       JSON.stringify(replies.map((r) => [r.ts, r.text, r.edited ?? false]));

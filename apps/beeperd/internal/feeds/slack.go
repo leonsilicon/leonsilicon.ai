@@ -224,7 +224,7 @@ func (s *slackBot) ensureChannel(ctx context.Context, nameOrID string, options c
 		}
 	}
 	// A channel without its purpose or its members still takes posts, so neither failure stops the
-	// delivery. The invitation can also fail because Hermes's slack-auto-join plugin joined first.
+	// delivery. The invitation can also fail because the Paperclip plugin's slack_auto_join joined first.
 	_, _ = s.call(ctx, "conversations.setPurpose", param{"channel", id}, param{"purpose", options.purpose})
 	var users []string
 	for _, user := range options.invite {

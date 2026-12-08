@@ -41,8 +41,6 @@ export function label(event: SlackEvent, who?: string | null) {
   const note = agentNote(who || agentOf(event) || agents[groups.grok]);
   const noted = (target?: SlackEvent) => {
     if (typeof target?.text !== "string" || target.text.startsWith(note)) return null;
-    // Between this plugin's install and the gateway's restart, Hermes still runs the Python of the
-    // copy before 1.3.1, which passes the event itself and reads the text from it. Write it there too.
     target.text = `${note}\n${target.text}`;
     return target.text;
   };

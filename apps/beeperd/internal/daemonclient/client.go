@@ -29,7 +29,7 @@ type Target struct {
 	Socket     string
 	DaemonInfo string
 	LogFile    string
-	// Command is the daemon's argv, e.g. ["/opt/data/beeperd/bin/beeperd", "daemon"].
+	// Command is the daemon's argv, e.g. ["/paperclip/beeperd/bin/beeperd", "daemon"].
 	Command []string
 	Env     []string
 }
@@ -111,8 +111,8 @@ func start(ctx context.Context, target Target, wait time.Duration) error {
 		"the beeper-inbox daemon didn't start within %s; see %s", wait, target.LogFile)}
 }
 
-// spawn starts the daemon in its own session, outside the MCP adapter's process group that Hermes
-// reaps when the adapter exits. Its output goes to its own log file.
+// spawn starts the daemon in its own session, outside the process group of the client that started
+// it, which its caller may reap when the client exits. Its output goes to its own log file.
 func spawn(target Target) {
 	cmd := exec.Command(target.Command[0], target.Command[1:]...)
 	cmd.Env = target.Env
@@ -127,7 +127,7 @@ func spawn(target Target) {
 // own state directory.
 func DaemonEnv(environ []string) []string {
 	keep := map[string]bool{
-		"HOME": true, "HERMES_HOME": true, "PATH": true, "LANG": true, "TZ": true, "TMPDIR": true,
+		"HOME": true, "PAPERCLIP_HOME": true, "PATH": true, "LANG": true, "TZ": true, "TMPDIR": true,
 		"BEEPERD_HOME": true, "BEEPERD_DEBUG": true, "BEEPERD_SERVICES": true,
 	}
 	var out []string

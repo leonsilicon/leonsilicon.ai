@@ -129,8 +129,8 @@ export class RelayTools {
   shape(messages: ChatMessage[], bot: Bot): GrokMessage[] {
     return messages.map((message) => ({
       from: message.isSender
-        ? this.store.get("hermes_sent", JSON.stringify([bot.chatID, message.id]))
-          ? "Hermes (as Leon)"
+        ? this.store.get("paperclip_sent", JSON.stringify([bot.chatID, message.id]))
+          ? "Paperclip (as Leon)"
           : "Leon"
         : bot.name,
       text: message.text,

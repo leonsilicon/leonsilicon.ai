@@ -72,7 +72,6 @@ export interface LeonPluginConfig {
   };
   orcaDeviceDir: string;
   autodeployToken: string;
-  autodeploySlackChannel: string;
   paperclipApiUrl: string;
   /** A board API key of an instance admin. Reads run results and reloads the plugin. */
   paperclipApiKey: string;
@@ -196,7 +195,7 @@ export async function loadConfig(
   const owner = await secret(
     "slackOwnerUserId",
     "AUTOLINEAR_USER_ID",
-    "HERMES22MUSE_SLACK_USER_ID",
+    "PAPERCLIP22MUSE_SLACK_USER_ID",
     "SLACK_LEON_USER_ID",
   );
   const allowedRaw = pick("slackAllowedUsers", "SLACK_ALLOWED_USERS");
@@ -259,7 +258,7 @@ export async function loadConfig(
     slackOwnThreadChannels: parseCsv(pick("slackOwnThreadChannels", "SLACK_OWN_THREAD_CHANNELS")),
     autolinearToken: await secret("autolinearToken", "AUTOLINEAR_TOKEN"),
     autolinearUrl:
-      pick("autolinearUrl", "AUTOLINEAR_URL", "HERMES22MUSE_AUTOLINEAR_URL") ||
+      pick("autolinearUrl", "AUTOLINEAR_URL", "PAPERCLIP22MUSE_AUTOLINEAR_URL") ||
       DEFAULT_AUTOLINEAR_URL,
     autolinearChannelPrefix: pick("autolinearChannelPrefix", "AUTOLINEAR_CHANNEL_PREFIX") || "leon",
     autolinearSkipChannels: new Set(
@@ -269,16 +268,17 @@ export async function loadConfig(
     dropboxRefreshToken: await secret("dropboxRefreshToken", "DROPBOX_TASK_MEMORY_REFRESH_TOKEN"),
     dropboxAppKey: await secret("dropboxAppKey", "DROPBOX_TASK_MEMORY_APP_KEY"),
     gmail: gmail.clientId && gmail.clientSecret && gmail.refreshToken ? gmail : undefined,
-    museMcpUrl: pick("museMcpUrl", "HERMES22MUSE_MCP_URL") || DEFAULT_MUSE_MCP_URL,
-    museMcpSecret: await secret("museMcpSecret", "HERMES22MUSE_MCP_SECRET"),
+    museMcpUrl: pick("museMcpUrl", "PAPERCLIP22MUSE_MCP_URL") || DEFAULT_MUSE_MCP_URL,
+    museMcpSecret: await secret("museMcpSecret", "PAPERCLIP22MUSE_MCP_SECRET"),
     slack22museBotToken: await secret("slack22museBotToken", "SLACK22MUSE_BOT_TOKEN"),
     musePythonBin:
-      pick("musePythonBin", "HERMES22MUSE_PYTHON_BIN") ||
+      pick("musePythonBin", "PAPERCLIP22MUSE_PYTHON_BIN") ||
       "/paperclip/muse-gadget/.venv/bin/python3",
     museWebScript:
-      pick("museWebScript", "HERMES22MUSE_WEB_SCRIPT") || path.join(dataDir, "museweb.py"),
+      pick("museWebScript", "PAPERCLIP22MUSE_WEB_SCRIPT") || path.join(dataDir, "museweb.py"),
     museRoutesJson:
-      pick("museRoutesJson", "HERMES22MUSE_ROUTES_JSON") || path.join(dataDir, "muse-routes.json"),
+      pick("museRoutesJson", "PAPERCLIP22MUSE_ROUTES_JSON") ||
+      path.join(dataDir, "muse-routes.json"),
     slack22orcaBotToken: await secret("slack22orcaBotToken", "SLACK22ORCA_BOT_TOKEN"),
     slack22orcaUserId: pick("slack22orcaUserId", "SLACK22ORCA_USER_ID") || owner,
     slack22orcaCloudCli:
@@ -318,7 +318,6 @@ export async function loadConfig(
       : undefined,
     orcaDeviceDir,
     autodeployToken: await secret("autodeployToken", "AUTODEPLOY_TOKEN"),
-    autodeploySlackChannel: pick("autodeploySlackChannel", "AUTODEPLOY_SLACK_CHANNEL"),
     paperclipApiUrl: pick("paperclipApiUrl", "PAPERCLIP_API_URL") || "http://127.0.0.1:3100",
     paperclipApiKey: await secret("paperclipApiKey", "LEON_PAPERCLIP_API_KEY"),
   };

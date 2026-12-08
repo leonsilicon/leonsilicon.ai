@@ -2,7 +2,7 @@
   "name": "@-apps/paperclip-plugin-leon",
   "version": "1.0.0",
   "private": true,
-  "description": "Paperclip plugin porting every feature of Leon's Hermes setup (all 12 leon features, autodeploy, and beeperd/orca bridges).",
+  "description": "Leon's Paperclip plugin: the Slack gateway and its features, Muse, Gmail, Dropbox, Grok box, Beeper and Orca tools, and autodeploy.",
   "type": "module",
   "imports": {
     "#agent-threads": "./agent-threads.ts",
@@ -34,7 +34,6 @@
     "build": "vp pack"
   },
   "dependencies": {
-    "@-/ai.leonsilicon.configs.hermes-mirrors": "workspace:*",
     "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
     "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
     "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",

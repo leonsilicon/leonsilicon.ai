@@ -30,7 +30,7 @@ export function parseThread(channel: unknown, ts: unknown): ToolResult<Thread> {
   return { ok: true, value: { channel: c, root } };
 }
 
-/** What follows Hermes's text in every task for Silicon Dot, in Leon's voice like the rest. */
+/** What follows Paperclip's text in every task for Silicon Dot, in Leon's voice like the rest. */
 export function codexHandoffBlock(thread: Thread): string {
   const identifier = slackIdentifier(thread);
   const name = taskName(thread);
@@ -39,7 +39,7 @@ Slack thread for this task: ${identifier}
 It's a delegated task, so (my standing rule):
 - Start a new Codex session for it, titled exactly "${name}" (the title tells it where to report), with the task and this whole block in its first message. There is one session per Slack thread: if a session with that exact title is already running, pass this to it instead of starting another.
 - Reply here as soon as it's running, with a real, clickable link to that session.
-- The Codex session does the task and works with Hermes, my assistant, in that Slack thread, with its slack-puppet tools: hermes_thread_send (channel ${thread.channel}, thread_ts ${thread.root}, from_bot "${name}") to post, and hermes_thread_read to wait for answers (its hermes-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Hermes shares any relevant findings from other agents. Hermes coordinates the work and keeps the issue updated.`;
+- The Codex session does the task and works with Paperclip, my assistant, in that Slack thread, with its slack-puppet tools: paperclip_thread_send (channel ${thread.channel}, thread_ts ${thread.root}, from_bot "${name}") to post, and paperclip_thread_read to wait for answers (its paperclip-slack-thread skill says how). It posts when it starts, at material milestones, when blocked, and when done. Read replies in this Codex conversation. If the same Slack message arrives through Silicon Dot, use it once. Paperclip shares any relevant findings from other agents. Paperclip coordinates the work and keeps the issue updated.`;
 }
 
 export function codexFollowUpBlock(thread: Thread): string {

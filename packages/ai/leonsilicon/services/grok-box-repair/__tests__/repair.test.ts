@@ -363,7 +363,7 @@ test("Go upkeep attaches one pinned setup per 30 minutes with a stable replay an
   const setup = await w.box.beforeSend("first-down");
   assert.match(setup, /^\[Before anything else, yourself\]/);
   assert.ok(
-    setup.includes("/leonsiliconAI/hermes-plugin-leon/" + release.commit + "/grok_box_browser/box"),
+    setup.includes("/leonsilicon/leonsilicon.ai/" + release.commit + "/apps/grok-box-browser/box"),
   );
   assert.ok(setup.includes(release.upSha256 + " " + release.brokerSha256 + " | sha256sum -c -"));
   assert.ok(setup.indexOf("sha256sum -c -") < setup.indexOf("/box/enroll"));
@@ -472,7 +472,7 @@ esac
   const checked = spawnSync("bash", ["-n"], { input: setup, encoding: "utf-8" });
   assert.equal(checked.status, 0, checked.stderr);
   const run = spawnSync("bash", [], {
-    input: setup.replace("/workspace/hermes-browsers", join(dir, "box-home")),
+    input: setup.replace("/workspace/paperclip-browsers", join(dir, "box-home")),
     env: { ...process.env, PATH: dir + ":" + process.env.PATH },
     encoding: "utf-8",
   });

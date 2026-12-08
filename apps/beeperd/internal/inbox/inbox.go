@@ -31,7 +31,7 @@ const (
 	MaxPage      = 100
 	MaxTextChars = 4000
 	MaxSendChars = 20_000
-	// MaxDownloadBytes: decrypted media is held in memory on a 4 GB machine shared with Hermes.
+	// MaxDownloadBytes: decrypted media is held in memory on a machine shared with the Paperclip agent.
 	MaxDownloadBytes = 64 * 1024 * 1024
 	// MaxUploadBytes: WhatsApp documents top out at 100 MB and most networks lower; Beeper's media
 	// limit applies too.

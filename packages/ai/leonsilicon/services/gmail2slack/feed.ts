@@ -19,10 +19,10 @@ export type FeedWake = "screened" | "none";
 export interface FeedConfig {
   /** Where emails go, created when missing: `feed-gmail`. */
   channel: string;
-  hermesUserId: string;
-  /** Added to the channel when the bot creates it, besides Hermes. */
+  paperclipUserId: string;
+  /** Added to the channel when the bot creates it, besides Paperclip. */
   invite: string[];
-  /** `screened` wakes Hermes when the screener says it should know; `none` never does. */
+  /** `screened` wakes Paperclip when the screener says it should know; `none` never does. */
   wake: FeedWake;
   /** Body characters the screener reads and a post shows. */
   maxBody: number;
@@ -150,7 +150,7 @@ export class GmailFeed {
     return { queued };
   }
 
-  /** Queues every message received since `sinceMs`, spam and trash included. They never wake Hermes. */
+  /** Queues every message received since `sinceMs`, spam and trash included. They never wake Paperclip. */
   async backfill(sinceMs: number): Promise<{ queued: number }> {
     const queued = await this.#search(`after:${Math.floor(sinceMs / 1000)}`, this.#now(), true);
     this.#log("info", "backfill queued", { since: sinceMs, queued });
@@ -267,13 +267,13 @@ export class GmailFeed {
       this.#c.wake === "screened" &&
       !queued.backfill &&
       email.fromAddress !== mailbox.toLowerCase()
-        ? this.#c.hermesUserId
+        ? this.#c.paperclipUserId
         : null;
     const quiet = queued.backfill
-      ? "copied late, Hermes not woken"
+      ? "copied late, Paperclip not woken"
       : this.#c.wake === "none"
-        ? "Hermes not woken"
-        : "Hermes not woken: nothing it needs to know now";
+        ? "Paperclip not woken"
+        : "Paperclip not woken: nothing it needs to know now";
     const post = emailPost(email, {
       verdict,
       mention,
@@ -320,7 +320,7 @@ export class GmailFeed {
       route: verdict.route,
       reason: verdict.reason,
       by: verdict.by,
-      wokeHermes: mention !== null,
+      wokePaperclip: mention !== null,
       thread: post.thread.length,
     });
     return "posted";
@@ -351,7 +351,7 @@ export class GmailFeed {
     const result = await this.#slack.ensureChannel(this.#c.channel, {
       create: true,
       purpose: PURPOSE,
-      invite: [this.#c.hermesUserId, ...this.#c.invite],
+      invite: [this.#c.paperclipUserId, ...this.#c.invite],
     });
     if (result.created)
       this.#log("info", "created channel", { channel: result.id, problems: result.problems });

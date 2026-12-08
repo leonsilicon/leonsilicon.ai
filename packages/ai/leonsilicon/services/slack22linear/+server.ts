@@ -96,7 +96,7 @@ export {
   autolinearIssueId,
   COMMAND_SETTLE_MS,
   excerptQuote,
-  hermesCommandContent,
+  paperclipCommandContent,
   isAutolinearIssue,
   MAX_REMINDERS,
   PROJECT_GRACE_MS,

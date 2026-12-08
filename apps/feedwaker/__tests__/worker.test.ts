@@ -34,7 +34,7 @@ const env = {
   LINEAR_SYNC_SLACK_BOT_TOKEN: "slack-test",
   OPENAI_API_KEY: "decisions-test",
   SLACK_LEON_USER_ID: "ULEON",
-  SLACK_HERMES_USER_ID: "UHERMES",
+  SLACK_PAPERCLIP_USER_ID: "UPAPERCLIP",
 };
 
 // The Worker keeps a health answer for 30 s, so each health check here is a minute after the last.
@@ -70,7 +70,7 @@ function outside(t: TestContext, answers: Outside = {}) {
                 nodes: [
                   {
                     id: "team-1",
-                    states: { nodes: named(answers.states ?? ["Watching", "Awaiting Hermes"]) },
+                    states: { nodes: named(answers.states ?? ["Watching", "Awaiting Paperclip"]) },
                   },
                 ],
               },
@@ -122,7 +122,7 @@ test("a missing setting fails the health check, and nobody is asked", async (t) 
 });
 
 test("a status Linear no longer has fails the health check", async (t) => {
-  const { health } = outside(t, { states: ["Awaiting Hermes"], projectStatuses: ["Planned"] });
+  const { health } = outside(t, { states: ["Awaiting Paperclip"], projectStatuses: ["Planned"] });
   const { status, body } = await health();
   assert.equal(status, 503);
   assert.equal(body.linear, "ok");

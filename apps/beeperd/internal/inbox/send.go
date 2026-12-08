@@ -156,7 +156,7 @@ func (ib *Inbox) prepareRecipients(ctx context.Context, core *matrixCore, roomID
 }
 
 // backUpOutboundSession uploads the key of the session this device encrypts with to the account's
-// key backup, so Leon's future devices can read what Hermes sent. Failing to is not a send failure.
+// key backup, so Leon's future devices can read what the agent sent. Failing to is not a send failure.
 func (ib *Inbox) backUpOutboundSession(ctx context.Context, core *matrixCore, roomID id.RoomID) {
 	if core.backupKey == nil || core.backupVersion == "" {
 		return
@@ -369,8 +369,8 @@ func (ib *Inbox) SendMessage(ctx context.Context, args map[string]any, fromGrokR
 	if handoff.TrimSpace(given) == "" {
 		return nil, toolError("bad_argument", "text is required")
 	}
-	// A message to Silicon Dot is a task: it carries the Slack thread Hermes works in, and Dot's
-	// Codex session for it talks to Hermes there.
+	// A message to Silicon Dot is a task: it carries the Slack thread Paperclip works in, and Dot's
+	// Codex session for it talks to Paperclip there.
 	network, err := ib.sendNetwork(ctx, core, roomID)
 	if err != nil {
 		return nil, err
@@ -446,7 +446,7 @@ func (ib *Inbox) SendMessage(ctx context.Context, args map[string]any, fromGrokR
 	}), nil
 }
 
-// SendFile sends a file from Hermes's machine into a conversation.
+// SendFile sends a file from the Paperclip host into a conversation.
 func (ib *Inbox) SendFile(ctx context.Context, args map[string]any) (map[string]any, error) {
 	if err := ib.paths.RequireWriter(); err != nil {
 		return nil, err
@@ -462,7 +462,7 @@ func (ib *Inbox) SendFile(ctx context.Context, args map[string]any) (map[string]
 	inputPath, _ := stringArg(args, "path")
 	inputPath = strings.TrimSpace(inputPath)
 	if inputPath == "" || !filepath.IsAbs(inputPath) {
-		return nil, toolError("bad_argument", "path must be an absolute path to a file on Hermes's machine")
+		return nil, toolError("bad_argument", "path must be an absolute path to a file on the Paperclip host")
 	}
 	realPath, err := filepath.EvalSymlinks(inputPath)
 	if err != nil {

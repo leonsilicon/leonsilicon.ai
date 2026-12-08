@@ -13,13 +13,13 @@ export interface AutolinearConfig {
   channelNameMax: number;
   /** Whose messages become issues: Leon. */
   leonUserId: string;
-  /** Hermes, whose mention is left out of titles. */
-  hermesUserId: string;
+  /** Paperclip's Slack bot, whose mention is left out of titles. */
+  paperclipUserId: string;
   /** `https://<workspace>.slack.com`, for permalinks without asking Slack. Looked up when unset. */
   workspaceUrl: string | null;
-  /** Leon's DM with Hermes, the one DM whose messages Slack's events start on. Looked up when unset. */
-  hermesDmId: string | null;
-  /** Channels whose messages Hermes answers where they are (Hermes's `AUTOLINEAR_SKIP_CHANNELS`). */
+  /** Leon's DM with Paperclip, the one DM Slack's events start intakes on. Looked up when unset. */
+  paperclipDmId: string | null;
+  /** Channels whose messages Paperclip answers where they are (`AUTOLINEAR_SKIP_CHANNELS`). */
   skipChannels: string[];
 }
 
@@ -60,9 +60,9 @@ export function loadConfig(env: Record<string, string | undefined>): AutolinearC
     channelPrefix: env.CHANNEL_PREFIX ?? teamKey.toLowerCase(),
     channelNameMax: Number(env.CHANNEL_NAME_MAX ?? "60"),
     leonUserId: required(env, "SLACK_LEON_USER_ID"),
-    hermesUserId: required(env, "SLACK_HERMES_USER_ID"),
+    paperclipUserId: required(env, "SLACK_PAPERCLIP_USER_ID"),
     workspaceUrl: optional(env.SLACK_WORKSPACE_URL)?.replace(/\/+$/, "") ?? null,
-    hermesDmId: optional(env.SLACK_HERMES_DM_ID),
+    paperclipDmId: optional(env.SLACK_PAPERCLIP_DM_ID),
     skipChannels: (env.AUTOLINEAR_SKIP_CHANNELS ?? "")
       .split(",")
       .map((c) => c.trim())

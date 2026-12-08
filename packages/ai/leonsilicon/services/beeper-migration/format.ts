@@ -60,7 +60,7 @@ export const grokFiles = [
   "slack22grokbot/slack22grokbot.json",
   "slack22grokbot/state/outbox.json",
   "slack22grokbot/state/budget.json",
-  "slack22grokbot/state/hermes-sent.json",
+  "slack22grokbot/state/paperclip-sent.json",
   "slack22grokbot/state/approvals.json",
   "slack22grokbot/state/grok-box.json",
   "slack22grokbot/state/repair-request.json",

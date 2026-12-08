@@ -14,7 +14,7 @@ Android app uses. It needs no Gold subscription. Its client began as a copy of r
 which is the more popular repo but has fewer write tools (no weight logging, entry edits or target changes).
 Both are unofficial: a Cronometer app update can break them until upstream catches up.
 
-  MCP client (Grok Bot, Hermes Cloud, Claude Code ...; header Authorization: Bearer <token>)
+  MCP client (Grok Bot, Claude Code ...; header Authorization: Bearer <token>)
     -> https://cronometer.leonsilicon.ai                         (ai-edge Worker -> ai-gateway on the mini)
     -> http://127.0.0.1:18791/mcp                                   (server.py, LaunchAgent com.leonsilicon.cronometer-mcp-http)
     -> cronometer_mcp (pinned checkout) -> mobile.cronometer.com

@@ -1,10 +1,10 @@
-// Package grokrelay is slack22grokbot: the relay through which Hermes hands browser work to Leon's
-// Grok Bot bots in Beeper, as Leon, with each task mirrored both ways to its Slack thread.
+// Package grokrelay is slack22grokbot: the relay through which Paperclip hands browser work to
+// Leon's Grok Bot bots in Beeper, as Leon, with each task mirrored both ways to its Slack thread.
 //
-// It queues messages for bots that are still working, keeps Hermes's hourly budget, waits for
+// It queues messages for bots that are still working, keeps the agent's hourly budget, waits for
 // replies through the journal, copies each task bot's chat to its Slack thread and back, retires
 // finished task bots through the Grok Bot admin service, posts the bots' approvals and questions in
-// Slack and answers them (approvals.go), and keeps Hermes's browser service in the Grok Bot cloud
+// Slack and answers them (approvals.go), and keeps Paperclip's browser service in the Grok Bot cloud
 // computer set up. It reaches Beeper only through the inbox's own tools and journal,
 // so the inbox's send ledger applies to it too.
 package grokrelay
@@ -42,8 +42,8 @@ type service struct {
 	now func() int64
 	// client reaches slack-puppet and the Grok Bot admin service.
 	client httpDoer
-	// getenv is the daemon's environment: HERMES_HOME and GROK_BOX_ENV_FILE say where Hermes's own
-	// .env is.
+	// getenv is the daemon's environment: GROK_BOX_ENV_FILE, else PAPERCLIP_HOME, says where the
+	// Grok box settings are.
 	getenv func(string) string
 	// box runs git and tailscale and reaches the Tailscale API.
 	box        boxDeps
@@ -53,7 +53,7 @@ type service struct {
 
 // Service is the relay as a service of the daemon: `beeperd mcp slack22grokbot` is its MCP server.
 // It runs inside the daemon because the queue, the budget and the flusher need exactly one owner,
-// and Hermes starts an MCP server in several processes at once.
+// and an agent may start an MCP server in several processes at once.
 func Service() host.Service {
 	now := func() int64 { return time.Now().UnixMilli() }
 	return &service{
@@ -96,7 +96,7 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 	ctx, cancel := context.WithCancel(ctx)
 	run := &running{log: log, ctx: ctx, cancel: cancel, cycleEvery: s.cycleEvery, boxEvery: s.boxEvery, newsDelay: newsDelay}
 
-	// Without its settings the Slack bridge stays off: Hermes can still list and read bots, and a
+	// Without its settings the Slack bridge stays off: the agent can still list and read bots, and a
 	// handoff is refused.
 	options := relayOptions{stateDir: filepath.Join(home, "state"), backend: inbox, log: log, now: s.now}
 	box := s.box
@@ -110,13 +110,13 @@ func (s *service) Start(ctx context.Context, h host.Host) (host.Running, error) 
 				box.wake = roster.wakeBox
 			}
 			run.bridge, err = newBridge(bridgeOptions{
-				backend:      inbox,
-				journal:      h.Journal(),
-				services:     services,
-				stateFile:    filepath.Join(home, serviceName+".json"),
-				hermesUserID: env["SLACK_HERMES_USER_ID"],
-				log:          log,
-				now:          s.now,
+				backend:         inbox,
+				journal:         h.Journal(),
+				services:        services,
+				stateFile:       filepath.Join(home, serviceName+".json"),
+				paperclipUserID: env["SLACK_PAPERCLIP_USER_ID"],
+				log:             log,
+				now:             s.now,
 			})
 		}
 	}
@@ -270,7 +270,7 @@ func (r *running) keepBox() {
 }
 
 // CallTool runs one tool. A refusal (unknown bot, budget reached, Beeper unreachable) comes back as
-// {ok: false, error}, written for Hermes to read.
+// {ok: false, error}, written for the agent to read.
 func (r *running) CallTool(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
 	// The call also ends when the service stops, so a wait for a reply doesn't outlive it.
 	ctx, cancel := context.WithCancel(ctx)

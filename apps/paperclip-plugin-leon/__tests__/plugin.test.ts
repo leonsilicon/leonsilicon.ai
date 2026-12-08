@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,8 +7,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { readFile, readdir, realpath, stat, symlink, truncate } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { listenLocal, readGoFixture } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { McpClient, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
@@ -392,7 +389,6 @@ function baseConfig(dataDir: string): LeonPluginConfig {
     beeperHome: dataDir,
     orcaDeviceDir: dataDir,
     autodeployToken: "a".repeat(48),
-    autodeploySlackChannel: "",
     paperclipApiUrl: "http://127.0.0.1:3100",
     paperclipApiKey: "",
   };
@@ -425,9 +421,9 @@ test("config parses env files and hyphenated/underscored disabled features", () 
     const parsed = parseEnvFile(envPath);
     assert.deepEqual(parsed, { FOO: "bar baz", QUOTED: "hello", PLAIN: "123" });
 
-    const disabled = parseDisabledFeatures("slack-auto-join, hermes22muse , grok-box-browser");
+    const disabled = parseDisabledFeatures("slack-auto-join, paperclip22muse , grok-box-browser");
     assert.ok(disabled.has("slack_auto_join"));
-    assert.ok(disabled.has("hermes22muse"));
+    assert.ok(disabled.has("paperclip22muse"));
     assert.ok(disabled.has("grok_box_browser"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -988,11 +984,11 @@ test("Task Progress formats stored answers and posts an owner mention as a new m
   assert.equal(update, "chat.update");
   assert.ok(card);
   assert.equal(card.ts, progressTs);
-  assert.equal(card.text, `*Update from Hermes*\n${formatted}`);
+  assert.equal(card.text, `*Update from Paperclip*\n${formatted}`);
   assert.deepEqual(card.blocks, [
     {
       type: "section",
-      block_id: "hermes-task-progress/answer/2",
+      block_id: "paperclip-task-progress/answer/2",
       text: { type: "mrkdwn", text: card.text, verbatim: true },
     },
   ]);
@@ -1015,7 +1011,6 @@ test("autodeploy requires valid bearer token and persists deploy records", async
   try {
     const svc = new AutodeployService({
       config: baseConfig(dir),
-      slack: new SlackWebClient(""),
       log: () => {},
     });
 
@@ -1096,7 +1091,7 @@ test("slack-gateway sqlite schema supports lost-turn boot settlement", () => {
 
 test("Muse scheduling returns the same handoff on concurrent requests and bounded waits", async (t) => {
   const dir = makeTempDir();
-  const dataDir = path.join(dir, "hermes22muse");
+  const dataDir = path.join(dir, "paperclip22muse");
   mkdirSync(dataDir);
   writeFileSync(path.join(dataDir, "muse-login.json"), "{}");
   const script = path.join(dir, "museweb.py");
@@ -1149,7 +1144,7 @@ test("Muse scheduling returns the same handoff on concurrent requests and bounde
 
 test("Muse's schedule response drives the reminder outbox and Linear routine snapshot", async (t) => {
   const dir = makeTempDir();
-  const dataDir = path.join(dir, "hermes22muse");
+  const dataDir = path.join(dir, "paperclip22muse");
   mkdirSync(dataDir);
   writeFileSync(path.join(dataDir, "muse-login.json"), "{}");
   const script = path.join(dir, "museweb.py");
@@ -1194,15 +1189,21 @@ test("Muse's schedule response drives the reminder outbox and Linear routine sna
   });
   const schedule = {
     id: "pay-credit-card",
-    title: "Hermes handoff: Pay the credit card",
+    title: "Paperclip handoff: Pay the credit card",
     schedule_key: "runonce@2026-12-04T18:00:00",
+  };
+  // An earlier agent's reminder still counts as one of the agent's own.
+  const older = {
+    id: "renew-passport",
+    title: "Atlas handoff: Renew the passport",
+    schedule_key: "runonce@2026-12-05T18:00:00",
   };
   const invalid = [{ id: "unreadable-routine" }];
   const fixture = (runs: unknown[]) =>
     writeFileSync(
       path.join(dataDir, "responses.json"),
       JSON.stringify({
-        "tasks.list": { status: 200, body: { schedules: [schedule], invalid } },
+        "tasks.list": { status: 200, body: { schedules: [schedule, older], invalid } },
         "tasks.runs": { status: 200, body: { runs } },
       }),
     );
@@ -1210,6 +1211,10 @@ test("Muse's schedule response drives the reminder outbox and Linear routine sna
   await muse["pollSchedules"]();
   const row = db.prepare("SELECT kind, since FROM muse_schedules WHERE id = ?").get(schedule.id);
   assert.equal(row?.kind, "reminder");
+  assert.deepEqual(
+    { ...db.prepare("SELECT title, kind FROM muse_schedules WHERE id = ?").get(older.id) },
+    { title: "Renew the passport", kind: "reminder" },
+  );
   fixture([
     {
       job_id: schedule.id,
@@ -1232,21 +1237,21 @@ test("Muse's schedule response drives the reminder outbox and Linear routine sna
   assert.ok(typeof body === "string");
   const snapshot = JSON.parse(body);
   assert.equal(typeof snapshot.at, "number");
-  assert.deepEqual(snapshot.schedules, [schedule]);
+  assert.deepEqual(snapshot.schedules, [schedule, older]);
   assert.deepEqual(snapshot.invalid, invalid);
 });
 
-test("hermes22muse handoff IDs are UUIDs Muse accepts, matching Hermes's uuid5 scheme", () => {
-  // python3 -c 'import uuid;print(uuid.uuid5(uuid.NAMESPACE_URL,"hermes22muse/T1/C1/1.2"))'
-  assert.equal(operationId("T1", "C1", "1.2"), "b160b460-0471-54a5-8286-22f6ade6d4ab");
+test("paperclip22muse handoff IDs are UUIDs Muse accepts (uuid5 in the URL namespace)", () => {
+  // python3 -c 'import uuid;print(uuid.uuid5(uuid.NAMESPACE_URL,"paperclip22muse/T1/C1/1.2"))'
+  assert.equal(operationId("T1", "C1", "1.2"), "0aca5a32-77f0-5574-bf16-813a06a19ce4");
   assert.ok(isMuseChatId(operationId("x")));
   assert.ok(!isMuseChatId("h_00f018d479222ab3"));
 });
 
-test("hermes22muse re-keys legacy h_ handoffs to UUIDs across relay tables", () => {
+test("paperclip22muse re-keys legacy h_ handoffs to UUIDs across relay tables", () => {
   const dir = makeTempDir();
   try {
-    const dbDir = path.join(dir, "hermes22muse");
+    const dbDir = path.join(dir, "paperclip22muse");
     const first = new MuseService({
       config: baseConfig(dir),
       slack: new SlackWebClient(""),
@@ -1686,18 +1691,6 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
   assert.equal(repairRequests, 1);
   assert.match(JSON.stringify(await box.status()), /"failures":2/);
   await assert.rejects(stat(path.join(dataDir, "grok-box-browser")), { code: "ENOENT" });
-
-  ready = false;
-  corruptFile = false;
-  const fixture = fileURLToPath(
-    new URL("../../hermes-plugin-leon/agent_threads/__tests__/remote_client.py", import.meta.url),
-  );
-  const { stdout } = await promisify(execFile)("python3", [fixture, fake.origin], {
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
-    timeout: 20_000,
-  });
-  assert.equal(stdout.trim(), "Hermes remote and rollback paths passed");
-  assert.equal(ready, true);
 });
 
 test("Streamable HTTP preserves both catalogs and refuses unsupported negotiation", async (t) => {

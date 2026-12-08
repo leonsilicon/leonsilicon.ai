@@ -11,7 +11,7 @@ import { loadConfig } from "#config";
 import { Intake, type IntakeCache, type IntakeMessage, type Progress } from "#intake";
 
 const LEON = "U0LEON00001";
-const HERMES = "U0HERMES001";
+const PAPERCLIP = "U0PAPERCLIP";
 const DM = "D0LEONDM01";
 const WORKSPACE = "https://leonsilicon.slack.com";
 const ISSUE_LINK = "<https://linear.app/leonsilicon/issue/LEON-401|LEON-401>";
@@ -146,7 +146,7 @@ function setup(env: Record<string, string> = {}, cache: IntakeCache = {}) {
   const intake = new Intake({
     config: loadConfig({
       SLACK_LEON_USER_ID: LEON,
-      SLACK_HERMES_USER_ID: HERMES,
+      SLACK_PAPERCLIP_USER_ID: PAPERCLIP,
       LINEAR_TEAM_ID: "team-LEON",
       LINEAR_INTAKE_STATE_ID: "state-init",
       SLACK_WORKSPACE_URL: `${WORKSPACE}/`,
@@ -179,9 +179,9 @@ const message = (overrides: Partial<IntakeMessage> = {}): IntakeMessage => ({
   channel: DM,
   ts: "1794000000.000001",
   user: LEON,
-  text: `<@${HERMES}> can you check whether *Rogers* billed me twice?\nsecond line`,
+  text: `<@${PAPERCLIP}> can you check whether *Rogers* billed me twice?\nsecond line`,
   blocks: [{ type: "rich_text", elements: [] }],
-  where: "a DM with Hermes",
+  where: "a DM with Paperclip",
   ...overrides,
 });
 
@@ -215,8 +215,8 @@ test("a message is copied to its new issue channel before being replaced with th
   const permalink = `${WORKSPACE}/archives/${DM}/p1794000000000001`;
   assert.equal(
     made.description,
-    `**Leon in Slack** ([a DM with Hermes](${permalink})):\n\n` +
-      "@Hermes can you check whether **Rogers** billed me twice?\nsecond line",
+    `**Leon in Slack** ([a DM with Paperclip](${permalink})):\n\n` +
+      "@Paperclip can you check whether **Rogers** billed me twice?\nsecond line",
   );
 
   const channel = t.slack.channels[0]!;
@@ -243,7 +243,7 @@ test("a message is copied to its new issue channel before being replaced with th
   ]);
   const copy = t.slack.posts[0]!;
   assert.equal(copy.channel, "C1");
-  const footer = `Moved from <${permalink}|a DM with Hermes> | ${ISSUE_LINK}`;
+  const footer = `Moved from <${permalink}|a DM with Paperclip> | ${ISSUE_LINK}`;
   assert.equal(copy.params.text, `${message().text}\n\n${footer}`);
   assert.deepEqual(JSON.parse(String(copy.params.blocks)), [
     ...message().blocks!,
@@ -274,7 +274,7 @@ test("a message is copied to its new issue channel before being replaced with th
     },
     channel: { id: "C1", name: channel.name },
     ts: copy.ts,
-    source: "a DM with Hermes",
+    source: "a DM with Paperclip",
     ms: result.ms,
   });
 
@@ -378,7 +378,7 @@ test("uploaded files and formatting move before the original is reduced to a cha
       elements: [
         {
           type: "mrkdwn",
-          text: `Moved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes> | ${ISSUE_LINK}`,
+          text: `Moved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Paperclip> | ${ISSUE_LINK}`,
         },
       ],
     },
@@ -433,7 +433,7 @@ test("a file share still includes the issue link when Slack rejects its blocks",
   assert.equal(share.params.blocks, undefined);
   assert.equal(
     share.params.comment,
-    `${msg.text}\n\nMoved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Hermes> | ${ISSUE_LINK}`,
+    `${msg.text}\n\nMoved from <${WORKSPACE}/archives/${DM}/p1794000000000001|a DM with Paperclip> | ${ISSUE_LINK}`,
   );
 });
 
@@ -472,8 +472,8 @@ test("someone else's message, or one in an issue channel, is left alone", async 
       ok: false,
       skipped: "issue_channel",
     });
-  // Only Leon's DM with Hermes and project channels start issues; "a channel" is one whose name
-  // Hermes couldn't read, such as a task channel during Slack timeouts (2026-11-26).
+  // Only Leon's DM with Paperclip and project channels start issues; "a channel" is one whose name
+  // Paperclip couldn't read, such as a task channel during Slack timeouts (2026-11-26).
   for (const where of ["a channel", "#general", "a thread in #feed-gmail", "a group DM"])
     assert.deepEqual(await t.intake.run(message({ where })), {
       ok: false,

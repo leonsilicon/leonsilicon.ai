@@ -73,7 +73,7 @@ type boxWorld struct {
 	// pauses counts the waits between checks of a silent box, which thaws at the thawsAfter-th.
 	pauses     int
 	thawsAfter int
-	// brokerFile is the installed plugin's broker.mjs when set, and build what the box's broker names.
+	// brokerFile is the box source's broker.mjs when set, and build what the box's broker names.
 	brokerFile string
 	build      string
 	head       string
@@ -97,13 +97,13 @@ func newBoxWorld(t *testing.T) *boxWorld {
 			socket:      "/ts.sock",
 			oauthID:     "cid",
 			oauthSecret: "csecret",
-			pluginDir:   "/opt/data/plugins/leon/grok_box_browser",
+			sourceDir:   "/paperclip/grok-box-source",
 			shared:      filepath.Join(home, "shared"),
 		},
 	}
 	files := map[string]string{
-		"/opt/data/plugins/leon/grok_box_browser/box/up.sh":      "up",
-		"/opt/data/plugins/leon/grok_box_browser/box/broker.mjs": "broker",
+		"/paperclip/grok-box-source/apps/grok-box-browser/box/up.sh":      "up",
+		"/paperclip/grok-box-source/apps/grok-box-browser/box/broker.mjs": "broker",
 	}
 	// The Tailscale API, on this machine.
 	api := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -193,7 +193,7 @@ func (w *boxWorld) advance(elapsed time.Duration) {
 	w.set(func() { w.now += elapsed.Milliseconds() })
 }
 
-// request leaves a repair request, as the plugin does when Hermes's browser can't reach the box.
+// request leaves a repair request, as the plugin does when Paperclip's browser can't reach the box.
 func (w *boxWorld) request(t *testing.T) {
 	t.Helper()
 	// the plugin makes the folder with its first request
@@ -208,7 +208,7 @@ func (w *boxWorld) request(t *testing.T) {
 	}
 }
 
-// status reads repair-status.json, which the plugin turns into what Hermes is told.
+// status reads repair-status.json, which the plugin turns into what Paperclip is told.
 func (w *boxWorld) status(t *testing.T) map[string]any {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(w.settings.shared, "repair-status.json"))
@@ -229,11 +229,11 @@ func mustContain(t *testing.T, text, part string) {
 	}
 }
 
-func TestTheSetupPinsTheMirrorCommitAndChecksumsWithAJoinKeyOnlyWhenNeeded(t *testing.T) {
+func TestTheSetupPinsTheSourceCommitAndChecksumsWithAJoinKeyOnlyWhenNeeded(t *testing.T) {
 	pinned := release{commit: boxCommit, up: sha("up"), broker: sha("broker")}
 	plainSetup := setupCommand(pinned, "tok", "")
 	mustMatch(t, plainSetup, `^bash -euo pipefail <<'SETUP'\n`)
-	mustContain(t, plainSetup, "/leonsiliconAI/hermes-plugin-leon/"+boxCommit+"/grok_box_browser/box")
+	mustContain(t, plainSetup, "/leonsilicon/leonsilicon.ai/"+boxCommit+"/apps/grok-box-browser/box")
 	mustContain(t, plainSetup, sha("up")+" "+sha("broker")+" | sha256sum -c -")
 	mustContain(t, plainSetup, "printf %s 'tok' > ../token\n")
 	if strings.Contains(plainSetup, "tailscale-authkey") {
@@ -242,12 +242,12 @@ func TestTheSetupPinsTheMirrorCommitAndChecksumsWithAJoinKeyOnlyWhenNeeded(t *te
 	mustContain(t, setupCommand(pinned, "tok", "tskey-1"), "printf %s 'tskey-1' > ../tailscale-authkey")
 }
 
-func TestSettingsComeFromHermessEnvAndNothingHappensWithoutTheToken(t *testing.T) {
+func TestSettingsComeFromPaperclipsEnvAndNothingHappensWithoutTheToken(t *testing.T) {
 	home := t.TempDir()
-	env := func(hermesHome string) func(string) string {
+	env := func(paperclipHome string) func(string) string {
 		return func(key string) string {
-			if key == "HERMES_HOME" {
-				return hermesHome
+			if key == "PAPERCLIP_HOME" {
+				return paperclipHome
 			}
 			return ""
 		}
@@ -484,9 +484,9 @@ func TestABoxThatDoesNotAnswerIsDown(t *testing.T) {
 	}
 }
 
-func TestTheBoxSettingsAreHermessOwnWithItsDefaults(t *testing.T) {
-	// Nothing in the environment: Hermes lives in /opt/data, and its .env is read from there.
-	envFile := filepath.Join(t.TempDir(), "hermes.env")
+func TestTheBoxSettingsComeFromTheEnvFileWithTheirDefaults(t *testing.T) {
+	// Only GROK_BOX_ENV_FILE in the environment: the other paths default to /paperclip.
+	envFile := filepath.Join(t.TempDir(), "grok-box.env")
 	content := strings.Join([]string{
 		"GROK_BOX_BROWSER_TOKEN= tok ",
 		"GROK_BOX_BROWSER_HOST=box-2",
@@ -514,8 +514,8 @@ func TestTheBoxSettingsAreHermessOwnWithItsDefaults(t *testing.T) {
 		socket:      "/run/tailscaled.sock",
 		oauthID:     "cid",
 		oauthSecret: "csecret",
-		pluginDir:   "/opt/data/plugins/leon/grok_box_browser",
-		shared:      "/opt/data/grok-box-browser",
+		sourceDir:   "/paperclip/grok-box-source",
+		shared:      "/paperclip/grok-box-browser",
 	}
 	if got := loadBoxSettings(onlyEnvFile); !reflect.DeepEqual(got, want) {
 		t.Errorf("settings = %+v, want %+v", got, want)
@@ -527,35 +527,35 @@ func TestTheBoxSettingsAreHermessOwnWithItsDefaults(t *testing.T) {
 		token:     "tok",
 		host:      "grok-box",
 		port:      "9400",
-		tailscale: "/opt/data/orca-device/tailscale/bin/tailscale",
-		socket:    "/opt/data/orca-device/tailscale/tailscaled.sock",
-		pluginDir: "/opt/data/plugins/leon/grok_box_browser",
-		shared:    "/opt/data/grok-box-browser",
+		tailscale: "/paperclip/orca-device/tailscale/bin/tailscale",
+		socket:    "/paperclip/orca-device/tailscale/tailscaled.sock",
+		sourceDir: "/paperclip/grok-box-source",
+		shared:    "/paperclip/grok-box-browser",
 	}
 	if got := loadBoxSettings(onlyEnvFile); !reflect.DeepEqual(got, want) {
 		t.Errorf("default settings = %+v, want %+v", got, want)
 	}
 }
 
-func TestTheSetupPinsTheInstalledPluginsCommitAndTheSha256OfItsBoxFiles(t *testing.T) {
+func TestTheSetupPinsTheBoxSourcesCommitAndTheSha256OfItsBoxFiles(t *testing.T) {
 	w := newBoxWorld(t)
 	ctx := context.Background()
 	block := w.keeper.upkeep(ctx)
-	mustContain(t, block, "base=https://raw.githubusercontent.com/leonsiliconAI/hermes-plugin-leon/"+boxCommit+"/grok_box_browser/box\n")
+	mustContain(t, block, "base=https://raw.githubusercontent.com/leonsilicon/leonsilicon.ai/"+boxCommit+"/apps/grok-box-browser/box\n")
 	mustContain(t, block, `printf '%s  up.sh\n%s  broker.mjs\n' `+sha("up")+" "+sha("broker")+" | sha256sum -c -\n")
-	// The commit is the one Hermes has installed: its plugin's git HEAD.
-	if want := []string{"git", "-C", "/opt/data/plugins/leon/grok_box_browser", "rev-parse", "HEAD"}; !slices.ContainsFunc(w.commands, func(command []string) bool { return reflect.DeepEqual(command, want) }) {
+	// The commit is the box source checkout's git HEAD.
+	if want := []string{"git", "-C", "/paperclip/grok-box-source", "rev-parse", "HEAD"}; !slices.ContainsFunc(w.commands, func(command []string) bool { return reflect.DeepEqual(command, want) }) {
 		t.Errorf("ran %v, want %v among them", w.commands, want)
 	}
 	mustEqual(t, w.logs.has("grok_box_upkeep"), true)
 
-	// A plugin that isn't a checkout of its mirror has no commit to pin: no setup goes out.
+	// A box source that isn't a git checkout has no commit to pin: no setup goes out.
 	other := newBoxWorld(t)
 	other.set(func() { other.head = "v1.2.3\n" })
 	mustEqual(t, other.keeper.upkeep(ctx), "")
 	mustEqual(t, other.logs.has("grok_box_upkeep_error"), true)
 	other.logs.mu.Lock()
-	mustEqual(t, other.logs.entries[0].fields["message"], any("the leon plugin isn't installed from its mirror"))
+	mustEqual(t, other.logs.entries[0].fields["message"], any("the box source isn't a git checkout"))
 	other.logs.mu.Unlock()
 }
 
@@ -779,7 +779,7 @@ func TestTheKeepersStateSurvivesARestartAndItsStatusFileIsForThePlugin(t *testin
 	if err := w.keeper.tick(ctx, func(context.Context, string, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	// The keeper's own state is private; the status is for the plugin, in Hermes's shared folder.
+	// The keeper's own state is private; the status is for the plugin, in the shared folder.
 	stateFile := w.keeper.stateFile
 	info, err := os.Stat(stateFile)
 	if err != nil {

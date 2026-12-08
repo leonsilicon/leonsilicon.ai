@@ -242,13 +242,13 @@
     }
   },
   {
-    "input": "SLACK_AS_LEON_PUBLIC_ORIGIN=https://slack.example\nSLACK_AS_LEON_MCP_TOKEN=\"s3cret=\"\n# admin\nGROK_BOT_ROSTER_PUBLIC_ORIGIN='https://admin.example'  # the Worker\nGROK_BOT_ROSTER_MCP_TOKEN=abc def\nSLACK_HERMES_USER_ID=U0HERMES\n",
+    "input": "SLACK_AS_LEON_PUBLIC_ORIGIN=https://slack.example\nSLACK_AS_LEON_MCP_TOKEN=\"s3cret=\"\n# admin\nGROK_BOT_ROSTER_PUBLIC_ORIGIN='https://admin.example'  # the Worker\nGROK_BOT_ROSTER_MCP_TOKEN=abc def\nSLACK_PAPERCLIP_USER_ID=U0PAPERCLIP\n",
     "output": {
       "GROK_BOT_ROSTER_MCP_TOKEN": "abc def",
       "GROK_BOT_ROSTER_PUBLIC_ORIGIN": "https://admin.example",
       "SLACK_AS_LEON_MCP_TOKEN": "s3cret=",
       "SLACK_AS_LEON_PUBLIC_ORIGIN": "https://slack.example",
-      "SLACK_HERMES_USER_ID": "U0HERMES"
+      "SLACK_PAPERCLIP_USER_ID": "U0PAPERCLIP"
     }
   }
 ]

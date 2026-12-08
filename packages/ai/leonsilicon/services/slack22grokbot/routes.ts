@@ -422,7 +422,7 @@ export class RelayRoutes {
       if (!validSlackTs(reply.ts) || compare(reply.ts, page.cursor) > 0)
         throw new Error("Invalid Slack reply cursor");
       if (compare(reply.ts, cursor) <= 0) continue;
-      const { label, body } = slackReply(reply, this.ports.hermesUserId);
+      const { label, body } = slackReply(reply, this.ports.paperclipUserId);
       if (body.length > 200_000)
         throw new Refusal("Slack reply is larger than the relay can forward");
       const parts = body.trim() ? [...slackChunks(body)] : [];
@@ -467,7 +467,7 @@ export class RelayRoutes {
               if (latest.channel !== route.thread.channel || !current) {
                 throw new Error("Slack reply disappeared before forwarding");
               }
-              const actual = slackReply(current, this.ports.hermesUserId);
+              const actual = slackReply(current, this.ports.paperclipUserId);
               if ((await hash(JSON.stringify([actual.label, actual.body]))) !== fingerprint) {
                 throw new Error("Slack reply changed before forwarding");
               }

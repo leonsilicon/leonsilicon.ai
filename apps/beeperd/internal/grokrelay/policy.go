@@ -12,11 +12,10 @@ import (
 	"github.com/leonsilicon/leonsilicon.ai/apps/beeperd/internal/handoff"
 )
 
-// Usage policy for slack22grokbot. Grok Bot bills by agent steps and tokens, and Hermes was sending
-// follow-ups to bots still working on its previous message (63 of 134 sends landed under 3 minutes
-// after the last one), each starting another full run. These pure helpers decide when a bot is busy,
-// merge queued messages into one, keep an hourly budget that sends Hermes to Leon, and steer Linear
-// and Todoist work to Hermes's own MCP tools.
+// Usage policy for slack22grokbot. Grok Bot bills by agent steps and tokens, and a follow-up sent to
+// a bot still working on the previous message starts another full run. These pure helpers decide
+// when a bot is busy, merge queued messages into one, keep an hourly budget that sends the agent to
+// Leon, and steer Linear and Todoist work to the agent's own MCP tools.
 
 const (
 	hourlyBudget = 25
@@ -46,7 +45,7 @@ var bookkeepingBots = []string{"linear bot", "todoist bot"}
 
 // queuedItem is one message waiting for a busy bot. Its JSON is the outbox file's.
 type queuedItem struct {
-	// Text is Hermes's own text, without the handoff block.
+	// Text is the agent's own text, without the handoff block.
 	Text string `json:"text"`
 	At   string `json:"at"`
 	// Thread is the task's Slack thread; the block for it is added when the queue goes out.
@@ -124,7 +123,7 @@ func seconds(ms float64) string {
 }
 
 // busy says whether a bot is still working, judged from the chat itself, so it survives restarts.
-// "Out" is anything from Leon's account (Leon or Hermes).
+// "Out" is anything from Leon's account (Leon or Paperclip).
 //
 // windowed means the messages are only the last busyWindowMS of the chat.
 func busy(messages []message, now int64, windowed bool) busyState {
@@ -320,8 +319,8 @@ func budgetExceededMessage(status budgetReport, botName, text string) string {
 		fmt.Sprintf("If he says yes, call grok_bot_send again with leon_approved_more set to his exact words; that allows %d more this hour.", extension)
 }
 
-// guardBot lets Linear Bot and Todoist Bot through only for what Hermes's own linear and todoist MCP
-// tools can't do. It returns the reason given, or "" for any other bot.
+// guardBot lets Linear Bot and Todoist Bot through only for what the agent's own linear and todoist
+// MCP tools can't do. It returns the reason given, or "" for any other bot.
 func guardBot(botName string, needsBotBecause any) (string, error) {
 	if !slices.Contains(bookkeepingBots, strings.ToLower(botName)) {
 		return "", nil

@@ -69,7 +69,7 @@ class ServeCloudTests(unittest.TestCase):
     def test_configure_muse_mcp_patches_stamp_and_live_snapshot(self):
         fake = SimpleNamespace(_stamped=lambda caller, text: f"stamp:{text}", _live_from_events=None)
         serve_cloud.configure_muse_mcp(fake)
-        self.assertEqual(fake._stamped("hermes22muse", "hi"), "hi")
+        self.assertEqual(fake._stamped("paperclip22muse", "hi"), "hi")
         self.assertIs(fake._live_from_events, serve_cloud._scoped_live_from_events)
 
 

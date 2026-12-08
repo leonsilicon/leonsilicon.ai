@@ -67,7 +67,6 @@ export class Slack22OrcaService {
     const dir = path.join(opts.config.dataDir, "slack22orca");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path.join(dir, "relay.db"));
-    this.migrateLegacyHermesSchema();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS jobs (
@@ -108,25 +107,6 @@ export class Slack22OrcaService {
         PRIMARY KEY (job_id, ts)
       );
     `);
-  }
-
-  private tableColumns(table: string): Set<string> {
-    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name?: string }[];
-    return new Set(rows.map((r) => String(r.name ?? "")).filter(Boolean));
-  }
-
-  private migrateLegacyHermesSchema(): void {
-    const outboxCols = this.tableColumns("outbox");
-    if (outboxCols.size > 0 && !outboxCols.has("id")) {
-      this.db.exec(`
-        BEGIN;
-        ALTER TABLE jobs RENAME TO jobs_hermes_legacy;
-        ALTER TABLE outbox RENAME TO outbox_hermes_legacy;
-        ALTER TABLE inbox RENAME TO inbox_hermes_legacy;
-        COMMIT;
-      `);
-      this.log("info", "slack22orca: archived legacy Hermes tables for fresh Paperclip schema");
-    }
   }
 
   start(): void {

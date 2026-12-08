@@ -28,15 +28,16 @@ type Paths struct {
 	LogFile    string
 }
 
-// PathsFromEnv resolves the home: $BEEPERD_HOME, else $HERMES_HOME/beeperd, else /opt/data/beeperd.
+// PathsFromEnv resolves the home: $BEEPERD_HOME, else $PAPERCLIP_HOME/beeperd, else
+// /paperclip/beeperd.
 func PathsFromEnv(getenv func(string) string) Paths {
 	home := getenv("BEEPERD_HOME")
 	if home == "" {
-		hermes := getenv("HERMES_HOME")
-		if hermes == "" {
-			hermes = "/opt/data"
+		paperclip := getenv("PAPERCLIP_HOME")
+		if paperclip == "" {
+			paperclip = "/paperclip"
 		}
-		home = filepath.Join(hermes, "beeperd")
+		home = filepath.Join(paperclip, "beeperd")
 	}
 	state := filepath.Join(home, "state")
 	return Paths{

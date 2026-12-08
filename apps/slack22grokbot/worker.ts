@@ -87,7 +87,7 @@ interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
   SLACK22GROKBOT_BROWSER_APPROVALS?: string;
   SLACK22GROKBOT_REPAIR_TOKEN?: string;
   SLACK22GROKBOT_HEARTBEAT_TOKEN?: string;
-  SLACK_HERMES_USER_ID?: string;
+  SLACK_PAPERCLIP_USER_ID?: string;
   SLACK_AS_LEON_PUBLIC_ORIGIN?: string;
   SLACK_PUPPET_GROK_RELAY_TOKEN?: string;
   GROK_BOT_ROSTER_PUBLIC_ORIGIN?: string;
@@ -184,7 +184,7 @@ export class GrokRelay extends DurableObject<RelayEnv> {
                 ),
               ),
         box: env.GROK_BOX ?? env.GROK_BOX_STATE?.getByName("repair"),
-        hermesUserId: env.SLACK_HERMES_USER_ID,
+        paperclipUserId: env.SLACK_PAPERCLIP_USER_ID,
         team: env.SLACK22GROKBOT_TEAM_ID ?? "",
         enabled: Boolean(
           env.SLACK22GROKBOT_TEAM_ID &&

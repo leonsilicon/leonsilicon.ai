@@ -98,7 +98,7 @@ type route struct {
 	BeeperCursor int64                   `json:"beeperCursor"`
 	SlackCursor  string                  `json:"slackCursor"`
 	Mirrors      map[string]*mirrorState `json:"mirrors"`
-	// Closing is set once Hermes has called grok_task_complete. The bot is deleted when its issue is
+	// Closing is set once Paperclip has called grok_task_complete. The bot is deleted when its issue is
 	// Done and its channel archived (Leon's rule, 2026-11-30); until then the route works as before.
 	Closing bool `json:"closing,omitempty"`
 }
@@ -112,13 +112,13 @@ type bridgeState struct {
 }
 
 type bridgeOptions struct {
-	backend      backend
-	journal      host.Journal
-	services     bridgeServices
-	stateFile    string
-	hermesUserID string
-	log          logFunc
-	now          func() int64
+	backend         backend
+	journal         host.Journal
+	services        bridgeServices
+	stateFile       string
+	paperclipUserID string
+	log             logFunc
+	now             func() int64
 }
 
 // slackBridge is the single writer inside the daemon. The official Grok Bot connector delivers into
@@ -385,7 +385,7 @@ func (b *slackBridge) serve(ctx context.Context, listed rosterBot, rooms []bot, 
 		b.checkedAt[listed.ID] = b.now()
 	}
 	b.mu.Unlock()
-	// A bot Hermes is done with keeps working in its thread until its task is closed.
+	// A bot Paperclip is done with keeps working in its thread until its task is closed.
 	if due {
 		root, err := b.services.slack.thread(ctx, existing.Thread, "")
 		if err != nil {
@@ -538,8 +538,8 @@ func (b *slackBridge) copyToSlack(ctx context.Context, served *route, entry host
 	return nil
 }
 
-// grokAddress is how Hermes and the peers address the task bot in the shared thread ("To Grok Bot:",
-// the prefix hermes22muse routes to the thread).
+// grokAddress is how Paperclip and the peers address the task bot in the shared thread
+// ("To Grok Bot:", the prefix paperclip22muse routes to the thread).
 const grokAddress = "to grok bot:"
 
 // withoutGrokAddress drops a leading "To Grok Bot:": in the bot's own chat it addresses no one new.
@@ -551,7 +551,7 @@ func withoutGrokAddress(text string) string {
 	return strings.TrimLeftFunc(rest[len(grokAddress):], handoff.IsSpace)
 }
 
-// forward sends a route's new Slack replies to the task bot's chat. Hermes writes to the bot for
+// forward sends a route's new Slack replies to the task bot's chat. Paperclip writes to the bot for
 // Leon (his rule, 2026-11-27), so its replies go out like Leon's own: as his messages, with no label
 // and no "To Grok Bot:". Everyone else's start with their name, so the bot can tell peer input from
 // Leon's directions.
@@ -567,7 +567,7 @@ func (b *slackBridge) forward(ctx context.Context, served *route) error {
 		var label string
 		text := reply.Text
 		switch {
-		case reply.From == "hermes" || (b.hermesUserID != "" && reply.UserID == b.hermesUserID), reply.From == "leon":
+		case reply.From == "paperclip" || (b.paperclipUserID != "" && reply.UserID == b.paperclipUserID), reply.From == "leon":
 			text = withoutGrokAddress(text)
 		case reply.From == "codex":
 			label = "Slack reply from Codex (collaborator):\n"
@@ -601,7 +601,7 @@ func (b *slackBridge) forward(ctx context.Context, served *route) error {
 
 // openTask says why a task bot's thread still belongs to an open task, or "" once the task is
 // closed: its channel's Linear issue is Done and the channel is archived (Leon's rule, 2026-11-30:
-// Hermes doesn't delete a task bot before then). root is the thread's root, as checked with Slack.
+// Paperclip doesn't delete a task bot before then). root is the thread's root, as checked with Slack.
 // Anything it can't tell keeps the bot.
 func (b *slackBridge) openTask(ctx context.Context, root slackThreadPage) (string, error) {
 	if b.services.issues == nil {
@@ -656,7 +656,7 @@ func (b *slackBridge) close(ctx context.Context, listed rosterBot, served *route
 	return nil
 }
 
-// complete marks the task bot of a Slack thread for deletion, once Hermes has reviewed its final
+// complete marks the task bot of a Slack thread for deletion, once Paperclip has reviewed its final
 // result, and copies what the bot still has for Slack. The bot is deleted now if its task is
 // closed, and otherwise by a later cycle once it is.
 func (b *slackBridge) complete(ctx context.Context, thread handoff.SlackThread) (map[string]any, error) {
@@ -723,7 +723,7 @@ func (b *slackBridge) complete(ctx context.Context, thread handoff.SlackThread) 
 	b.checkedAt[listed.ID] = b.now()
 	b.mu.Unlock()
 	b.keep(listed.Name, why)
-	// Hermes's summary comes after the bot's last messages. Slack takes no posts in an archived
+	// Paperclip's summary comes after the bot's last messages. Slack takes no posts in an archived
 	// channel.
 	if !root.Archived {
 		if _, err := b.mirror(ctx, served); err != nil {

@@ -3,7 +3,7 @@ export {
   autolinear,
   dropboxTaskMemory,
   grokBoxBrowser,
-  hermes22muse,
+  paperclip22muse,
   slack22orca,
   slackAlwaysReact,
   slackAsLeonGuard,
