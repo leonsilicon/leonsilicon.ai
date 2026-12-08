@@ -16,10 +16,13 @@ import type {
 import {
   commandUsage,
   LinearClient,
+  loadConfig as loadSyncConfig,
   parseCommand,
   readMuseAnswer,
   readSnapshot,
   readTurns,
+  statusCheck,
+  statusesInUse,
   verifySlack,
   webhookCheck,
 } from "@-/ai.leonsilicon.services.slack22linear";
@@ -208,6 +211,15 @@ export default {
         const config = loadConfig(env as Record<string, string | undefined>);
         const team = await new LinearClient(env.LINEAR_API_KEY).team(config.teamKey);
         Object.assign(checks, intakeChecks(config, team));
+        // slack22linear moves issues into seven statuses, and a move into one Linear lacks fails
+        // for good (2026-12-07: the team had no Awaiting Start, and six issues never started).
+        // slack22linear asks this of itself; this Worker reads the same settings and has just
+        // been told the team's statuses, so the same monitor hears of it from here as well.
+        if (team && checks.statuses === "ok")
+          checks.statuses = statusCheck(
+            statusesInUse(loadSyncConfig(env as Record<string, string | undefined>)),
+            team.states,
+          );
       } catch (error) {
         checks.linear = String(error);
       }
