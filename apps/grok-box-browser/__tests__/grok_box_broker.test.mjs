@@ -7,9 +7,11 @@ import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 
 import {
+  checkAction,
   cookieParam,
   createBroker,
   rewriteDiscovery,
+  runAction,
   seedCookies,
   settings,
   upstreamHeaders,
@@ -51,6 +53,9 @@ let chromes;
 let seeds;
 let broker;
 let base;
+/** What the broker does for a browser action, and how many callers it heard over the tailnet. */
+let act;
+let heard;
 
 async function start(overrides = {}) {
   const config = { ...settings({ GBB_HOME: home }), max: 2, ...overrides };
@@ -58,6 +63,8 @@ async function start(overrides = {}) {
     token: TOKEN,
     now: () => clock,
     log: () => {},
+    act: (...args) => act(...args),
+    heard: () => heard++,
     seed: async (wsUrl) => {
       seeds.push(wsUrl);
       return 3;
@@ -100,6 +107,8 @@ beforeEach(() => {
   clock = 1_800_000_000_000;
   chromes = [];
   seeds = [];
+  act = async () => ({});
+  heard = 0;
 });
 
 afterEach(async () => {
@@ -352,4 +361,243 @@ test("idle browsers stop, the oldest idle one makes room, and retired profiles g
   listed = (await api("GET", "/v1/sessions")).body.sessions;
   assert.deepEqual(listed.map((entry) => entry.task).sort(), ["leon-1", "leon-3"]);
   assert.equal((await fetch(`${base}/health`)).status, 200);
+});
+
+test("an action runs once however often it is sent, and its result waits to be collected", async () => {
+  await start();
+  const ran = [];
+  const finish = Promise.withResolvers();
+  act = async (wsUrl, input) => {
+    ran.push({ wsUrl, input });
+    await finish.promise;
+    return { tab_id: "tab-1", requested_url: input.url };
+  };
+  const action = { action: "navigate", url: "https://example.com/" };
+  const send = (body) => api("POST", "/v1/sessions/leon-7/actions", body);
+
+  assert.equal(
+    (await api("POST", "/v1/sessions/leon-7/actions", { id: "action-0001", action }, "wrong"))
+      .status,
+    401,
+  );
+  assert.equal((await send({ id: "short", action })).status, 400);
+  assert.equal(
+    (await send({ id: "action-0002", action: { action: "navigate", url: "file:///etc/hosts" } }))
+      .status,
+    400,
+  );
+  assert.equal(
+    (await api("POST", "/v1/sessions/Bad%20Task/actions", { id: "action-0003", action })).status,
+    400,
+  );
+
+  // Sent twice while it runs (the first answer was lost in a freeze): still one run.
+  const [first, second] = await Promise.all([
+    send({ id: "action-0001", action, wait_ms: 30 }),
+    send({ id: "action-0001", action, wait_ms: 30 }),
+  ]);
+  assert.deepEqual(first.body, { state: "running" });
+  assert.deepEqual(second.body, { state: "running" });
+  assert.equal(ran.length, 1);
+  assert.equal(chromes.length, 1);
+  assert.equal(ran[0].wsUrl, `ws://127.0.0.1:${chromes[0].port}/devtools/browser/abc`);
+
+  // A waiting request is answered the moment the action finishes.
+  const waiting = send({ id: "action-0001", action, wait_ms: 20_000 });
+  finish.resolve();
+  const done = { state: "done", outcome: { ok: true, tab_id: "tab-1", requested_url: action.url } };
+  assert.deepEqual((await waiting).body, done);
+  // The caller never got that answer either: it asks again and the result is still there.
+  assert.deepEqual((await send({ id: "action-0001", action })).body, done);
+  assert.equal(ran.length, 1);
+
+  // Ten minutes after it finished, the result is forgotten: the id starts a new action.
+  clock += 11 * 60_000;
+  broker.sweep();
+  await send({ id: "action-0001", action, wait_ms: 1_000 });
+  assert.equal(ran.length, 2);
+});
+
+test("a task's actions run one at a time in the order sent, and a failure is an answer too", async () => {
+  await start();
+  const order = [];
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  act = async (_wsUrl, input) => {
+    order.push(`start ${input.action}`);
+    await gates[order.length === 1 ? 0 : 1].promise;
+    order.push(`end ${input.action}`);
+    if (input.action === "click")
+      throw new Error("The element cannot be clicked. Take a fresh snapshot.");
+    return {};
+  };
+  const click = api("POST", "/v1/sessions/leon-8/actions", {
+    id: "click-00001",
+    action: { action: "click", tab_id: "t", ref: 4 },
+    wait_ms: 5_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const snapshot = api("POST", "/v1/sessions/leon-8/actions", {
+    id: "snapshot-01",
+    action: { action: "snapshot" },
+    wait_ms: 5_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(order, ["start click"]);
+  gates[0].resolve();
+  gates[1].resolve();
+  assert.deepEqual((await click).body, {
+    state: "done",
+    outcome: { ok: false, error: "The element cannot be clicked. Take a fresh snapshot." },
+  });
+  assert.deepEqual((await snapshot).body, { state: "done", outcome: { ok: true } });
+  assert.deepEqual(order, ["start click", "end click", "start snapshot", "end snapshot"]);
+});
+
+test("only a caller that knows the token or a session's path counts as heard over the tailnet", async () => {
+  await start();
+  await fetch(`${base}/health`);
+  await api("GET", "/v1/sessions", undefined, "wrong");
+  await fetch(`${base}/s/${"x".repeat(24)}/json/version`);
+  assert.equal(heard, 0);
+  const { body } = await api("POST", "/v1/sessions", { task: "leon-9" });
+  assert.equal(heard, 1);
+  await fetch(`${base}/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
+  await fetch(`${base}${body.http}/json/version`);
+  assert.equal(heard, 3);
+});
+
+/** A Chrome DevTools socket that answers each command from `responses`. */
+function fakeDevtools(responses, commands) {
+  return class {
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      const command = JSON.parse(data);
+      commands.push(command);
+      const answer = responses[command.method];
+      if (answer === undefined) return;
+      const message =
+        answer instanceof Error
+          ? { id: command.id, error: { message: answer.message } }
+          : { id: command.id, result: answer };
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(message) }));
+    }
+    close() {
+      queueMicrotask(() => this.onclose?.());
+    }
+  };
+}
+
+test("an action drives Chrome through its DevTools socket and leaves the tab open", async () => {
+  const commands = [];
+  const responses = {
+    "Target.getTargets": {
+      targetInfos: [
+        { targetId: "tab-id", type: "page", title: "Help", url: "https://example.com" },
+        { targetId: "worker", type: "service_worker", title: "", url: "" },
+      ],
+    },
+    "Target.attachToTarget": { sessionId: "page-session" },
+    "Target.createTarget": { targetId: "new-tab" },
+    "Page.navigate": {},
+    "Accessibility.getFullAXTree": {
+      nodes: [
+        { role: { value: "textbox" }, name: { value: "Subject" }, backendDOMNodeId: 42 },
+        { role: { value: "generic" }, backendDOMNodeId: 43 },
+        { ignored: true, role: { value: "button" }, name: { value: "Hidden" } },
+      ],
+    },
+    "DOM.focus": {},
+    "Input.insertText": {},
+    "DOM.scrollIntoViewIfNeeded": {},
+    "DOM.resolveNode": { object: { objectId: "subject" } },
+    "Runtime.callFunctionOn": { result: { value: { x: 10, y: 20 } } },
+    "Input.dispatchMouseEvent": {},
+    "Input.dispatchKeyEvent": {},
+  };
+  const Socket = fakeDevtools(responses, commands);
+  const run = (input) => runAction("ws://127.0.0.1:9401/devtools/browser/abc", input, Socket);
+
+  assert.deepEqual(await run({ action: "tabs" }), {
+    tabs: [{ tab_id: "tab-id", title: "Help", url: "https://example.com" }],
+  });
+  assert.deepEqual(await run({ action: "new_tab" }), { tab_id: "new-tab" });
+  assert.deepEqual(await run({ action: "navigate", url: "https://example.com/a" }), {
+    tab_id: "tab-id",
+    requested_url: "https://example.com/a",
+  });
+  assert.deepEqual(await run({ action: "snapshot" }), {
+    tab_id: "tab-id",
+    title: "Help",
+    url: "https://example.com",
+    snapshot: [{ role: "textbox", name: "Subject", ref: 42 }],
+    next_offset: null,
+  });
+  commands.length = 0;
+  await run({ action: "click", tab_id: "tab-id", ref: 42 });
+  await run({ action: "type", tab_id: "tab-id", ref: 42, text: "Correction" });
+  await run({ action: "press", key: "Enter" });
+  assert.deepEqual(
+    commands
+      .filter(({ method }) => method.startsWith("Input."))
+      .map(({ method, params }) => [method, params.type ?? params.text]),
+    [
+      ["Input.dispatchMouseEvent", "mousePressed"],
+      ["Input.dispatchMouseEvent", "mouseReleased"],
+      ["Input.insertText", "Correction"],
+      ["Input.dispatchKeyEvent", "keyDown"],
+      ["Input.dispatchKeyEvent", "keyUp"],
+    ],
+  );
+  assert.deepEqual(
+    commands.find(({ method }) => method === "DOM.focus"),
+    { id: 3, method: "DOM.focus", params: { backendNodeId: 42 }, sessionId: "page-session" },
+  );
+  await assert.rejects(run({ action: "click", tab_id: "gone", ref: 1 }), /tab is unavailable/);
+
+  // What Chrome refuses is the action's answer, and one it never answers ends at the time limit.
+  responses["Page.navigate"] = { errorText: "net::ERR_NAME_NOT_RESOLVED" };
+  await assert.rejects(
+    run({ action: "navigate", url: "https://nowhere.invalid/" }),
+    /ERR_NAME_NOT_RESOLVED/,
+  );
+  delete responses["Accessibility.getFullAXTree"];
+  await assert.rejects(
+    runAction("ws://127.0.0.1:9401/devtools/browser/abc", { action: "snapshot" }, Socket, 40),
+    /did not finish the action in 0 seconds\. Take a snapshot/,
+  );
+});
+
+test("an action Chrome must not be given is refused before it reaches one", () => {
+  const refused = (input, pattern) =>
+    assert.throws(
+      () => checkAction(input),
+      (error) => error.status === 400 && pattern.test(error.message),
+    );
+  refused(undefined, /supported browser action/);
+  refused({ action: "evaluate" }, /supported browser action/);
+  refused({ action: "navigate", url: "file:///etc/hosts" }, /HTTP or HTTPS URL/);
+  refused(
+    { action: "new_tab", url: "https://user:pw@example.com/" },
+    /without embedded credentials/,
+  );
+  refused({ action: "click", ref: 4 }, /tab_id/);
+  refused(
+    { action: "click", tab_id: "t", ref: 4, selector: "a" },
+    /either a snapshot ref or a CSS selector/,
+  );
+  refused({ action: "type", tab_id: "t", ref: 4 }, /text to type/);
+  refused({ action: "type", tab_id: "t", ref: 4, text: 7 }, /text as text/);
+  refused({ action: "press", key: "F13" }, /Choose a key/);
+  refused({ action: "close_tab" }, /tab_id to close/);
+  for (const input of [
+    { action: "tabs" },
+    { action: "new_tab" },
+    { action: "navigate", url: "https://example.com/" },
+    { action: "click", tab_id: "t", selector: "#go" },
+    { action: "press", key: "Enter" },
+  ])
+    checkAction(input);
 });

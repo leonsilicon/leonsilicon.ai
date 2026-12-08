@@ -8,7 +8,7 @@ import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
 import { GrokRepair, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
 import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
-import { runBrowserAction, validateBrowserAction, type BrowserAction } from "#grok-box-cdp";
+import { validateBrowserAction, type BrowserAction } from "#grok-box-action";
 
 interface BrowserScope {
   task?: string;
@@ -16,25 +16,66 @@ interface BrowserScope {
   run_id?: string;
 }
 
+/** Not a failure: the box is paused or still working, and the same call made again goes on. */
+type Pending = {
+  ok: false;
+  pending: true;
+  task: string;
+  retry_after_seconds: number;
+  message: string;
+};
+
 type SessionResult =
   | ({ ok: true } & ReturnType<typeof grokBoxBrowser.sessionInfo>)
-  | { ok: false; task?: string; error: string; pending?: true; retry_after_seconds?: number };
+  | { ok: false; task?: string; error: string }
+  | Pending;
+
+/** One browser action the box was sent, or is about to be, under an id of this plugin's choosing. */
+interface Job {
+  id: string;
+  /** The action, as text: the same call made again finds its job by it. */
+  key: string;
+  at: number;
+  /** The broker has answered for this id, so the action runs or has run. */
+  sent: boolean;
+  /** Calls waiting on it at this moment. */
+  callers: number;
+}
 
 const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
 // Leave room for Paperclip's 10-second Tool Gateway deadline.
 const BROWSER_TOOL_TIMEOUT_MS = 8_500;
 const SESSION_REQUEST_TIMEOUT_MS = 6_000;
 const SESSION_HEALTH_TIMEOUT_MS = 1_000;
-// Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08:
-// every 2.6 minutes, 23 to 38 seconds), so a box that does not answer is paused before it is down.
+// Grok Bot hibernates its sandbox every two and a half minutes unless one of its bots is running,
+// and leaves it frozen until somebody asks for it (measured 2026-12-08: 23 to 38 seconds with a
+// wake every 10 seconds or less often). So a box that does not answer is paused before it is down.
 // Only one that stays out of reach this long gets a repair request.
 const REPAIR_AFTER_MS = 120_000;
 const RECOVERY_PROBE_MS = 2_000;
 const RECOVERY_WATCH_MS = 15 * 60_000;
-const WAKE_EVERY_MS = 5_000;
+// A wake request made while the sandbox hibernates waits at Grok Bot and resumes the sandbox the
+// moment it can be: with one asked every 2 seconds, a freeze lasted 3 to 12 seconds (2026-12-08).
+// So while the browser is in use, there is always one waiting. Each can take 20 seconds to answer.
+const WAKE_EVERY_MS = 2_000;
+const WAKE_TIMEOUT_MS = 25_000;
+const WAKES_AT_ONCE = 12;
+const IN_USE_MS = 3 * 60_000;
+// The box runs a browser action and keeps its result (apps/grok-box-browser). A request waits this
+// long for the result, then asks again: one that got no answer this long after its wait was cut off
+// by a freeze, and a new connection is the fastest way to find the box thawed.
+const ACTION_WAIT_MS = 1_000;
+const ACTION_ANSWER_MS = 1_200;
+// The end of a call is kept for telling the agent what to do next.
+const ACTION_REPLY_MS = 600;
+// How long an action that outlasted its call can be collected by making the same call again.
+const ACTION_COLLECT_MS = 3 * 60_000;
 const PAUSED =
-  "Grok Bot's cloud computer is paused or reconnecting. This is routine: it pauses for about half a minute every few minutes, and the browser keeps its tabs. Call the same browser action again in 10 seconds, and keep retrying for 3 minutes before treating the browser as unavailable.";
-const ACTION_TIMEOUT = "The Grok box browser action timed out. Check the tab before retrying.";
+  "Grok Bot's cloud computer is paused or reconnecting and has not answered. This is routine: it pauses for a few seconds every few minutes, and the browser keeps its tabs. Call the same browser action again now: that continues this call, and the action is never run twice. Keep calling for 3 minutes before treating the browser as unavailable.";
+const RUNNING =
+  "The browser has this action and is still working on it, or its computer paused before the result came back. Call the same browser action again now to get the result: it is not run a second time.";
+const OLD_BROKER =
+  "The Grok box runs an older broker that cannot run browser actions for this plugin. Tell Leon the box needs its setup run again (apps/grok-box-browser).";
 
 function browserTaskKey(scope: BrowserScope): string {
   return grokBoxBrowser.taskKey(
@@ -52,11 +93,14 @@ export class GrokBoxBrowserService {
   private server: net.Server | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private retireTimer: ReturnType<typeof setInterval> | null = null;
-  private lastTrafficMs = 0;
-  private lastWakeMs = 0;
+  /** When a tool call or a DevTools connection last used the browser. */
+  private lastUseMs = 0;
+  private wakes = 0;
   private activeTasks = new Set<string>();
-  private actionsByTask = new Map<string, Promise<Record<string, unknown>>>();
+  /** Per task: the actions sent whose results no call has returned yet. */
+  private jobs = new Map<string, Job[]>();
   private readonly repairAfterMs: number;
+  private readonly callMs: number;
   /** When the box first failed to answer in the outage under way, or 0 while it answers. */
   private outageSince = 0;
   private repairRequested = false;
@@ -68,10 +112,13 @@ export class GrokBoxBrowserService {
     log: (level: "info" | "warn" | "error", msg: string) => void;
     /** For tests: how long the box may stay out of reach before a repair is requested. */
     repairAfterMs?: number;
+    /** For tests: how long one tool call may take. */
+    callMs?: number;
   }) {
     this.config = opts.config;
     this.log = opts.log;
     this.repairAfterMs = opts.repairAfterMs ?? REPAIR_AFTER_MS;
+    this.callMs = opts.callMs ?? BROWSER_TOOL_TIMEOUT_MS;
     this.sharedDir = path.join(opts.config.dataDir, "grok-box-browser");
     if (!this.config.beeperRemote) mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
   }
@@ -80,10 +127,8 @@ export class GrokBoxBrowserService {
     if (!this.config.grokBoxToken) return;
     this.startForwarder();
     this.keepaliveTimer = setInterval(() => {
-      if (Date.now() - this.lastTrafficMs < 5 * 60_000) {
-        void this.ensureBoxAwake();
-      }
-    }, 10_000);
+      if (Date.now() - this.lastUseMs < IN_USE_MS) void this.ensureBoxAwake();
+    }, WAKE_EVERY_MS);
     this.retireTimer = setInterval(() => {
       void this.retireCompletedLinearIssues();
     }, 3_600_000);
@@ -102,7 +147,7 @@ export class GrokBoxBrowserService {
   private startForwarder(): void {
     if (this.server) return;
     const server = net.createServer((clientSocket) => {
-      this.lastTrafficMs = Date.now();
+      const opened = Date.now();
       const args = [
         ...(this.config.grokBoxTailscaleSocket
           ? [`--socket=${this.config.grokBoxTailscaleSocket}`]
@@ -124,7 +169,9 @@ export class GrokBoxBrowserService {
       clientSocket.on("close", cleanup);
       clientSocket.on("error", cleanup);
       clientSocket.on("data", () => {
-        this.lastTrafficMs = Date.now();
+        // A connection this old is a DevTools socket an agent drives Chrome over. This plugin's own
+        // requests, the hourly list and a status check among them, are over within seconds.
+        if (Date.now() - opened > 5_000) this.lastUseMs = Date.now();
       });
       child.stdin.on("error", cleanup);
       child.stdout.on("error", cleanup);
@@ -145,10 +192,14 @@ export class GrokBoxBrowserService {
     this.server = server;
   }
 
+  /**
+   * Asks Grok Bot for the sandbox. While it hibernates the request waits there and resumes it at
+   * the first moment, so several are left waiting at once and none is waited for here.
+   */
   async ensureBoxAwake(): Promise<boolean> {
     if (!this.config.grokBoxWakeToken) return false;
-    if (Date.now() - this.lastWakeMs < WAKE_EVERY_MS) return true;
-    this.lastWakeMs = Date.now();
+    if (this.wakes >= WAKES_AT_ONCE) return true;
+    this.wakes++;
     try {
       const res = await fetch(this.config.grokBoxWakeUrl, {
         method: "POST",
@@ -157,12 +208,32 @@ export class GrokBoxBrowserService {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({}),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
       });
+      await res.body?.cancel();
       return res.ok;
     } catch {
       return false;
+    } finally {
+      this.wakes--;
     }
+  }
+
+  /** A tool call uses the browser: the box is woken now and kept awake while the calls go on. */
+  private inUse(): void {
+    this.lastUseMs = Date.now();
+    void this.ensureBoxAwake();
+  }
+
+  private unavailable(): { ok: false; error: string } | null {
+    if (this.config.disabledFeatures.has("grok_box_browser"))
+      return { ok: false, error: "The Grok box browser feature is disabled." };
+    if (!this.config.grokBoxToken)
+      return {
+        ok: false,
+        error: "grok-box-browser is not configured (missing GROK_BOX_BROWSER_TOKEN).",
+      };
+    return null;
   }
 
   private readRepairStatus(): Record<string, unknown> | null {
@@ -263,7 +334,7 @@ export class GrokBoxBrowserService {
       this.recovery = null;
     });
     if (now - this.outageSince < this.repairAfterMs)
-      return { ok: false, pending: true, task, retry_after_seconds: 10, error: PAUSED };
+      return { ok: false, pending: true, task, retry_after_seconds: 2, message: PAUSED };
     return { ok: false, task, error: await this.repairMessage(detail, deadline) };
   }
 
@@ -294,35 +365,103 @@ export class GrokBoxBrowserService {
     );
   }
 
+  /**
+   * The job for this call: a new one, or the one an earlier call with the same action left running
+   * when it ran out of time. A call with another action means the agent has moved on, so what
+   * nobody waits for any more is dropped (the box still finishes it, in order).
+   */
+  private jobFor(task: string, input: BrowserAction): Job {
+    const now = Date.now();
+    const key = JSON.stringify(input, Object.keys(input).sort());
+    const open = (this.jobs.get(task) ?? []).filter((job) => now - job.at < ACTION_COLLECT_MS);
+    // Two calls under way at once are two actions, even when alike: only a left one is picked up.
+    let job = open.find((candidate) => candidate.key === key && candidate.callers === 0);
+    const kept = job ? open : open.filter((candidate) => candidate.callers > 0);
+    if (!job) {
+      job = { id: randomUUID(), key, at: now, sent: false, callers: 0 };
+      kept.push(job);
+    }
+    this.jobs.set(task, kept);
+    return job;
+  }
+
+  private forget(task: string, job: Job): void {
+    const left = (this.jobs.get(task) ?? []).filter((candidate) => candidate !== job);
+    if (left.length) this.jobs.set(task, left);
+    else this.jobs.delete(task);
+  }
+
+  /**
+   * Runs one browser action. The box does the work beside its Chrome and keeps the result under an
+   * id chosen here, so a frozen sandbox or a lost connection can delay the answer and can neither
+   * lose the action nor run it twice: every request is safe to send again. A call that runs out of
+   * time answers `pending`, and the same call made again goes on where it stopped.
+   */
   async act(input: BrowserAction, scope: BrowserScope): Promise<Record<string, unknown>> {
     validateBrowserAction(input);
     const task = browserTaskKey(scope);
-    const deadline = AbortSignal.timeout(BROWSER_TOOL_TIMEOUT_MS);
-    const timedOut = { ok: false, task, error: ACTION_TIMEOUT };
-    // A click or type spans several CDP commands. Keep concurrent calls from changing focus mid-action.
-    const action = Promise.resolve(this.actionsByTask.get(task))
-      .then(async () => {
-        if (deadline.aborted) return timedOut;
-        const session = await this.openSession(task, false, deadline);
-        if (!session.ok) return session;
-        try {
-          return { ok: true, task, ...(await runBrowserAction(session.cdp_url, input, deadline)) };
-        } catch (error) {
-          if (deadline.aborted) return timedOut;
-          return { ok: false, task, error: error instanceof Error ? error.message : String(error) };
-        }
-      })
-      .finally(() => {
-        if (this.actionsByTask.get(task) === action) this.actionsByTask.delete(task);
-      });
-    this.actionsByTask.set(task, action);
-    const { promise: timeout, resolve } = Promise.withResolvers<typeof timedOut>();
-    const onTimeout = () => resolve(timedOut);
-    deadline.addEventListener("abort", onTimeout);
+    const unavailable = this.unavailable();
+    if (unavailable) return unavailable;
+    const deadline = AbortSignal.timeout(this.callMs);
+    const patience = AbortSignal.timeout(this.callMs - ACTION_REPLY_MS);
+    this.inUse();
+    const job = this.jobFor(task, input);
+    job.callers++;
+    // After a request that got no answer, the next ones only ask whether the box is back.
+    let waitMs = ACTION_WAIT_MS;
     try {
-      return await Promise.race([action, timeout]);
+      while (!patience.aborted) {
+        let res: Response;
+        let body: { state?: string; outcome?: Record<string, unknown>; error?: string } | null;
+        try {
+          res = await fetch(
+            `http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions/${encodeURIComponent(task)}/actions`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${this.config.grokBoxToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ id: job.id, action: input, wait_ms: waitMs }),
+              redirect: "error",
+              signal: AbortSignal.any([patience, AbortSignal.timeout(waitMs + ACTION_ANSWER_MS)]),
+            },
+          );
+          body = (await res.json()) as typeof body;
+        } catch {
+          // No answer: frozen, thawing, or its tailscaled starting again. Ask again until the deadline.
+          waitMs = 0;
+          await delay(200, undefined, { signal: patience }).catch(() => {});
+          continue;
+        }
+        waitMs = ACTION_WAIT_MS;
+        this.reachable();
+        if (res.ok && body?.state === "done" && body.outcome) {
+          this.forget(task, job);
+          this.activeTasks.add(task);
+          const { ok, ...rest } = body.outcome;
+          return { ok: ok === true, task, ...rest };
+        }
+        if (res.ok && body?.state === "running") {
+          job.sent = true;
+          continue;
+        }
+        this.forget(task, job);
+        if (res.status === 401)
+          return { ok: false, task, error: "The Grok box broker rejected its configured token." };
+        if (res.status === 400 && body?.error) return { ok: false, task, error: body.error };
+        if (res.status === 404) return { ok: false, task, error: OLD_BROKER };
+        return {
+          ok: false,
+          task,
+          error: await this.repairMessage(`HTTP ${res.status}`, deadline),
+        };
+      }
+      if (job.sent)
+        return { ok: false, pending: true, task, retry_after_seconds: 2, message: RUNNING };
+      return await this.unreachable(task, "broker connection timed out", deadline);
     } finally {
-      deadline.removeEventListener("abort", onTimeout);
+      job.callers--;
     }
   }
 
@@ -331,17 +470,10 @@ export class GrokBoxBrowserService {
     reconnect: boolean,
     deadline: AbortSignal,
   ): Promise<SessionResult> {
-    if (this.config.disabledFeatures.has("grok_box_browser"))
-      return { ok: false, error: "The Grok box browser feature is disabled." };
-    if (!this.config.grokBoxToken) {
-      return {
-        ok: false,
-        error: "grok-box-browser is not configured (missing GROK_BOX_BROWSER_TOKEN).",
-      };
-    }
-    this.lastTrafficMs = Date.now();
+    const unavailable = this.unavailable();
+    if (unavailable) return unavailable;
     // Begin waking the sandbox while the tailnet connection is being established.
-    void this.ensureBoxAwake();
+    this.inUse();
     const sessionDeadline = AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS);
     const patience = AbortSignal.any([deadline, sessionDeadline]);
     try {
@@ -405,7 +537,8 @@ export class GrokBoxBrowserService {
             ok: false,
             pending: true,
             task,
-            error:
+            retry_after_seconds: 2,
+            message:
               "Chrome may still be starting. Retry the same browser request with the same task.",
           };
         }

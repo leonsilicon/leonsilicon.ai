@@ -91,7 +91,16 @@ Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Once
 
 Set `GROK_BOX_BROWSER_TOKEN` to the broker bearer token. The plugin uses the Orca device's userspace Tailscale at `/paperclip/orca-device/tailscale` by default. Set `GROK_BOX_TAILSCALE` and `GROK_BOX_TAILSCALE_SOCKET` for a different binary or socket. Use `grok_box_browser_status` to check broker connectivity and repair status.
 
-Grok Bot's sandbox is frozen for about half a minute every few minutes (measured 2026-12-08: every 2.6 minutes, for 23 to 38 seconds, day and night). A browser call that meets a freeze returns `pending: true` with `retry_after_seconds` inside the Tool Gateway's 10-second deadline, and the agent calls again. The failed call starts a watch that wakes and probes the box every 2 seconds, so the next call finds it ready, and the plugin log records how long each outage lasted (`the box answers again after N s`). Only a box that stays out of reach for 2 minutes gets a repair request, once per outage. `grok_box_browser_status` reports `outOfReachSeconds`. In the box, the broker restarts its tailscaled at each thaw, because a thawed sandbox has a new network address and tailscaled's old connections stay dead for a minute or two.
+### Through the sandbox's freezes
+
+Grok Bot hibernates its sandbox every two and a half minutes unless one of its bots is running, and the Tool Gateway ends every plugin tool call after 10 seconds. A freeze can outlast a call, so no call depends on reaching the box in one go:
+
+- **The box runs the action, and the plugin collects the result.** `grok_box_browser_action` sends the action to the broker under an ID the plugin chooses (`POST /v1/sessions/<task>/actions`). The broker runs it beside Chrome and keeps the result for 10 minutes. The plugin asks for the result about once a second, each time on a new connection, until 8.5 seconds have passed. Every request is safe to send again, so a freeze or a lost connection delays the answer and can neither lose an action nor run it twice.
+- **`pending: true` means "call again", never "failed".** A call that runs out of time returns `pending`, `retry_after_seconds` and a `message`. The same call made again continues the same action and returns its result. A different action drops what the agent left uncollected, so a later call never gets a stale result. Two identical calls made at once are two actions.
+- **The box is woken as early as Grok Bot allows.** A wake request made during a hibernation waits at Grok Bot and resumes the sandbox the moment it can be. So for 3 minutes after each browser call, and while a DevTools connection from `grok_box_browser_session` carries traffic, the plugin sends one every 2 seconds. Measured 2026-12-08 over three hibernations: the box was frozen for 3 to 12 seconds, against 8 to 38 seconds with a wake every 10 seconds or less often.
+- **A box that stays away is repaired.** The first unanswered call starts a watch that wakes and probes the box every 2 seconds and logs how long the outage lasted (`the box answers again after N s`). A box out of reach for 2 minutes gets one repair request per outage. `grok_box_browser_status` reports `outOfReachSeconds`.
+
+The broker needs version 1.3.0 or later. An older one answers 404 for an action, and the tool says the box needs its setup run again. What the broker does at a thaw is in [grok-box-browser](../grok-box-browser/README.md#when-the-sandbox-is-frozen).
 
 ## Remote Beeper and Grok
 

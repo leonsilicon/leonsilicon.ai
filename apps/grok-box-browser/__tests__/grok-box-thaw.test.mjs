@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 
-import { BUILD, createBroker, settings, tailnetKeeper } from "../box/broker.mjs";
+import { BUILD, createBroker, onlinePeers, settings, tailnetKeeper } from "../box/broker.mjs";
 
-/** A stand-in tailscaled, and a clock the test moves. */
-function world({ running = true, ready = true } = {}) {
+/** A stand-in tailscaled, and a clock the test moves. `reaches`: whether a peer answers its ping. */
+function world({ running = true, ready = true, reaches = false } = {}) {
   const calls = [];
-  const state = { clock: 1_000_000, running, starting: null };
+  const state = { clock: 1_000_000, running, starting: null, reaches, asking: null };
   const tailscaled = {
+    reaches() {
+      calls.push("reaches");
+      state.asking = Promise.withResolvers();
+      if (state.reaches !== "later") state.asking.resolve(state.reaches);
+      return state.asking.promise;
+    },
     pid: () => (state.running ? 4242 : 0),
     async stop(pid) {
       calls.push(`stop ${pid}`);
@@ -58,6 +64,77 @@ test("a thaw replaces tailscaled at once, and a steady clock leaves it alone", a
   assert.equal(w.tick(), null);
   assert.equal(w.tick(5_500), null, "a slow tick is not a thaw");
   assert.equal(w.calls.length, 3);
+});
+
+test("after a short freeze tailscaled is kept while a peer answers, and replaced when none does", async () => {
+  const w = world({ reaches: true });
+  // Frozen for 7 seconds, as when a caller keeps waking the box: a peer still answers.
+  await w.tick(8_000);
+  assert.deepEqual(w.calls, ["reaches"]);
+  assert.deepEqual(
+    {
+      thaws: w.keeper.vitals.thaws,
+      kept: w.keeper.vitals.kept,
+      starts: w.keeper.vitals.tailscaledStarts,
+    },
+    { thaws: 1, kept: 1, starts: 0 },
+  );
+
+  // The next freeze costs the relay connection: nobody answers, nobody calls.
+  w.state.reaches = false;
+  const replacing = w.tick(13_000);
+  await w.finish();
+  await replacing;
+  assert.deepEqual(w.calls.slice(1), ["reaches", "stop 4242", "start", "ready"]);
+  assert.equal(w.keeper.vitals.kept, 1);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 1);
+});
+
+test("a caller heard while the ping is out proves the connection as well", async () => {
+  const w = world({ reaches: "later" });
+  const deciding = w.tick(9_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  w.keeper.heard();
+  w.state.asking.resolve(false);
+  await deciding;
+  assert.deepEqual(w.calls, ["reaches"]);
+  assert.equal(w.keeper.vitals.kept, 1);
+
+  // A call from before the thaw proves nothing about the connection after it.
+  w.keeper.heard();
+  w.state.reaches = false;
+  const replacing = w.tick(9_000);
+  await w.finish();
+  await replacing;
+  assert.equal(w.keeper.vitals.tailscaledStarts, 1);
+});
+
+test("a long freeze that follows a short one still replaces tailscaled", async () => {
+  const w = world({ reaches: "later" });
+  const first = w.tick(8_000);
+  // Frozen again, for 40 seconds, before the ping came back with a yes.
+  void w.tick(41_000);
+  w.state.asking.resolve(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  await w.finish();
+  await first;
+  assert.deepEqual(w.calls, ["reaches", "stop 4242", "start", "ready"]);
+  assert.equal(w.keeper.vitals.thaws, 2);
+});
+
+test("the peers asked are the ones tailscale calls online", () => {
+  assert.deepEqual(
+    onlinePeers({
+      Peer: {
+        a: { Online: true, TailscaleIPs: ["100.64.0.1", "fd7a::1"] },
+        b: { Online: false, TailscaleIPs: ["100.64.0.2"] },
+        c: { Online: true, TailscaleIPs: [] },
+        d: { Online: true, TailscaleIPs: ["100.64.0.4"] },
+      },
+    }),
+    ["100.64.0.1", "100.64.0.4"],
+  );
+  assert.deepEqual(onlinePeers({}), []);
 });
 
 test("a thaw during a start is followed by one more start", async () => {
@@ -112,7 +189,7 @@ test("/health names the broker's build and the keeper's counts, without a token"
   assert.match(BUILD, /^[0-9a-f]{12}$/);
   assert.deepEqual(await health.json(), {
     ok: true,
-    version: "1.2.0",
+    version: "1.3.0",
     build: BUILD,
     running: 0,
     max: 6,

@@ -16,7 +16,7 @@
     "#fixtures": "./__tests__/fixtures.ts",
     "#gmail-tools": "./gmail-tools.ts",
     "#grok-box-browser": "./grok-box-browser.ts",
-    "#grok-box-cdp": "./grok-box-cdp.ts",
+    "#grok-box-action": "./grok-box-action.ts",
     "#manifest": "./manifest.ts",
     "#muse": "./muse.ts",
     "#orca-tools": "./orca-tools.ts",

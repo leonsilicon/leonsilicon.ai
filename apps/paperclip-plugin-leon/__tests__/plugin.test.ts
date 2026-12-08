@@ -521,14 +521,26 @@ switch (group + " " + command) {
   assert.ok(messages.some((text) => text.includes("Connection verified.")));
 });
 
-test("Paperclip opens a Grok broker profile and drives its Chrome through the plugin", async (t) => {
+test("Paperclip opens a Grok broker profile and has the box run its browser actions", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const opens: { task: string; reconnect: boolean }[] = [];
+  const sent: { id: string; action: { action: string }; wait_ms: number }[] = [];
   const broker = await listenLocal(async (request) => {
-    assert.equal(new URL(request.url).pathname, "/v1/sessions");
     assert.equal(request.method, "POST");
     assert.equal(request.headers.get("authorization"), "Bearer broker-token");
+    if (new URL(request.url).pathname === "/v1/sessions/leon-495/actions") {
+      const body = (await request.json()) as (typeof sent)[number];
+      sent.push(body);
+      return Response.json({
+        state: "done",
+        outcome:
+          body.action.action === "navigate"
+            ? { ok: true, tab_id: "tab-id", requested_url: "https://example.com" }
+            : { ok: false, error: "The element cannot be clicked. Take a fresh snapshot." },
+      });
+    }
+    assert.equal(new URL(request.url).pathname, "/v1/sessions");
     const params = (await request.json()) as (typeof opens)[number];
     opens.push(params);
     return Response.json({
@@ -549,100 +561,35 @@ test("Paperclip opens a Grok broker profile and drives its Chrome through the pl
   assert.equal(session.features.seeded_cookies, 3);
   assert.equal(new URL(session.cdp_url).pathname, "/r/reconnect-secret/devtools/browser/current");
 
-  const commands: { method: string; sessionId?: string; params?: Record<string, unknown> }[] = [];
-  let closed = 0;
-  const responses: Record<string, unknown> = {
-    "Target.getTargets": {
-      targetInfos: [
-        { targetId: "tab-id", type: "page", title: "Help", url: "https://example.com" },
-      ],
-    },
-    "Target.attachToTarget": { sessionId: "page-session" },
-    "Page.navigate": {},
-    "Accessibility.getFullAXTree": {
-      nodes: [{ role: { value: "textbox" }, name: { value: "Subject" }, backendDOMNodeId: 42 }],
-    },
-    "DOM.focus": {},
-    "Input.insertText": {},
-    "DOM.scrollIntoViewIfNeeded": {},
-    "DOM.resolveNode": { object: { objectId: "subject" } },
-    "Runtime.callFunctionOn": { result: { value: { x: 10, y: 20 } } },
-    "Input.dispatchMouseEvent": {},
-  };
-  class FakeChromeSocket extends EventTarget {
-    constructor(url: string) {
-      super();
-      assert.equal(
-        url,
-        `ws://127.0.0.1:${cfg.grokBoxLocalPort}/s/session-secret/devtools/browser/browser-id`,
-      );
-      queueMicrotask(() => this.dispatchEvent(new Event("open")));
-    }
-    send(data: string) {
-      const command = JSON.parse(data);
-      commands.push(command);
-      assert.ok(Object.hasOwn(responses, command.method), command.method);
-      const response = JSON.stringify({ id: command.id, result: responses[command.method] });
-      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: response })));
-    }
-    close() {
-      closed++;
-      this.dispatchEvent(new Event("close"));
-    }
-  }
-  const webSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
-  Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: FakeChromeSocket });
-  t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
-
+  // The box runs each action beside its Chrome: the plugin sends it under an id and gets its result.
   assert.deepEqual(await box.act({ action: "navigate", url: "https://example.com" }, scope), {
     ok: true,
     task: "leon-495",
     tab_id: "tab-id",
     requested_url: "https://example.com",
   });
-  assert.deepEqual(await box.act({ action: "snapshot" }, scope), {
-    ok: true,
-    task: "leon-495",
-    tab_id: "tab-id",
-    url: "https://example.com",
-    title: "Help",
-    snapshot: [{ role: "textbox", name: "Subject", ref: 42 }],
-    next_offset: null,
-  });
-  const [clicked, typed] = await Promise.all([
-    box.act({ action: "click", tab_id: "tab-id", ref: 42 }, scope),
-    box.act(
-      { action: "type", tab_id: "tab-id", ref: 42, text: "Correction" },
+  assert.deepEqual(
+    await box.act(
+      { action: "click", tab_id: "tab-id", ref: 42 },
       { ...scope, run_id: "later-run" },
     ),
-  ]);
-  assert.equal(clicked.ok, true);
-  assert.equal(typed.ok, true);
-  assert.equal("cdp_url" in typed, false);
-  assert.equal(closed, 4);
-  assert.deepEqual(opens, [
-    { task: "leon-495", reconnect: true },
-    { task: "leon-495", reconnect: false },
-    { task: "leon-495", reconnect: false },
-    { task: "leon-495", reconnect: false },
-    { task: "leon-495", reconnect: false },
-  ]);
-  assert.deepEqual(
-    commands.filter(({ method }) => method.startsWith("Input.")).map(({ method }) => method),
-    ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.insertText"],
+    { ok: false, task: "leon-495", error: "The element cannot be clicked. Take a fresh snapshot." },
   );
   assert.deepEqual(
-    commands.slice(-2).map(({ method, params, sessionId }) => ({ method, params, sessionId })),
+    sent.map(({ action, wait_ms }) => ({ action, wait_ms })),
     [
-      { method: "DOM.focus", params: { backendNodeId: 42 }, sessionId: "page-session" },
-      { method: "Input.insertText", params: { text: "Correction" }, sessionId: "page-session" },
+      { action: { action: "navigate", url: "https://example.com" }, wait_ms: 1000 },
+      { action: { action: "click", tab_id: "tab-id", ref: 42 }, wait_ms: 1000 },
     ],
   );
+  assert.match(sent[0]!.id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(sent[0]!.id, sent[1]!.id);
   await assert.rejects(
     box.act({ action: "navigate", url: "file:///etc/hosts" }, scope),
     /HTTPS URL/,
   );
-  assert.equal(opens.length, 5);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(opens, [{ task: "leon-495", reconnect: true }]);
 });
 
 test("Paperclip asks local beeperd for a Grok box repair when opening a session fails", async (t) => {
@@ -657,7 +604,7 @@ test("Paperclip asks local beeperd for a Grok box repair when opening a session 
 
   const before = Date.now();
   const result = await box.ensureSession({ task: "leon-675" });
-  assert.ok(!result.ok);
+  assert.ok(!result.ok && "error" in result);
   assert.match(result.error, /A repair has been requested/);
 
   const sharedDir = path.join(dataDir, "grok-box-browser");
@@ -669,52 +616,145 @@ test("Paperclip asks local beeperd for a Grok box repair when opening a session 
   assert.deepEqual(await readdir(sharedDir), ["repair-request.json"]);
 });
 
-test(
-  "Paperclip returns pending before the gateway times out on a cold Chrome launch",
-  {
-    timeout: 10_000,
-  },
-  async (t) => {
-    const dataDir = makeTempDir();
-    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-    const opens: unknown[] = [];
-    let ready = false;
-    const broker = await listenLocal(async (request) => {
-      const pathname = new URL(request.url).pathname;
-      if (pathname === "/health") return Response.json({ ok: true });
-      if (pathname === "/wake") {
-        await delay(20_000, undefined, { signal: request.signal });
-        return Response.json({ ok: true });
-      }
-      assert.equal(pathname, "/v1/sessions");
-      opens.push(await request.json());
-      if (!ready) await delay(20_000, undefined, { signal: request.signal });
-      return Response.json({ ws: "/s/session-secret/devtools/browser/browser-id" });
-    });
-    t.after(() => broker.close());
-    const cfg = baseConfig(dataDir);
-    cfg.grokBoxToken = "broker-token";
-    cfg.grokBoxWakeToken = "wake-token";
-    cfg.grokBoxWakeUrl = broker.origin + "/wake";
-    cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
-    const box = new GrokBoxBrowserService({ config: cfg, log() {} });
-    const scope = { task: "leon-701" };
+/** A Grok box whose broker answers action requests the way the test says. */
+async function actionBox(
+  t: { after(fn: () => unknown): void },
+  answer: (body: { id: string; action: Record<string, unknown> }) => Promise<Response> | Response,
+  callMs = 1_500,
+) {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const sent: { id: string; action: Record<string, unknown> }[] = [];
+  const broker = await listenLocal(async (request) => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/health") return Response.json({ ok: true });
+    assert.equal(pathname, "/v1/sessions/leon-701/actions");
+    const body = (await request.json()) as (typeof sent)[number];
+    sent.push(body);
+    return answer(body);
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, callMs });
+  t.after(() => box.stop());
+  const ids = () => [...new Set(sent.map(({ id }) => id))];
+  return { box, sent, ids, dataDir, scope: { task: "leon-701" } };
+}
 
-    const result = await box.act({ action: "tabs" }, scope);
-    assert.equal(result.ok, false);
-    assert.equal(result.pending, true);
-    assert.match(String(result.error), /Retry the same browser request/);
-    assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
+test("an action that outlasts its call is collected by the same call made again, and runs once", async (t) => {
+  let finished = false;
+  const { box, sent, ids, dataDir, scope } = await actionBox(t, () =>
+    Response.json(
+      finished ? { state: "done", outcome: { ok: true, tab_id: "tab-id" } } : { state: "running" },
+    ),
+  );
+  const click = { action: "click", tab_id: "tab-id", ref: 7 };
 
-    ready = true;
-    const retry = await box.ensureSession(scope);
-    assert.equal(retry.ok, true);
-    assert.deepEqual(opens, [
-      { task: "leon-701", reconnect: false },
-      { task: "leon-701", reconnect: true },
-    ]);
-  },
-);
+  const first = await box.act(click, scope);
+  assert.deepEqual(
+    { ...first, message: undefined },
+    { ok: false, pending: true, task: "leon-701", retry_after_seconds: 2, message: undefined },
+  );
+  assert.match(
+    String(first.message),
+    /still working on it.*Call the same browser action again now.*not run a second time/,
+  );
+  assert.ok(
+    sent.length >= 2,
+    "the plugin keeps asking for the result until the call is nearly over",
+  );
+  assert.equal(ids().length, 1);
+  assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
+
+  // The same call again, with its keys in another order: the same action, now finished.
+  finished = true;
+  assert.deepEqual(await box.act({ ref: 7, tab_id: "tab-id", action: "click" }, scope), {
+    ok: true,
+    task: "leon-701",
+    tab_id: "tab-id",
+  });
+  assert.equal(ids().length, 1);
+
+  // Its result was returned: the same call after that is a new click.
+  await box.act(click, scope);
+  assert.equal(ids().length, 2);
+});
+
+test("a box that froze before it answered is asked again under the same id until it thaws", async (t) => {
+  let frozen = true;
+  const { box, sent, ids, scope } = await actionBox(
+    t,
+    async () => {
+      // A frozen box holds the connection and says nothing.
+      if (frozen) await delay(10_000);
+      return Response.json({ state: "done", outcome: { ok: true } });
+    },
+    5_000,
+  );
+  const type = { action: "type", tab_id: "tab-id", ref: 7, text: "Correction" };
+
+  const first = await box.act(type, scope);
+  assert.equal(first.pending, true);
+  assert.match(
+    String(first.message),
+    /paused or reconnecting.*Call the same browser action again now.*never run twice/,
+  );
+  assert.equal("error" in first, false);
+  assert.ok(sent.length >= 2);
+  // Once a request went unanswered, the next ones only ask whether the box is back.
+  assert.deepEqual(
+    sent.map((body) => (body as { wait_ms?: number }).wait_ms),
+    [1000, ...sent.slice(1).map(() => 0)],
+  );
+
+  frozen = false;
+  assert.deepEqual(await box.act(type, scope), { ok: true, task: "leon-701" });
+  assert.equal(ids().length, 1, "the thawed box is sent the same action, not a second one");
+});
+
+test("an action the agent moved on from is not handed to a later call, and two calls at once are two actions", async (t) => {
+  let finished = false;
+  const { box, sent, ids, scope } = await actionBox(t, ({ action }) =>
+    Response.json(
+      finished || action.action !== "snapshot"
+        ? { state: "done", outcome: { ok: true, was: action.action } }
+        : { state: "running" },
+    ),
+  );
+  assert.equal((await box.act({ action: "snapshot" }, scope)).pending, true);
+  const stale = ids()[0];
+  // The agent clicks instead of waiting for that snapshot: a snapshot after the click must be new.
+  assert.equal((await box.act({ action: "click", tab_id: "t", ref: 3 }, scope)).ok, true);
+  finished = true;
+  assert.equal((await box.act({ action: "snapshot" }, scope)).ok, true);
+  assert.equal(sent.at(-1)!.id === stale, false);
+
+  const before = ids().length;
+  await Promise.all([
+    box.act({ action: "press", key: "ArrowDown" }, scope),
+    box.act({ action: "press", key: "ArrowDown" }, scope),
+  ]);
+  assert.equal(ids().length, before + 2);
+});
+
+test("a broker too old to run actions is named, and what the box refuses is the answer", async (t) => {
+  let status = 404;
+  const { box, scope } = await actionBox(t, () =>
+    Response.json(status === 404 ? { error: "not_found" } : { error: "Pass the text to type." }, {
+      status,
+    }),
+  );
+  const old = await box.act({ action: "tabs" }, scope);
+  assert.match(String(old.error), /older broker that cannot run browser actions/);
+  status = 400;
+  assert.deepEqual(await box.act({ action: "tabs" }, scope), {
+    ok: false,
+    task: "leon-701",
+    error: "Pass the text to type.",
+  });
+});
 
 test(
   "a silent Grok box is paused first: the agent is told to call again and nothing is repaired",
@@ -740,10 +780,9 @@ test(
     t.after(() => box.stop());
 
     const result = await box.ensureSession({ task: "leon-701" });
-    assert.ok(!result.ok);
-    assert.equal(result.pending, true);
-    assert.equal(result.retry_after_seconds, 10);
-    assert.match(result.error, /paused or reconnecting.*Call the same browser action again/);
+    assert.ok(!result.ok && "pending" in result);
+    assert.equal(result.retry_after_seconds, 2);
+    assert.match(result.message, /paused or reconnecting.*Call the same browser action again/);
     assert.deepEqual(requests.slice(0, 2), ["/v1/sessions", "/health"]);
     assert.deepEqual(await readdir(path.join(dataDir, "grok-box-browser")), []);
     assert.equal((await box.status()).outOfReachSeconds !== null, true);
@@ -776,13 +815,12 @@ test(
 
     const started = Date.now();
     const first = await box.ensureSession({ task: "leon-701" });
-    assert.ok(!first.ok && first.pending);
+    assert.ok(!first.ok && "pending" in first);
     assert.ok(Date.now() - started >= 5_500, "a refused connection is tried until the deadline");
 
     const file = path.join(dataDir, "grok-box-browser", "repair-request.json");
     const second = await box.ensureSession({ task: "leon-701" });
-    assert.ok(!second.ok);
-    assert.equal(second.pending, undefined);
+    assert.ok(!second.ok && !("pending" in second));
     assert.match(
       second.error,
       /unreachable \(broker connection timed out\).*A repair has been requested/,
