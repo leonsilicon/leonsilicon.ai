@@ -129,27 +129,36 @@ UNIT
   # Each daemon is a process in the container that systemd starts through `docker exec`. Its own
   # deploy script writes its unit. These drop-ins add what every one of them needs: start again
   # whatever the exit, and first end what the last start left in the container, killing it when it
-  # does not go (src/end-leftover.sh). A drop-in takes effect at the daemon's next start: nothing
-  # is restarted here.
+  # does not go (src/end-leftover.sh). A line that starts with `stop:` runs when the unit stops
+  # instead. A drop-in takes effect at the daemon's next start or stop: nothing is restarted here.
   echo "daemons → /etc/systemd/system/<unit>.service.d/10-robust.conf"
   robust() {
     local unit=$1
     shift
     {
       printf '# Written by _deploy-paperclip-watchdog.sh.\n[Service]\nRestart=always\nRestartSec=5\n'
-      printf 'ExecStartPre=-%s\n' "$@"
+      for line in "$@"; do
+        case $line in
+          stop:*) printf 'ExecStop=-%s\n' "${line#stop:}" ;;
+          *) printf 'ExecStartPre=-%s\n' "$line" ;;
+        esac
+      done
     } | vps "[ ! -f /etc/systemd/system/$unit.service ] || { mkdir -p /etc/systemd/system/$unit.service.d && cat > /etc/systemd/system/$unit.service.d/10-robust.conf; }"
   }
   robust beeperd \
     "/usr/bin/timeout 80 /usr/bin/docker exec -u node -e BEEPERD_HOME=/paperclip/beeperd $c /paperclip/beeperd/bin/beeperd stop" \
     "$app/end-leftover 5 '^/paperclip/beeperd/bin/beeperd daemon'"
   # Longer than the 20 s its launcher gives the link to finish a token refresh: cut off, the
-  # refresh loses the pairing with the Muse.
-  robust muse-gadget \
-    "$app/end-leftover 25 '^/paperclip/muse-gadget/.venv/bin/python3 /paperclip/muse-gadget/serve-cloud.py'"
-  # The link first, so it can stop its own Tailscale, then the Tailscale it may have left.
+  # refresh loses the pairing with the Muse. Its unit has no stop command of its own, so stopping
+  # it left the process to the next start; with this one a stop asks the process and waits for it,
+  # which is also what a shutdown of the host does before Docker goes.
+  muse="'^/paperclip/muse-gadget/.venv/bin/python3 /paperclip/muse-gadget/serve-cloud.py'"
+  robust muse-gadget "$app/end-leftover 25 $muse" "stop:$app/end-leftover 25 $muse"
+  # The link first, so it can stop its own Tailscale, then the Tailscale it may have left. A link
+  # that the agent's Orca tools started themselves runs under node's full path, so that matches too:
+  # left alive, it holds the lock and this unit's own link exits at once, over and over.
   robust orca-device \
-    "$app/end-leftover 5 '^node /paperclip/orca-device/app/orca-device.mjs link'" \
+    "$app/end-leftover 5 '^[^ ]*node /paperclip/orca-device/app/orca-device.mjs link'" \
     "$app/end-leftover 3 '^/paperclip/orca-device/tailscale/bin/tailscaled '"
   robust cronometer \
     "$app/end-leftover 5 '^/paperclip/cronometer/.venv/bin/python /paperclip/cronometer/src/serve.py'"

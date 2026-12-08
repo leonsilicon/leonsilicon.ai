@@ -99,6 +99,160 @@ test("schedules catch-up for a dropped notification and retains work on failure 
   assert.equal(push.syncAt(), null);
 });
 
+/** An active watch at history 30: the first push has reached the webhook and been read. */
+async function watching(t: TestContext) {
+  const { store, push } = setup(t);
+  await push.renew(
+    { watch: async () => ({ historyId: "90071992547409930", expiration: NOW + 7 * DAY }) },
+    quiet,
+    NOW,
+  );
+  push.notify("90071992547409930", NOW);
+  assert.equal(push.active, true);
+  /** An email arrives: Gmail's history moves on, and a read of it finds one new message. */
+  let history = 90071992547409930n;
+  let unread = 0;
+  const arrives = () => {
+    history += 1n;
+    unread += 1;
+    return String(history);
+  };
+  const feed = {
+    async poll() {
+      const queued = unread;
+      unread = 0;
+      store.set("history_id", String(history));
+      return { queued };
+    },
+  };
+  const status = (now: number) =>
+    push.status(
+      {
+        ok: true,
+        started: true,
+        lastPollOkAgoMs: 0,
+        pollError: null,
+        screener: "ok",
+        pending: 0,
+        oldestPendingMs: null,
+        postedLastDay: {},
+        skippedLastDay: 0,
+        deadLastDay: 0,
+        dead: [],
+      },
+      now,
+    );
+  /** The hourly read: asked for whether or not Gmail pushed. */
+  const hourly = async (now: number) => {
+    push.requestSync(now);
+    assert.equal(push.syncAt(), 0);
+    await push.sync(feed, now);
+    assert.equal(push.syncAt(), null);
+  };
+  return { store, push, feed, arrives, status, hourly };
+}
+
+test("the hourly read finds mail no push told of, and twice in a row means the pushes stopped", async (t) => {
+  const { push, arrives, status, hourly } = await watching(t);
+  const HOUR = 60 * 60_000;
+  await hourly(NOW + HOUR);
+  assert.equal(status(NOW + HOUR).push, "ok", "a read that finds nothing says nothing");
+
+  arrives();
+  await hourly(NOW + 2 * HOUR);
+  assert.equal(status(NOW + 2 * HOUR).push, "ok", "Gmail may drop one push");
+  await hourly(NOW + 3 * HOUR);
+  assert.equal(status(NOW + 3 * HOUR).push, "ok", "and a read that finds nothing is not a second");
+
+  arrives();
+  await hourly(NOW + 4 * HOUR);
+  assert.equal(status(NOW + 4 * HOUR).push, "missed");
+  // The mail still arrives, an hour late at most, so the feed itself is not unhealthy.
+  assert.equal(status(NOW + 4 * HOUR).ok, true);
+
+  push.notify(arrives(), NOW + 5 * HOUR);
+  assert.equal(status(NOW + 5 * HOUR).push, "ok", "a push that arrives ends it");
+});
+
+test("mail that a push told of is not counted as missed, nor is mail a push tells of meanwhile", async (t) => {
+  const { store, push, feed, arrives, status, hourly } = await watching(t);
+  for (let hour = 1; hour <= 3; hour++) {
+    const now = NOW + hour * 60 * 60_000;
+    push.notify(arrives(), now - 1000);
+    await hourly(now);
+    assert.equal(store.get("push_missed"), null);
+  }
+
+  // The watch's renewal tells of new mail too. Mail read because of it is not a missed push.
+  const renewed = arrives();
+  store.set("watch_renew_at", 0);
+  await push.renew(
+    { watch: async () => ({ historyId: renewed, expiration: NOW + 8 * DAY }) },
+    quiet,
+    NOW + DAY,
+  );
+  await push.sync(feed, NOW + DAY);
+  assert.equal(store.get("push_missed"), null);
+
+  // The hourly read and Gmail's push for the same email cross: the push lands while Gmail is read.
+  for (let hour = 1; hour <= 3; hour++) {
+    const now = NOW + DAY + hour * 60 * 60_000;
+    const id = arrives();
+    push.requestSync(now);
+    await push.sync(
+      {
+        async poll() {
+          const result = await feed.poll();
+          push.notify(id, now);
+          return result;
+        },
+      },
+      now,
+    );
+    assert.equal(status(now).push, "ok");
+  }
+  assert.equal(store.get("push_missed"), null);
+});
+
+test("a watch whose first push never came is not said to miss pushes", async (t) => {
+  const { store, push } = setup(t);
+  await push.renew(
+    { watch: async () => ({ historyId: "90071992547409930", expiration: NOW + 7 * DAY }) },
+    quiet,
+    NOW,
+  );
+  assert.equal(push.active, false);
+  for (let hour = 1; hour <= 3; hour++) {
+    push.requestSync(NOW + hour);
+    await push.sync({ poll: async () => ({ queued: 2 }) }, NOW + hour);
+  }
+  assert.equal(store.get("push_missed"), null);
+});
+
+test("a read of Gmail that fails says nothing of the pushes, however often it fails", async (t) => {
+  const { store, push, feed, arrives, status } = await watching(t);
+  const HOUR = 60 * 60_000;
+  const down = {
+    async poll(): Promise<{ queued: number }> {
+      throw new Error("Gmail is down");
+    },
+  };
+  arrives();
+  for (let hour = 1; hour <= 4; hour++) {
+    push.requestSync(NOW + hour * HOUR);
+    await push.sync(down, NOW + hour * HOUR);
+    assert.equal(store.get("push_missed"), null);
+    assert.equal(status(NOW + hour * HOUR).push, "ok");
+    // It is read again a minute later, and the hourly request still stands.
+    assert.equal(push.syncAt(), NOW + hour * HOUR + 60_000);
+  }
+  // Gmail answers again: the one email that waited is one missed push, not one for each try.
+  await push.sync(feed, NOW + 4 * HOUR + 60_000);
+  assert.equal(store.get("push_missed"), "1");
+  assert.equal(status(NOW + 5 * HOUR).push, "ok");
+  assert.equal(push.syncAt(), null);
+});
+
 test("parses wrapped Pub/Sub pushes and keeps Gmail history IDs as exact strings", () => {
   const info = { emailAddress: "person@example.test", historyId: "90071992547409931" };
   const event = (data: string) => ({

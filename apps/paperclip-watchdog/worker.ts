@@ -75,6 +75,11 @@ interface Service {
   counts?: Record<string, string>;
   /** What else the answer must say, where `ok` or `up` alone proves too little. */
   judge?: Judge;
+  /**
+   * What the answer must not say of a service that still does its work, only worse. Such a rule
+   * names what suffers itself, so `effect`, which is about the service being gone, is left out.
+   */
+  partial?: Judge;
   /** Fields of the answer that each say "ok" or why not: quoted to Leon when the check fails. */
   explains?: string[];
   /**
@@ -127,13 +132,20 @@ export const SERVICES: Service[] = [
     name: "Gmail2Slack",
     url: "https://gmail2slack.leonsilicon.ai/healthz",
     effect: "Without it new email is not mirrored into Slack, so the agent does not see it.",
-    judge: every(
-      // Gmail's watch lasts seven days and is renewed daily. Two days of failed renewals leave five.
-      ahead("watchExpiresAt", 5 * DAY, "its Gmail watch", (body) => body.mode === "push"),
+    // Gmail's watch lasts seven days and is renewed daily. Two days of failed renewals leave five.
+    judge: ahead("watchExpiresAt", 5 * DAY, "its Gmail watch", (body) => body.mode === "push"),
+    partial: every(
+      neverSays(
+        "push",
+        "missed",
+        // Two hourly reads in a row found mail that no push had told of.
+        "Gmail's push notices no longer arrive, so new email reaches Slack up to an hour late: it reads the mailbox every hour meanwhile (look at the Pub/Sub subscription that posts to it; it says `ok` again at the next push)",
+      ),
       neverSays(
         "screener",
         "unavailable",
-        "its screener cannot be reached, so new email is filed as flagged and wakes nobody",
+        // The field keeps the last call's outcome until the next email is screened.
+        "its screener failed the last time an email came, so email since then is filed as flagged and wakes nobody (it says `ok` again once an email is screened)",
       ),
     ),
   },
@@ -141,7 +153,7 @@ export const SERVICES: Service[] = [
     name: "The feed waker",
     url: "https://feedwaker.leonsilicon.ai/healthz",
     effect:
-      "Without it a message in a feed channel wakes no waiting issue and opens no case for a Watcher.",
+      "Without it a message in a feed channel wakes no waiting issue and opens no case for a Watcher. When it is `openai` that fails: the Beeper feeds on the server are screened with the same key, and then post each message 15 minutes late, marked as flagged.",
     explains: ["settings", "linear", "statuses", "bot", "session", "openai"],
   },
   {
@@ -220,13 +232,12 @@ function because(service: Service, body: Record<string, unknown> | null): string
 
 /** Asks a service's health check. It passes when it answers 200 and `judged` finds nothing wrong in the answer. */
 async function probeService(service: Service, healthToken?: string): Promise<ServiceProbe> {
-  const result = (ok: boolean, detail: string, counts: ServiceProbe["counts"] = []) => ({
-    name: service.name,
-    effect: service.effect,
-    ok,
-    detail,
-    counts,
-  });
+  const result = (
+    ok: boolean,
+    detail: string,
+    counts: ServiceProbe["counts"] = [],
+    partial = false,
+  ) => ({ name: service.name, effect: partial ? "" : service.effect, ok, detail, counts });
   try {
     const response = await fetch(service.url, {
       redirect: "manual",
@@ -240,8 +251,8 @@ async function probeService(service: Service, healthToken?: string): Promise<Ser
     const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     if (response.status !== 200)
       return result(false, `HTTP ${response.status}${because(service, body)}`);
-    const { ok, detail, counts } = judged(body, service, Date.now());
-    return result(ok, detail, counts);
+    const { ok, detail, counts, partial } = judged(body, service, Date.now());
+    return result(ok, detail, counts, partial);
   } catch (error) {
     const timedOut = error instanceof Error && error.name === "TimeoutError";
     return result(false, timedOut ? "no answer in 10 s" : "the connection failed");
@@ -441,6 +452,9 @@ export class MonitorObject {
         lastCheckSecondsAgo:
           state.lastTickAt === null ? null : Math.round((Date.now() - state.lastTickAt) / 1000),
         paused: state.lastBeat?.paused ?? false,
+        // What the host's watchdog could not tell Leon itself, and whether its check fails.
+        hostUnsent: state.mute?.unsent ?? 0,
+        hostCheckFails: state.failing !== null,
         addressAnswers: state.probe.failures === 0,
         servicesChecked: Object.keys(state.services).length,
         servicesFailing: failing,

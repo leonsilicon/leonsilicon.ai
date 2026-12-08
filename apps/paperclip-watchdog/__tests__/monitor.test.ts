@@ -10,7 +10,9 @@ import {
   beat,
   emptyState,
   every,
+  FAILING_CHECKS_TO_REPORT,
   judged,
+  MUTE_REPORT_AFTER_MS,
   neverSays,
   parseReport,
   PAUSED_REPORT_AFTER_MS,
@@ -22,6 +24,7 @@ import {
   tick,
   type MonitorState,
   type Probe,
+  type Report,
   type ServiceProbe,
 } from "#monitor";
 
@@ -29,7 +32,7 @@ const MINUTE = 60_000;
 const START = 1_796_660_000_000;
 const UP: Probe = { ok: true, detail: "" };
 const DOWN: Probe = { ok: false, detail: "no answer in 15 s" };
-const FINE = { problems: [], paused: false };
+const FINE: Report = { problems: [], paused: false, unsent: 0, failed: "" };
 
 /** The host reports every minute while `reports(minute)` says so, and the Worker checks every two. */
 function run(
@@ -38,6 +41,10 @@ function run(
     reports?: (minute: number) => boolean;
     probe?: (minute: number) => Probe | null;
     paused?: (minute: number) => boolean;
+    /** How many messages the host holds, or null for a host that does not say. */
+    unsent?: (minute: number) => number | null;
+    /** Why the host's check failed this minute, and whether it had reported before it failed. */
+    failed?: (minute: number) => { why: string; reported: boolean } | null;
     state?: MonitorState;
     start?: number;
   } = {},
@@ -47,10 +54,18 @@ function run(
   const start = options.start ?? START;
   for (let minute = 0; minute < minutes; minute++) {
     const now = start + minute * MINUTE;
-    const steps = [];
-    if (options.reports?.(minute) ?? true)
-      steps.push(beat(state, { ...FINE, paused: options.paused?.(minute) ?? false }, now));
-    for (const step of steps) {
+    const failed = options.failed?.(minute) ?? null;
+    const report = {
+      ...FINE,
+      paused: options.paused?.(minute) ?? false,
+      unsent: options.unsent ? options.unsent(minute) : 0,
+    };
+    for (const sent of [
+      (options.reports?.(minute) ?? true) && (!failed || failed.reported) ? report : null,
+      failed ? { ...FINE, unsent: null, failed: failed.why } : null,
+    ]) {
+      if (!sent) continue;
+      const step = beat(state, sent, now + (sent.failed ? 5000 : 0));
       state = step.state;
       said.push(...step.messages.map((text) => ({ minute, text })));
     }
@@ -200,10 +215,357 @@ test("a short pause is never mentioned", () => {
   assert.ok(PAUSED_REPORT_AFTER_MS > 60 * MINUTE);
 });
 
+test("a host that cannot send its own messages is reported after ten minutes, daily, and when it can again", () => {
+  const { said, state } = run(27 * 60, { unsent: (minute) => (minute >= 5 ? 3 : 0) });
+  const mute = said.slice(1);
+  assert.deepEqual(
+    mute.map(({ minute }) => minute),
+    [16, 16 + 24 * 60],
+  );
+  assert.ok(MUTE_REPORT_AFTER_MS === 10 * MINUTE);
+  assert.match(
+    mute[0]?.text ?? "",
+    /^:warning: The Paperclip server's watchdog has held 3 messages for you for 12 min, because Slack does not take them from it\./,
+  );
+  assert.match(mute[0]?.text ?? "", /It reports no problem on the server at the moment\./);
+  assert.match(mute[0]?.text ?? "", /watchdog\.py --test-alert/);
+
+  const back = beat(state, FINE, START + 28 * 60 * MINUTE);
+  assert.equal(back.messages.length, 1);
+  assert.match(
+    back.messages[0] ?? "",
+    /^:white_check_mark: The Paperclip server's watchdog can write to you in Slack again, after 2[78] h\. It has sent what it held\.$/,
+  );
+  assert.equal(back.state.mute, null);
+});
+
+test("what the host sees is passed on with the news that it cannot say it", () => {
+  let state = beat(emptyState(), FINE, START).state;
+  const sees = { ...FINE, unsent: 1, problems: ["slack_auth", "unit:orca`serve", "disk"] };
+  for (let minute = 1; minute <= 11; minute++)
+    state = beat(state, sees, START + minute * MINUTE).state;
+  const { messages } = tick(state, UP, START + 11 * MINUTE + 1000);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0] ?? "", /has held a message for you for 10 min/);
+  assert.match(
+    messages[0] ?? "",
+    /What it sees on the server now: `slack_auth`, `unit:orcaserve`, `disk`\./,
+  );
+
+  const many = { ...FINE, unsent: 1, problems: Array.from({ length: 20 }, (_, i) => `p${i}`) };
+  const long = tick(beat(state, many, START + 12 * MINUTE).state, UP, START + 12 * MINUTE);
+  assert.match(long.messages[0] ?? "", /`p11` and more\./);
+  assert.doesNotMatch(long.messages[0] ?? "", /`p12`/);
+});
+
+test("a few checks that could not reach Slack are never mentioned", () => {
+  const { said, state } = run(4 * 60, { unsent: (minute) => (minute >= 5 && minute < 14 ? 2 : 0) });
+  assert.equal(said.length, 1);
+  assert.equal(state.mute, null);
+});
+
+test("a host that holds messages and then stops reporting is told as silent, not as holding them", () => {
+  const { said } = run(40, {
+    unsent: () => 2,
+    reports: (minute) => minute < 12,
+  });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 70)}`);
+  // Twelve minutes of holding them would be due at minute 16, where nothing has come for five.
+  assert.equal(texts.length, 2, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^10 :warning: The Paperclip server's watchdog has held 2 messages/);
+  assert.match(texts[1] ?? "", /^18 :rotating_light: The Paperclip server/);
+
+  const short = run(40, { unsent: () => 2, reports: (minute) => minute >= 5 && minute < 12 });
+  assert.deepEqual(
+    short.said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 30)}`),
+    ["18 :rotating_light: The Paperclip"],
+  );
+});
+
+test("after a silence, the time a host has held its messages starts again", () => {
+  // It held three for three minutes, was gone for half an hour, and is back holding them: at its
+  // return it is only then trying again, and has not failed to for forty minutes.
+  const reports = (minute: number) => minute < 8 || minute >= 41;
+  const { said, state } = run(60, { unsent: (minute) => (minute >= 5 ? 3 : 0), reports });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 80)}`);
+  assert.equal(texts.length, 3, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^14 :rotating_light:/);
+  assert.match(texts[1] ?? "", /^41 :white_check_mark: The Paperclip server reports again/);
+  assert.match(
+    texts[2] ?? "",
+    /^52 :warning: The Paperclip server's watchdog has held 3 messages for you for 12 min/,
+  );
+  assert.equal(state.mute?.since, START + 41 * MINUTE);
+
+  // One that sends them at its return says nothing more.
+  const sent = run(60, { unsent: (minute) => (minute >= 5 && minute < 41 ? 3 : 0), reports });
+  assert.equal(sent.said.length, 3);
+  assert.equal(sent.state.mute, null);
+
+  // What Leon was already told of is not forgotten by a silence: its end is still told.
+  const told = run(90, {
+    unsent: (minute) => (minute >= 5 && minute < 70 ? 3 : 0),
+    reports: (minute) => minute < 30 || minute >= 60,
+  });
+  const last = told.said.at(-1);
+  assert.equal(last?.minute, 70);
+  assert.match(last?.text ?? "", /can write to you in Slack again, after 65 min/);
+});
+
+test("what a host that holds its messages still does is said as far as it is known", () => {
+  const holding = (extra: Partial<Report>, failed = false) => {
+    let state = beat(emptyState(), FINE, START).state;
+    for (let minute = 1; minute <= 11; minute++) {
+      state = beat(state, { ...FINE, unsent: 2, ...extra }, START + minute * MINUTE).state;
+      if (failed)
+        state = beat(
+          state,
+          { ...FINE, unsent: null, failed: "OSError: x" },
+          START + minute * MINUTE + 5000,
+        ).state;
+    }
+    return tick(state, UP, START + 11 * MINUTE + 30_000).messages.join("\n");
+  };
+  assert.match(holding({}), /It still checks and repairs, but what it finds does not reach you\./);
+  assert.match(holding({ paused: true }), /It is paused as well, so it repairs nothing either\./);
+  assert.doesNotMatch(holding({ paused: true }), /still checks and repairs/);
+  assert.match(holding({}, true), /Its check fails as well, so it repairs nothing either\./);
+  assert.doesNotMatch(holding({}, true), /still checks and repairs/);
+});
+
+test("a host that does not say what it holds changes nothing", () => {
+  // An older watchdog says nothing of it, and is not thought to hold or to have sent anything.
+  const older = run(4 * 60, { unsent: () => null });
+  assert.equal(older.said.length, 1);
+  assert.equal(older.state.mute, null);
+
+  const { said, state } = run(60, {
+    unsent: (minute) => (minute < 5 ? 0 : minute < 20 ? 4 : null),
+  });
+  assert.deepEqual(
+    said.slice(1).map(({ minute }) => minute),
+    [16],
+  );
+  assert.equal(state.mute?.unsent, 4);
+});
+
+test("a check that fails five times in a row is reported, daily after that, and when it runs again", () => {
+  for (const reported of [false, true]) {
+    const { said, state } = run(26 * 60, {
+      failed: (minute) =>
+        minute >= 5 && minute < 25 * 60 + 30 ? { why: "KeyError: 'units'", reported } : null,
+    });
+    const failing = said.slice(1);
+    // It runs again once the host has reported for three minutes since the last failed check.
+    assert.deepEqual(
+      failing.map(({ minute }) => minute),
+      [10, 10 + 24 * 60, 25 * 60 + 34],
+      String(reported),
+    );
+    assert.ok(FAILING_CHECKS_TO_REPORT === 5);
+    assert.match(
+      failing[0]?.text ?? "",
+      /^:x: The Paperclip watchdog's check has kept failing for 5 min \(`KeyError: 'units'`\)\. It repairs nothing and reports nothing/,
+    );
+    assert.match(failing[1]?.text ?? "", /has kept failing for 24 h/);
+    assert.equal(
+      failing[2]?.text,
+      ":white_check_mark: The Paperclip watchdog's check runs again, after failing for 25 h.",
+    );
+    assert.equal(state.failing, null);
+    // It reported all along, so it was never silent.
+    assert.equal(state.silence, null);
+  }
+});
+
+test("a check that fails once or twice is never mentioned", () => {
+  for (const reported of [false, true]) {
+    const { said, state } = run(4 * 60, {
+      failed: (minute) =>
+        minute === 5 || minute === 6 ? { why: "OSError: disk", reported } : null,
+    });
+    assert.equal(said.length, 1, String(reported));
+    assert.equal(state.failing, null);
+  }
+});
+
+test("failed checks with good ones between them are not a check that keeps failing", () => {
+  for (const reported of [false, true]) {
+    // Four in a row, again and again, for four hours: never five.
+    const often = run(4 * 60, {
+      failed: (minute) =>
+        minute % 6 < 4 && minute > 0 ? { why: "OSError: disk", reported } : null,
+    });
+    assert.equal(often.said.length, 1, String(reported));
+    // Two a few minutes apart, and two half an hour apart.
+    for (const second of [14, 40]) {
+      const { said, state } = run(60, {
+        failed: (minute) =>
+          minute === 10 || minute === second ? { why: "OSError: disk", reported } : null,
+      });
+      assert.equal(said.length, 1, `${reported} ${second}`);
+      assert.equal(state.failing, null);
+    }
+  }
+});
+
+test("a failed check before a silence is not in a row with one after it", () => {
+  // The server restarts: one check fails as it goes down, and one as it comes up.
+  const { said, state } = run(60, {
+    failed: (minute) =>
+      minute === 10 || minute === 30 ? { why: "OSError: x", reported: false } : null,
+    reports: (minute) => minute < 10 || minute > 30,
+  });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 60)}`);
+  assert.equal(texts.length, 2, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^16 :rotating_light:/);
+  assert.match(texts[1] ?? "", /^30 :white_check_mark: The Paperclip server reports again/);
+  assert.equal(state.failing, null);
+
+  // One failed check, and then the host is gone: that is a silence and nothing else.
+  const gone = run(40, {
+    failed: (minute) => (minute === 11 ? { why: "OSError: x", reported: false } : null),
+    reports: (minute) => minute < 11,
+  });
+  assert.deepEqual(
+    gone.said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 16)}`),
+    ["18 :rotating_light:"],
+  );
+});
+
+test("one report after a failing check is not that check running again", () => {
+  // It fails for ten minutes, reports once without failing, and is gone.
+  const { said, state } = run(40, {
+    failed: (minute) =>
+      minute >= 5 && minute < 15 ? { why: "OSError: x", reported: false } : null,
+    reports: (minute) => minute === 15,
+  });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 70)}`);
+  assert.equal(texts.length, 2, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^10 :x: The Paperclip watchdog's check has kept failing/);
+  assert.match(texts[1] ?? "", /^22 :rotating_light: The Paperclip server/);
+  assert.notEqual(state.failing, null);
+});
+
+test("failed checks on the two sides of a silence do not add up to a check that keeps failing", () => {
+  // Three as the server goes down and three as it comes up: six in all, and never five in a row.
+  const { said, state } = run(60, {
+    failed: (minute) =>
+      (minute >= 8 && minute <= 10) || (minute >= 30 && minute <= 32)
+        ? { why: "OSError: x", reported: false }
+        : null,
+    reports: (minute) => minute < 8 || minute > 32,
+  });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 60)}`);
+  assert.equal(texts.length, 2, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^16 :rotating_light:/);
+  assert.match(texts[1] ?? "", /^30 :white_check_mark: The Paperclip server reports again/);
+  assert.equal(state.failing, null);
+});
+
+/** A host whose check failed at each of `minutes`, five seconds after the minute. */
+function failedAt(minutes: number[]) {
+  let state = beat(emptyState(), FINE, START).state;
+  for (const minute of minutes)
+    state = beat(
+      state,
+      { ...FINE, unsent: null, failed: "OSError: x" },
+      START + minute * MINUTE + 5000,
+    ).state;
+  return state;
+}
+
+test("a failing check is told only of a host heard from just now, while a check still fails", () => {
+  const failing = failedAt([5, 6, 7, 8, 9]);
+  // The fifth failed report was the last word, and this check comes two minutes after it: that
+  // may be the start of a silence, which is told as one when it is one.
+  const late = tick(failing, UP, START + 11 * MINUTE + 20_000);
+  assert.deepEqual(late.messages, []);
+  assert.equal(late.state.failing?.reportedAt, null);
+  const silent = tick(late.state, UP, START + 16 * MINUTE);
+  assert.equal(silent.messages.length, 1);
+  assert.match(
+    silent.messages[0] ?? "",
+    /^:rotating_light: The Paperclip server's watchdog has gone silent/,
+  );
+
+  // The host reports again without failing, late, and this check follows it: no check has failed
+  // for three minutes, so "keeps failing" would be old news.
+  const reported = beat(failing, FINE, START + 11 * MINUTE + 30_000);
+  assert.deepEqual(reported.messages, []);
+  const after = tick(reported.state, UP, START + 12 * MINUTE + 30_000);
+  assert.deepEqual(after.messages, []);
+
+  // Heard from a minute ago, with the fifth failed check a minute old: that is told.
+  const told = tick(failing, UP, START + 10 * MINUTE);
+  assert.equal(told.messages.length, 1);
+  assert.match(told.messages[0] ?? "", /^:x: The Paperclip watchdog's check has kept failing/);
+});
+
+test("a check that failed and was never reported is not said to run again", () => {
+  // One failed check, no report for four minutes (which is no silence yet), then a good one.
+  const good = beat(failedAt([5]), FINE, START + 9 * MINUTE);
+  assert.deepEqual(good.messages, []);
+  assert.notEqual(good.state.failing, null);
+  const over = tick(good.state, UP, START + 9 * MINUTE + 30_000);
+  assert.deepEqual(over.messages, []);
+  assert.equal(over.state.failing, null);
+});
+
+test("a failed check's report leaves the pause, the held messages and the problems as they were", () => {
+  let state = beat(emptyState(), FINE, START).state;
+  const before = { ...FINE, paused: true, unsent: 2, problems: ["disk"] };
+  state = beat(state, before, START + MINUTE).state;
+  const { state: after, messages } = beat(
+    state,
+    { ...FINE, unsent: null, failed: "ValueError: x" },
+    START + 2 * MINUTE,
+  );
+  assert.deepEqual(messages, []);
+  assert.deepEqual(after.lastBeat, before);
+  assert.deepEqual(after.paused, state.paused);
+  assert.deepEqual(after.mute, state.mute);
+  assert.equal(after.lastBeatAt, START + 2 * MINUTE);
+  assert.equal(after.failing?.detail, "ValueError: x");
+});
+
+test("a failing check that then goes silent is reported as silent, and not as running again", () => {
+  const { said, state } = run(60, {
+    failed: (minute) =>
+      minute >= 5 && minute < 20 ? { why: "OSError: x", reported: false } : null,
+    reports: (minute) => minute < 5,
+  });
+  const texts = said.slice(1).map(({ minute, text }) => `${minute} ${text.slice(0, 80)}`);
+  assert.equal(texts.length, 2, texts.join("\n"));
+  assert.match(texts[0] ?? "", /^10 :x: The Paperclip watchdog's check has kept failing/);
+  assert.match(
+    texts[1] ?? "",
+    /^26 :rotating_light: The Paperclip server's watchdog has gone silent/,
+  );
+  assert.notEqual(state.failing, null);
+
+  // Its first report after the silence ends that, and the next check ends the failing.
+  const back = beat(state, FINE, START + 61 * MINUTE);
+  assert.match(back.messages[0] ?? "", /reports again/);
+  const over = tick(back.state, UP, START + 62 * MINUTE);
+  assert.deepEqual(over.messages, [
+    ":white_check_mark: The Paperclip watchdog's check runs again, after failing for 14 min.",
+  ]);
+
+  // A state saved before the failed checks were counted reads as none counted.
+  const older = structuredClone(state);
+  delete (older.failing as { count?: number }).count;
+  assert.deepEqual(
+    tick(beat(older, FINE, START + 61 * MINUTE).state, UP, START + 62 * MINUTE),
+    over,
+  );
+});
+
 test("the rules do not change the state they are given", () => {
   const state = run(4).state;
   const before = structuredClone(state);
-  beat(state, { problems: ["disk"], paused: true }, START + 10 * MINUTE);
+  beat(state, { ...FINE, problems: ["disk"], paused: true, unsent: 2 }, START + 10 * MINUTE);
+  beat(state, { ...FINE, unsent: null, failed: "OSError: x" }, START + 10 * MINUTE);
   tick(state, DOWN, START + REMIND_AFTER_MS);
   assert.deepEqual(state, before);
 });
@@ -212,9 +574,24 @@ test("a report is read leniently and kept small", () => {
   assert.deepEqual(parseReport('{"problems":["disk","unit:beeperd",7],"paused":true,"extra":1}'), {
     problems: ["disk", "unit:beeperd"],
     paused: true,
+    unsent: null,
+    failed: "",
   });
-  assert.deepEqual(parseReport("not json"), { problems: [], paused: false });
-  assert.deepEqual(parseReport("[]"), { problems: [], paused: false });
+  const nothing = { problems: [], paused: false, unsent: null, failed: "" };
+  assert.deepEqual(parseReport("not json"), nothing);
+  assert.deepEqual(parseReport("[]"), nothing);
+  assert.equal(parseReport('{"unsent":3}').unsent, 3);
+  assert.equal(parseReport('{"unsent":0}').unsent, 0);
+  assert.equal(parseReport('{"unsent":2.9}').unsent, 2);
+  assert.equal(parseReport('{"unsent":1e9}').unsent, 99);
+  for (const odd of ['"3"', "-1", "null", "true", "[2]"])
+    assert.equal(parseReport(`{"unsent":${odd}}`).unsent, null, odd);
+  assert.equal(
+    parseReport(JSON.stringify({ failed: "KeyError: `x`\n  at line 3" })).failed,
+    "KeyError: x at line 3",
+  );
+  assert.equal(parseReport(JSON.stringify({ failed: "x".repeat(900) })).failed.length, 200);
+  assert.equal(parseReport('{"failed":7}').failed, "");
   assert.equal(
     parseReport(JSON.stringify({ problems: Array(100).fill("x".repeat(500)) })).problems.length,
     40,
@@ -378,6 +755,7 @@ test("an answer is judged by ok or up, then its own rule, then the counts it mus
     ok: true,
     detail: "",
     counts: [{ key: "dead", label: "jobs that failed for good", value: 7 }],
+    partial: false,
   });
   assert.equal(judged(null, rules, START).detail, "its health check does not say ok");
   assert.equal(judged({ ok: false, session: "ok", dead: 7 }, rules, START).ok, false);
@@ -391,7 +769,48 @@ test("an answer is judged by ok or up, then its own rule, then the counts it mus
   assert.equal(blind.detail, "its health check no longer reports its jobs that failed for good");
   assert.equal(judged({ ok: true, session: "ok", dead: "7" }, rules, START).ok, false);
   // A service with no rule of its own passes on ok alone.
-  assert.deepEqual(judged({ ok: true }, {}, START), { ok: true, detail: "", counts: [] });
+  assert.deepEqual(judged({ ok: true }, {}, START), {
+    ok: true,
+    detail: "",
+    counts: [],
+    partial: false,
+  });
+});
+
+test("a service that works only in part fails its check, and says itself what suffers", () => {
+  const rules = {
+    judge: says("session", "ok", "its session"),
+    partial: neverSays("push", "missed", "its pushes no longer arrive, so email comes late"),
+  };
+  assert.deepEqual(judged({ ok: true, session: "ok", push: "missed" }, rules, START), {
+    ok: false,
+    detail: "its pushes no longer arrive, so email comes late",
+    counts: [],
+    partial: true,
+  });
+  assert.equal(judged({ ok: true, session: "ok", push: "ok" }, rules, START).ok, true);
+  assert.equal(judged({ ok: true, session: "ok" }, rules, START).partial, false);
+  // What is wrong with the whole service comes first, and is not a failure in part.
+  const whole = judged({ ok: true, session: "expired", push: "missed" }, rules, START);
+  assert.equal(whole.partial, false);
+  assert.match(whole.detail, /session/);
+  assert.equal(judged({ ok: false, push: "missed" }, rules, START).partial, false);
+
+  // Without an effect the message ends with what the check itself says.
+  const probe: ServiceProbe = {
+    name: "Gmail2Slack",
+    effect: "",
+    ok: false,
+    detail: "its pushes no longer arrive, so email comes late",
+    counts: [],
+  };
+  let state = emptyState();
+  let messages: string[] = [];
+  for (let round = 0; round < 3; round++)
+    ({ state, messages } = services(state, [probe], START + round * 4 * MINUTE));
+  assert.deepEqual(messages, [
+    ":warning: Gmail2Slack has not passed its health check for 8 min (its pushes no longer arrive, so email comes late).",
+  ]);
 });
 
 test("a service taken off the list is forgotten", () => {

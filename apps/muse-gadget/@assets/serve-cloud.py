@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import socket
 import sys
+import threading
 
 # Where this launcher is installed: /paperclip/muse-gadget on the Paperclip host (its unit sets
 # MUSE_GADGET_HOME), /opt/data/muse-gadget on Hermes Cloud.
@@ -20,6 +21,13 @@ STATE = ROOT / "state"
 HOST, PORT = "127.0.0.1", 7899
 # How long a stopping launcher lets the link finish its step. A token refresh takes 15 s at most.
 LINK_STOP_S = 20
+# How long the server may take to close its connections. An agent's open stream never closes by
+# itself, and the process must be gone before whoever stops it loses patience (25 s on Paperclip).
+SERVER_STOP_S = 2
+# How long a link that was cut off may take to end.
+CUT_OFF_S = 2
+# Set by a signal that asks the process to end, whenever it comes.
+stop_asked = threading.Event()
 
 
 def _approval_chat(approval):
@@ -128,37 +136,65 @@ def take_port(host: str = HOST, port: int = PORT) -> socket.socket:
     return listener
 
 
-async def serve(gadget, server, listener: socket.socket, stop_s: float = LINK_STOP_S) -> None:
+async def serve(
+    gadget,
+    server,
+    listener: socket.socket | None,
+    stop_s: float = LINK_STOP_S,
+    asked: threading.Event = stop_asked,
+    give_up=os._exit,
+) -> None:
     """Runs the Gadget link beside the server and ends them together.
 
     The link is not cut off in the middle of a step, however the server ended: a token refresh
     whose answer is thrown away loses the pairing (see `take_port`). It is asked to stop and given
     `stop_s` to finish what it is doing.
+
+    It is asked as soon as the process is: the server can take long to close its connections, and
+    whoever stops the process waits only so long before it ends it by force. A process asked to end
+    while it was still starting starts no link at all.
     """
+    if asked.is_set():
+        if listener is not None:
+            listener.close()
+        return
     link = asyncio.ensure_future(gadget.run())
     # A link that ends by itself, such as on a bad device description, takes the server with it.
     link.add_done_callback(lambda _: setattr(server, "should_exit", True))
+
+    async def stop_together() -> None:
+        while not (asked.is_set() or server.should_exit or link.done()):
+            await asyncio.sleep(0.1)
+        server.should_exit = True
+        gadget.stop()
+
+    watcher = asyncio.ensure_future(stop_together())
     try:
         await server.serve(sockets=[listener])
     finally:
+        watcher.cancel()
         gadget.stop()
         await asyncio.wait({link}, timeout=stop_s)
         if not link.done():
             link.cancel()
-        await asyncio.gather(link, return_exceptions=True)
-    if not link.cancelled() and link.exception() is not None:
+            await asyncio.wait({link}, timeout=CUT_OFF_S)
+        if not link.done():
+            # It ignores being cut off, and leaving the loop would wait for it for ever.
+            give_up(1)
+    if link.done() and not link.cancelled() and link.exception() is not None:
         raise link.exception()
 
 
 def keep_running_after_signals() -> None:
-    """Makes SIGTERM and SIGINT end the process through `serve`, not at once.
+    """Makes SIGTERM, SIGINT and SIGHUP end the process through `serve`, not at once.
 
-    uvicorn handles both itself and, once it has shut down, sends the signal again to the handler
-    that was there before it. Python's own ends the process on the spot, in the middle of the link's
-    last step. With this one in its place, `serve` finishes and the process exits by itself.
+    Python's own handlers end the process on the spot, in the middle of the link's last step. These
+    only note that it was asked: `serve` sees the note, whether it came before the server started,
+    while it ran (uvicorn handles SIGTERM and SIGINT itself then, and sends them on to these once it
+    has shut down) or as a signal uvicorn does not handle.
     """
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: None)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop_asked.set())
 
 
 class NoHostCommands:
@@ -207,7 +243,15 @@ async def main():
         transport_security=muse_mcp.TRANSPORT_SECURITY,
         host="127.0.0.1",
     ), secret)
-    mcp = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, access_log=False))
+    mcp = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=HOST,
+            port=PORT,
+            access_log=False,
+            timeout_graceful_shutdown=SERVER_STOP_S,
+        )
+    )
     await serve(gadget, mcp, listener)
 
 

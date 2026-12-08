@@ -35,8 +35,9 @@ const healthy = (name: string): Record<string, unknown> =>
   })[name] ?? { ok: true };
 
 /** A Worker with one Durable Object in memory, and Slack and Paperclip's address answered here. */
-function setup(overrides: Partial<Env> = {}) {
+function setup(overrides: Partial<Env> = {}, saved?: Record<string, unknown>) {
   const stored = new Map<string, unknown>();
+  if (saved) stored.set("state", saved);
   const alarms: number[] = [];
   const state: DurableObjectState = {
     storage: {
@@ -195,6 +196,8 @@ test("the first report reaches Leon's DM, and later ones are silent", async () =
     lastReportSecondsAgo: 0,
     lastCheckSecondsAgo: null,
     paused: false,
+    hostUnsent: 0,
+    hostCheckFails: false,
     addressAnswers: true,
     servicesChecked: 0,
     servicesFailing: [],
@@ -230,6 +233,79 @@ test("silence is reported by the check, and the return by the next report", asyn
     sent[2]?.text ?? "",
     /reports again, after 18 min of silence\. The agent reads back the Slack messages/,
   );
+  assert.equal((await health()).reporting, true);
+});
+
+test("state saved by the deploy before this one reads as nothing held and nothing failing", async () => {
+  // What that deploy kept: no `mute`, no `failing`, and a last report without `unsent` or `failed`.
+  const now = Date.now();
+  const { report, check, sent, health } = setup(
+    {},
+    {
+      armedAt: now - 60 * 60_000,
+      lastBeatAt: now - 60_000,
+      lastBeat: { problems: ["usage_high"], paused: false },
+      lastTickAt: now - 2 * 60_000,
+      silence: null,
+      probe: { failures: 0, since: null, detail: "", reportedAt: null },
+      paused: null,
+      services: {},
+      servicesCheckedAt: null,
+      backup: null,
+      backupsExpectedSince: now - 60 * 60_000,
+      backupLateReportedAt: null,
+      outbox: [],
+      slackError: null,
+    },
+  );
+  const before = await health();
+  assert.deepEqual([before.hostUnsent, before.hostCheckFails, before.reporting], [0, false, true]);
+  // A host of that deploy goes on reporting, and nothing is said.
+  for (let minute = 0; minute < 14; minute++) {
+    mock.timers.tick(60_000);
+    await report({ problems: ["usage_high"], paused: false });
+    if (minute % 2 === 1) await check();
+  }
+  assert.equal(sent.length, 0);
+  // The new host then says what it holds, and that is counted from there.
+  for (let minute = 0; minute < 12; minute++) {
+    mock.timers.tick(60_000);
+    await report({ problems: [], paused: false, unsent: 1 });
+    if (minute % 2 === 1) await check();
+  }
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]?.text ?? "", /has held a message for you for 11 min/);
+});
+
+test("a host that holds its messages, or whose check fails, is reported from here", async () => {
+  const { report, check, sent, health } = setup();
+  await report();
+  assert.deepEqual([(await health()).hostUnsent, (await health()).hostCheckFails], [0, false]);
+
+  for (let minute = 0; minute < 12; minute++) {
+    mock.timers.tick(60_000);
+    await report({ problems: ["slack_auth"], paused: false, unsent: 2 });
+    if (minute % 2 === 1) await check();
+  }
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]?.text ?? "", /has held 2 messages for you for 11 min/);
+  assert.match(sent[1]?.text ?? "", /What it sees on the server now: `slack_auth`\./);
+  assert.equal((await health()).hostUnsent, 2);
+
+  mock.timers.tick(60_000);
+  await report({ problems: [], paused: false, unsent: 0 });
+  assert.equal(sent.length, 3);
+  assert.match(sent[2]?.text ?? "", /can write to you in Slack again/);
+  assert.equal((await health()).hostUnsent, 0);
+
+  for (let minute = 0; minute < 6; minute++) {
+    mock.timers.tick(60_000);
+    await report({ failed: "KeyError: 'units'" });
+    if (minute % 2 === 1) await check();
+  }
+  assert.equal(sent.length, 4);
+  assert.match(sent[3]?.text ?? "", /check has kept failing for 5 min \(`KeyError: 'units'`\)/);
+  assert.equal((await health()).hostCheckFails, true);
   assert.equal((await health()).reporting, true);
 });
 
@@ -391,6 +467,48 @@ test("an answer of 200 that proves too little does not pass", async () => {
     /Grok Bot Admin .* \(its health check no longer reports its Grok sign-in\)/,
   );
   assert.match(said[4] ?? "", /grokbot22zami .* \(it last read Grok Bot 3\d min ago\)/);
+});
+
+test("Gmail pushes that stopped arriving are reported, and their return too", async () => {
+  const { report, check, sent, world, health } = setup();
+  await report();
+  await check();
+  const answer = (push: string | undefined) => ({
+    status: 200,
+    body: { ok: true, mode: "push", watchExpiresAt: Date.now() + 6 * DAY, screener: "ok", push },
+  });
+  // A deploy from before the field passes.
+  world.services.Gmail2Slack = answer(undefined);
+  for (let round = 0; round < 3; round++) {
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  }
+  assert.deepEqual((await health()).servicesFailing, []);
+
+  world.services.Gmail2Slack = answer("missed");
+  for (let round = 0; round < 3; round++) {
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  }
+  assert.deepEqual((await health()).servicesFailing, ["Gmail2Slack"]);
+  assert.equal(sent.length, 2);
+  assert.match(
+    sent[1]?.text ?? "",
+    /Gmail2Slack .* \(Gmail's push notices no longer arrive, so new email reaches Slack up to an hour late/,
+  );
+  // It still mirrors the mail, so the message does not go on to say that it does not.
+  assert.doesNotMatch(sent[1]?.text ?? "", /is not mirrored/);
+  assert.match(sent[1]?.text ?? "", /at the next push\)\)\.$/);
+
+  world.services.Gmail2Slack = answer("ok");
+  mock.timers.tick(4 * 60_000);
+  await report();
+  await check();
+  assert.equal(sent.length, 3);
+  assert.match(sent[2]?.text ?? "", /Gmail2Slack/);
+  assert.deepEqual((await health()).servicesFailing, []);
 });
 
 test("the health token goes to the services that shorten their answer for anyone else, and to no other", async () => {

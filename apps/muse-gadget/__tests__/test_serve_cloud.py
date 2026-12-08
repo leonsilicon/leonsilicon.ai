@@ -1,7 +1,9 @@
 import asyncio
 import importlib.util
 from pathlib import Path
+import signal
 import socket
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -145,6 +147,71 @@ class StartAndStopTests(unittest.TestCase):
         link, server = FakeLink(step_s=30), FakeServer()
         asyncio.run(serve_cloud.serve(link, server, None, stop_s=0.1))
         self.assertFalse(link.saved)
+
+    def test_a_process_asked_to_end_while_it_started_starts_no_link(self):
+        # A signal that came before the server took over signals used to be thrown away: the link
+        # then started, asked the Muse for new tokens, and was ended by force seconds later.
+        asked = threading.Event()
+        asked.set()
+        link, server = FakeLink(step_s=0), FakeServer()
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        asyncio.run(serve_cloud.serve(link, server, holder, stop_s=1, asked=asked))
+        self.assertFalse(link.started)
+        self.assertIsNone(server.sockets)
+        self.assertEqual(holder.fileno(), -1, "the port is given back")
+
+    def test_a_process_asked_to_end_stops_the_link_at_once_and_does_not_wait_for_the_server(self):
+        # The server would take 30 s to close its connections. The link is asked when the process is.
+        asked = threading.Event()
+        link, server = FakeLink(step_s=0.2), FakeServer(after_s=30)
+
+        async def run():
+            asyncio.get_running_loop().call_later(0.05, asked.set)
+            started = asyncio.get_running_loop().time()
+            await serve_cloud.serve(link, server, None, stop_s=5, asked=asked)
+            return asyncio.get_running_loop().time() - started
+
+        took = asyncio.run(run())
+        self.assertTrue(link.saved, "the refresh in flight was saved")
+        self.assertTrue(link.stopped)
+        self.assertTrue(server.should_exit)
+        self.assertLess(took, 5)
+
+    def test_the_signals_that_end_a_process_only_note_that_it_was_asked(self):
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in before.items()])
+        self.addCleanup(serve_cloud.stop_asked.clear)
+        serve_cloud.keep_running_after_signals()
+        for sig in before:
+            serve_cloud.stop_asked.clear()
+            signal.raise_signal(sig)
+            self.assertTrue(serve_cloud.stop_asked.is_set(), sig)
+
+    def test_a_link_that_ignores_being_cut_off_does_not_keep_the_process(self):
+        class Stubborn(FakeLink):
+            async def run(self):
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    pass
+                await asyncio.sleep(30)
+
+        gave_up = []
+        link, server = Stubborn(), FakeServer()
+        original = serve_cloud.CUT_OFF_S
+        serve_cloud.CUT_OFF_S = 0.1
+        self.addCleanup(setattr, serve_cloud, "CUT_OFF_S", original)
+
+        async def run():
+            await serve_cloud.serve(link, server, None, stop_s=0.1, asked=threading.Event(), give_up=gave_up.append)
+            # The real `give_up` ends the process. Here the link is left over and ended by hand.
+            left = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in left:
+                task.cancel()
+            await asyncio.gather(*left, return_exceptions=True)
+
+        asyncio.run(run())
+        self.assertEqual(gave_up, [1])
 
     def test_a_link_that_fails_takes_the_server_down_and_is_reported(self):
         link, server = FakeLink(step_s=0, fails=ValueError("invalid device description")), FakeServer(after_s=5)

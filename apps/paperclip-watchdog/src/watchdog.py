@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +70,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "slackTokenNames": ["SLACK_BOT_TOKEN", "SLACK22MUSE_BOT_TOKEN"],
     "diskPercent": 90,
     "memoryAvailableMb": 150,
+    # What provider_failover.py last did, when a second model provider is set up.
+    "providerFailoverFile": "/var/lib/paperclip-watchdog/provider-failover.json",
     # What backup.py last did.
     "backupResultFile": "/var/lib/paperclip-watchdog/backup.json",
     # In the volume: where Paperclip writes its own database dumps, one every three hours.
@@ -92,6 +97,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cronometer": "http://127.0.0.1:7901/healthz",
         "kvm-pilot": "http://127.0.0.1:7902/healthz",
     },
+    # The services the Beeper daemon starts. One that fails to start is left out of its status.
+    "beeperdServices": [
+        "discord2slack",
+        "instagram2slack",
+        "linear-issue-metadata",
+        "linkedin2slack",
+        "reddit2slack",
+        "slack22grokbot",
+        "wechat2slack",
+        "whatsapp2slack",
+        "x2slack",
+    ],
+    # The daemons stopped through systemd before the container is restarted, and started after: a
+    # container that stops ends them without a warning, and these must finish what they are doing.
+    "stopBeforeRestart": ["muse-gadget", "beeperd"],
+    # In the container: the 1Password CLI, asked whether the agent's service account still works.
+    "onePasswordCli": "/paperclip/.local/bin/op",
+    # Where the plugin sends Leon's messages and routines, unless its env file names another.
+    "autolinearUrl": "https://autolinear.leonsilicon.ai",
+    # Where the volume's place on the host is kept, for the checks at which Docker does not answer.
+    "volumeCache": "/var/lib/paperclip-watchdog/volume",
     # The unit whose log says whether the Muse link is registered.
     "museLinkUnit": "muse-gadget",
     # How long a daemon may go without working before that counts.
@@ -110,9 +136,17 @@ RULES: dict[str, dict[str, int]] = {
     "gateway_unhealthy": {"alert": 5, "act": 2, "cooldown": 10 * MINUTE},
     "gateway_unknown": {"alert": 10},
     "unit": {"alert": 4, "act": 2, "cooldown": 10 * MINUTE},
+    # A daemon that ends by itself again and again: systemd starts it each time, so it is "active"
+    # at most checks. Three such restarts within a quarter of an hour is the problem itself.
+    "crashing": {"alert": 1},
+    # systemd has not said for this many checks whether a daemon runs.
+    "systemd_silent": {"alert": 10},
     # A daemon that runs without working is restarted once, and again only hours later: a restart
     # does not bring back a login that expired or a service that is down at the other end.
     "daemon": {"alert": 10, "act": 5, "cooldown": 6 * 60 * MINUTE},
+    # A part of a daemon that no restart mends (the other end refuses it, it was never started):
+    # told, repeated weekly, and nothing is restarted for it.
+    "service": {"alert": 10, "remind": 7 * 24 * 60 * MINUTE},
     # A pairing the other side revoked comes back only when Leon pairs again: told at once, and
     # nothing is restarted for it.
     "pairing": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
@@ -135,9 +169,95 @@ RULES: dict[str, dict[str, int]] = {
     "dumps_large": {"alert": 1},
     # A connection Leon leaves broken is his choice, so it is repeated weekly, not daily.
     "connection": {"alert": 30, "remind": 7 * 24 * 60 * MINUTE},
+    "connections_stale": {"alert": 30, "remind": 7 * 24 * 60 * MINUTE},
     "tailscale_key": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
+    # A refusal counts once a second answer has confirmed it (`credential_answers`).
+    "credential": {"alert": 2, "remind": 7 * 24 * 60 * MINUTE},
 }
 REMIND_AFTER = 24 * 60 * MINUTE
+# systemd's automatic restarts of a daemon are counted over this long, and this many is a daemon
+# that keeps crashing.
+RESTART_WINDOW = 15 * MINUTE
+# A daemon that kept crashing is called recovered once it was watched for this long without one.
+RESTART_WATCHED = 12 * MINUTE
+CRASHES_TO_TELL = 3
+# The seconds systemd waits before it starts a daemon again (`RestartSec` in the units' drop-ins):
+# more restarts than fit between two looks were not made between them.
+RESTART_EVERY = 5
+# How long a repair is remembered after its problem is gone: longer than every cooldown.
+REPAIRS_KEPT = 24 * 60 * MINUTE
+# What a request raises when the other end did not answer, or answered what cannot be read.
+NO_ANSWER = (urllib.error.URLError, OSError, ValueError, http.client.HTTPException)
+# What Slack answers when it refuses a token for good. Anything else it answers may pass by itself.
+SLACK_REFUSED = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"}
+# What an OAuth token address answers when the saved sign-in is gone for good.
+OAUTH_REFUSED = {"invalid_grant", "invalid_client", "unauthorized_client", "deleted_client"}
+# The credentials in the plugin's env file that no health check asks about: name -> (who is asked,
+# who that is to Leon, what stops when it is refused). A Slack or Linear token that is revoked, or a
+# sign-in that expired, otherwise shows only as a tool that fails or a channel nobody hears.
+CREDENTIALS: dict[str, tuple[str, str, str]] = {
+    "SLACK22MUSE_BOT_TOKEN": (
+        "slack",
+        "Slack",
+        "Muse's messages cannot be posted in Slack, and these messages lose their second bot",
+    ),
+    "SLACK_AUTO_JOIN_USER_TOKEN": (
+        "slack",
+        "Slack",
+        "the Paperclip bot is no longer invited into new private channels, and the agent hears"
+        " nothing said in them",
+    ),
+    "LINEAR_API_KEY": (
+        "linear",
+        "Linear",
+        "the Grok box's browser sessions of finished issues are no longer closed",
+    ),
+    "DROPBOX_TASK_MEMORY_REFRESH_TOKEN": (
+        "dropbox",
+        "Dropbox",
+        "the agent's task memory in Dropbox can be neither read nor written",
+    ),
+    "GMAIL_FEED_GOOGLE_REFRESH_TOKEN": (
+        "google",
+        "Google",
+        "the agent's tools cannot read your email",
+    ),
+    "OP_SERVICE_ACCOUNT_TOKEN": (
+        "1password",
+        "1Password",
+        "the agent cannot read the secrets it keeps there",
+    ),
+    "AUTOLINEAR_TOKEN": (
+        "autolinear",
+        "AutoLinear",
+        "your Slack messages get no Linear issue and no channel of their own, and the list of"
+        " your routines no longer reaches Linear",
+    ),
+    "LEON_PAPERCLIP_API_KEY": (
+        "paperclip",
+        "Paperclip",
+        "the gateway can no longer read how a run ended when its stream breaks, follow a run that"
+        " Paperclip retries, or reload itself, so some answers never reach Slack; the plugin's"
+        " deploy script needs the same key",
+    ),
+}
+# Where the watchdog notes that it told Leon of its own failure, when it cannot beside its state.
+OWN_FAILURE_FALLBACK = "/run/paperclip-watchdog-own-failure"
+# In a daemon's trouble, the words that say no restart mends it.
+PAIR_AGAIN = "pair it again from a Mac"
+# The part of the Muse daemon that only a new pairing mends.
+MUSE_LINK = "link to the Muse"
+# What `systemctl is-active` answers. Anything else (a command that timed out) is no answer.
+UNIT_STATES = {"active", "inactive", "failed", "activating", "deactivating", "reloading", "maintenance"}
+# What `systemctl is-enabled` answers, and which of it mean that someone turned the daemon off.
+UNIT_ENABLEMENT = {
+    "enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "masked", "masked-runtime",
+    "static", "indirect", "disabled", "generated", "transient", "bad", "not-found",
+}  # fmt: skip
+UNIT_OFF = {"disabled", "masked", "masked-runtime"}
+# Paperclip checks each connection about every quarter of an hour. With no check for this long, what
+# it says about them is old news.
+CONNECTIONS_STALE_HOURS = 6
 # A connection in one of these states has nothing wrong that Paperclip knows of.
 CONNECTION_FINE = {"ok", "unchecked"}
 # While one of these lasts, the gateway has no Slack connection and cannot keep what is sent.
@@ -148,6 +268,37 @@ PROVIDER_LIMIT_CODES = {"provider_quota", "provider_limit_wait"}
 # --------------------------------------------------------------------------------------------
 # Deciding
 # --------------------------------------------------------------------------------------------
+
+
+def crash_loops(obs: dict[str, Any]) -> dict[str, int]:
+    """The daemons that keep ending while systemd keeps starting them again: name -> how often
+    lately. One that systemd has given up on is down, which is the unit's problem and is repaired
+    as that. One without its pairing ends for that reason, and is told as that: it says so at each
+    start, so that holds while its log said it lately. A pairing that is only still on record, with
+    a daemon that has said nothing of it for a quarter of an hour, does not explain why it ends."""
+    if obs.get("container") != "running" or obs.get("docker") is False:
+        return {}
+    units = obs.get("units") if isinstance(obs.get("units"), dict) else {}
+    unpaired = obs.get("unpairedLately") if isinstance(obs.get("unpairedLately"), list) else []
+    lately = obs.get("crashing") if isinstance(obs.get("crashing"), dict) else {}
+    return {
+        str(name): times
+        for name, times in lately.items()
+        if name not in unpaired and units.get(name) in ("active", "activating")
+    }
+
+
+def pairing_explains(obs: dict[str, Any]) -> set[str]:
+    """The daemons whose lost pairing is why nothing else about them is judged.
+
+    A daemon without its pairing says so every 30 seconds. One whose log was read and holds no
+    word of it in four hours has a lost pairing on record only. That explains nothing it does
+    now: it is judged like any other daemon, and restarted when it is down or stuck. At its start
+    it says which of the two it is, and the record is then counted on or over.
+    """
+    unsaid = obs.get("pairingUnsaid") if isinstance(obs.get("pairingUnsaid"), list) else []
+    lost = obs.get("unpaired") if isinstance(obs.get("unpaired"), list) else []
+    return {name for name in lost if name not in unsaid}
 
 
 def find_problems(obs: dict[str, Any]) -> dict[str, str]:
@@ -171,12 +322,12 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             "so it would not notice the server going down."
         )
 
+    # What follows the container's own trouble is judged all the same: a Docker that does not
+    # answer says nothing about the disk, the clock or a refused credential.
+    container = obs.get("container")
     if obs.get("docker") is False:
         problems["docker_down"] = "Docker is not answering on the Paperclip host."
-        return problems
-
-    container = obs.get("container")
-    if container != "running":
+    elif container != "running":
         problems["container_down"] = (
             f"The Paperclip container is {container or 'missing'}. "
             "I leave a stopped container alone; start it with `docker compose up -d`."
@@ -197,7 +348,8 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
         elif not isinstance(gateway, dict):
             problems["gateway_unhealthy"] = "The Leon plugin's status route is not answering."
         else:
-            reasons = [str(reason) for reason in gateway.get("problems") or []]
+            said = gateway.get("problems")
+            reasons = [str(reason) for reason in said] if isinstance(said, list) else []
             if gateway.get("hostState") == "disposed" and not reasons:
                 reasons.append("Paperclip no longer accepts messages from the plugin worker")
             if gateway.get("socketModeEnabled") and gateway.get("socketConnected") is False:
@@ -210,11 +362,15 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
                 problems["gateway_unknown"] = (
                     "The Slack gateway cannot tell whether Paperclip accepts its messages."
                 )
-            failures = gateway.get("consecutiveFailures") or 0
-            last = gateway.get("lastTurn") or {}
+            failures = gateway.get("consecutiveFailures")
+            if isinstance(failures, bool) or not isinstance(failures, int):
+                failures = 0
+            last = gateway.get("lastTurn") if isinstance(gateway.get("lastTurn"), dict) else {}
             if failures >= 3 and last.get("kind") != "provider_limit":
+                # The gateway counts each try, and it tries one message several times.
                 problems["turn_failures"] = (
-                    f"The last {failures} Slack turns failed ({last.get('kind') or 'unknown reason'})."
+                    f"The last {failures} tries to answer in Slack failed"
+                    f" ({last.get('kind') or 'unknown reason'})."
                 )
 
     if obs.get("pluginFiles") is False:
@@ -225,22 +381,66 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             "installed build back with `--rollback`."
         )
 
+    # The daemons run in the container. While it is not running they are not judged: they come
+    # back with it, and the container's own problem is the one to tell.
+    hosted = container == "running" and obs.get("docker") is not False
     # A daemon without its pairing cannot be repaired by a restart, so it is reported as that alone.
-    unpaired = set(obs.get("unpaired") or [])
+    unpaired = {
+        name
+        for name in (obs.get("unpaired") or [] if hosted else [])
+        if (obs.get("units") or {}).get(name) != "disabled"
+    }
     for name in sorted(unpaired):
         problems[f"pairing:{name}"] = (
             f"The host daemon `{name}` has lost its pairing with the Muse: the Muse refused its "
             "token, so the agent and the Muse cannot reach each other. A restart does not bring it "
             "back. Pair it again from a Mac (`apps/muse-gadget/README.md`, “Pair again”)."
         )
+    # What else is wrong with it is left unsaid, unless the pairing is on record only.
+    unpaired &= pairing_explains(obs)
 
-    for name, state in sorted((obs.get("units") or {}).items()):
-        if state != "active" and name not in unpaired:
+    # A daemon that keeps ending by itself is reported as that alone too: a restart of the
+    # watchdog's would only be one more, and "active" between two crashes is not a recovery.
+    crashing = crash_loops(obs)
+    for name, times in sorted(crashing.items()):
+        problems[f"crashing:{name}"] = (
+            f"The host daemon `{name}` keeps crashing: systemd has started it again"
+            f" {'once' if times == 1 else f'{times} times'} in the last"
+            f" {RESTART_WINDOW // MINUTE} minutes. A restart of mine would not change"
+            f" that, so I restart nothing for it. `journalctl -u {name} -n 50` on the server shows"
+            " how it ends."
+        )
+
+    # A unit someone disabled is off on purpose: it is neither started again nor reported.
+    for name, state in sorted((obs.get("units") or {}).items() if hosted else []):
+        if state not in ("active", "disabled") and name not in unpaired and name not in crashing:
             problems[f"unit:{name}"] = f"The host daemon `{name}` is {state}."
 
-    for name, why in sorted((obs.get("daemons") or {}).items()):
-        if why and name not in unpaired and (obs.get("units") or {}).get(name, "active") == "active":
+    for name, why in sorted((obs.get("daemons") or {}).items() if hosted else []):
+        if name in unpaired or name in crashing:
+            continue
+        if why and (obs.get("units") or {}).get(name, "active") == "active":
             problems[f"daemon:{name}"] = f"The host daemon `{name}` runs but does not work: {why}."
+
+    silent = obs.get("unitsUnknown")
+    if isinstance(silent, list) and silent:
+        one = len(silent) == 1
+        problems["systemd_silent"] = (
+            "systemd gives no answer about "
+            + listed([f"`{name}`" for name in sorted(map(str, silent))])
+            + " (`systemctl` does not answer in time), so I cannot tell whether"
+            + f" {'it runs' if one else 'they run'}, and restart nothing for {'it' if one else 'them'}."
+        )
+    # Each part that was looked at is there: with why it does not work, or "" when it does.
+    for name, parts in sorted((obs.get("daemonParts") or {}).items() if hosted else []):
+        if name in unpaired or (obs.get("units") or {}).get(name, "active") != "active":
+            continue
+        for part, why in sorted((parts or {}).items()):
+            if why:
+                problems[f"service:{name}/{part}"] = (
+                    f"The host daemon `{name}` runs, but its {part} does not work: {why}. A restart"
+                    " does not mend that, so I restart nothing for it."
+                )
 
     disk = obs.get("diskPercent")
     if isinstance(disk, (int, float)) and disk >= obs.get("diskLimit", 90):
@@ -281,12 +481,29 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             "Backup retention."
         )
 
+    checked = obs.get("connectionsCheckedHours")
+    if isinstance(checked, (int, float)) and checked >= CONNECTIONS_STALE_HOURS:
+        problems["connections_stale"] = (
+            f"Paperclip last checked its connections {checked:.0f} hours ago, though it checks each"
+            " about every quarter of an hour. A connection that broke since then is not reported"
+            " here until it checks again."
+        )
+
     for name, why in sorted((obs.get("connections") or {}).items()):
         problems[f"connection:{name}"] = (
             f"Paperclip's connection “{name}” is broken ({why}), so the agent's tools that go "
             "through it fail. Reconnect it in Paperclip under Connections, or disable it there "
             "if it is no longer used."
         )
+
+    for name, why in sorted((obs.get("credentials") or {}).items()):
+        if why and name in CREDENTIALS:
+            _, who, effect = CREDENTIALS[name]
+            problems[f"credential:{name}"] = (
+                f"{who} refuses `{name}`, which the Leon plugin keeps in its env file ({why}), so"
+                f" {effect}. Make a new one and put it there (`/paperclip/leon-plugin/env`), then"
+                " reload the plugin."
+            )
 
     key_days = obs.get("tailscaleKeyDays")
     if isinstance(key_days, (int, float)) and key_days < obs.get("tailscaleKeyLimit", 21):
@@ -306,14 +523,20 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
 
     limit = provider_limit(obs.get("runs"))
     # Under the limit itself, the warning that it is coming has nothing left to say.
-    nearly = usage_nearly_gone(obs) if limit is None else None
-    if nearly is not None:
+    for nearly in usage_nearly_gone(obs) if limit is None else []:
         who = f" ({nearly['account']})" if nearly.get("account") else ""
-        problems["usage_high"] = (
+        # What takes over at 100%, when a second provider is set up to (provider_failover.py).
+        then = {
+            "backup": " The backup provider answers meanwhile, paid for by use.",
+            "primary": " At 100% the backup provider takes over, paid for by use.",
+        }.get(
+            str(obs.get("providerFailover")),
+            " At 100% the provider refuses new work and the agent answers nothing until then."
+            " Add credits or another provider, or have it do less until the reset.",
+        )
+        problems[usage_key(nearly)] = (
             f"The agent has used {nearly['usedPercent']:.0f}% of its allowance with its model "
-            f"provider{who}, which resets {slack_time(nearly['resetsAt'])}. At 100% the provider "
-            "refuses new work and the agent answers nothing until then. Add credits or another "
-            "provider, or have it do less until the reset."
+            f"provider{who}, which resets {slack_time(nearly['resetsAt'])}.{then}"
         )
     if limit is not None:
         problems["provider_limit"] = (
@@ -338,13 +561,18 @@ def minutes_since(value: Any, now: float) -> float | None:
     return None if at is None else (now - at) / 60
 
 
-def beeperd_trouble(status: Any, now: float, stale: float) -> str | None:
-    """Why the Beeper daemon is not doing its work, from `beeperd status`, else None.
+def set_up(extension: Any) -> bool:
+    """Whether a service of the Beeper daemon is meant to run on this host."""
+    return isinstance(extension, dict) and "no settings file" not in (
+        extension.get("reason"),
+        extension.get("problem"),
+    )
 
-    A feed is judged by `running` and `failed` alone. It looks only when the journal changes or a
-    retry comes due (`apps/beeperd/internal/feeds/feed.go`), so the age of its last look says
-    nothing: in a quiet hour it is an hour old. The issue publisher asks every 10 seconds, so how
-    long ago it last worked does say something."""
+
+def beeperd_trouble(status: Any, now: float, stale: float) -> str | None:
+    """Why the Beeper daemon is not doing its work, from `beeperd status`, where a restart may
+    help: it does not answer, its sync with Beeper has stopped, or a service of it has. Else None.
+    """
     if not isinstance(status, dict):
         return "its status command does not answer"
     if status.get("healthy") is not True:
@@ -357,26 +585,151 @@ def beeperd_trouble(status: Any, now: float, stale: float) -> str | None:
             + (f"; {error[:160]}" if error else "")
             + "), so no message reaches the feeds, the Grok relay or the agent's inbox"
         )
-    broken: list[str] = []
     extensions = status.get("extensions")
-    for name, extension in sorted(extensions.items() if isinstance(extensions, dict) else []):
-        if not isinstance(extension, dict) or extension.get("reason") == "no settings file":
+    stopped = [
+        f"{name} has stopped"
+        for name, extension in sorted(extensions.items() if isinstance(extensions, dict) else [])
+        if set_up(extension) and extension.get("running") is False and not extension.get("problem")
+    ]
+    return "of its services, " + listed(stopped) if stopped else None
+
+
+def muse_link_part(why: str | None) -> bool:
+    """Whether what is wrong with the Muse link is something no restart mends."""
+    return bool(why) and PAIR_AGAIN in str(why)
+
+
+def beeperd_parts(status: Any, now: float, stale: float, expected: list[str]) -> dict[str, str]:
+    """The services of a healthy Beeper daemon that could be judged: service -> why it does not
+    work, where no restart mends it, or "" when nothing is wrong with it. One that could not be
+    judged is left out, and is then neither broken nor mended.
+
+    A feed is judged by `failed` alone. It looks only when the journal changes or a retry comes due
+    (`apps/beeperd/internal/feeds/feed.go`), so the age of its last look says nothing: in a quiet
+    hour it is an hour old. The issue publisher asks every 10 seconds, so how long ago it last
+    worked does say something. A service that fails to start is left out of the status
+    (`internal/daemon/daemon.go`), so each expected one has to be there, unless the daemon's home
+    is fenced: then it runs none of them on purpose.
+
+    What a service says about its own work is kept in the daemon's process and is empty after a
+    start. So "nothing wrong" counts only once the service has done its work since then, or the
+    daemon has been up for a while: a restart is not a recovery.
+    """
+    if not isinstance(status, dict) or status.get("healthy") is not True:
+        return {}
+    extensions = status.get("extensions") if isinstance(status.get("extensions"), dict) else {}
+    booted = iso_time(status.get("booted_at"))
+    settled = booted is not None and (now - booted) / 60 >= stale
+    fenced = bool(status.get("writer_fence"))
+    looked: dict[str, str] = {}
+    for name in expected:
+        if name not in extensions and settled:
+            looked[f"service {name}"] = "" if fenced else "it did not start (the daemon's log says why)"
+    for name, extension in sorted(extensions.items()):
+        if not isinstance(extension, dict):
             continue
-        worked = minutes_since(extension.get("lastSuccess"), now)
-        if extension.get("running") is False:
-            broken.append(f"{name} has stopped")
-        elif extension.get("failed") is True:
-            broken.append(f"{name} has failed")
-        elif worked is not None and worked >= stale:
-            failure = str(extension.get("failure") or "").strip()
-            broken.append(
-                f"{name} last worked {worked:.0f} min ago" + (f" ({failure[:120]})" if failure else "")
+        if set(extension) == {"error"}:
+            # The daemon could not read the service's state (`serviceStatus` in daemon.go).
+            looked[f"service {name}"] = (
+                f"the daemon cannot read its state ({str(extension['error'])[:120]})"
             )
-    if broken:
-        return "of its services, " + ", ".join(broken[:6]) + (
-            f" and {len(broken) - 6} more" if len(broken) > 6 else ""
+            continue
+        if not set_up(extension):
+            # Off on purpose.
+            if settled:
+                looked[f"service {name}"] = ""
+            continue
+        failure = str(extension.get("failure") or "").strip()
+        why = f" ({failure[:120]})" if failure else ""
+        worked = minutes_since(extension.get("lastSuccess"), now)
+        problem = str(extension.get("problem") or "").strip()
+        whys: list[str] = []
+        proven = False
+        if problem:
+            whys.append(f"it is not set up right ({problem[:120]})")
+        elif extension.get("running") is False:
+            # The daemon is restarted for it. Until it runs again, nothing is said about it here.
+            continue
+        elif extension.get("failed") is True:
+            whys.append("it fails each time it looks")
+        elif worked is not None and worked >= stale:
+            whys.append(f"it last worked {worked:.0f} min ago{why}")
+        elif worked is None and failure and settled:
+            whys.append(f"it has not worked since the daemon started{why}")
+        else:
+            looked_at = iso_time(extension.get("last_tick_at"))
+            proven = worked is not None or (
+                extension.get("failed") is False
+                and looked_at is not None
+                and booted is not None
+                and looked_at >= booted
+            )
+        whys += relay_trouble(extension, now)
+        if whys:
+            looked[f"service {name}"] = "; ".join(whys)
+        elif (settled or proven) and box_repairs_failing(extension.get("grokBox"), now) is not None:
+            looked[f"service {name}"] = ""
+    return looked
+
+
+# The keeper repairs the Grok box at most once an hour and judges the repair five minutes later
+# (`repairEveryMS`, `verifyAfterMS` in `internal/grokrelay/box.go`). Past this, its last verdict is
+# older than the next one could be.
+BOX_VERDICT_FRESH = 75 * MINUTE
+
+
+def box_repairs_failing(box: Any, now: float) -> bool | None:
+    """Whether the Beeper daemon's repairs of the Grok box keep failing: True while two or more in
+    a row have failed and the last was made within the last 75 minutes, False when nothing says so,
+    None when it cannot be told.
+
+    The keeper judges a repair once, five minutes after it, and that verdict stays in its status
+    until the next repair, which it makes only when the agent's browser asks for one. So one
+    failed repair is not told: on 2026-12-08 the box answered again ten minutes after a repair
+    that stayed "failed" in the status. And an old verdict says nothing about the box as it is
+    now, so it is neither told again nor called over.
+    """
+    if not isinstance(box, dict) or not box.get("configured"):
+        return False
+    failures = box.get("failures")
+    # While a further repair waits for its verdict, or could not be sent, the ones before it failed.
+    if box.get("result") not in ("failed", "sent", "skipped") or not finite(failures) or failures < 2:
+        return False
+    repaired = box.get("repairAt")
+    at = repaired / 1000 if isinstance(repaired, (int, float)) and not isinstance(repaired, bool) else None
+    return True if finite(at) and 0 <= now - at < BOX_VERDICT_FRESH else None
+
+
+def relay_trouble(extension: dict[str, Any], now: float) -> list[str]:
+    """What the Grok relay says is wrong with its own parts (`internal/grokrelay/service.go`)."""
+    whys: list[str] = []
+    approvals = extension.get("approvals")
+    if isinstance(approvals, dict):
+        # "connecting", "connected", or why it could not connect.
+        socket = approvals.get("socket")
+        if isinstance(socket, str) and socket != "connected":
+            whys.append(
+                f"its connection to Slack for approvals is not up ({socket[:80]}), so a Grok bot's"
+                " request for your approval does not reach you"
+            )
+        if approvals.get("problem"):
+            whys.append(f"its approvals are not set up right ({str(approvals['problem'])[:120]})")
+    box = extension.get("grokBox")
+    if box_repairs_failing(box, now) is True:
+        whys.append(
+            f"its last {int(box['failures'])} repairs of the Grok box did not bring the box back,"
+            " so the agent's browser there does not work"
         )
-    return None
+    # One error for each bot it could not serve in its last round.
+    errors, active = extension.get("errors"), extension.get("active")
+    bots = active if isinstance(active, int) else len(active) if isinstance(active, (list, dict)) else 0
+    if isinstance(errors, dict) and errors and len(errors) >= bots > 0:
+        whys.append(f"it fails for every bot ({str(next(iter(errors.values())))[:120]})")
+    return whys
+
+
+def listed(items: list[str]) -> str:
+    return ", ".join(items[:6]) + (f" and {len(items) - 6} more" if len(items) > 6 else "")
 
 
 def orca_trouble(status: Any, now: float, stale: float) -> str | None:
@@ -420,9 +773,15 @@ def muse_log_lines(lines: list[str]) -> list[tuple[float, str]]:
     return read
 
 
-def muse_unpaired(lines: list[str]) -> bool:
-    """Whether the Muse daemon has lost its pairing: it said so, and has not registered since."""
-    unpaired = False
+def muse_unpaired(lines: list[str]) -> bool | None:
+    """Whether the Muse daemon has lost its pairing: True when it said so and has not registered
+    since, False when it has registered since, None when its log says neither.
+
+    The daemon repeats that it is not paired every 30 seconds, so the four hours read here hold it.
+    Should a later version say it once, a pairing is still not called mended because the notice
+    grew old: only a registration mends it.
+    """
+    unpaired: bool | None = None
     for _, text in muse_log_lines(lines):
         if MUSE_REGISTERED in text:
             unpaired = False
@@ -431,42 +790,77 @@ def muse_unpaired(lines: list[str]) -> bool:
     return unpaired
 
 
-def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
-    """Why the Muse link is down, from the daemon's log (`journalctl -o short-unix`), else None.
+def muse_unpaired_at(lines: list[str]) -> float | None:
+    """When the Muse daemon's log last said that its pairing is lost, with no registration since.
+    None when it has registered since, or says nothing of it."""
+    said: float | None = None
+    for at, text in muse_log_lines(lines):
+        if MUSE_REGISTERED in text:
+            said = None
+        elif any(mark in text for mark in MUSE_UNPAIRED):
+            said = at
+    return said
 
-    The link is reset every two hours or so and registers again within seconds. It counts when no
-    registration has followed the end of a session, or the daemon's start, for a while.
+
+def muse_link(lines: list[str], now: float, stale: float) -> tuple[str, str]:
+    """What the Muse daemon's log (`journalctl -o short-unix`, the last four hours) says about its
+    link: ("up", ""), ("down", why), ("early", "") while it is down but not yet for long enough to
+    count, or ("silent", why) when the log says nothing about the link at all.
+
+    The link is reset about every hour (72 minutes at the longest in a week of its log) and
+    registers again within seconds. So it counts when no registration has followed the end of a
+    session, or the daemon's start, for a while, and when four hours hold no word of it.
     """
     down_since: float | None = None
     failed = ""
+    heard = False
     for at, text in muse_log_lines(lines):
         if MUSE_REGISTERED in text:
-            down_since, failed = None, ""
+            down_since, failed, heard = None, "", True
             continue
         if "session failed" in text:
             failed = text.split("session failed:", 1)[-1].strip()
-        if down_since is None and (
-            "session ended" in text or "session failed" in text or "Started server process" in text
-        ):
-            down_since = at
-    if down_since is None or now - down_since < stale * 60:
-        return None
+        if "session ended" in text or "session failed" in text or "Started server process" in text:
+            heard = True
+            if down_since is None:
+                down_since = at
+    if not heard:
+        return "silent", (
+            "its link to the Muse has logged nothing for four hours, though it registers again"
+            " about every hour"
+        )
+    if down_since is None:
+        return "up", ""
+    if now - down_since < stale * 60:
+        return "early", ""
     why = f"its link to the Muse has been down for {(now - down_since) / 60:.0f} min"
     if failed:
         why += f" (last try: {failed[:120]})"
     # The Muse answers 401 once it no longer takes the saved tokens, and no restart mends that.
     if "401" in failed:
         why += (
-            "; the Muse no longer takes its saved tokens, so pair it again from a Mac"
+            f"; the Muse no longer takes its saved tokens, so {PAIR_AGAIN}"
             " (`apps/muse-gadget/README.md`, “Pair again”)"
         )
-    return why
+    return "down", why
 
 
-def usage_nearly_gone(obs: dict[str, Any]) -> dict[str, Any] | None:
-    """The most used allowance that is nearly gone and does not come back soon, else None."""
-    worst: dict[str, Any] | None = None
-    for window in obs.get("usage") or []:
+def muse_link_trouble(lines: list[str], now: float, stale: float) -> str | None:
+    """Why the Muse link is down, from the daemon's log, else None."""
+    state, why = muse_link(lines, now, stale)
+    return why if state == "down" else None
+
+
+def usage_key(window: dict[str, Any]) -> str:
+    """The problem key of one allowance: each has its own warning."""
+    return f"usage_high:{window.get('account') or ''}/{window.get('label') or ''}"
+
+
+def usage_nearly_gone(obs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The allowances that are nearly gone and do not come back soon."""
+    nearly: list[dict[str, Any]] = []
+    windows = obs.get("usage")
+    for window in windows if isinstance(windows, list) else []:
         if not isinstance(window, dict):
             continue
         used, hours = window.get("usedPercent"), window.get("hoursToReset")
@@ -474,9 +868,89 @@ def usage_nearly_gone(obs: dict[str, Any]) -> dict[str, Any] | None:
             continue
         if used < obs.get("usageLimit", 80) or hours < obs.get("usageMinHours", 12):
             continue
-        if worst is None or used > worst["usedPercent"]:
-            worst = window
-    return worst
+        nearly.append(window)
+    return nearly
+
+
+def usage_warned(warned: Any) -> list[str]:
+    """The allowances Leon was warned about, by problem key. Until 2026-12-08 the record held one,
+    as [account, label]."""
+    if not isinstance(warned, list):
+        return []
+    if len(warned) == 2 and not any(str(item).startswith("usage_high:") for item in warned):
+        return [usage_key({"account": warned[0], "label": warned[1]})]
+    return [str(item) for item in warned if str(item).startswith("usage_high:")]
+
+
+def usage_still_high(windows: Any, key: str, limit: float) -> bool:
+    """Whether the allowance Leon was warned about is still used that much."""
+    return any(
+        isinstance(window, dict)
+        and usage_key(window) == key
+        and isinstance(window.get("usedPercent"), (int, float))
+        and window["usedPercent"] >= limit
+        for window in (windows if isinstance(windows, list) else [])
+    )
+
+
+def credential_answers(
+    known: dict[str, str], waiting: list[str], asked: dict[str, str], env: dict[str, str]
+) -> tuple[dict[str, str], list[str]]:
+    """(The answer that stands for each credential still in the env file, the ones refused once
+    and waiting for a second answer).
+
+    A first refusal does not stand: its provider is asked again at the next check, and at each one
+    after it until it answers plainly. One odd answer is then not what Leon is told. A credential
+    whose provider did not answer keeps the answer it had.
+    """
+    here = lambda name: name in CREDENTIALS and bool(env.get(name))
+    answers = {name: why for name, why in known.items() if here(name)}
+    again = [name for name in waiting if here(name) and name not in asked]
+    for name, why in asked.items():
+        if not here(name):
+            continue
+        if not why or answers.get(name) or name in waiting:
+            answers[name] = why
+        else:
+            again.append(name)
+    return answers, again
+
+
+def state_before(
+    decided: dict[str, Any], was: dict[str, Any], waiting: list[dict[str, str]]
+) -> dict[str, Any]:
+    """The state a check has decided on, as it stands while `waiting` repairs have not run yet.
+
+    `evaluate` records every repair it orders. Saved like that before the first one runs, a check
+    cut off there would leave the others on record as made: not tried again for hours, and told as
+    "I restarted it, and it did not help". So each is put on record just before it runs.
+    """
+    repairs = dict(decided.get("repairs") or {})
+    problems = dict(decided.get("problems") or {})
+    for action in waiting:
+        key = action["problem"]
+        before = (was.get("repairs") or {}).get(key)
+        if before is None:
+            repairs.pop(key, None)
+        else:
+            repairs[key] = before
+        entry = dict(problems.get(key) or {})
+        acted = ((was.get("problems") or {}).get(key) or {}).get("acted")
+        if acted is None:
+            entry.pop("acted", None)
+        else:
+            entry["acted"] = acted
+        if key in problems:
+            problems[key] = entry
+    return {**decided, "repairs": repairs, "problems": problems}
+
+
+def switched_off(key: str, obs: dict[str, Any]) -> bool:
+    """Whether the problem is about a daemon someone has since disabled."""
+    family, _, rest = key.partition(":")
+    if family not in ("unit", "daemon", "service", "pairing", "crashing"):
+        return False
+    return (obs.get("units") or {}).get(rest.split("/", 1)[0]) == "disabled"
 
 
 def usage_windows(body: Any) -> list[dict[str, Any]] | None:
@@ -510,9 +984,13 @@ def usage_windows(body: Any) -> list[dict[str, Any]] | None:
 
 
 def slack_time(at: float) -> str:
-    """A time as Slack shows it in the reader's own time zone, with UTC for where it does not."""
-    fallback = time.strftime("%b %d at %H:%M UTC", time.gmtime(at))
-    return f"<!date^{int(at)}^{{date_short_pretty}} at {{time}}|{fallback}>"
+    """A time as Slack shows it in the reader's own time zone, with UTC for where it does not.
+    A number no calendar holds is said to be that, and does not end the check that words it."""
+    try:
+        fallback = time.strftime("%b %d at %H:%M UTC", time.gmtime(at))
+        return f"<!date^{int(at)}^{{date_short_pretty}} at {{time}}|{fallback}>"
+    except (OverflowError, ValueError, OSError):
+        return "at a time that cannot be read"
 
 
 def provider_limit(runs: Any) -> str | None:
@@ -530,10 +1008,11 @@ def provider_limit(runs: Any) -> str | None:
         status = run.get("status")
         if status == "succeeded":
             break
-        if run.get("errorCode") in PROVIDER_LIMIT_CODES:
+        code = run.get("errorCode")
+        if isinstance(code, str) and code in PROVIDER_LIMIT_CODES:
             limited = True
             error = str(run.get("error") or "")
-            if run.get("errorCode") == "provider_quota" and error and not hint:
+            if code == "provider_quota" and error and not hint:
                 lines = [line.strip() for line in error.splitlines() if line.strip()]
                 own = [line for line in lines if not line.startswith("ACP agent reported")]
                 hint = " ".join(own or lines)[:300]
@@ -544,8 +1023,8 @@ def provider_limit(runs: Any) -> str | None:
     return hint if limited else None
 
 
-def observed(key: str, obs: dict[str, Any]) -> bool:
-    """Whether this check could have seen the problem.
+def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = None) -> bool:
+    """Whether this check could have seen the problem. `current` is what it did find.
 
     A problem the check could not look for is neither there nor over: while Paperclip restarts,
     nothing says whether the provider's limit still holds. Calling it recovered then, and new a
@@ -558,27 +1037,81 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
     if key == "api_down":
         return "api" in obs
     if key == "api_key":
-        return obs.get("api") is True
+        # Taken again only when the route that refused it has answered: one that gives no answer
+        # for a check says nothing about the key.
+        return obs.get("api") is True and obs.get("plugin") is not None
     if key == "plugin_not_ready":
         return obs.get("api") is True and obs.get("apiKey") is not False
-    if key in ("gateway_unhealthy", "gateway_unknown"):
+    if key == "gateway_unhealthy":
         return obs.get("api") is True and obs.get("plugin") == "ready"
+    if key == "gateway_unknown":
+        # Known again only when the gateway has answered and nothing else is wrong with it: a
+        # gateway that is broken at this check does not say what it knows of Paperclip.
+        found = find_problems(obs) if current is None else current
+        return isinstance(obs.get("gateway"), dict) and "gateway_unhealthy" not in found
+    if key == "systemd_silent":
+        return isinstance(obs.get("unitsUnknown"), list)
     if key == "turn_failures":
-        return isinstance(obs.get("gateway"), dict)
+        # Over only when a turn has worked: the gateway's count starts at nothing each time the
+        # plugin is loaded again, which the watchdog does itself.
+        gateway = obs.get("gateway")
+        last = gateway.get("lastTurn") if isinstance(gateway, dict) else None
+        return isinstance(last, dict) and last.get("ok") is True
     if key == "provider_limit":
         return isinstance(obs.get("runs"), list)
-    if key == "usage_high":
-        # It gives way to the limit when that is reached, and is not over then.
-        return isinstance(obs.get("usage"), list) and provider_limit(obs.get("runs")) is None
+    if key.startswith("usage_high:"):
+        # It gives way to the limit when that is reached, and is not over then. Nor is it over
+        # when the reset has come within hours and as much is used as before.
+        still = obs.get("usageStillHigh")
+        return (
+            isinstance(obs.get("usage"), list)
+            and key not in (still if isinstance(still, list) else [])
+            and provider_limit(obs.get("runs")) is None
+        )
     if key.startswith("connection:"):
         return isinstance(obs.get("connections"), dict)
-    if key.startswith("daemon:"):
-        return key.split(":", 1)[1] in (obs.get("daemons") or {})
-    if key.startswith("pairing:"):
-        return isinstance(obs.get("unpaired"), list)
+    family, _, rest = key.partition(":")
+    if family in ("unit", "daemon", "service", "pairing", "crashing"):
+        name, _, part = rest.partition("/")
+        # The daemons run in the container: while it is down, nothing is known about them.
+        if obs.get("container") != "running" or obs.get("docker") is False:
+            return False
+        if family == "pairing":
+            return isinstance(obs.get("unpaired"), list)
+        units = obs.get("units") or {}
+        if family == "crashing":
+            # A daemon that says it has no pairing ends for that reason, however long it is watched.
+            if name in (obs.get("unpairedLately") or []):
+                return False
+            # Over when the daemon runs and systemd has counted no restart for the time it is
+            # counted over. After a restart of the container the counting has only begun, and says
+            # nothing yet. One that stopped for good is the unit's problem from then on.
+            watched = (obs.get("crashWatched") or {}).get(name, 0)
+            return (
+                name in (obs.get("unitRestarts") or {})
+                and units.get(name) == "active"
+                and watched >= RESTART_WATCHED
+            )
+        # A lost pairing is told alone, and hides what else is wrong with the daemon.
+        if name in pairing_explains(obs):
+            return False
+        # So is a daemon that keeps crashing.
+        if family in ("unit", "daemon") and name in crash_loops(obs):
+            return False
+        if family == "unit":
+            return name in units
+        if units.get(name, "active") != "active":
+            return False
+        if family == "daemon":
+            return name in (obs.get("daemons") or {})
+        return part in ((obs.get("daemonParts") or {}).get(name) or {})
+    if key.startswith("credential:"):
+        # Over when its provider accepts it again, or when it was taken out of the env file.
+        return isinstance(obs.get("credentials"), dict)
     if key in ("backup_failed", "backup_raw"):
         return isinstance(obs.get("backup"), dict)
     fact = {
+        "connections_stale": "connectionsCheckedHours",
         "plugin_files": "pluginFiles",
         "memory": "memoryAvailableMb",
         "clock": "clockSynced",
@@ -591,7 +1124,9 @@ def observed(key: str, obs: dict[str, Any]) -> bool:
 
 
 def rule_for(key: str) -> dict[str, int]:
-    for family in ("unit", "connection", "daemon", "pairing"):
+    for family in (
+        "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high"
+    ):  # fmt: skip
         if key.startswith(family + ":"):
             return RULES[family]
     return RULES[key]
@@ -603,10 +1138,12 @@ def notices(obs: dict[str, Any], state: dict[str, Any]) -> tuple[list[str], dict
     A restart shorter than six minutes is told by nobody else, and a new image is the first
     suspect when the plugin misbehaves after it.
     """
-    seen = dict(state.get("seen") or {})
+    seen = dict(state.get("seen") or {}) if isinstance(state.get("seen"), dict) else {}
+    # Nothing is told during a pause. What changed in it stays unseen, and is told after it.
+    paused = bool(obs.get("paused"))
     messages: list[str] = []
     boot = obs.get("bootId")
-    if boot:
+    if boot and not (paused and seen.get("bootId")):
         if seen.get("bootId") and seen["bootId"] != boot:
             minutes = obs.get("uptimeMinutes")
             ago = f" {round(minutes)} min ago" if isinstance(minutes, (int, float)) else ""
@@ -616,7 +1153,7 @@ def notices(obs: dict[str, Any], state: dict[str, Any]) -> tuple[list[str], dict
             )
         seen["bootId"] = boot
     image = obs.get("imageId")
-    if image:
+    if image and not (paused and seen.get("imageId")):
         if seen.get("imageId") and seen["imageId"] != image:
             messages.append(
                 ":information_source: The Paperclip container now runs another image "
@@ -624,7 +1161,137 @@ def notices(obs: dict[str, Any], state: dict[str, Any]) -> tuple[list[str], dict
                 "was updated. If the Leon plugin misbehaves from here on, suspect the update first."
             )
         seen["imageId"] = image
-    return ([] if obs.get("paused") else messages), seen
+    return messages, seen
+
+
+def crashes_between(before: list[Any], after: list[Any]) -> float:
+    """How often systemd started a daemon again by itself between two looks at its count.
+
+    `systemctl restart` starts that count at nothing. So a count that fell is a restart someone
+    ordered, and what it shows now is what systemd has done since. A count that stands where it
+    stood, on another process, went the same way: it fell, and rose again to the same number.
+    """
+    if after[1] > before[1]:
+        return after[1] - before[1]
+    if not counted_again(before, after):
+        return 0.0
+    # What it shows now was reached since. A number that does not fit in the time between was not:
+    # a unit that is stopped keeps showing the count of its last run.
+    fit = (after[0] - before[0]) / RESTART_EVERY + 1
+    return after[1] if after[1] <= fit else 0.0
+
+
+def counted_again(before: list[Any], after: list[Any]) -> bool:
+    """Whether systemd's count of a daemon's restarts started at nothing between two looks: it
+    fell, or it stands where it stood on another process."""
+    replaced = bool(before[2]) and bool(after[2]) and before[2] != after[2]
+    return after[1] < before[1] or (after[1] == before[1] and replaced)
+
+
+def restart_history(obs: dict[str, Any], state: dict[str, Any], now: float) -> dict[str, Any]:
+    """systemd's count of its own restarts of each daemon, as read at the checks of the last
+    quarter of an hour: {"container": when the container started, "units": {name: [[when, count,
+    which process]]}}.
+
+    The daemons run in the container, and every one of them ends and is started again while it is
+    down. So nothing is counted then, and the counting starts anew when the container has.
+    """
+    kept = state.get("restarts") if isinstance(state.get("restarts"), dict) else {}
+    started = obs.get("containerStartedAt")
+    hosted = obs.get("container") == "running" and obs.get("docker") is not False
+    if not hosted or not started:
+        return {"container": kept.get("container"), "units": {}}
+    before = kept.get("units") if kept.get("container") == started else None
+    units: dict[str, list[list[Any]]] = {}
+    for name, samples in (before.items() if isinstance(before, dict) else []):
+        units[str(name)] = [
+            [float(sample[0]), float(sample[1]), str(sample[2]) if len(sample) == 3 else ""]
+            for sample in (samples if isinstance(samples, list) else [])
+            if isinstance(sample, list)
+            and len(sample) in (2, 3)
+            and all(finite(part) for part in sample[:2])
+            and 0 <= now - sample[0] < RESTART_WINDOW
+        ]
+    counts = obs.get("unitRestarts")
+    starts = obs.get("unitStarts") if isinstance(obs.get("unitStarts"), dict) else {}
+    for name, count in (counts.items() if isinstance(counts, dict) else []):
+        samples = units.setdefault(str(name), [])
+        if finite(count) and not (samples and samples[-1][0] == now):
+            samples.append([now, float(count), str(starts.get(name) or "")])
+    return {"container": started, "units": {name: kept for name, kept in units.items() if kept}}
+
+
+def with_record(obs: dict[str, Any], state: dict[str, Any], now: float) -> dict[str, Any]:
+    """What this check saw, with what only the record can add to it.
+
+    How often systemd has restarted a daemon lately: three times in a quarter of an hour is a daemon
+    that keeps crashing, and it goes on counting as one while systemd still restarts it at all.
+
+    A pairing that was lost, at a check that could not read the daemon's log: it is over only when
+    the daemon registers again, so it is still lost, and the daemon is still not restarted for it.
+
+    A key that Paperclip refused, at a check its route did not answer: likewise.
+    """
+    known = state.get("problems") if isinstance(state.get("problems"), dict) else {}
+    seen = dict(obs)
+    crashing: dict[str, int] = {}
+    watched: dict[str, float] = {}
+    for name, samples in restart_history(obs, state, now)["units"].items():
+        times = int(sum(crashes_between(a, b) for a, b in zip(samples, samples[1:])))
+        if times >= CRASHES_TO_TELL or (times >= 1 and f"crashing:{name}" in known):
+            crashing[name] = times
+        # Watched since the count last started at nothing: what it had counted until then, and
+        # whether the daemon ended once more just before, went with it.
+        since = samples[0][0]
+        for before, after in zip(samples, samples[1:]):
+            if counted_again(before, after):
+                since = after[0]
+        watched[name] = samples[-1][0] - since
+    seen["crashing"] = crashing
+    seen["crashWatched"] = watched
+    # What this check did not see and the record still holds. It is kept as it is: a check that
+    # could not look counts nothing and tells nothing.
+    carried: list[str] = []
+    lost = sorted(key.split(":", 1)[1] for key in known if key.startswith("pairing:"))
+    if not isinstance(obs.get("unpaired"), list) and lost:
+        seen["unpaired"] = lost
+        carried += [f"pairing:{name}" for name in lost]
+    if not isinstance(obs.get("unpairedLately"), list) and lost:
+        # The daemon's log could not be read: it may still say so at each start.
+        seen["unpairedLately"] = lost
+    if "api_key" in known and obs.get("api") is True and obs.get("plugin") is None:
+        # Paperclip refused the key, and the route that did gives no answer now: refused still,
+        # for all that is known. Else the plugin would be "not answering", and enabled for it.
+        if "apiKey" not in seen:
+            seen["apiKey"] = False
+            carried.append("api_key")
+    seen["carried"] = carried
+    return seen
+
+
+def not_ahead(record: Any, now: float) -> Any:
+    """A record of problems or repairs with no time in it later than now. A clock that was ahead
+    and has been put right would otherwise hold a repair back for as long as it was ahead."""
+    if not isinstance(record, dict):
+        return {}
+    mended: dict[str, Any] = {}
+    for key, entry in record.items():
+        if not isinstance(entry, dict):
+            continue
+        mended[str(key)] = {
+            field: min(value, now)
+            if field in ("since", "at", "toldAt", "alertedAt", "actedAt")
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            else value
+            for field, value in entry.items()
+        }
+    return mended
+
+
+def counted_anew(entry: dict[str, Any]) -> dict[str, Any]:
+    """A problem on record whose checks in a row start at nothing again."""
+    return {**{field: value for field, value in entry.items() if field != "row"}, "count": 0}
 
 
 def action_for(key: str) -> dict[str, str] | None:
@@ -650,39 +1317,107 @@ ACTION_TEXT = {
 def evaluate(
     obs: dict[str, Any], state: dict[str, Any], now: float
 ) -> tuple[list[dict[str, str]], list[str], dict[str, Any]]:
-    """Returns (repairs to make, messages for Leon, the state to keep)."""
-    known: dict[str, Any] = dict(state.get("problems") or {})
+    """Returns (repairs to make, messages for Leon, the state to keep).
+
+    The state keeps the problems seen and, apart from them, the repairs made. A problem that goes
+    away for one check and comes back is new, but its repair is not forgotten: the least time
+    between two repairs holds, and Leon hears that it came back.
+    """
+    state = {
+        **state,
+        "problems": not_ahead(state.get("problems"), now),
+        "repairs": not_ahead(state.get("repairs"), now),
+    }
+    known: dict[str, Any] = dict(state["problems"])
     actions: list[dict[str, str]] = []
     alerts: list[str] = []
+    # Until 2026-12-08 the warning about the allowance had one key, whichever allowance it was.
+    old = known.pop("usage_high", None)
+    usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
+    for key in usage_warned(usage.get("warned"))[:1] if old else []:
+        known.setdefault(key, old)
 
     if obs.get("paused"):
-        # Someone is working on the host. Keep what is known, do nothing.
-        return [], [], {**state, "problems": known, "checkedAt": now}
+        # Someone is working on the host. Keep what is known, do nothing, and count from nothing
+        # afterwards: what the pause left behind is not repaired at the first look.
+        waiting = {key: counted_anew(entry) for key, entry in known.items()}
+        # systemd's count of each daemon's restarts is read all the same: a daemon that ended
+        # during the pause has not stopped crashing because nobody was told.
+        restarts = restart_history(obs, state, now)
+        return [], [], {**state, "problems": waiting, "restarts": restarts, "checkedAt": now}
 
+    repairs: dict[str, Any] = {
+        key: dict(repair)
+        for key, repair in (state.get("repairs") or {}).items()
+        if isinstance(repair, dict) and now - float(repair.get("at") or 0) < REPAIRS_KEPT
+    }
+    for key, entry in known.items():
+        # What a watchdog before this one kept with the problem.
+        at = float(entry.get("actedAt") or 0)
+        if at and key not in repairs and now - at < REPAIRS_KEPT:
+            repairs[key] = {"at": at, "kind": entry.get("acted")}
+
+    restarts = restart_history(obs, state, now)
+    obs = with_record(obs, state, now)
     current = find_problems(obs)
     problems: dict[str, Any] = {}
 
+    carried = obs.get("carried") if isinstance(obs.get("carried"), list) else []
     for key, text in current.items():
+        if key in carried and key in known:
+            problems[key] = known[key]
+            continue
         entry = dict(known.get(key) or {"since": now, "count": 0})
         entry["count"] = int(entry.get("count", 0)) + 1
         entry["text"] = text
+        tries = entry["count"]
+        if key.startswith("daemon:"):
+            # The checks that earn a restart are checks of one process. One that systemd, a deploy
+            # or a person has replaced since the last look is counted from its own first. What
+            # Leon is told counts on: that the daemon does not work is as true of the next one.
+            process = (obs.get("unitStarts") or {}).get(key.split(":", 1)[1])
+            tries = int(entry.get("row", entry["count"] - 1)) + 1
+            if process is not None:
+                if entry.get("process") not in (None, process):
+                    tries = 1
+                entry["process"] = process
+            entry["row"] = tries
         rule = rule_for(key)
+        alerted = float(entry.get("alertedAt") or 0)
 
         action = action_for(key)
-        if action and entry["count"] >= rule.get("act", 10**9):
+        ordered = False
+        if action and tries >= rule.get("act", 10**9):
             # A container still starting is not restarted: Paperclip takes minutes to come up.
             starting = key == "api_down" and obs.get("containerHealth") != "unhealthy"
-            last = float(entry.get("actedAt") or 0)
-            if not starting and now - last >= rule.get("cooldown", 0):
+            repair = repairs.get(key) or {}
+            last = float(repair.get("at") or 0)
+            told = float(repair.get("toldAt") or 0)
+            if starting:
+                pass
+            elif now - last >= rule.get("cooldown", 0):
                 actions.append({**action, "problem": key})
-                entry["actedAt"] = now
+                repairs[key] = {"at": now, "kind": action["kind"], "toldAt": told}
                 entry["acted"] = action["kind"]
+                ordered = True
+            elif not entry.get("acted") and not alerted and now - told >= REMIND_AFTER:
+                # It went away after the repair and is back before the next one is due.
+                did = ACTION_TEXT.get(str(repair.get("kind") or ""), "repaired it")
+                alerts.append(
+                    f":warning: {text} It is back {int((now - last) // 60)} min after I {did},"
+                    " so that did not last, and I wait before I do it again."
+                )
+                repairs[key] = {**repair, "toldAt": now}
+                entry["alertedAt"] = alerted = now
 
-        alerted = float(entry.get("alertedAt") or 0)
         remind = rule.get("remind", REMIND_AFTER)
         again = bool(alerted) and remind > 0 and now - alerted >= remind
         if entry["count"] >= rule["alert"] and (not alerted or again):
-            did = ACTION_TEXT.get(str(entry.get("acted") or ""))
+            # Only a repair still on record, made while this problem lasted, is one that did not
+            # help. One ordered at this very check has not had the time to help or not.
+            made = repairs.get(key) or {}
+            recent = float(made.get("at") or 0) >= float(entry["since"])
+            did = ACTION_TEXT.get(str(entry.get("acted") or "")) if recent and not ordered else None
             minutes = int((now - float(entry["since"])) // 60)
             lasting = f" (for {minutes} min)" if alerted else ""
             tried = f" I {did}, and it did not help." if did and not alerted else ""
@@ -693,9 +1428,15 @@ def evaluate(
     for key, entry in known.items():
         if key in current:
             continue
-        if not observed(key, obs):
-            # Kept as it was, until a check can look again.
-            problems[key] = entry
+        if switched_off(key, obs):
+            # Someone turned the daemon off. That is not a recovery, and nothing is left to say.
+            continue
+        if not observed(key, obs, current):
+            # Kept, until a check can look again. Where there is a repair, the count starts
+            # again: several checks in a row earn a repair, a check that could not look breaks
+            # the row, and what was not seen may have been replaced meanwhile (a daemon whose
+            # unit was restarted is a new process, and gets its checks anew).
+            problems[key] = counted_anew(entry) if action_for(key) else entry
             continue
         if entry.get("alertedAt"):
             minutes = max(1, int((now - float(entry.get("since") or now)) // 60))
@@ -713,7 +1454,20 @@ def evaluate(
                 f":white_check_mark: Recovered{how}, {minutes} min after it started: {entry.get('text', key)}{lost}"
             )
 
-    return actions, alerts, {**state, "problems": problems, "checkedAt": now}
+    if any(action["kind"] == "restart_container" for action in actions):
+        # Every daemon in the container starts again with it: what was counted against the old
+        # processes is not held against the new ones.
+        for key, entry in problems.items():
+            if key.startswith(("unit:", "daemon:")):
+                problems[key] = counted_anew(entry)
+
+    return actions, alerts, {
+        **state,
+        "problems": problems,
+        "repairs": repairs,
+        "restarts": restarts,
+        "checkedAt": now,
+    }
 
 
 # --------------------------------------------------------------------------------------------
@@ -727,6 +1481,7 @@ def run(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) ->
             cmd,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             env={**os.environ, **(env or {})},
             check=False,
@@ -739,7 +1494,7 @@ def run(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) ->
 def read_env_file(path: str) -> dict[str, str]:
     values: dict[str, str] = {}
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return values
     for line in text.splitlines():
@@ -763,12 +1518,21 @@ class Host:
         self.container = str(config["container"])
         # The daemons that have lost their pairing, as `daemons` last found them. None: not read.
         self.unpaired: list[str] | None = None
+        # Those of them whose log said so within the time restarts are counted over. None: the
+        # log was not read.
+        self.unpaired_lately: list[str] | None = None
+        # The daemons whose log was read and says nothing of their pairing either way.
+        self.pairing_unsaid: list[str] | None = None
+        # When Paperclip last checked one of its connections, as `connections` last read it.
+        self.connections_checked: float | None = None
         self.token = ""
         try:
-            self.token = Path(config["tokenFile"]).read_text(encoding="utf-8").strip()
+            self.token = Path(config["tokenFile"]).read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             pass
         self._plugin_env: dict[str, str] | None = None
+        # Whether the plugin's env file could be read. False: nothing is known of what it holds.
+        self.plugin_env_read = True
         self._volume: str | None = None
 
     def volume(self) -> str:
@@ -785,8 +1549,24 @@ class Host:
                         self.container,
                     ]
                 )
-                if code == 0 and out:
-                    self._volume = out
+                # The place is kept for the checks at which Docker does not answer: the plugin's
+                # env file holds the token that tells Leon so.
+                cache = str(self.config.get("volumeCache") or "")
+                try:
+                    if code == 0 and out:
+                        self._volume = out
+                        kept = Path(cache) if cache else None
+                        if kept and (
+                            not kept.exists()
+                            or kept.read_text(encoding="utf-8", errors="replace") != out
+                        ):
+                            kept.write_text(out, encoding="utf-8")
+                    elif cache:
+                        self._volume = (
+                            Path(cache).read_text(encoding="utf-8", errors="replace").strip()
+                        )
+                except OSError:
+                    pass
         return self._volume
 
     def plugin_env(self) -> dict[str, str]:
@@ -794,6 +1574,8 @@ class Host:
             path = str(self.config.get("pluginEnvFile") or "")
             if not path and self.volume():
                 path = os.path.join(self.volume(), "leon-plugin", "env")
+            # A file that is not there is not an empty one: its credentials are not "taken out".
+            self.plugin_env_read = bool(path) and os.path.isfile(path)
             self._plugin_env = read_env_file(path) if path else {}
         return self._plugin_env
 
@@ -849,11 +1631,15 @@ class Host:
         if code != 200 or not isinstance(found, list):
             return None
         broken: dict[str, str] = {}
+        self.connections_checked = None
         for connection in found:
             if not isinstance(connection, dict):
                 continue
             if connection.get("status") != "active" or connection.get("enabled") is not True:
                 continue
+            at = iso_time(connection.get("healthCheckedAt"))
+            if at is not None:
+                self.connections_checked = max(self.connections_checked or 0.0, at)
             health = str(connection.get("healthStatus") or "unchecked")
             if health in CONNECTION_FINE:
                 continue
@@ -861,14 +1647,18 @@ class Host:
             broken[str(connection.get("name") or connection.get("id"))[:60]] = why[:160]
         return broken
 
-    def daemons(self, units: dict[str, str]) -> dict[str, str | None]:
-        """What the running daemons say about their own work: name -> what is wrong, or None when it
-        works. A daemon that is not running, or that could not be asked, is left out."""
+    def daemons(
+        self, units: dict[str, str]
+    ) -> tuple[dict[str, str | None], dict[str, dict[str, str]]]:
+        """What the running daemons say about their own work: (name -> what is wrong, or None when
+        it works; name -> its parts that do not work and that no restart mends). A daemon that is
+        not running, or that could not be asked, is left out of both."""
         config = self.config
         now = time.time()
         stale = float(config["daemonStaleMinutes"])
         running = {name for name, state in units.items() if state == "active"}
         asked: dict[str, str | None] = {}
+        parts: dict[str, dict[str, str]] = {}
 
         home = str(config.get("beeperdHome") or "")
         if home and "beeperd" in running:
@@ -882,6 +1672,10 @@ class Host:
             except ValueError:
                 status = None
             asked["beeperd"] = beeperd_trouble(status, now, stale)
+            # A daemon that does not sync says nothing about its services: they are not asked then.
+            if isinstance(status, dict) and status.get("healthy") is True:
+                expected = [str(name) for name in config.get("beeperdServices") or []]
+                parts["beeperd"] = beeperd_parts(status, now, stale, expected)
 
         path = str(config.get("orcaLinkStatus") or "")
         if path and "orca-device" in running and self.volume():
@@ -894,6 +1688,7 @@ class Host:
             for name, url in (config.get("daemonHealthUrls") or {}).items()
             if name in running and url
         }
+        health: dict[str, str | None] = {}
         if urls:
             script = 'for u in "$@"; do curl -s -o /dev/null -m 5 -w "%{http_code}\\n" "$u" || true; done'
             code, out = run(
@@ -903,16 +1698,23 @@ class Host:
             answers = out.split()
             if code == 0 and len(answers) == len(urls):
                 for name, answer in zip(urls, answers):
-                    asked[name] = (
+                    health[name] = (
                         None
                         if answer == "200"
                         else "its health address "
                         + ("does not answer" if answer == "000" else f"answers HTTP {answer}")
                     )
 
-        # The Muse daemon's log is read whatever its state: without its pairing it may not even start.
+        # The Muse daemon is asked twice: its server's health address, and its log, where the link
+        # registers. The log is read whatever its state: without its pairing it may not even start.
         unit = str(config.get("museLinkUnit") or "")
+        for name, why in health.items():
+            if name != unit:
+                asked[name] = why
         self.unpaired = None
+        self.unpaired_lately = None
+        self.pairing_unsaid = None
+        link = ("unknown", "")
         if unit in units:
             code, out = run(
                 ["journalctl", "-u", unit, "--since", "-4h", "-o", "short-unix", "--no-pager", "-q"],
@@ -920,10 +1722,30 @@ class Host:
             )
             if code == 0:
                 lines = out.splitlines()
-                self.unpaired = [unit] if muse_unpaired(lines) else []
-                if unit in running and not asked.get(unit) and not self.unpaired:
-                    asked[unit] = muse_link_trouble(lines, now, stale)
-        return asked
+                lost = muse_unpaired(lines)
+                self.unpaired = None if lost is None else [unit] if lost else []
+                self.pairing_unsaid = [unit] if lost is None else []
+                said = muse_unpaired_at(lines)
+                lately = said is not None and 0 <= now - said < RESTART_WINDOW
+                self.unpaired_lately = [unit] if lately else []
+                link = muse_link(lines, now, stale)
+        if unit in running and not self.unpaired:
+            state, why = link
+            refused = state == "down" and muse_link_part(why)
+            if health.get(unit):
+                asked[unit] = health[unit]
+            elif state in ("down", "silent") and not refused:
+                asked[unit] = why
+            elif state == "up" and (unit in health or unit not in urls):
+                asked[unit] = None
+            # Else nothing is said of the daemon as a whole: one of the two could not be asked, the
+            # link is down for too short a time to count, or the Muse refuses it, which no restart
+            # mends. What one answer says is not taken for the other's.
+            if refused:
+                parts[unit] = {MUSE_LINK: why}
+            elif state == "up":
+                parts[unit] = {MUSE_LINK: ""}
+        return asked, parts
 
     def usage(self) -> list[dict[str, Any]] | None:
         """How much of each allowance with a model provider is used. None when not known."""
@@ -933,25 +1755,57 @@ class Host:
         code, body = self.api("GET", f"/api/companies/{company}/costs/quota-windows", timeout=45)
         return usage_windows(body) if code == 200 else None
 
-    def tailscale_key_days(self) -> float | None:
-        """Days until the host's Tailscale key expires. None when it has no expiry or no Tailscale."""
+    def tailscale_key_days(self) -> tuple[bool, float | None]:
+        """(Whether Tailscale answered, days until the host's key expires or None when it has no
+        expiry)."""
         code, out = run(["tailscale", "status", "--json"], timeout=15)
         if code != 0:
-            return None
+            return False, None
         try:
             expiry = (json.loads(out).get("Self") or {}).get("KeyExpiry")
             if not expiry:
-                return None
+                return True, None
             at = time.mktime(time.strptime(str(expiry)[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
         except (ValueError, AttributeError):
-            return None
-        return (at - time.time()) / 86400
+            return False, None
+        return True, (at - time.time()) / 86400
+
+    def unit_processes(self, units: list[str]) -> tuple[dict[str, int], dict[str, str]]:
+        """What systemd says of each daemon's process: (name -> how often it has started it again
+        by itself, name -> when the one that runs now started). A daemon it says nothing of is in
+        neither."""
+        restarts: dict[str, int] = {}
+        starts: dict[str, str] = {}
+        if not units:
+            return restarts, starts
+        code, out = run(
+            ["systemctl", "show", "-p", "Id", "-p", "NRestarts"]
+            + ["-p", "ExecMainStartTimestampMonotonic"]
+            + units,
+            timeout=10,
+        )
+        if code != 0:
+            return restarts, starts
+        # One block of `Name=value` lines for each unit, with an empty line between two.
+        for block in out.split("\n\n"):
+            said = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            name = said.get("Id", "").removesuffix(".service")
+            if name not in units:
+                continue
+            if said.get("NRestarts", "").isdigit():
+                restarts[name] = int(said["NRestarts"])
+            if said.get("ExecMainStartTimestampMonotonic", "").isdigit():
+                starts[name] = said["ExecMainStartTimestampMonotonic"]
+        return restarts, starts
 
     def setting(self, name: str, env_name: str) -> str:
         return str(self.config.get(name) or self.plugin_env().get(env_name) or "")
 
-    def api(self, method: str, path: str, timeout: int = 20) -> tuple[int, Any]:
-        """Calls Paperclip's API from inside its container. Returns (HTTP status, parsed body)."""
+    def api(
+        self, method: str, path: str, timeout: int = 20, token: str | None = None
+    ) -> tuple[int, Any]:
+        """Calls Paperclip's API from inside its container, as the watchdog or with the token given.
+        Returns (HTTP status, parsed body)."""
         script = (
             'curl -sS -m "$W" -o /dev/stdout -w "\\n%{http_code}" -X "$M" '
             '-H "Authorization: Bearer $T" -H "Content-Type: application/json" '
@@ -962,7 +1816,7 @@ class Host:
             + [self.container, "sh", "-c", script],
             timeout=timeout + 10,
             env={
-                "T": self.token,
+                "T": self.token if token is None else token,
                 "M": method,
                 "U": f"{self.config['apiUrl']}{path}",
                 "B": "" if method == "GET" else "{}",
@@ -1021,36 +1875,72 @@ class Host:
         obs.update(self.dumps())
 
         units: dict[str, str] = {}
+        unknown: list[str] = []
         for unit in config["units"]:
             _, state = run(["systemctl", "is-active", unit], timeout=10)
-            units[unit] = state.splitlines()[0] if state else "unknown"
+            state = state.splitlines()[0].strip() if state else ""
+            if state not in UNIT_STATES:
+                # systemd did not answer in time. That is no state, and nothing is restarted for it.
+                unknown.append(unit)
+                continue
+            if state != "active":
+                # `systemctl disable --now` is how a daemon is turned off (its README says so).
+                # Whether it was is part of the state: without that answer there is none.
+                _, enabled = run(["systemctl", "is-enabled", unit], timeout=10)
+                enabled = enabled.splitlines()[0].strip() if enabled else ""
+                if enabled not in UNIT_ENABLEMENT:
+                    unknown.append(unit)
+                    continue
+                if enabled in UNIT_OFF:
+                    state = "disabled"
+            units[unit] = state
+        obs["unitRestarts"], obs["unitStarts"] = self.unit_processes(list(config["units"]))
+        for unit in [unit for unit, state in units.items() if state == "active"]:
+            # Which process it is belongs to what is known of a running daemon: the checks that
+            # earn it a restart are checks of one process. Without that there is no state either.
+            if unit not in obs["unitStarts"]:
+                del units[unit]
+                unknown.append(unit)
         obs["units"] = units
+        obs["unitsUnknown"] = unknown
+        failover = load_json(str(config.get("providerFailoverFile") or ""))
+        if failover.get("active") in ("backup", "primary"):
+            obs["providerFailover"] = failover["active"]
 
         code, out = run(
             [
                 "docker",
                 "inspect",
                 "--format",
-                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.Image}}",
+                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
+                " {{.Image}} {{.State.StartedAt}}",
                 self.container,
             ]
         )
         if code != 0:
             docker_code, _ = run(["docker", "version", "--format", "{{.Server.Version}}"])
-            obs["docker"] = docker_code == 0
-            obs["container"] = "missing" if docker_code == 0 else None
+            # 255 is a question that did not end. Docker then does not answer, whatever it says to
+            # another: only an answer to this one says that the container is missing.
+            obs["docker"] = docker_code == 0 and code != 255
+            obs["container"] = "missing" if obs["docker"] else None
             return obs
         obs["docker"] = True
-        status, health, image = (out.split(" ") + ["", ""])[:3]
+        status, health, image, started = (out.split(" ") + ["", "", ""])[:4]
         obs["container"] = status
         obs["containerHealth"] = health
         if image:
             obs["imageId"] = image
+        if started:
+            obs["containerStartedAt"] = started
         if status != "running":
             return obs
-        obs["daemons"] = self.daemons(units)
+        obs["daemons"], obs["daemonParts"] = self.daemons(units)
         if self.unpaired is not None:
             obs["unpaired"] = self.unpaired
+        if self.unpaired_lately is not None:
+            obs["unpairedLately"] = self.unpaired_lately
+        if self.pairing_unsaid is not None:
+            obs["pairingUnsaid"] = self.pairing_unsaid
 
         code, body = self.api("GET", "/api/health", timeout=8)
         obs["api"] = code == 200 and isinstance(body, dict) and body.get("status") == "ok"
@@ -1093,15 +1983,16 @@ class Host:
         kind = action["kind"]
         key = urllib.parse.quote(str(self.config["pluginKey"]))
         if kind == "enable_plugin":
-            code, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=60)
+            code, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=30)
             return f"enable plugin -> HTTP {code}"
         if kind == "reload_plugin":
-            first, _ = self.api("POST", f"/api/plugins/{key}/disable", timeout=60)
+            # At the longest this takes 40 + 3 + 4 x 43 s, inside what the unit allows a check.
+            first, _ = self.api("POST", f"/api/plugins/{key}/disable", timeout=30)
             # Paperclip's file watcher must settle while the plugin is disabled.
             time.sleep(3)
             second = 0
-            for _ in range(5):
-                second, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=60)
+            for _ in range(4):
+                second, _ = self.api("POST", f"/api/plugins/{key}/enable", timeout=30)
                 if second == 200:
                     break
                 time.sleep(3)
@@ -1110,8 +2001,19 @@ class Host:
             code, out = run(["systemctl", "restart", action["unit"]], timeout=90)
             return f"restart {action['unit']} -> {code} {out}"
         if kind == "restart_container":
-            code, out = run(["docker", "restart", "-t", "60", self.container], timeout=180)
-            return f"restart container -> {code} {out}"
+            # A container that stops ends the daemons in it without a warning. Those that must
+            # finish what they are doing are stopped through systemd first, which asks them to.
+            stopped = []
+            for unit in self.config.get("stopBeforeRestart") or []:
+                if run(["systemctl", "is-active", str(unit)], timeout=10)[1] == "active":
+                    run(["systemctl", "stop", str(unit)], timeout=45)
+                    stopped.append(str(unit))
+            code, out = run(["docker", "restart", "-t", "60", self.container], timeout=120)
+            for unit in stopped:
+                run(["systemctl", "start", "--no-block", unit], timeout=20)
+            return f"restart container -> {code} {out}" + (
+                f" (stopped before, started after: {', '.join(stopped)})" if stopped else ""
+            )
         return f"unknown action {kind}"
 
     def slack(self, token: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1127,7 +2029,7 @@ class Host:
             with urllib.request.urlopen(request, timeout=20) as response:
                 body = json.load(response)
                 return body if isinstance(body, dict) else {}
-        except (urllib.error.URLError, OSError, ValueError) as err:
+        except NO_ANSWER as err:
             return {"ok": False, "error": f"unreachable: {err}", "unreachable": True}
 
     def slack_auth(self) -> tuple[bool | None, str]:
@@ -1137,9 +2039,126 @@ class Host:
         if not token:
             return None, ""
         body = self.slack(token, "auth.test", {})
-        if body.get("unreachable"):
-            return None, ""
-        return bool(body.get("ok")), str(body.get("error") or "")
+        if body.get("ok"):
+            return True, ""
+        # A Slack that is down or busy answers other errors, and they pass by themselves.
+        error = str(body.get("error") or "")
+        return (False, error) if error in SLACK_REFUSED else (None, "")
+
+    def form(self, url: str, fields: dict[str, str] | None, headers: dict[str, str]) -> tuple[int, Any]:
+        """One request to a provider: (HTTP status, parsed body). (0, None) when it did not answer."""
+        data = None
+        if fields is not None:
+            json_body = headers.get("Content-Type") == "application/json"
+            data = (json.dumps(fields) if json_body else urllib.parse.urlencode(fields)).encode()
+        try:
+            # An address without `https://` is refused here, as a ValueError.
+            request = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as err:
+            try:
+                return err.code, json.load(err)
+            except NO_ANSWER:
+                return err.code, None
+        except NO_ANSWER:
+            return 0, None
+
+    def credential(self, kind: str, value: str, env: dict[str, str]) -> str | None:
+        """What its provider says to one saved credential: "" when it takes it, why when it refuses
+        it for good, None when it did not answer plainly. Each question is one a client asks anyway
+        and changes nothing: none of these providers replaces a token when it is used."""
+        if kind == "slack":
+            body = self.slack(value, "auth.test", {})
+            if body.get("ok"):
+                return ""
+            error = str(body.get("error") or "")
+            return error if error in SLACK_REFUSED else None
+        if kind == "linear":
+            status, body = self.form(
+                "https://api.linear.app/graphql",
+                {"query": "{ viewer { id } }"},
+                {"Authorization": value, "Content-Type": "application/json"},
+            )
+            if status == 200 and isinstance(body, dict) and (body.get("data") or {}).get("viewer"):
+                return ""
+            return "HTTP 401" if status == 401 else None
+        if kind in ("dropbox", "google"):
+            fields = {"grant_type": "refresh_token", "refresh_token": value}
+            if kind == "dropbox":
+                url = "https://api.dropboxapi.com/oauth2/token"
+                fields["client_id"] = env.get("DROPBOX_TASK_MEMORY_APP_KEY", "")
+            else:
+                url = "https://oauth2.googleapis.com/token"
+                fields["client_id"] = env.get("GMAIL_FEED_GOOGLE_CLIENT_ID", "")
+                fields["client_secret"] = env.get("GMAIL_FEED_GOOGLE_CLIENT_SECRET", "")
+            if not fields["client_id"]:
+                return None
+            status, body = self.form(url, fields, {})
+            if status == 200 and isinstance(body, dict) and body.get("access_token"):
+                return ""
+            error = str(body.get("error") or "") if isinstance(body, dict) else ""
+            return error if status in (400, 401) and error in OAUTH_REFUSED else None
+        if kind == "autolinear":
+            base = env.get("AUTOLINEAR_URL") or str(self.config.get("autolinearUrl") or "")
+            if not base:
+                return None
+            # What the plugin itself asks before it posts a routine's run. It changes nothing.
+            status, _ = self.form(
+                base.rstrip("/").removesuffix("/intake") + "/routine-channels",
+                None,
+                {"Authorization": f"Bearer {value}", "User-Agent": "paperclip-watchdog/1.0"},
+            )
+            return "" if status == 200 else "HTTP 401" if status == 401 else None
+        if kind == "paperclip":
+            company = str(self.config.get("companyId") or env.get("LEON_PAPERCLIP_COMPANY_ID") or "")
+            if not company:
+                return None
+            # What the gateway itself asks to follow a run, for its own agent when that is known,
+            # so a key that may read only that agent's runs is not called refused. It changes
+            # nothing.
+            agent = str(self.config.get("agentId") or env.get("LEON_PAPERCLIP_AGENT_ID") or "")
+            query = urllib.parse.urlencode({**({"agentId": agent} if agent else {}), "limit": 1})
+            path = f"/api/companies/{urllib.parse.quote(company)}/heartbeat-runs?{query}"
+            status, _ = self.api("GET", path, timeout=10, token=value)
+            return "" if status == 200 else f"HTTP {status}" if status in (401, 403) else None
+        if kind == "1password":
+            cli = str(self.config.get("onePasswordCli") or "")
+            if not cli:
+                return None
+            # Its errors go to stderr, which `run` does not keep.
+            code, out = run(
+                ["docker", "exec", "-u", "node", "-e", "OP_SERVICE_ACCOUNT_TOKEN", self.container]
+                + ["sh", "-c", 'exec "$0" whoami --format json 2>&1', cli],
+                timeout=30,
+                env={"OP_SERVICE_ACCOUNT_TOKEN": value},
+            )
+            if code == 0 and "SERVICE_ACCOUNT" in out:
+                return ""
+            said = out.lower()
+            words = ("401", "403", "unauthorized", "forbidden", "expired", "revoked", "deleted")
+            # What a network that fails says, a certificate that expired among it.
+            network = ("x509", "certificate", "tls", "dial tcp", "no such host", "timeout", "timed out")
+            # 255 is a command that did not run or did not end; Docker's own failures are 125 to 127.
+            refused = (
+                code not in (0, 125, 126, 127, 255)
+                and any(word in said for word in words)
+                and not any(word in said for word in network)
+            )
+            return "its sign-in is refused" if refused else None
+        return None
+
+    def credentials(self, only: list[str] | None = None) -> dict[str, str]:
+        """The plugin's saved credentials as their providers take them now: name -> "" or why it is
+        refused. One that is not set, or whose provider did not answer plainly, is left out."""
+        env = self.plugin_env()
+        answers: dict[str, str] = {}
+        for name, (kind, _, _) in CREDENTIALS.items():
+            if (only is None or name in only) and env.get(name):
+                answer = self.credential(kind, env[name], env)
+                if answer is not None:
+                    answers[name] = answer
+        return answers
 
     def heartbeat(self, report: dict[str, Any]) -> dict[str, Any] | None:
         """Reports to the outside monitor. None when this host has no monitor to report to.
@@ -1152,21 +2171,22 @@ class Host:
         token = env.get("PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN", "")
         if not url or not token:
             return None
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(report).encode(),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "User-Agent": "paperclip-watchdog/1.0",
-            },
-        )
         try:
+            # An address without `https://` is refused here, as a ValueError.
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(report).encode(),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "paperclip-watchdog/1.0",
+                },
+            )
             with urllib.request.urlopen(request, timeout=10) as response:
                 body = json.load(response)
         except urllib.error.HTTPError as err:
             return {"ok": False, "error": f"HTTP {err.code}", "slack": "", "checking": True}
-        except (urllib.error.URLError, OSError, ValueError) as err:
+        except NO_ANSWER as err:
             reason = str(getattr(err, "reason", "") or err)
             return {
                 "ok": False,
@@ -1202,9 +2222,22 @@ class Host:
         return False
 
 
+def attempt(ask: Any, otherwise: Any) -> Any:
+    """What `ask` returns, or `otherwise` when it fails in a way nobody foresaw.
+
+    For the questions a check can do without. One of them failing must not end the check before it
+    has reported to the outside monitor and sent what it has to say.
+    """
+    try:
+        return ask()
+    except Exception as err:  # noqa: BLE001
+        print(f"a question failed and was left out: {err!r}", file=sys.stderr, flush=True)
+        return otherwise
+
+
 def load_json(path: str) -> dict[str, Any]:
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -1235,45 +2268,196 @@ def main() -> int:
         print("sent" if sent else "could not send")
         return 0 if sent else 1
 
+    try:
+        return check(args, config, host)
+    except Exception as err:  # noqa: BLE001
+        # A check that fails repairs and reports nothing, and may already have told the outside
+        # monitor that all is well. So it says so itself, once a day, and the unit shows as failed.
+        traceback.print_exc()
+        if not args.status:
+            # The outside monitor hears it too, and tells Leon when the checks keep failing: the
+            # message from here is sent once a day, and only while Slack takes it.
+            why = f"{type(err).__name__}: {err}"[:200]
+            attempt(lambda: host.heartbeat({"failed": why}), None)
+            attempt(lambda: tell_own_failure(config, host, err), None)
+        return 1
+
+
+def tell_own_failure(config: dict[str, Any], host: Host, err: Exception) -> None:
+    # The mark is kept beside the state file, and under /run when that place cannot be written:
+    # a disk that went read-only is one way for a check to fail, and it must not turn the one
+    # message a day into one a minute.
+    marks = [Path(str(config["stateFile"])).with_name("own-failure"), Path(OWN_FAILURE_FALLBACK)]
+    told = 0.0
+    for mark in marks:
+        try:
+            told = max(told, mark.stat().st_mtime)
+        except OSError:
+            pass
+    if 0 <= time.time() - told < REMIND_AFTER:
+        return
+    sent = host.notify(
+        ":x: The watchdog's own check failed, so it repairs and reports nothing until that is"
+        f" mended: `{type(err).__name__}: {str(err)[:200]}`. `journalctl -u paperclip-watchdog -n 40`"
+        " on the server shows where."
+    )
+    for mark in marks if sent else []:
+        try:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(str(time.time()), encoding="utf-8")
+            break
+        except OSError:
+            continue
+
+
+def asked_at(record: dict[str, Any], now: float) -> float:
+    """When a question was last asked, from what was kept of its answer. A time ahead of the clock
+    (the clock was wrong then) counts as now, so the question is asked again when it is due."""
+    at = record.get("at")
+    return min(float(at), now) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+
+
+# No time and no count the watchdog keeps gets this large: it is the year 5138 in seconds.
+LARGEST_NUMBER = 1e11
+
+
+def finite(value: Any) -> bool:
+    """Whether a value read from a file is a number the rules can count with: not NaN, not
+    infinite, and not so large that no calendar holds it as a time."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and abs(value) < LARGEST_NUMBER
+
+
+def sound_answer(key: str, record: dict[str, Any]) -> bool:
+    """Whether what was kept of one question's answer has the shape it is written in."""
+    absent_or = lambda field, test: record.get(field) is None or test(record[field])  # noqa: E731
+    if not absent_or("at", finite):
+        return False
+    if key == "connections":
+        return absent_or("broken", lambda value: isinstance(value, dict)) and absent_or("checkedAt", finite)
+    if key == "tailscale":
+        return absent_or("expiresAt", finite)
+    if key == "credentials":
+        return absent_or("answers", lambda value: isinstance(value, dict)) and absent_or(
+            "again", lambda value: isinstance(value, list)
+        )
+    if key == "usage":
+        return absent_or(
+            "windows",
+            lambda value: isinstance(value, list)
+            and all(isinstance(window, dict) and finite(window.get("resetsAt")) for window in value),
+        )
+    return True
+
+
+def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
+    """The state file as read, without what is not of the shape it is written in, and with no
+    answer in it kept from a time later than now. A file someone edited, that an older watchdog
+    wrote, or that a full disk cut short must not end every check from then on: a problem or a
+    repair that cannot be counted with is forgotten, and found again if it is still there; an
+    answer that cannot be read is asked for again. An answer stamped while the clock was ahead
+    would else not be asked about again until the clock got there."""
+    shapes: dict[str, type] = {
+        "problems": dict, "repairs": dict, "seen": dict, "slackAuth": dict, "connections": dict,
+        "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict,
+        "pendingAlerts": list,
+    }  # fmt: skip
+    kept = {key: value for key, value in state.items() if isinstance(value, shapes.get(key, object))}
+    numbers = ("since", "count", "row", "at", "toldAt", "alertedAt", "actedAt")
+    for key in ("problems", "repairs"):
+        kept[key] = {
+            str(name): entry
+            for name, entry in (kept.get(key) or {}).items()
+            if isinstance(entry, dict)
+            and all(finite(entry[field]) for field in numbers if field in entry)
+            and (key == "repairs" or "since" in entry)
+        }
+    for key in ("slackAuth", "connections", "tailscale", "credentials", "usage"):
+        record = kept.get(key)
+        if not isinstance(record, dict):
+            continue
+        if not sound_answer(key, record):
+            del kept[key]
+        elif asked_at(record, now + 1) > now:
+            kept[key] = {**record, "at": now}
+    return kept
+
+
+def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     obs = host.observe()
-    state = load_json(config["stateFile"])
     now = time.time()
+    state = sound(load_json(config["stateFile"]), now)
 
     # Slack is asked about the bot's token every quarter of an hour, and the answer kept between.
+    # A refusal is not kept: it is asked again at each check, so two checks are two answers.
+    # A refusal that Slack could not be asked about again is neither counted once more nor over.
     auth = dict(state.get("slackAuth") or {})
-    if args.status or now - float(auth.get("at") or 0) >= 15 * MINUTE:
-        ok, error = host.slack_auth()
+    unanswered = False
+    if args.status or auth.get("ok") is False or now - asked_at(auth, now) >= 15 * MINUTE:
+        ok, error = attempt(host.slack_auth, (None, ""))
         if ok is not None:
             auth = {"at": now, "ok": ok, "error": error}
-    if "ok" in auth:
+        else:
+            unanswered = auth.get("ok") is False
+    if "ok" in auth and not unanswered:
         obs["slackAuth"] = bool(auth["ok"])
         obs["slackAuthError"] = str(auth.get("error") or "")
 
     # Paperclip is asked about its connections every quarter of an hour, and Tailscale about the
     # host's key every hour.
     connections = dict(state.get("connections") or {})
-    if obs.get("api") and (args.status or now - float(connections.get("at") or 0) >= 15 * MINUTE):
-        broken = host.connections()
+    if obs.get("api") and (args.status or now - asked_at(connections, now) >= 15 * MINUTE):
+        broken = attempt(host.connections, None)
         if broken is not None:
-            connections = {"at": now, "broken": broken}
+            connections = {"at": now, "broken": broken, "checkedAt": host.connections_checked}
     if isinstance(connections.get("broken"), dict):
         obs["connections"] = connections["broken"]
+    # How long ago Paperclip checked them is only known while it can be asked: after hours without
+    # its API, the last time on record says nothing about what it does now.
+    fresh = now - asked_at(connections, now) < 20 * MINUTE
+    if fresh and isinstance(connections.get("checkedAt"), (int, float)):
+        obs["connectionsCheckedHours"] = (now - connections["checkedAt"]) / 3600
     tailscale = dict(state.get("tailscale") or {})
-    if args.status or now - float(tailscale.get("at") or 0) >= 60 * MINUTE:
-        tailscale = {"at": now, "expiresAt": None}
-        days = host.tailscale_key_days()
-        if days is not None:
-            tailscale["expiresAt"] = now + days * 86400
+    if args.status or now - asked_at(tailscale, now) >= 60 * MINUTE:
+        answered, days = attempt(host.tailscale_key_days, (False, None))
+        tailscale = {
+            "at": now,
+            "answered": answered,
+            "expiresAt": None if days is None else now + days * 86400,
+        }
     if tailscale.get("expiresAt"):
         obs["tailscaleKeyDays"] = (float(tailscale["expiresAt"]) - now) / 86400
         obs["tailscaleKeyLimit"] = config["tailscaleKeyDays"]
+    elif tailscale.get("answered"):
+        # A key with no expiry: asked, and nothing to warn about.
+        obs["tailscaleKeyDays"] = None
+
+    # The providers are asked about the plugin's saved credentials every hour. A refusal is asked
+    # about once more at the next check, so that one odd answer is not what Leon is told.
+    credentials = dict(state.get("credentials") or {})
+    answers = {str(name): str(why) for name, why in (credentials.get("answers") or {}).items()}
+    again = [str(name) for name in credentials.get("again") or []]
+    due = args.status or now - asked_at(credentials, now) >= 60 * MINUTE
+    env = attempt(host.plugin_env, {})
+    # An env file that could not be read (Docker did not say where the volume is) is not an empty
+    # one: nothing is asked and nothing is known, and what was known is kept.
+    if host.plugin_env_read:
+        if due or again:
+            asked = attempt(lambda: host.credentials(None if due else again), {})
+            answers, again = credential_answers(answers, again, asked, env)
+            at = now if due else credentials.get("at")
+            credentials = {"at": at, "answers": answers, "again": again}
+        obs["credentials"] = answers
+        if again:
+            obs["credentialsAskedAgain"] = again
 
     # Paperclip asks the provider how much of the agent's allowance is used, every half hour.
     usage = dict(state.get("usage") or {})
-    if obs.get("api") and (args.status or now - float(usage.get("at") or 0) >= 30 * MINUTE):
-        windows = host.usage()
+    if obs.get("api") and (args.status or now - asked_at(usage, now) >= 30 * MINUTE):
+        windows = attempt(host.usage, None)
         if windows is not None:
-            usage = {"at": now, "windows": windows}
+            usage = {**usage, "at": now, "windows": windows}
     if isinstance(usage.get("windows"), list):
         obs["usage"] = [
             {**window, "hoursToReset": (float(window["resetsAt"]) - now) / 3600}
@@ -1281,13 +2465,30 @@ def main() -> int:
         ]
         obs["usageLimit"] = config["usagePercent"]
         obs["usageMinHours"] = config["usageMinHours"]
+        # An allowance warned about is watched until less of it is used. Coming within hours of
+        # its reset ends the warning's reason to be new, not the warning.
+        warned = usage_warned(usage.get("warned"))
+        warned += [key for key in map(usage_key, usage_nearly_gone(obs)) if key not in warned]
+        obs["usageStillHigh"] = [
+            key for key in warned if usage_still_high(obs["usage"], key, config["usagePercent"])
+        ]
+        usage["warned"] = obs["usageStillHigh"]
 
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
     if not args.status:
-        report = {"problems": sorted(find_problems(obs)), "paused": bool(obs.get("paused"))}
-        outside = host.heartbeat(report)
+        # `unsent` is what the last check could not hand to Slack. The monitor tells Leon when it
+        # stays that way, since nothing this host says reaches him then.
+        report = {
+            "problems": sorted(find_problems(with_record(obs, state, now))),
+            "paused": bool(obs.get("paused")),
+            "unsent": len(state.get("pendingAlerts") or []),
+        }
+        outside = attempt(
+            lambda: host.heartbeat(report),
+            {"ok": False, "error": "the report could not be made", "slack": "", "checking": True},
+        )
     if isinstance(outside, dict):
         obs["outsideMonitor"] = bool(outside.get("ok"))
         obs["outsideMonitorError"] = str(outside.get("error") or "")
@@ -1295,11 +2496,14 @@ def main() -> int:
         obs["outsideMonitorChecking"] = outside.get("checking") is not False
 
     if args.status:
+        obs = with_record(obs, state, now)
         problems = find_problems(obs)
         obs.pop("runs", None)
         print(json.dumps({"observed": obs, "problems": problems}, indent=1))
         return 0
 
+    # Looking takes a while, and someone may have paused the watchdog meanwhile.
+    obs["paused"] = bool(obs.get("paused")) or os.path.exists(config["pauseFile"])
     actions, alerts, new_state = evaluate(obs, state, now)
     told, new_state["seen"] = notices(obs, state)
     alerts += told
@@ -1307,19 +2511,36 @@ def main() -> int:
     new_state["connections"] = connections
     new_state["tailscale"] = tailscale
     new_state["usage"] = usage
+    new_state["credentials"] = credentials
     new_state["outsideMonitor"] = outside
-    for action in actions:
+
+    # Messages that could not be sent wait for the next check. What this check decided is saved
+    # before it repairs anything: a repair can outlast the time the unit allows a check, and a
+    # check cut off there must not forget the repair or the message.
+    pending = [str(text) for text in state.get("pendingAlerts") or []] + alerts
+    new_state["pendingAlerts"] = pending[-20:]
+    save_json(config["stateFile"], state_before(new_state, state, actions))
+    for index, action in enumerate(actions):
+        if os.path.exists(config["pauseFile"]):
+            # Paused while it repaired (a reload of the plugin takes minutes): the rest is left
+            # undone, and is not on record as made.
+            new_state = state_before(new_state, state, actions[index:])
+            print(f"paused; {len(actions) - index} repair(s) left undone", flush=True)
+            break
+        # On record just before it runs, and the ones after it not yet.
+        save_json(config["stateFile"], state_before(new_state, state, actions[index + 1 :]))
         print(host.act(action), flush=True)
 
-    # Messages that could not be sent wait for the next check.
-    pending = [str(text) for text in state.get("pendingAlerts") or []] + alerts
-    unsent: list[str] = []
-    for index, text in enumerate(pending):
+    # Each message leaves the list as it is sent, so a check cut off here sends none twice.
+    unsent = list(pending)
+    for text in pending:
         print(text, flush=True)
         if not host.notify(text):
-            unsent = pending[index:]
             print("could not reach Slack; will retry", file=sys.stderr)
             break
+        unsent = unsent[1:]
+        new_state["pendingAlerts"] = unsent[-20:]
+        save_json(config["stateFile"], new_state)
     new_state["pendingAlerts"] = unsent[-20:]
     save_json(config["stateFile"], new_state)
     return 0

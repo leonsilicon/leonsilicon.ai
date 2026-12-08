@@ -4,6 +4,11 @@ import type { Store } from "#store";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
+/**
+ * Gmail may drop a push now and then. This many reads in a row that found mail no push had told of,
+ * with no push between them, and the pushes have stopped arriving.
+ */
+export const PUSHES_MISSED_TO_REPORT = 2;
 
 function ahead(target: string | null, cursor: string | null): boolean {
   return target !== null && (cursor === null || BigInt(target) > BigInt(cursor));
@@ -30,6 +35,7 @@ export class GmailPush {
   notify(historyId: string, now: number): void {
     this.#store.set("watch_verified_topic", this.#topic);
     this.#store.set("last_push_at", now);
+    this.#store.set("push_missed", null);
     this.#observe(historyId, now);
   }
 
@@ -89,12 +95,20 @@ export class GmailPush {
   async sync(feed: Pick<GmailFeed, "poll">, now: number): Promise<void> {
     const manual = this.#store.get("manual_sync_at");
     const target = this.#store.get("push_history_id");
+    // Whether a push, or the watch's renewal, had told of something to read.
+    const announced = ahead(target, this.#store.get("history_id"));
+    const pushedAt = this.#store.get("last_push_at");
+    let queued: number;
     try {
-      await feed.poll();
+      ({ queued } = await feed.poll());
     } catch {
       this.#store.set("sync_retry_at", now + MINUTE);
       return;
     }
+    // Mail that a read nobody pushed for (the hourly one) found first. A push that came while
+    // Gmail was read told of it after all.
+    if (!announced && queued > 0 && this.active && this.#store.get("last_push_at") === pushedAt)
+      this.#store.set("push_missed", (this.#store.getNumber("push_missed") ?? 0) + 1);
 
     const requested = this.#store.get("manual_sync_at");
     if (manual !== null && manual === requested) this.#store.set("manual_sync_at", null);
@@ -129,6 +143,11 @@ export class GmailPush {
         : feed.ok,
       mode: active ? "push" : "polling",
       watchExpiresAt: expiration,
+      // "missed" while Gmail's pushes do not arrive: mail then waits for the hourly read.
+      push:
+        active && (this.#store.getNumber("push_missed") ?? 0) >= PUSHES_MISSED_TO_REPORT
+          ? "missed"
+          : "ok",
       lastPushAgoMs: lastPush === null ? null : now - lastPush,
       watchError: this.#store.get("watch_error"),
     };

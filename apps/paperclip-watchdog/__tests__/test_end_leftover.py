@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +38,33 @@ def end(*args: str) -> tuple[int, float]:
     started = time.monotonic()
     code = subprocess.run(["sh", str(SCRIPT), *args], timeout=30).returncode
     return code, time.monotonic() - started
+
+
+class DropIns(unittest.TestCase):
+    """The patterns the deploy script writes into the daemons' units."""
+
+    DEPLOY = (SCRIPT.parent.parent / "_deploy-paperclip-watchdog.sh").read_text(encoding="utf-8")
+
+    def patterns(self, unit: str) -> list[str]:
+        start = self.DEPLOY.index(f"robust {unit} ")
+        block = self.DEPLOY[start : self.DEPLOY.index("\n  robust ", start + 1)]
+        return re.findall(r"end-leftover \d+ '([^']+)'", block)
+
+    def test_the_orca_link_is_ended_whoever_started_it_and_the_agents_tools_are_not(self):
+        link = self.patterns("orca-device")[0]
+        ours = "node /paperclip/orca-device/app/orca-device.mjs link"
+        # The agent's Orca tools start a link under node's full path when none runs.
+        theirs = "/usr/local/bin/node /paperclip/orca-device/app/orca-device.mjs link"
+        tools = "/usr/local/bin/node /paperclip/orca-device/app/orca-device.mjs mcp"
+        client = "/usr/bin/docker exec -u node paperclip node /paperclip/orca-device/app/orca-device.mjs link"
+        self.assertTrue(re.search(link, ours))
+        self.assertTrue(re.search(link, theirs))
+        self.assertFalse(re.search(link, tools))
+        self.assertFalse(re.search(link, client), "the unit's own `docker exec` is not what is left over")
+
+    def test_the_muse_daemon_is_asked_at_each_stop_as_well_as_before_each_start(self):
+        self.assertIn('robust muse-gadget "$app/end-leftover 25 $muse" "stop:$app/end-leftover 25 $muse"', self.DEPLOY)
+        self.assertIn("stop:*) printf 'ExecStop=-%s\\n'", self.DEPLOY)
 
 
 class EndLeftover(unittest.TestCase):

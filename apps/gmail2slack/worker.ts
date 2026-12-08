@@ -74,10 +74,11 @@ export default {
         lastPollOkAgoMs: number | null;
         mode?: "push" | "polling";
         watchExpiresAt?: number | null;
+        push?: "ok" | "missed";
         screener?: "ok" | "unavailable";
       };
       // Public: freshness and a count, nothing about the mail itself. The outside monitor reads
-      // `watchExpiresAt` and `screener`, which `ok` does not cover (apps/paperclip-watchdog).
+      // `watchExpiresAt`, `push` and `screener`, which `ok` does not cover (apps/paperclip-watchdog).
       return json(
         {
           ok: status.ok,
@@ -85,6 +86,7 @@ export default {
           lastPollOkAgoMs: status.lastPollOkAgoMs,
           mode: status.mode,
           watchExpiresAt: status.watchExpiresAt,
+          push: status.push,
           screener: status.screener,
         },
         status.ok ? 200 : 503,
@@ -130,7 +132,8 @@ export default {
     return json({ error: "not found" }, 404);
   },
 
-  // Recover a missing alarm. A healthy watch and queue schedule their own work.
+  // Hourly: recover a missing alarm, and read the mailbox whether or not Gmail pushed. A push that
+  // never came then delays an email by an hour at most, and not until the watch's daily renewal.
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(stub(env).fetch(new Request("https://feed/ensure-alarm", { method: "POST" })));
   },
@@ -214,7 +217,10 @@ export class FeedObject {
       return new Response(null, { status: 204 });
     }
     if (url.pathname === "/ensure-alarm") {
-      if ((await this.#state.storage.getAlarm()) === null)
+      if (this.#push) {
+        this.#push.requestSync(Date.now());
+        await this.#wakeAt(Date.now());
+      } else if ((await this.#state.storage.getAlarm()) === null)
         await this.#state.storage.setAlarm(Date.now());
       return json({ ok: true });
     }
