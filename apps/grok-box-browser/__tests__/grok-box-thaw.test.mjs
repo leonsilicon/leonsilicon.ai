@@ -151,6 +151,19 @@ test("a caller's time starts again after a thaw's new tailscaled, and a second s
   assert.equal(w.keeper.vitals.tailscaledStarts, 3);
 });
 
+test("a caller that let the box stay frozen for an hour is no longer waited for", async () => {
+  const w = world();
+  // Its last call came just before a freeze nobody ended: it had stopped waking the box.
+  w.keeper.hold(10_000);
+  const thawed = w.tick(3_600_000);
+  await w.finish();
+  await thawed;
+  assert.equal(w.keeper.held(), false);
+  await w.run(300);
+  assert.equal(w.keeper.vitals.silences, 0);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 1);
+});
+
 test("a caller heard again in the minute after a replacement is not answered with another", async () => {
   const w = world();
   w.keeper.hold(10_000);
