@@ -1084,7 +1084,9 @@ test("a click is never sent twice where the page may have had it", async () => {
     const { run, mouse } = clickingChrome([seen, seen]);
     const result = await run();
     assert.deepEqual(mouse(), ["mousePressed", "mouseReleased"], name);
-    assert.equal(result[CLICK_REPEATED], undefined, name);
+    // What the page saw is kept for the log when it had no click event, and nothing is sent again.
+    const logged = !(seen instanceof Error) && !seen.disabled;
+    assert.deepEqual(result[CLICK_REPEATED], logged ? { first: seen } : undefined, name);
   }
   assert.equal(clickMissing(null), false);
 });
