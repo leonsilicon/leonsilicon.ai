@@ -132,8 +132,8 @@ test("a caller's time starts again after a thaw's new tailscaled, and a second s
   await w.finish();
   await thawed;
   assert.equal(w.keeper.vitals.silences, 0);
-  for (let i = 0; i < 10; i++) assert.equal(w.tick(), null);
-  // Ten seconds with the new tailscaled and still no call: one more.
+  for (let i = 0; i < 30; i++) assert.equal(w.tick(), null);
+  // Half a minute with the new tailscaled and still no call: one more.
   const silent = w.tick();
   await w.finish();
   await silent;
