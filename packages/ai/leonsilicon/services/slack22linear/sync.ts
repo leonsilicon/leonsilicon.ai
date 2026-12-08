@@ -1472,14 +1472,7 @@ export class Sync {
     if (job.by === "leon" || status !== this.#c.paperclipAckState)
       return { ok: true, text: `${issue.identifier} stays *${status}*.` };
     const before = this.#store.ack(issue.id)?.fromState;
-    const waits =
-      before &&
-      ![
-        status,
-        this.#c.intakeState,
-        this.#c.paperclipState,
-        ...this.#c.pingPaperclipStates,
-      ].includes(before);
+    const waits = before && ![status, ...this.#pickUpStates()].includes(before);
     if (waits) return this.#commandMove(issue, { verb: "move", status: before, keys: {} }, job);
     return {
       ok: false,
@@ -1488,8 +1481,20 @@ export class Sync {
   }
 
   /**
+   * The statuses an issue is in only until Paperclip takes it up: a new issue's, and the ones the
+   * sync mentions Paperclip for. Nobody is mentioned for a move Paperclip made itself (it would
+   * wake itself in a circle), so an issue it puts in one of these waits there for good.
+   */
+  #pickUpStates(): string[] {
+    return [this.#c.intakeState, this.#c.paperclipState, ...this.#c.pingPaperclipStates];
+  }
+
+  /**
    * Moves an issue with workflow details from the command or already on the issue. Watching
    * accepts a person or a timed event. Switching waits clears the previous wait's details.
+   * Paperclip can't move an issue into a status it is picked up from (2026-12-08: it asked for
+   * `todo`, was offered every status by name, chose Awaiting Start, and LEON-567 sat there with
+   * nobody told). Leon can: his move there mentions Paperclip.
    */
   async #commandMove(
     issue: LinearIssue,
@@ -1509,8 +1514,17 @@ export class Sync {
     ])
       ? this.#c.triggerState
       : command.status;
+    const pickUp = job.by === "leon" ? [] : this.#pickUpStates();
     const to = matchStatus(status, names);
-    if (!to) return fail(`no status is called "${command.status}"; use one of ${names.join(", ")}`);
+    if (!to)
+      return fail(
+        `no status is called "${command.status}"; use one of ${names.filter((name) => !pickUp.includes(name)).join(", ")}`,
+      );
+    if (pickUp.includes(to) && to !== issue.state.name)
+      return {
+        ok: false,
+        text: `I couldn't do that: *${to}* is where an issue waits for you to take it up, and nobody is told when you put one there yourself, so it would wait for good. Say who is next, or when the work starts.\n${commandUsage("@Autolinear")}`,
+      };
     const { until, ...keys } = command.keys;
     let leaseEnd: number | null = null;
     if (to === this.#c.paperclipAckState) {

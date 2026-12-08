@@ -2113,7 +2113,7 @@ test("a command that doesn't work is answered under it, and reminders stop after
   assert.equal(answer!.thread_ts, lion);
   assert.ok(
     answer!.text.startsWith(
-      `<@${PAPERCLIP}> I couldn't do that: no status is called "lion"; use one of Awaiting Init,`,
+      `<@${PAPERCLIP}> I couldn't do that: no status is called "lion"; use one of Awaiting Clarification,`,
     ),
     answer!.text,
   );
@@ -2705,6 +2705,88 @@ test("stay after Paperclip's 👀 goes back to the wait before it; with none, it
   const [why] = autolinearPosts(t2);
   assert.ok(why!.text.includes("(it was *Awaiting Init* before your :eyes:)"), why!.text);
   assert.ok(why!.text.includes("`move executing --until <when it should be done>`"), why!.text);
+});
+
+// 2026-12-08: Paperclip asked for `todo`, was offered every status by name, and chose Awaiting
+// Start. Nobody is told of a move Paperclip made itself, so LEON-567 sat there, unstarted.
+test("Paperclip can't put an issue where it would wait to be picked up; Leon can", async () => {
+  const taken = async () => {
+    const t = setup();
+    const { issue, channel } = await issueChannel(t, "Awaiting Leon");
+    const ask = await leonWrites(t, channel.id, "park this for now");
+    await paperclipReacts(t, channel.id, ask, "eyes");
+    assert.equal(issue.state.name, "Executing");
+    t.clock.now += 3000;
+    return { t, issue, channel };
+  };
+  for (const [line, status] of [
+    ["move start", "Awaiting Start"],
+    ['move "Awaiting Start"', "Awaiting Start"],
+    ["move init", "Awaiting Init"],
+  ] as const) {
+    const { t, issue, channel } = await taken();
+    const posts = t.slack.posts.length;
+    const said = await paperclipCommands(t, channel.id, line);
+    assert.equal(issue.state.name, "Executing", `${line} moved nothing`);
+    const [why] = autolinearPosts(t, posts);
+    assert.equal(why!.thread_ts, said);
+    assert.ok(
+      why!.text.startsWith(
+        `<@${PAPERCLIP}> I couldn't do that: *${status}* is where an issue waits for you to take it up`,
+      ),
+      why!.text,
+    );
+    assert.ok(why!.text.includes("`@Autolinear move leon`"), "it is told what it can say");
+  }
+
+  // Leon's own move there goes through, and Paperclip is told to pick the issue up.
+  const { t, issue, channel } = await taken();
+  await t.sync.run("command", {
+    channel: channel.id,
+    ts: "slash-1",
+    text: "move start",
+    by: "leon",
+    responseUrl: "https://hooks.slack.com/commands/1",
+  } satisfies CommandJob);
+  assert.equal(issue.state.name, "Awaiting Start");
+  const notice = statusNotices(t).at(-1)!.text;
+  assert.ok(notice.includes("→ *Awaiting Start* (Leon told Autolinear)"), notice);
+  assert.ok(notice.includes(`<@${PAPERCLIP}> LEON-427 is now Awaiting Start`), notice);
+});
+
+test("a status Paperclip can't move an issue into isn't offered to it, and is to Leon", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t, "Awaiting Leon");
+  await leonWrites(t, channel.id, "back to the pile with this");
+  t.clock.now += 2000;
+  await paperclipCommands(t, channel.id, "move todo");
+  const offered = autolinearPosts(t).at(-1)!.text.split("\n")[0]!;
+  assert.ok(offered.includes(`no status is called "todo"; use one of `), offered);
+  for (const status of ["Awaiting Init", "Awaiting Start", "Awaiting Paperclip"])
+    assert.ok(!offered.includes(status), `${status} is not offered: ${offered}`);
+  assert.ok(offered.includes("Awaiting Leon") && offered.includes("Watching"), offered);
+  assert.equal(issue.state.name, "Awaiting Leon");
+
+  await t.sync.run("command", {
+    channel: channel.id,
+    ts: "slash-1",
+    text: "move todo",
+    by: "leon",
+    responseUrl: "https://hooks.slack.com/commands/1",
+  } satisfies CommandJob);
+  const toLeon = t.responses.at(-1)!.text;
+  assert.ok(toLeon.includes("Awaiting Start") && toLeon.includes("Awaiting Init"), toLeon);
+  assert.ok(!toLeon.includes("Awaiting Paperclip"), "that one is set in Linear only");
+});
+
+test("an issue Paperclip never took up can be told to stay where it is", async () => {
+  const t = setup();
+  const { issue, channel } = await issueChannel(t);
+  await leonWrites(t, channel.id, "noted, nothing to do yet");
+  t.clock.now += 2000;
+  await paperclipCommands(t, channel.id, "move init");
+  assert.equal(issue.state.name, "Awaiting Init");
+  assert.equal(autolinearPosts(t).length, 0, "the status it already has is no move");
 });
 
 test("the daily tick gives an issue already stuck in Executing a lease with a status notice", async () => {
