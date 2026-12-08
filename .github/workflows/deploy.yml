@@ -148,10 +148,6 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
-        with:
-          node-version: "24"
-          cache: true
       - name: Check the name
         run: |
           if ! printf '%s' "$RETIRE" | grep -Eq '^[a-z0-9][a-z0-9-]*$'; then
@@ -162,4 +158,11 @@ jobs:
             echo "::error title=Not deleted::$RETIRE is still deployed from this repository."
             exit 1
           fi
-      - run: vpx wrangler delete "$RETIRE"
+      # Cloudflare's API rather than `wrangler delete`, which also lists KV namespaces and so needs a
+      # permission the token doesn't have. The Worker's routes and Custom Domains go with it.
+      - name: Delete the Worker
+        run: |
+          answer=$(curl -sS -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$RETIRE?force=true")
+          echo "$answer" | jq '{success, errors}'
+          echo "$answer" | jq -e .success >/dev/null
