@@ -76,6 +76,12 @@ Grok Bot hibernates the sandbox every two and a half minutes unless one of its b
 - **A freeze is a pause, not an outage.** A call that cannot finish in the Tool Gateway's 10 seconds answers `pending`, and the same call made again continues it ([paperclip-plugin-leon](../paperclip-plugin-leon/README.md#through-the-sandboxs-freezes)). The keeper in beeperd asks several times over more than a minute before it calls the box down, before it sends a repair and when it checks one.
 - **`up.sh` replaces an older broker.** `/health` carries `build`, the start of the running `broker.mjs`'s SHA-256. When it differs from the file on disk, `up.sh` stops the broker and starts the new one. Its Chromes close, and their profiles stay. The keeper in beeperd sends that setup by itself: every 10 minutes it compares the `build` the box names with the `broker.mjs` of the checkout it pins, and when they differ it asks the idle primary `Grok Bot` to run the setup, at most three times per build and an hour apart. So a new broker reaches the box once that checkout is moved to the commit that has it.
 
+### When Chrome ends by itself
+
+A task's Chrome sometimes ends without the broker having stopped it: four times on 2026-12-07 and 2026-12-08, once two Chromes in the same instant, which points at another program in the box. The broker starts a new one for the task's next action with the same profile, so logins are kept and the tabs are gone. That action's result says so, once: in `notice` beside the result, or at the start of `error` when the action could not be carried out, as with a tab ID from before. The broker's log keeps what may tell why (`chrome ended by itself`): the exit code and signal of Chrome and of its X display, the memory left, and the programs started in the last two minutes.
+
+An element Chrome no longer has, as after a page that loaded again, is answered with "The element is no longer on the page or is not shown. Take a fresh snapshot."
+
 **After the box restarts**, the Worker can prefix setup to an outgoing Grok task or request setup from the idle primary `Grok Bot` within its send budget. It checks the broker again five minutes after a confirmed repair send. After two failed verifications, the agent asks Leon to investigate and uses another browser path for the current work.
 
 The plugin's settings (`GROK_BOX_BROWSER_TOKEN`, host, ports, Tailscale binary and socket, repair and wake URLs) are in the [Paperclip plugin's README](../paperclip-plugin-leon/README.md).

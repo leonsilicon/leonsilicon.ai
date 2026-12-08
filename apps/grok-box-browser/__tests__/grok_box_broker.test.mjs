@@ -7,6 +7,7 @@ import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 
 import {
+  boxWitness,
   checkAction,
   cookieParam,
   createBroker,
@@ -72,8 +73,10 @@ async function start(overrides = {}) {
       seeds.push(wsUrl);
       return 3;
     },
+    witness: () => ({ memAvailableMb: 512 }),
     launch: async ({ task, slot, profile }) => {
       const chrome = await fakeChrome();
+      const ended = Promise.withResolvers();
       const handle = {
         task,
         slot,
@@ -85,7 +88,10 @@ async function start(overrides = {}) {
           chrome.server.close();
           chrome.server.closeAllConnections?.();
         },
-        exited: new Promise(() => {}),
+        exited: ended.promise,
+        /** Chrome ends without the broker having stopped it. */
+        end: ended.resolve,
+        displayExit: () => null,
         chrome,
       };
       chromes.push(handle);
@@ -466,6 +472,84 @@ test("only a caller that knows the token can say its next call is due, and so pr
   assert.deepEqual(holds, [10_000, 0, undefined]);
 });
 
+test("the action after a Chrome that ended by itself says that its tabs are gone, once", async () => {
+  await start();
+  act = async (_ws, input) => {
+    if (input.tab_id === "old-tab")
+      throw new Error("The tab is unavailable. List tabs or open one with new_tab.");
+    return { tab_id: "new-tab" };
+  };
+  const send = (id, action) =>
+    api("POST", "/v1/sessions/leon-9/actions", { id, action, wait_ms: 2_000 });
+  assert.deepEqual((await send("job-0001", { action: "tabs" })).body.outcome, {
+    ok: true,
+    tab_id: "new-tab",
+  });
+
+  // Something else in the box ends Chrome. The next action starts a new one and is told.
+  chromes[0].end({ code: null, signal: "SIGTERM" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await api("GET", "/v1/sessions")).body.sessions[0].running, false);
+  const next = (await send("job-0002", { action: "click", tab_id: "old-tab", ref: 7 })).body;
+  assert.equal(chromes.length, 2);
+  assert.equal(next.outcome.ok, false);
+  assert.match(
+    next.outcome.error,
+    /^Chrome in the cloud computer ended by itself and has been started again\. .*take a fresh snapshot\. This action was not carried out: The tab is unavailable/,
+  );
+  assert.deepEqual((await send("job-0003", { action: "tabs" })).body.outcome, {
+    ok: true,
+    tab_id: "new-tab",
+  });
+
+  // One whose action can still be carried out gets the same news beside its result.
+  chromes[1].end({ code: 1, signal: null });
+  await new Promise((resolve) => setImmediate(resolve));
+  const after = (await send("job-0004", { action: "navigate", url: "https://example.com" })).body;
+  assert.equal(after.outcome.ok, true);
+  assert.match(after.outcome.notice, /ended by itself.*Logins are kept/);
+  assert.equal((await send("job-0005", { action: "tabs" })).body.outcome.notice, undefined);
+
+  // A Chrome the broker stops itself is no news.
+  await api("DELETE", "/v1/sessions/leon-9");
+  assert.equal((await send("job-0006", { action: "tabs" })).body.outcome.notice, undefined);
+});
+
+test("what is written down when a Chrome ends: the memory left and the programs just started", () => {
+  const files = {
+    "/proc/meminfo": "MemTotal:        8000000 kB\nMemAvailable:    1048576 kB\n",
+    "/proc/uptime": "1000.00 900.00\n",
+    // Started 10 seconds ago, by a name with a space and a bracket in it.
+    "/proc/41/stat": `41 (sh (x) y) S ${"0 ".repeat(18)}99000 0`,
+    "/proc/41/cmdline": `sh\0-c\0pkill chrome --key=${"k".repeat(40)}\0`,
+    // Started long ago, a Chrome helper, and a call of the broker's own.
+    "/proc/7/stat": `7 (node) S ${"0 ".repeat(18)}500 0`,
+    "/proc/7/cmdline": "node\0broker.mjs\0",
+    "/proc/42/stat": `42 (chrome) S ${"0 ".repeat(18)}99500 0`,
+    "/proc/42/cmdline": "/usr/bin/google-chrome\0--type=renderer\0",
+    "/proc/43/stat": `43 (tailscale) S ${"0 ".repeat(18)}99500 0`,
+    "/proc/43/cmdline": "/workspace/x/tailscale/bin/tailscale\0status\0",
+  };
+  const read = (file) => {
+    if (!Object.hasOwn(files, file)) throw new Error("ENOENT");
+    return files[file];
+  };
+  assert.deepEqual(
+    boxWitness(read, () => ["1", "7", "41", "42", "43", "self", "meminfo"]),
+    { memAvailableMb: 1024, recent: ["10s sh -c pkill chrome <redacted>"] },
+  );
+  // A box that shows none of it is written down as that.
+  assert.deepEqual(
+    boxWitness(
+      () => {
+        throw new Error("EACCES");
+      },
+      () => [],
+    ),
+    {},
+  );
+});
+
 /** A Chrome DevTools socket that answers each command from `responses`. */
 function fakeDevtools(responses, commands) {
   return class {
@@ -556,6 +640,13 @@ test("an action drives Chrome through its DevTools socket and leaves the tab ope
     { id: 3, method: "DOM.focus", params: { backendNodeId: 42 }, sessionId: "page-session" },
   );
   await assert.rejects(run({ action: "click", tab_id: "gone", ref: 1 }), /tab is unavailable/);
+  // An element Chrome no longer has, as after a page that loaded again: one plain answer.
+  responses["DOM.scrollIntoViewIfNeeded"] = new Error("No node found for given backend id");
+  await assert.rejects(
+    run({ action: "click", tab_id: "tab-id", ref: 42 }),
+    /^Error: The element is no longer on the page or is not shown\. Take a fresh snapshot\.$/,
+  );
+  responses["DOM.scrollIntoViewIfNeeded"] = {};
 
   // What Chrome refuses is the action's answer, and one it never answers ends at the time limit.
   responses["Page.navigate"] = { errorText: "net::ERR_NAME_NOT_RESOLVED" };
