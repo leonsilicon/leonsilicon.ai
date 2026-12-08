@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createHash } from "node:crypto";
@@ -803,10 +804,13 @@ test(
   async (t) => {
     const dataDir = makeTempDir();
     t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-    // Nothing listens: every connection is refused at once, as while the box's tailscaled restarts.
-    const closed = await listenLocal(() => Response.json({}));
-    const port = Number(new URL(closed.origin).port);
-    closed.close();
+    // Every connection is closed at once, as the forwarder closes them while the box's tailscaled
+    // restarts. The port stays taken: on a freed one another test's server could answer, and an
+    // answer ends the outage.
+    const refusing = net.createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+    t.after(() => refusing.close());
+    const port = (refusing.address() as net.AddressInfo).port;
     const cfg = baseConfig(dataDir);
     cfg.grokBoxToken = "broker-token";
     cfg.grokBoxLocalPort = port;
@@ -833,6 +837,50 @@ test(
     assert.equal(JSON.parse(await readFile(file, "utf8")).at, request.at);
   },
 );
+
+test("a box in use is told when the plugin's next call is due, and when the use has ended", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const holds: unknown[] = [];
+  let answers = true;
+  const broker = await listenLocal(async (request) => {
+    if (new URL(request.url).pathname !== "/v1/hold")
+      return Response.json({ state: "done", outcome: { ok: true } });
+    assert.equal(request.headers.get("authorization"), "Bearer broker-token");
+    holds.push(await request.json());
+    return answers ? Response.json({ held_ms: 10_000 }) : Response.json({}, { status: 502 });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, inUseMs: 400 });
+  t.after(() => box.stop());
+
+  // Nobody uses the browser: the box is told nothing, and waits for nobody.
+  box.tend();
+  await delay(100);
+  assert.deepEqual(holds, []);
+
+  assert.equal((await box.act({ action: "tabs" }, { task: "leon-701" })).ok, true);
+  box.tend();
+  box.tend();
+  await delay(100);
+  assert.deepEqual(holds, [{ for_ms: 10_000 }, { for_ms: 10_000 }]);
+
+  // The use ends. The box is told until it has answered, so it does not take the silence for a
+  // tailscaled nobody reaches, and then no more.
+  await delay(400);
+  answers = false;
+  box.tend();
+  await delay(100);
+  answers = true;
+  box.tend();
+  await delay(100);
+  box.tend();
+  await delay(100);
+  assert.deepEqual(holds.slice(2), [{ for_ms: 0 }, { for_ms: 0 }]);
+});
 
 test("agent-threads CodexRelay persists routes, pins room, and queues ordered replies", () => {
   const dir = makeTempDir();

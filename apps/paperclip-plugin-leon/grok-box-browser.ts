@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -56,11 +57,19 @@ const RECOVERY_PROBE_MS = 2_000;
 const RECOVERY_WATCH_MS = 15 * 60_000;
 // A wake request made while the sandbox hibernates waits at Grok Bot and resumes the sandbox the
 // moment it can be: with one asked every 2 seconds, a freeze lasted 3 to 12 seconds (2026-12-08).
-// So while the browser is in use, there is always one waiting. Each can take 20 seconds to answer.
+// So while the browser is in use, there is always one waiting. Each can take 20 seconds to answer,
+// and Grok Bot leaves some unanswered (2026-12-08), so a few wait at once.
 const WAKE_EVERY_MS = 2_000;
 const WAKE_TIMEOUT_MS = 25_000;
-const WAKES_AT_ONCE = 12;
+const WAKES_AT_ONCE = 6;
 const IN_USE_MS = 3 * 60_000;
+// As often as the box is woken it is told that this plugin's next call is due within HOLD_MS. A call
+// that does not come is the one sign the box has that nobody reaches it any more, and it starts a
+// new tailscaled (apps/grok-box-browser, "When the sandbox is frozen"). When the use ends the box
+// is told that too, in up to RELEASE_TRIES tries.
+const HOLD_MS = 10_000;
+const HOLD_TIMEOUT_MS = 2_500;
+const RELEASE_TRIES = 5;
 // The box runs a browser action and keeps its result (apps/grok-box-browser). A request waits this
 // long for the result, then asks again: one that got no answer this long after its wait was cut off
 // by a freeze, and a new connection is the fastest way to find the box thawed.
@@ -96,11 +105,14 @@ export class GrokBoxBrowserService {
   /** When a tool call or a DevTools connection last used the browser. */
   private lastUseMs = 0;
   private wakes = 0;
+  /** How often the box is still to be told that the use has ended. */
+  private releases = 0;
   private activeTasks = new Set<string>();
   /** Per task: the actions sent whose results no call has returned yet. */
   private jobs = new Map<string, Job[]>();
   private readonly repairAfterMs: number;
   private readonly callMs: number;
+  private readonly inUseMs: number;
   /** When the box first failed to answer in the outage under way, or 0 while it answers. */
   private outageSince = 0;
   private repairRequested = false;
@@ -114,11 +126,14 @@ export class GrokBoxBrowserService {
     repairAfterMs?: number;
     /** For tests: how long one tool call may take. */
     callMs?: number;
+    /** For tests: how long after its last use the browser counts as in use. */
+    inUseMs?: number;
   }) {
     this.config = opts.config;
     this.log = opts.log;
     this.repairAfterMs = opts.repairAfterMs ?? REPAIR_AFTER_MS;
     this.callMs = opts.callMs ?? BROWSER_TOOL_TIMEOUT_MS;
+    this.inUseMs = opts.inUseMs ?? IN_USE_MS;
     this.sharedDir = path.join(opts.config.dataDir, "grok-box-browser");
     if (!this.config.beeperRemote) mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
   }
@@ -126,9 +141,7 @@ export class GrokBoxBrowserService {
   start(): void {
     if (!this.config.grokBoxToken) return;
     this.startForwarder();
-    this.keepaliveTimer = setInterval(() => {
-      if (Date.now() - this.lastUseMs < IN_USE_MS) void this.ensureBoxAwake();
-    }, WAKE_EVERY_MS);
+    this.keepaliveTimer = setInterval(() => this.tend(), WAKE_EVERY_MS);
     this.retireTimer = setInterval(() => {
       void this.retireCompletedLinearIssues();
     }, 3_600_000);
@@ -190,6 +203,52 @@ export class GrokBoxBrowserService {
       );
     });
     this.server = server;
+  }
+
+  /**
+   * The timer's work every WAKE_EVERY_MS. While the browser is in use the box is kept awake and
+   * told when to expect this plugin again, and when the use has ended it is told that.
+   */
+  tend(): void {
+    if (Date.now() - this.lastUseMs < this.inUseMs) {
+      this.releases = RELEASE_TRIES;
+      void this.ensureBoxAwake();
+      void this.hold(HOLD_MS);
+    } else if (this.releases > 0) {
+      this.releases--;
+      void this.hold(0).then((told) => {
+        if (told) this.releases = 0;
+      });
+    }
+  }
+
+  /** Tells the box that this plugin's next call is due within `forMs`, or with 0 that none is. */
+  private hold(forMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: this.config.grokBoxLocalPort,
+          path: "/v1/hold",
+          method: "POST",
+          // A connection of its own: one kept open would pass for a DevTools socket in use.
+          agent: false,
+          headers: {
+            Authorization: `Bearer ${this.config.grokBoxToken}`,
+            "Content-Type": "application/json",
+            Connection: "close",
+          },
+          signal: AbortSignal.timeout(HOLD_TIMEOUT_MS),
+        },
+        (response) => {
+          response.resume();
+          // A broker older than 1.4.0 has no such route and waits for nobody: there is nothing to tell it.
+          resolve(response.statusCode === 200 || response.statusCode === 404);
+        },
+      );
+      request.on("error", () => resolve(false));
+      request.end(JSON.stringify({ for_ms: forMs }));
+    });
   }
 
   /**

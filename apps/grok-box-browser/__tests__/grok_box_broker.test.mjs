@@ -53,9 +53,9 @@ let chromes;
 let seeds;
 let broker;
 let base;
-/** What the broker does for a browser action, and how many callers it heard over the tailnet. */
+/** What the broker does for a browser action, and the waits its callers asked the keeper for. */
 let act;
-let heard;
+let holds;
 
 async function start(overrides = {}) {
   const config = { ...settings({ GBB_HOME: home }), max: 2, ...overrides };
@@ -64,7 +64,10 @@ async function start(overrides = {}) {
     now: () => clock,
     log: () => {},
     act: (...args) => act(...args),
-    heard: () => heard++,
+    hold: (forMs) => {
+      holds.push(forMs);
+      return 10_000;
+    },
     seed: async (wsUrl) => {
       seeds.push(wsUrl);
       return 3;
@@ -108,7 +111,7 @@ beforeEach(() => {
   chromes = [];
   seeds = [];
   act = async () => ({});
-  heard = 0;
+  holds = [];
 });
 
 afterEach(async () => {
@@ -453,17 +456,14 @@ test("a task's actions run one at a time in the order sent, and a failure is an 
   assert.deepEqual(order, ["start click", "end click", "start snapshot", "end snapshot"]);
 });
 
-test("only a caller that knows the token or a session's path counts as heard over the tailnet", async () => {
+test("only a caller that knows the token can say its next call is due, and so prove the way in", async () => {
   await start();
-  await fetch(`${base}/health`);
-  await api("GET", "/v1/sessions", undefined, "wrong");
-  await fetch(`${base}/s/${"x".repeat(24)}/json/version`);
-  assert.equal(heard, 0);
-  const { body } = await api("POST", "/v1/sessions", { task: "leon-9" });
-  assert.equal(heard, 1);
-  await fetch(`${base}/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
-  await fetch(`${base}${body.http}/json/version`);
-  assert.equal(heard, 3);
+  assert.equal((await api("POST", "/v1/hold", { for_ms: 10_000 }, "wrong")).status, 401);
+  assert.deepEqual(holds, []);
+  assert.deepEqual((await api("POST", "/v1/hold", { for_ms: 10_000 })).body, { held_ms: 10_000 });
+  await api("POST", "/v1/hold", { for_ms: 0 });
+  await api("POST", "/v1/hold");
+  assert.deepEqual(holds, [10_000, 0, undefined]);
 });
 
 /** A Chrome DevTools socket that answers each command from `responses`. */

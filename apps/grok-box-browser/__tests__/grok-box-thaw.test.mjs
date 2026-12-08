@@ -2,19 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 
-import { BUILD, createBroker, onlinePeers, settings, tailnetKeeper } from "../box/broker.mjs";
+import { BUILD, createBroker, settings, tailnetKeeper } from "../box/broker.mjs";
 
-/** A stand-in tailscaled, and a clock the test moves. `reaches`: whether a peer answers its ping. */
-function world({ running = true, ready = true, reaches = false } = {}) {
+/** A stand-in tailscaled, and a clock the test moves. */
+function world({ running = true, ready = true } = {}) {
   const calls = [];
-  const state = { clock: 1_000_000, running, starting: null, reaches, asking: null };
+  const state = { clock: 1_000_000, running, starting: null };
   const tailscaled = {
-    reaches() {
-      calls.push("reaches");
-      state.asking = Promise.withResolvers();
-      if (state.reaches !== "later") state.asking.resolve(state.reaches);
-      return state.asking.promise;
-    },
     pid: () => (state.running ? 4242 : 0),
     async stop(pid) {
       calls.push(`stop ${pid}`);
@@ -43,7 +37,16 @@ function world({ running = true, ready = true, reaches = false } = {}) {
     state.starting.resolve(ready);
     await settle();
   };
-  return { calls, state, keeper, tick, finish };
+  /** `seconds` ticks, each start they bring seen through. */
+  const run = async (seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      const starting = tick();
+      if (!starting) continue;
+      await finish();
+      await starting;
+    }
+  };
+  return { calls, state, keeper, tick, finish, run };
 }
 
 test("a thaw replaces tailscaled at once, and a steady clock leaves it alone", async () => {
@@ -66,75 +69,105 @@ test("a thaw replaces tailscaled at once, and a steady clock leaves it alone", a
   assert.equal(w.calls.length, 3);
 });
 
-test("after a short freeze tailscaled is kept while a peer answers, and replaced when none does", async () => {
-  const w = world({ reaches: true });
-  // Frozen for 7 seconds, as when a caller keeps waking the box: a peer still answers.
-  await w.tick(8_000);
-  assert.deepEqual(w.calls, ["reaches"]);
-  assert.deepEqual(
-    {
-      thaws: w.keeper.vitals.thaws,
-      kept: w.keeper.vitals.kept,
-      starts: w.keeper.vitals.tailscaledStarts,
-    },
-    { thaws: 1, kept: 1, starts: 0 },
-  );
-
-  // The next freeze costs the relay connection: nobody answers, nobody calls.
-  w.state.reaches = false;
-  const replacing = w.tick(13_000);
+test("a short freeze replaces tailscaled as a long one does: nothing asked from inside proves the way in", async () => {
+  const w = world();
+  // Frozen for 7 seconds, as when a caller keeps waking the box.
+  const replacing = w.tick(8_000);
   await w.finish();
   await replacing;
-  assert.deepEqual(w.calls.slice(1), ["reaches", "stop 4242", "start", "ready"]);
-  assert.equal(w.keeper.vitals.kept, 1);
+  assert.deepEqual(w.calls, ["stop 4242", "start", "ready"]);
+  assert.equal(w.keeper.vitals.thaws, 1);
   assert.equal(w.keeper.vitals.tailscaledStarts, 1);
 });
 
-test("a caller heard while the ping is out proves the connection as well", async () => {
-  const w = world({ reaches: "later" });
-  const deciding = w.tick(9_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  w.keeper.heard();
-  w.state.asking.resolve(false);
-  await deciding;
-  assert.deepEqual(w.calls, ["reaches"]);
-  assert.equal(w.keeper.vitals.kept, 1);
+test("a caller whose next call does not come gets a new tailscaled, a minute apart and three times", async () => {
+  const w = world();
+  // The plugin says every 2 seconds that it calls again within 10.
+  for (let i = 0; i < 30; i++) {
+    if (i % 2 === 0) assert.equal(w.keeper.hold(10_000), 10_000);
+    assert.equal(w.tick(), null);
+  }
+  assert.equal(w.keeper.held(), true);
+  assert.deepEqual(w.calls, []);
 
-  // A call from before the thaw proves nothing about the connection after it.
-  w.keeper.heard();
-  w.state.reaches = false;
-  const replacing = w.tick(9_000);
+  // No freeze, and its calls stop arriving: tailscaled lost the way in without one.
+  for (let i = 0; i < 8; i++) assert.equal(w.tick(), null);
+  const replacing = w.tick();
+  assert.ok(replacing);
   await w.finish();
   await replacing;
+  assert.deepEqual(w.calls, ["stop 4242", "start", "ready"]);
+  assert.equal(w.keeper.vitals.silences, 1);
+  assert.equal(w.keeper.vitals.thaws, 0);
+
+  // Still silent: the new one may not have taken. Twice more, then the caller is taken for gone.
+  await w.run(59);
   assert.equal(w.keeper.vitals.tailscaledStarts, 1);
+  await w.run(1);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 2);
+  await w.run(600);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 3);
+  assert.equal(w.keeper.vitals.silences, 3);
+  assert.equal(w.keeper.held(), false);
 });
 
-test("a long freeze that follows a short one still replaces tailscaled", async () => {
-  const w = world({ reaches: "later" });
-  const first = w.tick(8_000);
-  // Frozen again, for 40 seconds, before the ping came back with a yes.
-  void w.tick(41_000);
-  w.state.asking.resolve(true);
-  await new Promise((resolve) => setImmediate(resolve));
+test("a caller that says it is leaving, or never said it would call, is not waited for", () => {
+  const w = world();
+  w.keeper.hold(10_000);
+  assert.equal(w.keeper.hold(0), 0);
+  for (let i = 0; i < 60; i++) assert.equal(w.tick(), null);
+  // A wait is at most a minute, and nonsense is no wait at all.
+  assert.equal(w.keeper.hold(3_600_000), 60_000);
+  assert.equal(w.keeper.hold("soon"), 0);
+  assert.equal(w.keeper.hold(-5), 0);
+  for (let i = 0; i < 90; i++) assert.equal(w.tick(), null);
+  assert.deepEqual(w.calls, []);
+});
+
+test("a caller's time starts again after a thaw's new tailscaled, and a second silence waits out the minute", async () => {
+  const w = world();
+  w.keeper.hold(10_000);
+  // Frozen for 12 seconds: the thaw replaces tailscaled, and the freeze is not the caller's silence.
+  const thawed = w.tick(13_000);
   await w.finish();
-  await first;
-  assert.deepEqual(w.calls, ["reaches", "stop 4242", "start", "ready"]);
-  assert.equal(w.keeper.vitals.thaws, 2);
+  await thawed;
+  assert.equal(w.keeper.vitals.silences, 0);
+  for (let i = 0; i < 10; i++) assert.equal(w.tick(), null);
+  // Ten seconds with the new tailscaled and still no call: one more.
+  const silent = w.tick();
+  await w.finish();
+  await silent;
+  assert.equal(w.keeper.vitals.silences, 1);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 2);
+
+  // The caller is back and gone again within the minute: the next one waits until the minute is over.
+  w.keeper.hold(10_000);
+  for (let i = 0; i < 59; i++) assert.equal(w.tick(), null);
+  const later = w.tick();
+  assert.ok(later);
+  await w.finish();
+  await later;
+  assert.equal(w.keeper.vitals.silences, 2);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 3);
 });
 
-test("the peers asked are the ones tailscale calls online", () => {
-  assert.deepEqual(
-    onlinePeers({
-      Peer: {
-        a: { Online: true, TailscaleIPs: ["100.64.0.1", "fd7a::1"] },
-        b: { Online: false, TailscaleIPs: ["100.64.0.2"] },
-        c: { Online: true, TailscaleIPs: [] },
-        d: { Online: true, TailscaleIPs: ["100.64.0.4"] },
-      },
-    }),
-    ["100.64.0.1", "100.64.0.4"],
-  );
-  assert.deepEqual(onlinePeers({}), []);
+test("a caller heard again in the minute after a replacement is not answered with another", async () => {
+  const w = world();
+  w.keeper.hold(10_000);
+  await w.run(11);
+  assert.equal(w.keeper.vitals.silences, 1);
+  // Its calls arrive again, with a gap of 15 seconds in them that mends itself.
+  for (let i = 0; i < 20; i += 2) {
+    w.keeper.hold(10_000);
+    await w.run(2);
+  }
+  await w.run(15);
+  for (let i = 0; i < 200; i += 2) {
+    w.keeper.hold(10_000);
+    await w.run(2);
+  }
+  assert.equal(w.keeper.vitals.silences, 1);
+  assert.equal(w.keeper.vitals.tailscaledStarts, 1);
 });
 
 test("a thaw during a start is followed by one more start", async () => {
@@ -181,7 +214,15 @@ test("/health names the broker's build and the keeper's counts, without a token"
     token: "t".repeat(32),
     state: { tasks: {} },
     log() {},
-    vitals: () => ({ startedAt: 7, thaws: 3, lastThawAt: 9, tailscaledStarts: 4, lastStartMs: 2 }),
+    vitals: () => ({
+      startedAt: 7,
+      thaws: 3,
+      lastThawAt: 9,
+      tailscaledStarts: 4,
+      lastStartMs: 2,
+      silences: 1,
+      held: true,
+    }),
   });
   await new Promise((resolve) => broker.server.listen(0, "127.0.0.1", resolve));
   t.after(() => broker.server.close());
@@ -189,7 +230,7 @@ test("/health names the broker's build and the keeper's counts, without a token"
   assert.match(BUILD, /^[0-9a-f]{12}$/);
   assert.deepEqual(await health.json(), {
     ok: true,
-    version: "1.3.0",
+    version: "1.4.0",
     build: BUILD,
     running: 0,
     max: 6,
@@ -198,6 +239,8 @@ test("/health names the broker's build and the keeper's counts, without a token"
     lastThawAt: 9,
     tailscaledStarts: 4,
     lastStartMs: 2,
+    silences: 1,
+    held: true,
   });
 });
 
