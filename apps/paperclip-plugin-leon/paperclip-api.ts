@@ -97,6 +97,30 @@ export class PaperclipApi {
     }
   }
 
+  /**
+   * Ask Paperclip to stop a run, as a board operator does, so its recovery does not wake the agent
+   * again. Returns how the run stands right after the request, which may still be `running` while
+   * the process stops. Null when the request failed.
+   */
+  async cancelRun(runId: string): Promise<RunInfo | null> {
+    if (!this.available() || !/^[0-9a-f-]{36}$/i.test(runId)) return null;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/heartbeat-runs/${runId}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      return toRunInfo(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
   /** How a run stands now. Null when the API can't say (not configured, unreachable, unknown run). */
   async getRun(runId: string): Promise<RunInfo | null> {
     if (!/^[0-9a-f-]{36}$/i.test(runId)) return null;

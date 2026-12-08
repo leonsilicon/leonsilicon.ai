@@ -62,6 +62,8 @@ function harness(
     overrides?: Partial<LeonPluginConfig>;
     hooks?: SlackGatewayHooks;
     dataDir?: string;
+    /** Paperclip's answer to a board operator's request to stop a run; null refuses it. */
+    cancel?: (runId: string) => StoredRun | null;
   },
 ) {
   const dataDir = opts.dataDir ?? mkdtempSync(path.join(os.tmpdir(), "paperclip-turns-test-"));
@@ -70,6 +72,7 @@ function harness(
   const slack: { method: string; body: Record<string, unknown> }[] = [];
   const sent: { sessionId: string; prompt: string }[] = [];
   const errors: string[] = [];
+  const cancels: string[] = [];
 
   t.mock.method(globalThis, "fetch", async (input: URL | string, init?: RequestInit) => {
     const url = new URL(input);
@@ -78,6 +81,12 @@ function harness(
         new Headers(init?.headers).get("authorization"),
         `Bearer ${cfg.paperclipApiKey}`,
       );
+      const cancel = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/cancel$/);
+      if (cancel && init?.method === "POST") {
+        cancels.push(cancel[1] ?? "");
+        const run = opts.cancel?.(cancel[1] ?? "") ?? null;
+        return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
+      }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
         const run = runs.get(one[1] ?? "");
@@ -152,6 +161,7 @@ function harness(
       retryAppearsWithinMs: 0,
       startupProbesMs: [],
       hostProbeMs: 3_600_000,
+      redirectCheckMs: 5,
     },
   });
   t.after(() => {
@@ -200,6 +210,7 @@ function harness(
     slack,
     sent,
     errors,
+    cancels,
     posts,
     reactions,
     ownerMessage,
@@ -453,9 +464,10 @@ test("another run's events in the same session do not end a turn", async (t) => 
   assert.deepEqual(h.posts(), ["The answer."]);
 });
 
-test("the owner's messages sent while a turn runs are answered together by the next turn", async (t) => {
+test("without Paperclip's API to stop a run, the owner's messages sent while it runs are answered together by the next turn", async (t) => {
   // On 2026-12-08 a 4-minute turn left six messages waiting in an issue channel. Each got a
   // turn of its own, so every reply arrived after the next message and seemed one behind.
+  // With the API, the owner's message stops the run instead (see the redirect tests below).
   let release = () => {};
   const firstTurnHeld = new Promise<void>((resolve) => {
     release = resolve;
@@ -515,6 +527,181 @@ test("the owner's messages sent while a turn runs are answered together by the n
     h.turns().map((turn) => turn.status),
     ["done", "done", "done", "done"],
   );
+});
+
+/** An issue channel where the owner talks to the agent, as on 2026-12-08. */
+function sayIn(h: ReturnType<typeof harness>) {
+  return (ts: string, text: string, user = OWNER) =>
+    h.gateway.handleSlackMessage({ type: "message", channel: "CISSUE", ts, user, text }, "TTEST");
+}
+
+test("the owner's newer message stops the owner's running turn, and the next turn answers both, as Hermes did", async (t) => {
+  let emitFirst: Parameters<Send>[0]["emit"] = () => {};
+  const h = harness(t, {
+    overrides: { paperclipApiKey: "board-key" },
+    send: async ({ emit }) => {
+      if (h.sent.length === 1) {
+        emitFirst = emit;
+        h.runs.set(RUN.one, { id: RUN.one, status: "running" });
+        return { runId: RUN.one };
+      }
+      setImmediate(() =>
+        emit({ runId: RUN.two, eventType: "done", message: "Only Mondays, done." }),
+      );
+      return { runId: RUN.two };
+    },
+    // Paperclip takes the request at once and the process ends a moment later.
+    cancel: (runId) => {
+      setTimeout(() => {
+        h.runs.set(runId, {
+          id: runId,
+          status: "cancelled",
+          error: "Cancelled by a board operator",
+        });
+        emitFirst({
+          runId,
+          eventType: "error",
+          message: "Cancelled by a board operator",
+          payload: { status: "cancelled", error: "Cancelled by a board operator" },
+        });
+      }, 20);
+      return { id: runId, status: "running" };
+    },
+  });
+  const say = sayIn(h);
+
+  const first = say("100.000001", "add my classes to todoist");
+  for (let step = 0; step < 100 && h.turns()[0]?.run_id !== RUN.one; step++) await delay(5);
+  await say("100.000002", "actually only the monday ones");
+  await first;
+
+  assert.deepEqual(h.cancels, [RUN.one]);
+  assert.equal(h.sent.length, 2);
+  const redirected = h.sent[1]?.prompt ?? "";
+  assert.match(
+    redirected,
+    /Your run on the messages marked below was stopped because the owner sent a newer message/,
+  );
+  assert.match(redirected, /check before repeating anything/);
+  assert.match(
+    redirected,
+    /\n---\n\nMessage 1 of 2 \(ts=100\.000001; you were answering it when a newer message stopped you\):\nadd my classes to todoist\n\nMessage 2 of 2 \(ts=100\.000002\):\nactually only the monday ones$/,
+  );
+  // One reply, and no notice that the stopped run failed.
+  assert.deepEqual(h.posts(), ["Only Mondays, done."]);
+  const added = h.slack
+    .filter((call) => call.method === "reactions.add")
+    .map((call) => `${String(call.body.timestamp)} ${String(call.body.name)}`);
+  assert.deepEqual(added.filter((reaction) => !reaction.endsWith("eyes")).toSorted(), [
+    "100.000001 white_check_mark",
+    "100.000002 white_check_mark",
+  ]);
+  assert.deepEqual(
+    h.turns().map((turn) => turn.status),
+    ["redirected", "done"],
+  );
+});
+
+test("a run that finishes before it can be stopped keeps its reply, and the newer message gets its own turn", async (t) => {
+  let emitFirst: Parameters<Send>[0]["emit"] = () => {};
+  const h = harness(t, {
+    overrides: { paperclipApiKey: "board-key" },
+    send: async ({ emit }) => {
+      if (h.sent.length === 1) {
+        emitFirst = emit;
+        h.runs.set(RUN.one, { id: RUN.one, status: "running" });
+        return { runId: RUN.one };
+      }
+      setImmediate(() => emit({ runId: RUN.two, eventType: "done", message: "Second." }));
+      return { runId: RUN.two };
+    },
+    cancel: (runId) => {
+      const done = { id: runId, status: "succeeded", resultJson: { summary: "First." } };
+      h.runs.set(runId, done);
+      setImmediate(() => emitFirst({ runId, eventType: "done", message: "First." }));
+      return done;
+    },
+  });
+  const say = sayIn(h);
+
+  const first = say("100.000001", "what's on today?");
+  for (let step = 0; step < 100 && h.turns()[0]?.run_id !== RUN.one; step++) await delay(5);
+  await say("100.000002", "and tomorrow?");
+  await first;
+
+  assert.deepEqual(h.posts(), ["First.", "Second."]);
+  assert.match(h.sent[1]?.prompt ?? "", /\n---\n\nand tomorrow\?$/);
+  assert.doesNotMatch(h.sent[1]?.prompt ?? "", /stopped/);
+  assert.deepEqual(
+    h.turns().map((turn) => turn.status),
+    ["done", "done"],
+  );
+});
+
+test("when Paperclip refuses to stop the run, it goes on and the newer message waits for it", async (t) => {
+  let emitFirst: Parameters<Send>[0]["emit"] = () => {};
+  const h = harness(t, {
+    overrides: { paperclipApiKey: "board-key" },
+    send: async ({ emit }) => {
+      if (h.sent.length === 1) {
+        emitFirst = emit;
+        h.runs.set(RUN.one, { id: RUN.one, status: "running" });
+        return { runId: RUN.one };
+      }
+      setImmediate(() => emit({ runId: RUN.two, eventType: "done", message: "Second." }));
+      return { runId: RUN.two };
+    },
+    cancel: () => null,
+  });
+  const say = sayIn(h);
+
+  const first = say("100.000001", "draft the email");
+  for (let step = 0; step < 100 && h.turns()[0]?.run_id !== RUN.one; step++) await delay(5);
+  const second = say("100.000002", "make it shorter");
+  for (let step = 0; step < 100 && h.cancels.length < 1; step++) await delay(5);
+  await delay(20);
+  assert.equal(h.sent.length, 1, "nothing more is sent while the run goes on");
+  h.runs.set(RUN.one, { id: RUN.one, status: "succeeded", resultJson: { summary: "First." } });
+  emitFirst({ runId: RUN.one, eventType: "done", message: "First." });
+  await Promise.all([first, second]);
+
+  assert.deepEqual(h.cancels, [RUN.one]);
+  assert.deepEqual(h.posts(), ["First.", "Second."]);
+  assert.match(h.sent[1]?.prompt ?? "", /\n---\n\nmake it shorter$/);
+});
+
+test("someone else's message does not stop the owner's turn, and the owner's after it waits", async (t) => {
+  let release = () => {};
+  const firstTurnHeld = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const h = harness(t, {
+    overrides: { paperclipApiKey: "board-key" },
+    send: async ({ emit }) => {
+      const turn = h.sent.length;
+      const runId = `11111111-1111-4111-8111-00000000020${turn}`;
+      h.runs.set(runId, { id: runId, status: "running" });
+      void (turn === 1 ? firstTurnHeld : Promise.resolve()).then(() =>
+        setImmediate(() => emit({ runId, eventType: "done", message: `Answer ${turn}.` })),
+      );
+      return { runId };
+    },
+    cancel: () => {
+      throw new Error("nothing should be stopped");
+    },
+  });
+  const say = sayIn(h);
+
+  const first = say("100.000001", "plan my week");
+  for (let step = 0; step < 100 && !h.turns()[0]?.run_id; step++) await delay(5);
+  const later = [say("100.000002", "hi", "UFRIEND1"), say("100.000003", "and add gym")];
+  await delay(30);
+  assert.deepEqual(h.cancels, []);
+  release();
+  await Promise.all([first, ...later]);
+
+  assert.deepEqual(h.cancels, []);
+  assert.deepEqual(h.posts(), ["Answer 1.", "Answer 2.", "Answer 3."]);
 });
 
 test("a stored turn that answers several messages still answers all of them when it is sent again", async (t) => {

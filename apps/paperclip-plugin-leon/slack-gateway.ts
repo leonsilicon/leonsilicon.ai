@@ -134,6 +134,8 @@ export interface SlackGatewayTiming {
   startupProbesMs: number[];
   /** The least time between two "waiting" messages in one conversation. */
   waitingNoticeGapMs: number;
+  /** How often a run being stopped for a redirect is checked until it has stopped. */
+  redirectCheckMs: number;
 }
 
 const DEFAULT_TIMING: SlackGatewayTiming = {
@@ -149,6 +151,7 @@ const DEFAULT_TIMING: SlackGatewayTiming = {
   // Paperclip disposes a bounced worker's host services just after the worker starts.
   startupProbesMs: [3_000, 15_000],
   waitingNoticeGapMs: 30 * 60_000,
+  redirectCheckMs: 1_000,
 };
 
 /** Everything a Slack turn needs to run, and to deliver its reply after a restart. */
@@ -172,6 +175,13 @@ interface SlackTurnRequest {
    * settled once the turn is on record. Not kept in a stored turn.
    */
   unsettled?: string[];
+  /**
+   * The keys the messages this turn answers were received under (`seen_messages`), which differ
+   * from their channel and ts here when AutoLinear moved them. Held again after a redirect.
+   */
+  received?: string[];
+  /** Its run was stopped because the owner sent a newer message, which takes it over. */
+  interrupted?: boolean;
 }
 
 /** A message that waited for a turn and is answered by the turn of a later one. */
@@ -179,6 +189,16 @@ interface EarlierMessage {
   ts: string;
   text: string;
   trackReaction: boolean;
+  /** A turn was answering it when the owner's newer message stopped that turn's run. */
+  interrupted?: boolean;
+}
+
+/** The run a conversation's turn is waiting on. */
+interface RunningTurn {
+  runId: string;
+  request: SlackTurnRequest;
+  /** Stop the run so the owner's newer message takes over. False when Paperclip did not stop it. */
+  redirect(): Promise<boolean>;
 }
 
 /** How the run a turn started has ended, as far as the turn itself waits for it. */
@@ -186,7 +206,9 @@ type RunResult =
   | { kind: "succeeded"; finalText: string }
   | { kind: "ended"; status: string; error: string; errorCode: string }
   // Still running when the turn stopped holding its conversation.
-  | { kind: "detached" };
+  | { kind: "detached" }
+  // Stopped for the owner's newer message, whose turn answers this one's messages as well.
+  | { kind: "redirected" };
 
 interface TurnRow {
   turn_id: string;
@@ -251,6 +273,7 @@ function parseTurnRequest(payload: string | null): SlackTurnRequest | null {
         ts: message.ts,
         text: message.text,
         trackReaction: Boolean(message.trackReaction),
+        ...(message.interrupted === true && { interrupted: true }),
       }));
     return {
       convKey: parsed.convKey,
@@ -263,6 +286,10 @@ function parseTurnRequest(payload: string | null): SlackTurnRequest | null {
       reportRoute: parsed.reportRoute ?? "existing",
       trackReaction: Boolean(parsed.trackReaction),
       ...(earlier.length > 0 && { earlier }),
+      ...(parsed.interrupted === true && { interrupted: true }),
+      ...(Array.isArray(parsed.received) && {
+        received: parsed.received.filter((key): key is string => typeof key === "string"),
+      }),
     };
   } catch {
     return null;
@@ -291,9 +318,10 @@ function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
       ts: request.turnContext.message_id,
       text: messageText(request.event),
       trackReaction: request.trackReaction,
+      ...(request.interrupted && { interrupted: true }),
     },
   ]);
-  return {
+  const joined: SlackTurnRequest = {
     ...newest,
     initialFiles: ordered.flatMap((request) => request.initialFiles),
     autolinearPrefix: [...new Set(ordered.map((request) => request.autolinearPrefix))]
@@ -301,7 +329,11 @@ function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
       .join("\n\n"),
     earlier,
     unsettled: ordered.flatMap((request) => request.unsettled ?? []),
+    received: ordered.flatMap((request) => request.received ?? []),
   };
+  // What was interrupted is now among `earlier`.
+  delete joined.interrupted;
+  return joined;
 }
 
 /** What a turn says to the agent: its message, or each message it answers, oldest first. */
@@ -309,13 +341,30 @@ function turnText(request: SlackTurnRequest): string {
   const own = messageText(request.event);
   const earlier = request.earlier ?? [];
   if (!earlier.length) return own;
-  const all = [...earlier, { ts: request.turnContext.message_id, text: own }];
+  const all = [...earlier, { ts: request.turnContext.message_id, text: own, interrupted: false }];
   return all
     .map(
       (message, i) =>
-        `Message ${i + 1} of ${all.length} (ts=${message.ts}):\n${message.text || "(empty message)"}`,
+        `Message ${i + 1} of ${all.length} (ts=${message.ts}${message.interrupted ? "; you were answering it when a newer message stopped you" : ""}):\n${message.text || "(empty message)"}`,
     )
     .join("\n\n");
+}
+
+/** What the agent is told about a turn that answers several messages. */
+function joinedTurnNote(request: SlackTurnRequest): string | null {
+  const earlier = request.earlier ?? [];
+  if (!earlier.length) {
+    return request.interrupted
+      ? "Your earlier run on this message was stopped before it replied. Some of what it did, such as tool calls and changes in other apps, may already have happened: check before repeating anything."
+      : null;
+  }
+  const count = earlier.length + 1;
+  const answer =
+    "Answer them together in one reply. Where a later message changes or replaces an earlier one, follow the later one.";
+  if (!earlier.some((message) => message.interrupted)) {
+    return `These ${count} messages arrived while you were still answering an earlier one, and none of them has a reply yet. ${answer}`;
+  }
+  return `Your run on the messages marked below was stopped because the owner sent a newer message, so none of these ${count} messages has a reply yet. Some of what that run did, such as tool calls and changes in other apps, may already have happened: check before repeating anything. ${answer}`;
 }
 
 const UNSEEN_KEEP_MS = 120_000;
@@ -342,6 +391,8 @@ export class SlackGateway {
   private readonly conversationChains = new Map<string, Promise<void>>();
   /** Messages waiting for their conversation's turn, in the order they arrived. */
   private readonly waitingTurns = new Map<string, SlackTurnRequest[]>();
+  /** The run each conversation's turn waits on, while that turn holds the conversation. */
+  private readonly runningTurns = new Map<string, RunningTurn>();
   private readonly autoJoinStatePath: string;
   private autoJoinState: AutoJoinState = { members: {}, left: {} };
   private autoJoinTimer: ReturnType<typeof setInterval> | null = null;
@@ -1523,10 +1574,10 @@ export class SlackGateway {
       is_agent_report: isAgentReport,
     };
 
-    // A conversation runs one turn at a time. The owner's messages that arrive while a turn runs
-    // are answered together by the next one, so each reply answers the newest of them.
-    const waiting = this.waitingTurns.get(convKey) ?? [];
-    waiting.push({
+    // A conversation runs one turn at a time. The owner's message stops the owner's turn that is
+    // running (a redirect), and the next turn answers both. Other messages that arrive while a
+    // turn runs wait, and the owner's are answered together by the next turn.
+    const request: SlackTurnRequest = {
       convKey,
       turnContext,
       fileReplyThread,
@@ -1537,8 +1588,12 @@ export class SlackGateway {
       reportRoute,
       trackReaction,
       unsettled: [dedupKey],
-    });
+      received: [dedupKey],
+    };
+    const waiting = this.waitingTurns.get(convKey) ?? [];
+    waiting.push(request);
     this.waitingTurns.set(convKey, waiting);
+    this.redirectRunningTurn(convKey, request);
     await this.enqueueTurn(convKey, async () => {
       // A worker that is stopping starts no turn. What waits stays unsettled, and the next
       // worker reads it again.
@@ -1555,11 +1610,7 @@ export class SlackGateway {
    */
   private takeWaitingTurn(convKey: string): SlackTurnRequest | null {
     const waiting = this.waitingTurns.get(convKey) ?? [];
-    const joinable = (request: SlackTurnRequest) =>
-      Boolean(this.config.slackOwnerUserId) &&
-      request.turnContext.user_id === this.config.slackOwnerUserId &&
-      !request.turnContext.is_agent_report &&
-      request.reportRoute === "existing";
+    const joinable = (request: SlackTurnRequest) => this.isOwnersOwn(request);
     const [first] = waiting;
     if (!first) return null;
     let count = 1;
@@ -1578,6 +1629,74 @@ export class SlackGateway {
       );
     }
     return joinTurns(taken);
+  }
+
+  /** A message the owner wrote, not an agent's report relayed in the owner's name. */
+  private isOwnersOwn(request: SlackTurnRequest): boolean {
+    return (
+      Boolean(this.config.slackOwnerUserId) &&
+      request.turnContext.user_id === this.config.slackOwnerUserId &&
+      !request.turnContext.is_agent_report &&
+      request.reportRoute === "existing"
+    );
+  }
+
+  /**
+   * Stop the owner's running turn in this conversation when the owner sends a newer message, as
+   * Hermes did, so the agent turns to it at once instead of finishing first. The stopped turn's
+   * messages go first in the next turn, which answers them and every message that waited.
+   * Anyone else's message, or the owner's while someone else's turn runs, waits instead.
+   */
+  private redirectRunningTurn(convKey: string, incoming: SlackTurnRequest): void {
+    const running = this.runningTurns.get(convKey);
+    if (!running || this.isDisabled("slack_redirect") || !this.isOwnersOwn(running.request)) return;
+    const waiting = this.waitingTurns.get(convKey) ?? [];
+    // The next turn takes the stopped messages and all waiting ones only when all are the owner's.
+    if (!waiting.every((request) => this.isOwnersOwn(request))) return;
+    // A message older than the turn's own, such as one the history read finds late, waits.
+    const newest = running.request.turnContext.message_id;
+    if (incoming.turnContext.message_id.localeCompare(newest, "en", { numeric: true }) <= 0) {
+      return;
+    }
+    void running
+      .redirect()
+      .then((stopped) => {
+        this.log(
+          stopped ? "info" : "warn",
+          stopped
+            ? `slack-gateway: redirecting run ${running.runId} in ${convKey} to a newer message`
+            : `slack-gateway: run ${running.runId} in ${convKey} was not stopped (it ended first, or Paperclip refused); the newer message waits for it`,
+        );
+      })
+      .catch((err: unknown) => {
+        this.log("warn", `slack-gateway: redirect in ${convKey} failed: ${errorText(err)}`);
+      });
+  }
+
+  /**
+   * Put a stopped turn's messages first among those waiting, for the turn that takes over. They
+   * are held again, as when they arrived, until that turn is on record: a worker that ends in
+   * between leaves them for the next one's read of Slack's history, not lost.
+   */
+  private requeueRedirected(request: SlackTurnRequest): void {
+    const { chat_id: channel, message_id: ts } = request.turnContext;
+    const keys = request.received?.length
+      ? request.received
+      : [
+          `${channel}:${ts}`,
+          ...(request.earlier ?? []).map((message) => `${channel}:${message.ts}`),
+        ];
+    for (const key of keys) this.holdUnsettled(key);
+    const waiting = this.waitingTurns.get(request.convKey) ?? [];
+    waiting.unshift({
+      ...request,
+      unsettled: [...new Set([...(request.unsettled ?? []), ...keys])],
+      interrupted: true,
+      ...(request.earlier && {
+        earlier: request.earlier.map((message) => ({ ...message, interrupted: true })),
+      }),
+    });
+    this.waitingTurns.set(request.convKey, waiting);
   }
 
   private async runAutolinearIntake(
@@ -1768,11 +1887,8 @@ export class SlackGateway {
         .filter(Boolean)
         .join(" ");
 
-      if (request.earlier?.length) {
-        contextBlocks.push(
-          `These ${request.earlier.length + 1} messages arrived while you were still answering an earlier one, and none of them has a reply yet. Answer them together in one reply. Where a later message changes or replaces an earlier one, follow the later one.`,
-        );
-      }
+      const joinedNote = joinedTurnNote(request);
+      if (joinedNote) contextBlocks.push(joinedNote);
 
       const text = turnText(request);
       const images: string[] = [];
@@ -1842,6 +1958,11 @@ export class SlackGateway {
       if (result.kind === "succeeded") {
         await this.deliverReply(request, result.finalText);
         await this.completeTurn(turnId, request, runId);
+      } else if (result.kind === "redirected") {
+        // Nothing to tell: the owner's newer message takes this turn's messages into its own.
+        // They are held again before this row stops speaking for them.
+        this.requeueRedirected(request);
+        this.setTurn(turnId, { status: "redirected", payload: null, next_check_at: null });
       } else if (result.kind === "detached" || this.api.available()) {
         // Still running, or ended without success, which Paperclip often retries by itself. The
         // follower takes the run from here, and this conversation is free for the next message.
@@ -1907,6 +2028,8 @@ export class SlackGateway {
       let lastSignalAt = startedAt;
       let polling = false;
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let redirecting: Promise<boolean> | undefined;
+      let redirectAsked = false;
       // Events can arrive before sendMessage returns the run they belong to.
       const early: AgentSessionEvent[] = [];
 
@@ -1916,8 +2039,11 @@ export class SlackGateway {
         clearInterval(pollTimer);
         clearTimeout(graceTimer);
         this.runWaits.delete(abort);
+        if (this.runningTurns.get(convKey)?.runId === runId) this.runningTurns.delete(convKey);
         settle();
       };
+      /** A run that ended cancelled after a redirect was asked for was stopped by it. */
+      const redirected = (status: string) => redirectAsked && status === "cancelled";
       const abort = (reason: Error) => finish(() => reject(reason));
       this.runWaits.add(abort);
 
@@ -1940,6 +2066,10 @@ export class SlackGateway {
           return;
         }
         const status = payload.status;
+        if (redirected(status)) {
+          finish(() => resolve({ kind: "redirected" }));
+          return;
+        }
         finish(() =>
           resolve({
             kind: "ended",
@@ -1972,12 +2102,14 @@ export class SlackGateway {
                 resolve(
                   stored.succeeded
                     ? { kind: "succeeded", finalText: stored.finalText }
-                    : {
-                        kind: "ended",
-                        status: stored.status,
-                        error: stored.error,
-                        errorCode: stored.errorCode,
-                      },
+                    : redirected(stored.status)
+                      ? { kind: "redirected" }
+                      : {
+                          kind: "ended",
+                          status: stored.status,
+                          error: stored.error,
+                          errorCode: stored.errorCode,
+                        },
                 ),
               );
             }, this.timing.runEventGraceMs);
@@ -2003,12 +2135,49 @@ export class SlackGateway {
           if (settled) return;
           runId = sent.runId;
           opts.onRunStarted(runId);
+          this.runningTurns.set(convKey, {
+            runId,
+            request: opts.request,
+            redirect: () =>
+              (redirecting ??= this.stopForRedirect(runId, poll, (asked) => {
+                redirectAsked = asked;
+                // Refused: the run goes on, and a later message may ask again.
+                if (!asked) redirecting = undefined;
+              })),
+          });
           for (const ev of early.splice(0)) onRunEvent(ev);
         })
         .catch((err: unknown) => {
           finish(() => reject(err instanceof Error ? err : new Error(String(err))));
         });
     });
+  }
+
+  /**
+   * Ask Paperclip to stop a run for a redirect, then check it until it has stopped, so the next
+   * turn's message is not taken into a run that is still ending. A run that finished first keeps
+   * its reply. True when the run ended cancelled; false when Paperclip refused, the run finished
+   * first, or it had not stopped after a minute (its turn then ends however the run does).
+   */
+  private async stopForRedirect(
+    runId: string,
+    check: () => Promise<void>,
+    asked: (asked: boolean) => void,
+  ): Promise<boolean> {
+    // Marked first: the run's final event can arrive before Paperclip answers the request.
+    asked(true);
+    let run = await this.api.cancelRun(runId);
+    if (!run) {
+      asked(false);
+      return false;
+    }
+    for (let step = 0; step < 60 && !run?.terminal && !this.stopped; step++) {
+      await new Promise((resolve) => setTimeout(resolve, this.timing.redirectCheckMs));
+      run = await this.api.getRun(runId);
+    }
+    // The turn ends through its own check, which also waits for the run's final event.
+    await check();
+    return run?.status === "cancelled";
   }
 
   private async postReliably(params: {

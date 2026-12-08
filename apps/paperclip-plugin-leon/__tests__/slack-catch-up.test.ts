@@ -612,6 +612,72 @@ test("the messages one turn answers together are on record with it, and none is 
   assert.equal(mentioning(after.prompts, "and send it to the accountant"), 1);
 });
 
+test("the messages of a redirected turn are held until the turn that takes them over is on record", async (t) => {
+  // A redirect stops the owner's run and puts its messages back in memory, for the next turn of
+  // the conversation. A worker that ends before that turn is on record leaves them to the next
+  // worker's read of Slack's history, instead of seen and nowhere else.
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const [first, second] = [10, 9].map((minutes) => ts(NOW - minutes * MINUTE));
+  assert.ok(first && second);
+  slack.add("CISSUE", { name: "leon-711" }, [
+    { ts: first, user: OWNER, text: "add my classes to todoist" },
+    { ts: second, user: OWNER, text: "actually only the monday ones" },
+  ]);
+  const before = gatewayFor(t, { dataDir });
+  await before.catchUp(NOW - HOUR);
+  // Both were received, and the joined turn that was stopped settled them when it started.
+  const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+  for (const at of [first, second]) {
+    db.prepare("INSERT INTO seen_messages(message_key, seen_at) VALUES (?, ?)").run(
+      `CISSUE:${at}`,
+      Math.floor(NOW / 1000),
+    );
+  }
+  db.close();
+
+  const internals = before.gateway as unknown as {
+    requeueRedirected(request: Record<string, unknown>): void;
+  };
+  internals.requeueRedirected({
+    convKey: "CISSUE:top",
+    turnContext: {
+      platform: "slack",
+      user_id: OWNER,
+      scope_id: "TTEST",
+      chat_id: "CISSUE",
+      channel_name: "leon-711",
+      message_id: second,
+      is_dm: false,
+      is_issue_channel: true,
+      is_agent_report: false,
+    },
+    event: { text: "actually only the monday ones" },
+    initialFiles: [],
+    autolinearPrefix: "",
+    replyFlat: true,
+    reportRoute: "existing",
+    trackReaction: true,
+    earlier: [{ ts: first, text: "add my classes to todoist", trackReaction: true }],
+    received: [`CISSUE:${first}`, `CISSUE:${second}`],
+  });
+  assert.deepEqual(before.unsettled(), [`CISSUE:${first}`, `CISSUE:${second}`]);
+
+  // The worker ends here, before the turn that takes them over starts.
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  assert.equal(after.gateway.status().unsettledMessagesAtBoot, 2);
+  assert.deepEqual(after.seen(), []);
+  await after.catchUp(NOW);
+  await until(() => after.prompts.length >= 1, "the next worker answered them");
+  await after.gateway.settled();
+  await after.catchUp(NOW + MINUTE);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.prompts, "add my classes to todoist"), 1);
+  assert.equal(mentioning(after.prompts, "actually only the monday ones"), 1);
+  assert.deepEqual(after.unsettled(), []);
+});
+
 test("a message the worker was still working out when it ended is read again", async (t) => {
   const slack = slackWorkspace(t);
   const dataDir = sharedDir(t);
