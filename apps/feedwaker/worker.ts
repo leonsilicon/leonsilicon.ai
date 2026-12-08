@@ -11,6 +11,7 @@ import {
   feedWakerAuthorization,
   Waker,
   WAKER_MODEL,
+  type Delivery,
   type FeedMessage,
 } from "@-/ai.leonsilicon.services.waker";
 
@@ -195,6 +196,18 @@ export default {
       timeZone: config.timeZone,
       paperclipUserId: config.paperclipUserId,
     });
-    return Response.json(await waker.select(source, { askWatchers: true }));
+    const selected = await waker.select(source, { askWatchers: true });
+    // A Watcher's new case is opened here and not handed back. slack22linear applies what it is
+    // handed, and the build of it that runs is its last released deploy, which can be older than
+    // Linear's statuses: from 2026-12-08, when the status a case opens in was renamed, the build
+    // of 2026-12-02 looked for the old name, gave each case up after six tries and said so
+    // nowhere. This Worker is deployed with every push, so it opens the case under today's
+    // names. The issue's ID comes from the Watcher and the message, so a selection that is asked
+    // for again opens no second case.
+    const handedBack: Delivery[] = [];
+    for (const delivery of selected)
+      if (delivery.kind === "spawn") await waker.deliver(source, delivery, false);
+      else handedBack.push(delivery);
+    return Response.json(handedBack);
   },
 };

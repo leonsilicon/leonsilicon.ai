@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { feedWakerAuthorization } from "@-/ai.leonsilicon.services.waker";
 import worker from "../worker.ts";
@@ -242,4 +243,174 @@ test("the selector matches a short reply with prior Slack context and returns th
   assert.equal(delivery?.issueId, issue.id);
   assert.equal(delivery?.channel, DESTINATION);
   assert.ok(decided);
+});
+
+const WATCHER = {
+  id: "project-reminders",
+  name: "Reminders",
+  url: "https://linear.app/example/project/reminders",
+  icon: null,
+  color: "#000000",
+  createdAt: "2026-11-01T00:00:00.000Z",
+  archivedAt: null,
+  trashed: null,
+  status: { name: "Watcher", type: "backlog" },
+  slackChannelId: "C0WATCHER1",
+  teams: { nodes: [{ key: "LEON" }] },
+  description: "Things Leon asked to be reminded of.",
+  content: "Muse schedule: `tripod`\n\nRemind Leon to bring the tripod.",
+};
+const MUSE_RUN = {
+  channel: SOURCE,
+  name: "feed-muse",
+  threadTs: null,
+  ts: TS,
+  text: "Muse reminder due: Bring the tripod\nMuse schedule: tripod\nMuse run: run-1",
+  files: [],
+  museRun: { scheduleId: "tripod", runId: "run-1" },
+};
+
+interface Cases {
+  /** The team's statuses in Linear, by name. */
+  states?: string[];
+  /** What Linear answers when asked to make the issue, in place of making it. */
+  refuse?: () => Response;
+}
+
+/** Linear and Slack as a Muse run's selection asks them. `made` is every issue Linear was asked for. */
+function watcherOutside(t: TestContext, cases: Cases = {}) {
+  const made: Record<string, unknown>[] = [];
+  const states = (cases.states ?? ["Watching", "Awaiting Paperclip", "Awaiting Start"]).map(
+    (name) => ({ id: `state:${name}`, name, type: "unstarted" }),
+  );
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname.endsWith("/chat.getPermalink"))
+      return Response.json({
+        ok: true,
+        permalink: `https://example.slack.com/archives/${SOURCE}/p1`,
+      });
+    assert.equal(url.hostname, "api.linear.app", "nothing but Linear and Slack is asked");
+    const { query, variables } = (await request.json()) as {
+      query: string;
+      variables: { input?: Record<string, unknown>; status?: string };
+    };
+    if (query.includes("issueCreate")) {
+      if (cases.refuse) return cases.refuse();
+      if (made.some((issue) => issue.id === variables.input!.id))
+        return Response.json({ errors: [{ message: "Entity already exists" }] });
+      made.push(variables.input!);
+      return Response.json({
+        data: {
+          issueCreate: {
+            success: true,
+            issue: {
+              ...issue,
+              id: variables.input!.id,
+              number: 2,
+              url: "https://linear.app/example/issue/LEON-2",
+              priority: 0,
+              archivedAt: null,
+              trashed: null,
+              dueDate: null,
+              state: states[0],
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("teams(")) {
+      return Response.json({
+        data: { teams: { nodes: [{ id: "team-leon", states: { nodes: states } }] } },
+      });
+    }
+    if (query.includes("project(id:")) return Response.json({ data: { project: WATCHER } });
+    assert.ok(query.includes("projects("), query);
+    assert.equal(variables.status, "Watcher");
+    return Response.json({
+      data: { projects: { nodes: [WATCHER], pageInfo: { hasNextPage: false, endCursor: null } } },
+    });
+  });
+  const select = async (settings: Record<string, string> = {}) =>
+    worker.fetch(
+      new Request(`${ORIGIN}/select`, {
+        method: "POST",
+        headers: { authorization: await feedWakerAuthorization(env.LINEAR_SYNC_ADMIN_TOKEN) },
+        body: JSON.stringify(MUSE_RUN),
+      }),
+      { ...env, ...settings },
+    );
+  return { made, select };
+}
+
+test("a Watcher's new case is opened here, and is not handed back for slack22linear to open", async (t) => {
+  // The sync that runs can be a build older than Linear's statuses. On 2026-12-08 it looked for a
+  // status under a name Linear no longer had and gave every case up, saying so nowhere.
+  const { made, select } = watcherOutside(t);
+  const response = await select();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), []);
+  assert.equal(made.length, 1);
+  assert.equal(made[0]!.teamId, "team-leon");
+  assert.equal(made[0]!.projectId, WATCHER.id);
+  assert.equal(made[0]!.stateId, "state:Awaiting Paperclip");
+  assert.match(String(made[0]!.description), /Remind Leon to bring the tripod/);
+});
+
+test("a selection that is asked for again opens no second case", async (t) => {
+  const { made, select } = watcherOutside(t);
+  for (let asked = 0; asked < 3; asked++) {
+    const response = await select();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), []);
+  }
+  assert.equal(made.length, 1);
+});
+
+test("the case opens in the status this Worker is told to use", async (t) => {
+  const { made, select } = watcherOutside(t);
+  assert.equal((await select({ PAPERCLIP_STATE: "Awaiting Start" })).status, 200);
+  assert.equal(made[0]!.stateId, "state:Awaiting Start");
+});
+
+test("a case that could not be opened fails the selection, so that it is asked for again", async (t) => {
+  // slack22linear tries a failed selection again. An answer of 200 with nothing in it would be the
+  // end of the message.
+  const refused = watcherOutside(t, {
+    refuse: () => Response.json({ errors: [{ message: "Internal server error" }] }),
+  });
+  await assert.rejects(refused.select(), /Internal server error/);
+  t.mock.restoreAll();
+  const noStatus = watcherOutside(t, { states: ["Watching"] });
+  await assert.rejects(noStatus.select(), /no Awaiting Paperclip status in LEON/);
+  assert.equal(noStatus.made.length, 0);
+});
+
+/** What the root .env.schema gives an app: the plain values of the settings tagged for it. */
+function given(app: string): Record<string, string> {
+  const schema = readFileSync(new URL("../../../.env.schema", import.meta.url), "utf8");
+  const settings: Record<string, string> = {};
+  let tags: string[] = [];
+  for (const line of schema.split("\n")) {
+    const tag = /^#.*@tag\(([^)]*)\)/.exec(line);
+    const setting = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line);
+    if (tag) tags = tag[1]!.split(",").map((name) => name.trim());
+    else if (setting) {
+      if (tags.includes(app)) settings[setting[1]!] = setting[2]!.replace(/^"(.*)"$/, "$1");
+      tags = [];
+    } else if (!line.startsWith("#")) tags = [];
+  }
+  return settings;
+}
+
+test("until slack22linear's deploy is released, a Watcher's case opens in a status the running sync wakes Paperclip for", () => {
+  // The build that runs (2026-12-02) mentions Paperclip in a new issue's channel for Awaiting Start
+  // and for a status under a name Linear no longer has. A case opened in Awaiting Paperclip would
+  // get its channel and wake nobody. Delete this test together with the PAPERCLIP_STATE line in
+  // .env.schema once slack22linear has been deployed.
+  assert.equal(given("feedwaker").PAPERCLIP_STATE, "Awaiting Start");
+  // The names the two Workers behind the same monitor must agree on are untouched by it.
+  assert.equal(given("slack22linear").PAPERCLIP_STATE, undefined);
+  assert.equal(given("autolinear").PAPERCLIP_STATE, undefined);
 });
