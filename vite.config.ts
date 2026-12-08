@@ -106,6 +106,7 @@ export default defineConfig({
           "apps/hermes-plugin-leon/__tests__/*.test.mjs",
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
+          "apps/autolinear/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
           "apps/gmail2slack/__tests__/*.test.ts",
           "apps/cronometer/__tests__/*.test.ts",

@@ -120,7 +120,9 @@ export const SERVICES: Service[] = [
     name: "AutoLinear",
     url: "https://autolinear.leonsilicon.ai/healthz",
     effect: "Without it your Slack messages get no Linear issue and no channel.",
-    explains: ["token", "events", "session", "linear", "statuses"],
+    // `webhook` is Linear's webhook to the sync, which gives each new issue its channel. The sync
+    // asks the same of itself; AutoLinear holds the same Linear key and asks it too.
+    explains: ["token", "events", "session", "linear", "statuses", "webhook"],
   },
   {
     name: "DailyLinear",

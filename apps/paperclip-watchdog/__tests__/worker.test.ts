@@ -418,6 +418,36 @@ test("the services are asked every other check, and one that keeps failing is re
   assert.deepEqual((await health()).servicesFailing, []);
 });
 
+test("Linear's webhook to the sync turned off is reported with the way to turn it on", async () => {
+  // Linear turns a webhook off when its deliveries keep failing, and nothing turns it on again.
+  // AutoLinear's health check asks Linear, and fails on it with what to do.
+  const { report, check, sent, world } = setup();
+  await report();
+  await check();
+  world.services["AutoLinear"] = {
+    status: 503,
+    body: {
+      ok: false,
+      token: "ok",
+      events: "ok",
+      session: "ok",
+      linear: "ok",
+      statuses: "ok",
+      webhook: "turned off in Linear: turn it on again under Settings, API, Webhooks",
+    },
+  };
+  for (let round = 0; round < 3; round++) {
+    mock.timers.tick(4 * 60_000);
+    await report();
+    await check();
+  }
+  assert.equal(sent.length, 2);
+  assert.match(
+    sent[1]?.text ?? "",
+    /:warning: AutoLinear has not passed its health check for 8 min \(HTTP 503, webhook: turned off in Linear: turn it on again under Settings, API, Webhooks\)\. Without it your Slack messages get no Linear issue and no channel\./,
+  );
+});
+
 test("an answer of 200 that proves too little does not pass", async () => {
   const { report, check, sent, world, health } = setup();
   await report();

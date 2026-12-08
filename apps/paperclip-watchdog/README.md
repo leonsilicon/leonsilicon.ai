@@ -117,17 +117,17 @@ An answer of 200 can still prove too little, so some services have a rule of the
 
 What each service's own health check asks before it answers 200:
 
-| Service                  | Its health check asks                                                                                                                                         |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Slack Puppet             | Slack, whether it accepts Leon's session                                                                                                                      |
-| The Linear sync          | Slack (its bot, Leon's session, AutoLinear's bot) and Linear (project channels are on, and each status the sync moves issues into exists)                     |
-| AutoLinear               | Slack (Leon's session) and Linear (the team, and the status new issues start in)                                                                              |
-| DailyLinear              | Slack (Leon's session), Linear (the team, project channels), and its own record: today's project is ready and no run has failed                               |
-| Gmail2Slack              | its own record: the Gmail watch, whether Gmail's pushes arrive, changes and deliveries that have waited too long, and whether the screener's last call worked |
-| The feed waker           | Linear (the team, the statuses it reads and opens cases in, the Watcher project status), Slack (its bot, Leon's session) and OpenAI (the key, and the model)  |
-| Grok Bot Admin           | Grok, whether it accepts the sign-in                                                                                                                          |
-| grokbot22zami            | nothing: it reports when it last read Grok Bot, and the monitor judges that                                                                                   |
-| Cronometer and kvm-pilot | the server on the Paperclip host, through the tunnel                                                                                                          |
+| Service                  | Its health check asks                                                                                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Slack Puppet             | Slack, whether it accepts Leon's session                                                                                                                            |
+| The Linear sync          | Slack (its bot, Leon's session, AutoLinear's bot) and Linear (project channels are on, and each status the sync moves issues into exists)                           |
+| AutoLinear               | Slack (Leon's session) and Linear (the team, the status new issues start in, and that Linear's webhook to the sync is still on, which gives each issue its channel) |
+| DailyLinear              | Slack (Leon's session), Linear (the team, project channels), and its own record: today's project is ready and no run has failed                                     |
+| Gmail2Slack              | its own record: the Gmail watch, whether Gmail's pushes arrive, changes and deliveries that have waited too long, and whether the screener's last call worked       |
+| The feed waker           | Linear (the team, the statuses it reads and opens cases in, the Watcher project status), Slack (its bot, Leon's session) and OpenAI (the key, and the model)        |
+| Grok Bot Admin           | Grok, whether it accepts the sign-in                                                                                                                                |
+| grokbot22zami            | nothing: it reports when it last read Grok Bot, and the monitor judges that                                                                                         |
+| Cronometer and kvm-pilot | the server on the Paperclip host, through the tunnel                                                                                                                |
 
 No check spends money: none asks a model to answer. So an OpenAI allowance that has run out shows in Gmail2Slack's `screener`, which reports the last real call, and in the Linear sync's `dead` count. The Beeper feeds on the host are screened with the same OpenAI key as Gmail2Slack and the feed waker, and have no check of their own for it: a feed whose screener fails still posts each message, 15 minutes late and marked as flagged. So a key OpenAI refuses shows in the feed waker's check, whose message says what it means for the feeds.
 

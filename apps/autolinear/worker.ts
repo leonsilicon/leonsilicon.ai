@@ -21,6 +21,7 @@ import {
   readSnapshot,
   readTurns,
   verifySlack,
+  webhookCheck,
 } from "@-/ai.leonsilicon.services.slack22linear";
 import type { Adoption, CommandJob } from "@-/ai.leonsilicon.services.slack22linear";
 import { sessionClient } from "@-/ai.leonsilicon.services.slack-as-leon";
@@ -209,6 +210,15 @@ export default {
         Object.assign(checks, intakeChecks(config, team));
       } catch (error) {
         checks.linear = String(error);
+      }
+      // An issue made here gets its channel when Linear tells slack22linear of it. Linear turns
+      // that webhook off when its deliveries keep failing, and nothing turns it on again: issues
+      // are then made and no channel follows, while everything else answers. slack22linear asks
+      // the same of itself; this Worker holds the same key and is asked by the same monitor.
+      try {
+        checks.webhook = webhookCheck(await new LinearClient(env.LINEAR_API_KEY).webhooks());
+      } catch (error) {
+        checks.webhook = String(error);
       }
       const ok = Object.values(checks).every((value) => value === "ok");
       return json({ ok, ...checks }, ok ? 200 : 503);
