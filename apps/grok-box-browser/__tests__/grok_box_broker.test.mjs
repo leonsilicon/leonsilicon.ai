@@ -10,14 +10,16 @@ import {
   boxWitness,
   checkAction,
   chromeLauncher,
-  forwardProxy,
-  tunnelWorks,
+  CLICK_REPEATED,
+  clickMissing,
   cookieParam,
   createBroker,
+  forwardProxy,
   rewriteDiscovery,
   runAction,
   seedCookies,
   settings,
+  tunnelWorks,
   upstreamHeaders,
 } from "../box/broker.mjs";
 
@@ -334,6 +336,12 @@ test("the agent can reconnect after an idle Chrome and the broker restart", asyn
   assert.equal(chromes.length, 3);
 });
 
+/** Waits until a file the broker deletes in the background is gone, for at most five seconds. */
+async function gone(file) {
+  for (let i = 0; i < 250 && fs.existsSync(file); i++)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
 test("idle browsers stop, the oldest idle one makes room, and retired profiles go after a week", async () => {
   await start();
   await api("POST", "/v1/sessions", { task: "leon-1" });
@@ -371,13 +379,13 @@ test("idle browsers stop, the oldest idle one makes room, and retired profiles g
   broker.sweep();
   // The files go without this program waiting for them, and a new profile of that name waits.
   const again = api("POST", "/v1/sessions", { task: "leon-2" });
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await gone(path.join(home, "profiles", "leon-2", "Cookies"));
   assert.equal(fs.existsSync(path.join(home, "profiles", "leon-2", "Cookies")), false);
   assert.equal((await again).status, 200);
   await api("POST", "/v1/sessions/leon-2/retire");
   clock += 8 * 86_400_000;
   broker.sweep();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await gone(path.join(home, "profiles", "leon-2"));
   assert.equal(fs.existsSync(path.join(home, "profiles", "leon-2")), false);
   listed = (await api("GET", "/v1/sessions")).body.sessions;
   assert.deepEqual(listed.map((entry) => entry.task).sort(), ["leon-1", "leon-3"]);
@@ -986,6 +994,99 @@ test("an action drives Chrome through its DevTools socket and leaves the tab ope
     runAction("ws://127.0.0.1:9401/devtools/browser/abc", { action: "snapshot" }, Socket, 40),
     /did not finish the action in 0 seconds\. Take a snapshot/,
   );
+});
+
+/** A Chrome whose page answers the click watcher with what the test says it saw, read by read. */
+function clickingChrome(reads) {
+  const commands = [];
+  const responses = {
+    "Target.getTargets": {
+      targetInfos: [{ targetId: "tab-id", type: "page", title: "Help", url: "https://a.example" }],
+    },
+    "Target.attachToTarget": { sessionId: "page-session" },
+    "DOM.scrollIntoViewIfNeeded": {},
+    "DOM.resolveNode": { object: { objectId: "button" } },
+    "Runtime.callFunctionOn": ({ params }) => {
+      if (params.objectId === "button")
+        return params.returnByValue
+          ? { result: { value: { x: 10, y: 20 } } }
+          : { result: { objectId: "watcher" } };
+      if (params.functionDeclaration.includes("stop")) return { result: { value: true } };
+      const seen = reads.shift();
+      return seen instanceof Error ? seen : { result: { value: seen } };
+    },
+    "Runtime.releaseObject": {},
+    "Input.dispatchMouseEvent": {},
+  };
+  const run = () =>
+    runAction(
+      "ws://127.0.0.1:9401/devtools/browser/abc",
+      { action: "click", tab_id: "tab-id", ref: 42 },
+      fakeDevtools(responses, commands),
+    );
+  const mouse = () =>
+    commands.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => c.params.type);
+  return { run, mouse };
+}
+
+test("a click the page received is sent once", async () => {
+  const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
+  const { run, mouse } = clickingChrome([arrived]);
+  const result = await run();
+  assert.deepEqual(mouse(), ["mousePressed", "mouseReleased"]);
+  assert.equal(result[CLICK_REPEATED], undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    tab_id: "tab-id",
+    title: "Help",
+    url: "https://a.example",
+  });
+});
+
+test("a click Chrome accepted and the page never got is sent once more", async () => {
+  const nothing = { mousedown: 0, mouseup: 0, click: 0, disabled: false, active: false };
+  const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
+  const { run, mouse } = clickingChrome([nothing, nothing, arrived]);
+  const result = await run();
+  assert.deepEqual(mouse(), ["mousePressed", "mouseReleased", "mousePressed", "mouseReleased"]);
+  assert.deepEqual(result[CLICK_REPEATED], { first: nothing, second: arrived });
+  // The agent's answer does not show it.
+  assert.equal(JSON.stringify(result).includes("mousedown"), false);
+});
+
+test("a click that arrived a moment late is not sent again", async () => {
+  const nothing = { mousedown: 0, mouseup: 0, click: 0, disabled: false, active: false };
+  const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
+  const { run, mouse } = clickingChrome([nothing, arrived]);
+  await run();
+  assert.deepEqual(mouse(), ["mousePressed", "mouseReleased"]);
+});
+
+test("only the release is sent again when the page got the press alone", async () => {
+  const pressed = { mousedown: 1, mouseup: 0, click: 0, disabled: false, active: true };
+  const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
+  const { run, mouse } = clickingChrome([pressed, pressed, arrived]);
+  const result = await run();
+  assert.deepEqual(mouse(), ["mousePressed", "mouseReleased", "mouseReleased"]);
+  assert.deepEqual(result[CLICK_REPEATED], { first: pressed, second: arrived });
+});
+
+test("a click is never sent twice where the page may have had it", async () => {
+  const cases = {
+    "a disabled control": { mousedown: 0, mouseup: 0, click: 0, disabled: true, active: false },
+    // The page stopped the events before the watcher, but Chrome recorded the input.
+    "events the page hid": { mousedown: 0, mouseup: 0, click: 0, disabled: false, active: true },
+    // An element that went away at the press has no click event, and needs none.
+    "no click event": { mousedown: 1, mouseup: 1, click: 0, disabled: false, active: true },
+    // The click opened another page: the watcher is gone with the old one.
+    "a page that left": new Error("Cannot find context with specified id"),
+  };
+  for (const [name, seen] of Object.entries(cases)) {
+    const { run, mouse } = clickingChrome([seen, seen]);
+    const result = await run();
+    assert.deepEqual(mouse(), ["mousePressed", "mouseReleased"], name);
+    assert.equal(result[CLICK_REPEATED], undefined, name);
+  }
+  assert.equal(clickMissing(null), false);
 });
 
 test("an action Chrome must not be given is refused before it reaches one", () => {
