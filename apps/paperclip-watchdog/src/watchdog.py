@@ -72,6 +72,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "memoryAvailableMb": 150,
     # What provider_failover.py last did, when a second model provider is set up.
     "providerFailoverFile": "/var/lib/paperclip-watchdog/provider-failover.json",
+    # The systemd timer and service that run it, by the name they share.
+    "providerFailoverUnit": "paperclip-provider-failover",
     # What backup.py last did.
     "backupResultFile": "/var/lib/paperclip-watchdog/backup.json",
     # In the volume: where Paperclip writes its own database dumps, one every three hours.
@@ -164,6 +166,9 @@ RULES: dict[str, dict[str, int]] = {
     # An install swaps the files a minute or two before it records them.
     "plugin_files": {"alert": 5},
     "backup_failed": {"alert": 1},
+    # The switch between the agent's two model providers runs every two minutes, and each check
+    # reads how its last run ended. Five checks in a row are three runs that failed.
+    "failover_failing": {"alert": 5},
     "backup_raw": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "dump_stale": {"alert": 5},
     "dumps_large": {"alert": 1},
@@ -522,16 +527,44 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             + ", so the agent can neither hear nor answer in Slack."
         )
 
+    # The switch between the agent's two model providers is a job of its own beside this one, and
+    # nothing in it says when it stops: a run that fails leaves the provider as it was.
+    switch = obs.get("providerFailoverUnit")
+    switch = switch if isinstance(switch, dict) else {}
+    stopped = (
+        "its timer is not running"
+        if switch.get("timer") not in (None, "active", "disabled", "absent")
+        else "its last runs failed"
+        if switch.get("timer") == "active" and switch.get("result") != "success"
+        else ""
+    )
+    if stopped:
+        problems["failover_failing"] = (
+            f"The switch between the agent's two model providers has stopped working ({stopped})."
+            + (
+                " The agent stays on the backup key, which is paid for by use, also once the"
+                " allowance is back, and the key's monthly limit is not applied."
+                if obs.get("providerFailover") == "backup"
+                else " Nothing takes over when the allowance runs out, and the agent then answers"
+                " nothing until it resets."
+            )
+            + " `journalctl -u paperclip-provider-failover -n 30` on the server says more."
+        )
+
     limit = provider_limit(obs.get("runs"))
     # Under the limit itself, the warning that it is coming has nothing left to say.
     for nearly in usage_nearly_gone(obs) if limit is None else []:
         who = f" ({nearly['account']})" if nearly.get("account") else ""
-        # What takes over at 100%, when a second provider is set up to (provider_failover.py).
+        # What takes over at 100%, when a second provider is set up to (provider_failover.py). A
+        # switch that Leon turned off takes nothing over, whatever it last wrote down.
+        takes_over = obs.get("providerFailover")
+        if takes_over == "primary" and switch.get("timer") == "disabled":
+            takes_over = None
         then = {
             "backup": " The backup provider answers meanwhile, paid for by use.",
             "primary": " At 100% the backup provider takes over, paid for by use.",
         }.get(
-            str(obs.get("providerFailover")),
+            str(takes_over),
             " At 100% the provider refuses new work and the agent answers nothing until then."
             " Add credits or another provider, or have it do less until the reset.",
         )
@@ -1111,6 +1144,7 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     if key in ("backup_failed", "backup_raw"):
         return isinstance(obs.get("backup"), dict)
     fact = {
+        "failover_failing": "providerFailoverUnit",
         "connections_stale": "connectionsCheckedHours",
         "plugin_files": "pluginFiles",
         "memory": "memoryAvailableMb",
@@ -1494,6 +1528,35 @@ def run(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) ->
         return done.returncode, done.stdout.strip()
     except (subprocess.TimeoutExpired, OSError) as err:
         return 255, str(err)
+
+
+def timed_job(shown: str, timer: str, enabled: str, off: bool = False) -> dict[str, str] | None:
+    """What systemd says of a job that a timer runs: {"timer": the timer's state, "result": how
+    the job's last run ended}. None when systemd did not say, which is no answer.
+
+    `shown` is `systemctl show -p LoadState -p Result <job>.service`, `timer` what `is-active` says
+    of its timer, `enabled` what `is-enabled` says of a timer that is not active. A host without
+    the job has the timer "absent", and one where it was turned off (`systemctl disable --now`, or
+    `off`: the job's own setting) has it "disabled". Neither is a job that stopped working.
+    """
+    said = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    loaded = said.get("LoadState", "")
+    if loaded == "not-found":
+        return {"timer": "absent", "result": ""}
+    if loaded != "loaded" or not said.get("Result"):
+        return None
+    state = timer.splitlines()[0].strip() if timer else ""
+    if state not in UNIT_STATES:
+        return None
+    if off:
+        state = "disabled"
+    elif state != "active":
+        turned = enabled.splitlines()[0].strip() if enabled else ""
+        if turned not in UNIT_ENABLEMENT:
+            return None
+        if turned in UNIT_OFF:
+            state = "disabled"
+    return {"timer": state, "result": said["Result"]}
 
 
 def read_env_file(path: str) -> dict[str, str]:
@@ -1911,6 +1974,21 @@ class Host:
         failover = load_json(str(config.get("providerFailoverFile") or ""))
         if failover.get("active") in ("backup", "primary"):
             obs["providerFailover"] = failover["active"]
+        job = str(config.get("providerFailoverUnit") or "")
+        if job:
+            code, shown = run(
+                ["systemctl", "show", "-p", "LoadState", "-p", "Result", f"{job}.service"],
+                timeout=10,
+            )
+            _, timer = run(["systemctl", "is-active", f"{job}.timer"], timeout=10)
+            enabled = ""
+            if timer.strip() != "active":
+                _, enabled = run(["systemctl", "is-enabled", f"{job}.timer"], timeout=10)
+            # `"failover": "off"` in the settings is how provider_failover.py is turned off.
+            off = str(config.get("failover")) == "off"
+            switch = timed_job(shown, timer, enabled, off) if code == 0 else None
+            if switch is not None:
+                obs["providerFailoverUnit"] = switch
 
         code, out = run(
             [

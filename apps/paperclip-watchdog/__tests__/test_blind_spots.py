@@ -25,6 +25,7 @@ from watchdog import (  # noqa: E402
     DEFAULT_CONFIG,
     MINUTE,
     REMIND_AFTER,
+    RULES,
     Host,
     beeperd_parts,
     evaluate,
@@ -35,6 +36,7 @@ from watchdog import (  # noqa: E402
     read_env_file,
     slack_time,
     tell_own_failure,
+    timed_job,
     with_record,
 )
 
@@ -846,3 +848,157 @@ class OddData(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheProviderSwitch(unittest.TestCase):
+    """The job that moves the agent between its two model providers (provider_failover.py, on a
+    timer of its own). A run of it that fails leaves the provider as it was and says nothing: on
+    the paid key for good and past its monthly limit, or with nothing to take over at the limit."""
+
+    LOADED = "Result=success\nLoadState=loaded"
+    LATE = "Command '['systemctl', 'show']' timed out after 10 seconds"
+    RUNS = {"timer": "active", "result": "success"}
+    FAILS = {"timer": "active", "result": "exit-code"}
+
+    def test_what_systemd_says_of_the_job_is_read_as_what_it_is(self):
+        self.assertEqual(timed_job(self.LOADED, "active", ""), self.RUNS)
+        self.assertEqual(timed_job("Result=exit-code\nLoadState=loaded", "active\n", ""), self.FAILS)
+        # A timer that is stopped and was not turned off, or that systemd failed to start.
+        self.assertEqual(timed_job(self.LOADED, "inactive", "enabled"), {"timer": "inactive", "result": "success"})
+        self.assertEqual(timed_job(self.LOADED, "failed", "enabled")["timer"], "failed")
+        # A job without its timer is a job nothing runs.
+        self.assertEqual(timed_job(self.LOADED, "inactive", "not-found")["timer"], "inactive")
+        # Turned off: `systemctl disable --now`, a mask, or the job's own setting.
+        for turned in ("disabled", "masked", "masked-runtime"):
+            self.assertEqual(timed_job(self.LOADED, "inactive", turned)["timer"], "disabled", turned)
+        self.assertEqual(timed_job(self.LOADED, "active", "", off=True)["timer"], "disabled")
+        # A host that has no such job.
+        absent = timed_job("Result=success\nLoadState=not-found", "inactive", "not-found")
+        self.assertEqual(absent, {"timer": "absent", "result": ""})
+
+    def test_a_systemd_that_did_not_say_is_no_state(self):
+        unsaid = (
+            (self.LATE, "active", ""),
+            ("", "active", ""),
+            ("LoadState=loaded", "active", ""),
+            ("Result=success\nLoadState=masked", "active", ""),
+            (self.LOADED, self.LATE, ""),
+            # The question about the timer got no answer, and the next one did.
+            (self.LOADED, self.LATE, "enabled"),
+            (self.LOADED, "", "enabled"),
+            (self.LOADED, "", ""),
+            (self.LOADED, "inactive", self.LATE),
+            (self.LOADED, "inactive", ""),
+        )
+        for shown, timer, enabled in unsaid:
+            self.assertIsNone(timed_job(shown, timer, enabled), (shown, timer, enabled))
+
+    def test_runs_that_fail_and_a_timer_that_stopped_are_told_with_what_follows(self):
+        self.assertEqual(find_problems(healthy(providerFailoverUnit=self.RUNS)), {})
+        on_backup = find_problems(healthy(providerFailoverUnit=self.FAILS, providerFailover="backup"))
+        self.assertEqual(list(on_backup), ["failover_failing"])
+        said = on_backup["failover_failing"]
+        self.assertIn("has stopped working (its last runs failed)", said)
+        self.assertIn("stays on the backup key, which is paid for by use", said)
+        self.assertIn("the key's monthly limit is not applied", said)
+        self.assertIn("journalctl -u paperclip-provider-failover", said)
+        for timer in ("inactive", "failed"):
+            stopped = {"timer": timer, "result": "success"}
+            for record in ({"providerFailover": "primary"}, {}):
+                said = find_problems(healthy(providerFailoverUnit=stopped, **record))["failover_failing"]
+                self.assertIn("has stopped working (its timer is not running)", said)
+                self.assertIn("Nothing takes over when the allowance runs out", said)
+                self.assertNotIn("paid for by use", said)
+        # Any way a run can end but well is a run that failed.
+        for result in ("timeout", "signal", "oom-kill", "start-limit-hit"):
+            self.assertIn("failover_failing", find_problems(healthy(providerFailoverUnit={**self.RUNS, "result": result})))
+
+    def test_a_job_that_was_turned_off_or_is_not_there_is_no_problem(self):
+        for unit in ({"timer": "disabled", "result": "exit-code"}, {"timer": "absent", "result": ""}):
+            self.assertEqual(find_problems(healthy(providerFailoverUnit=unit, providerFailover="backup")), {})
+        self.assertEqual(find_problems(healthy()), {})
+        self.assertEqual(find_problems(healthy(providerFailoverUnit="active")), {})
+
+    def test_it_is_told_after_three_runs_that_failed_and_not_for_one(self):
+        self.assertEqual(RULES["failover_failing"], {"alert": 5})
+        bad, good = healthy(providerFailoverUnit=self.FAILS), healthy(providerFailoverUnit=self.RUNS)
+        # The job runs every two minutes, so one run that failed is seen at two checks.
+        seen, state = checks([bad, bad, good, bad, bad, bad, bad, good])
+        self.assertEqual(messages(seen), [])
+        self.assertEqual(state["problems"], {})
+        seen, state = checks([bad] * 7 + [good])
+        self.assertEqual([len(alerts) for _, alerts in seen], [0, 0, 0, 0, 1, 0, 0, 1])
+        self.assertIn(":warning:", seen[4][1][0])
+        self.assertIn("has stopped working", seen[4][1][0])
+        self.assertIn("Recovered", seen[7][1][0])
+        self.assertEqual(state["problems"], {})
+
+    def test_a_check_at_which_systemd_did_not_say_ends_nothing(self):
+        bad, good = healthy(providerFailoverUnit=self.FAILS), healthy(providerFailoverUnit=self.RUNS)
+        seen, state = checks([bad] * 5 + [healthy(), healthy()])
+        self.assertEqual(len(messages(seen)), 1)
+        self.assertIn("failover_failing", state["problems"])
+        seen, state = checks([bad, good], start=1_000_000.0 + 7 * 60, state=state)
+        self.assertEqual([len(alerts) for _, alerts in seen], [0, 1])
+        self.assertIn("Recovered", seen[1][1][0])
+        # Turned off after it was told, or taken off the host: it is over.
+        for gone in ({"timer": "disabled", "result": "exit-code"}, {"timer": "absent", "result": ""}):
+            seen, state = checks([bad] * 5 + [healthy(providerFailoverUnit=gone)])
+            self.assertEqual(state["problems"], {}, gone)
+
+    def test_the_whole_look_asks_systemd_about_the_job_and_its_timer(self):
+        def look(shown, timer="active", enabled="enabled", **config):
+            asked = []
+
+            def run(cmd, timeout=30, env=None):
+                asked.append(cmd)
+                if cmd[:2] == ["systemctl", "show"] and "LoadState" in cmd:
+                    return shown
+                if cmd[:2] == ["systemctl", "is-active"] and cmd[2].endswith(".timer"):
+                    return (0 if timer == "active" else 3), timer
+                if cmd[:2] == ["systemctl", "is-enabled"] and cmd[2].endswith(".timer"):
+                    return (0 if enabled == "enabled" else 1), enabled
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return 0, "active"
+                return 1, ""
+
+            host = Host({**DEFAULT_CONFIG, "tokenFile": "/nonexistent/token", "volume": "/nonexistent", **config})
+            with (
+                mock.patch("watchdog.run", run),
+                mock.patch.object(Host, "api", lambda self, method, path, timeout=20, token=None: (0, None)),
+                mock.patch("watchdog.shutil.disk_usage", return_value=mock.Mock(used=1, total=2)),
+            ):
+                return host.observe().get("providerFailoverUnit"), asked
+
+        unit, asked = look((0, "Result=exit-code\nLoadState=loaded"))
+        self.assertEqual(unit, self.FAILS)
+        job = DEFAULT_CONFIG["providerFailoverUnit"]
+        self.assertEqual(job, "paperclip-provider-failover")
+        self.assertIn(["systemctl", "show", "-p", "LoadState", "-p", "Result", f"{job}.service"], asked)
+        self.assertIn(["systemctl", "is-active", f"{job}.timer"], asked)
+        # Whether it was turned off is asked only of a timer that does not run.
+        self.assertNotIn(["systemctl", "is-enabled", f"{job}.timer"], asked)
+        unit, asked = look((0, self.LOADED), timer="inactive", enabled="disabled")
+        self.assertEqual(unit, {"timer": "disabled", "result": "success"})
+        self.assertIn(["systemctl", "is-enabled", f"{job}.timer"], asked)
+        self.assertEqual(look((0, self.LOADED), timer="inactive")[0]["timer"], "inactive")
+        # The job's own setting turns it off while its timer goes on running.
+        self.assertEqual(look((0, "Result=exit-code\nLoadState=loaded"), failover="off")[0]["timer"], "disabled")
+        # A systemd that does not answer, and a host told to watch no such job.
+        self.assertIsNone(look((255, self.LATE))[0])
+        self.assertIsNone(look((1, self.LOADED))[0])
+        unit, asked = look((0, self.LOADED), providerFailoverUnit="")
+        self.assertIsNone(unit)
+        self.assertFalse([cmd for cmd in asked if "LoadState" in cmd])
+
+    def test_an_allowance_warning_promises_no_backup_from_a_switch_that_was_turned_off(self):
+        week = {"account": "Subscription", "label": "Weekly limit", "usedPercent": 85.0, "resetsAt": 1_000_000.0 + 4 * 86400}
+        nearly = lambda **more: next(
+            iter(find_problems(healthy(usage=[{**week, "hoursToReset": 96.0}], usageLimit=80, usageMinHours=12, **more)).values())
+        )
+        off = {"timer": "disabled", "result": "success"}
+        self.assertIn("the backup provider takes over", nearly(providerFailover="primary", providerFailoverUnit=self.RUNS))
+        self.assertIn("answers nothing until then", nearly(providerFailover="primary", providerFailoverUnit=off))
+        # On the backup key it goes on answering, whoever turned the switch off.
+        self.assertIn("The backup provider answers meanwhile", nearly(providerFailover="backup", providerFailoverUnit=off))
+

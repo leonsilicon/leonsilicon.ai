@@ -66,7 +66,7 @@ KEYS = (
     + [f"service:beeperd/service {name}" for name in FEEDS]
     + ["service:muse-gadget/link to the Muse", "pairing:muse-gadget"]
     + ["docker_down", "container_down", "api_down", "api_key", "plugin_not_ready"]
-    + ["gateway_unhealthy", "gateway_unknown", "clock"]
+    + ["gateway_unhealthy", "gateway_unknown", "clock", "failover_failing"]
 )
 # Lines in the Muse daemon's journal that are no lines of its log.
 NOISE = [
@@ -144,6 +144,10 @@ class World:
         self.healthy = True
         self.booted = START - 3600
         self.feeds = {name: "ok" for name in FEEDS}
+        # The job that switches between the agent's two model providers, which one host in five
+        # does not have: whether its timer runs, whether someone turned it off, and how its last
+        # run ended.
+        self.job = {"there": seed % 5 != 4, "timer": "active", "enabled": True, "result": "success"}
 
     # ---- what the watchdog's commands answer
 
@@ -169,6 +173,23 @@ class World:
         late = 255, f"Command '{cmd}' timed out after {timeout} seconds"
         if cmd[0] == "timedatectl":
             return 0, "yes" if self.clock else "no"
+        if cmd[:2] == ["systemctl", "is-active"] and cmd[2].endswith(".timer"):
+            if not self.systemd:
+                return late
+            state = self.job["timer"] if self.job["there"] else "inactive"
+            return (0 if state == "active" else 3 if self.job["there"] else 4), state
+        if cmd[:2] == ["systemctl", "is-enabled"] and cmd[2].endswith(".timer"):
+            if not self.enablement:
+                return late
+            if not self.job["there"]:
+                return 4, "not-found"
+            return (0, "enabled") if self.job["enabled"] else (1, "disabled")
+        if cmd[:2] == ["systemctl", "show"] and "LoadState" in cmd:
+            if not self.systemd or not self.show:
+                return late
+            if not self.job["there"]:
+                return 0, "Result=success\nLoadState=not-found"
+            return 0, f"Result={self.job['result']}\nLoadState=loaded"
         if cmd[:2] == ["systemctl", "is-active"]:
             if not self.systemd:
                 return late
@@ -357,6 +378,18 @@ class World:
                 self.start_container()
         self.paused = chance() < 0.9 if self.paused else chance() < 0.005
         self.clock = chance() < 0.02 if not self.clock else chance() >= 0.004
+        job = self.job
+        # Its runs fail for a while, its timer is stopped, or someone turns the job off.
+        job["result"] = (
+            ("success" if chance() < 0.05 else job["result"])
+            if job["result"] != "success"
+            else ("exit-code" if chance() < 0.01 else "success")
+        )
+        if job["timer"] != "active":
+            if chance() < 0.03:
+                job["timer"], job["enabled"] = "active", True
+        elif chance() < 0.006:
+            job["timer"], job["enabled"] = "inactive", chance() < 0.5
         self.set_api(chance() < 0.03 if not self.api_ok else chance() >= 0.008)
         self.key_refused = chance() >= 0.02 if self.key_refused else chance() < 0.004
         self.route_plugin = chance() < 0.6 if not self.route_plugin else chance() >= 0.02
@@ -504,6 +537,11 @@ class World:
             return self.container != "running"
         if key == "clock":
             return not self.clock
+        if key == "failover_failing":
+            job = self.job
+            if not job["there"] or not job["enabled"]:
+                return False
+            return job["timer"] != "active" or job["result"] != "success"
         if key == "api_down":
             return (not self.api_ok) if self.hosted() else None
         if key == "api_key":
@@ -555,7 +593,7 @@ class World:
         name = unit_of(key)
         if self.paused or not all(getattr(self, probe) for probe in PROBES):
             return False
-        if key in ("docker_down", "container_down", "clock"):
+        if key in ("docker_down", "container_down", "clock", "failover_failing"):
             return True
         if not self.hosted():
             return False
