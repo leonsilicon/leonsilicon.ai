@@ -9,6 +9,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import {
   boxWitness,
   checkAction,
+  chromeLauncher,
   cookieParam,
   createBroker,
   rewriteDiscovery,
@@ -545,6 +546,30 @@ test("a task the broker before this one was using when it stopped is told as wel
       ["leon-10", null],
       ["leon-11", null],
     ],
+  );
+});
+
+test("what Chrome wrote as it ended is kept, each run's apart", async () => {
+  // Node stands in for Chrome: it refuses Chrome's first argument, says so and ends.
+  const launch = chromeLauncher(
+    { home, chrome: process.execPath, headless: true, displayBase: 100, cdpBase: 9400 },
+    () => {},
+  );
+  const refused = (words) => words.some((line) => /bad option: --user-data-dir=/.test(line));
+  const first = await launch({ task: "leon-1", slot: 0, profile: path.join(home, "p1") });
+  assert.deepEqual(await first.exited, { code: 9, signal: null });
+  assert.equal(refused(first.lastWords()), true);
+  fs.appendFileSync(path.join(home, "logs", "chrome-0.log"), `token ${"k".repeat(40)}\n`);
+  assert.equal(first.lastWords().at(-1), "token <redacted>");
+
+  const second = await launch({ task: "leon-2", slot: 0, profile: path.join(home, "p2") });
+  await second.exited;
+  assert.equal(refused(second.lastWords()), true);
+  assert.equal(second.lastWords().includes("token <redacted>"), false);
+  assert.equal(second.lastWords().length <= 12, true);
+  assert.match(
+    fs.readFileSync(path.join(home, "logs", "chrome-0.log"), "utf8"),
+    /=== \S+ leon-1\n[^]*=== \S+ leon-2\n/,
   );
 });
 
