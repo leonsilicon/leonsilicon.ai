@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { API, config, OWNER } from "#fixtures";
 import {
@@ -14,7 +15,7 @@ import {
   missedNotice,
 } from "#slack-catch-up";
 import type { SlackApiResponse } from "#slack-client";
-import { SlackGateway } from "#slack-gateway";
+import { SlackGateway, type SlackGatewayHooks } from "#slack-gateway";
 import { NOTICE_OPENINGS } from "#turn-failures";
 
 const MINUTE = 60_000;
@@ -39,6 +40,8 @@ function slackWorkspace(t: TestContext) {
   const posts: { channel: string; text: string }[] = [];
   const calls: string[] = [];
   let failing = "";
+  let hanging = "";
+  const hung: (() => void)[] = [];
   let lastOldest = 0;
   const add = (id: string, info: Record<string, unknown>, messages: Posted[] = []) =>
     conversations.set(id, { info: { id, ...info }, messages });
@@ -50,6 +53,7 @@ function slackWorkspace(t: TestContext) {
     const method = url.pathname.replace("/api/", "");
     calls.push(method);
     if (method === failing) return Response.json({ ok: false, error: "internal_error" });
+    if (method === hanging) await new Promise<void>((resolve) => hung.push(resolve));
     const body =
       typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     const param = (name: string): string => url.searchParams.get(name) ?? String(body[name] ?? "");
@@ -98,14 +102,32 @@ function slackWorkspace(t: TestContext) {
     failOn: (method: string) => {
       failing = method;
     },
+    /** Calls of this method get no answer until `letGo`. */
+    hangOn: (method: string) => {
+      hanging = method;
+    },
+    letGo: () => {
+      hanging = "";
+      for (const answer of hung.splice(0)) answer();
+    },
     /** The earliest time the last read of a history asked for, in seconds. */
     oldest: () => lastOldest,
   };
 }
 
-function gatewayFor(t: TestContext) {
-  const dataDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-catch-up-test-"));
+function gatewayFor(
+  t: TestContext,
+  opts: {
+    /** An earlier worker's directory, to start where that worker ended. */
+    dataDir?: string;
+    /** Every run waits until `release`. */
+    hold?: boolean;
+    hooks?: SlackGatewayHooks;
+  } = {},
+) {
+  const dataDir = opts.dataDir ?? mkdtempSync(path.join(os.tmpdir(), "paperclip-catch-up-test-"));
   const prompts: string[] = [];
+  const held: (() => void)[] = [];
   let runs = 0;
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
@@ -121,6 +143,7 @@ function gatewayFor(t: TestContext) {
         ) {
           prompts.push(options.prompt);
           const runId = `11111111-1111-4111-8111-${String(++runs).padStart(12, "0")}`;
+          if (opts.hold) await new Promise<void>((resolve) => held.push(resolve));
           setImmediate(() =>
             options.onEvent?.({
               sessionId,
@@ -140,18 +163,18 @@ function gatewayFor(t: TestContext) {
   const gateway = new SlackGateway({
     ctx,
     config: config(dataDir),
-    hooks: {},
+    hooks: opts.hooks ?? {},
     timing: { runPollMs: 15, runEventGraceMs: 5, followTickMs: 15, startupProbesMs: [] },
   });
   t.after(() => {
     gateway.stop();
-    rmSync(dataDir, { recursive: true, force: true });
+    if (!opts.dataDir) rmSync(dataDir, { recursive: true, force: true });
   });
-  const seen = (): string[] => {
+  const keys = (table: "seen_messages" | "unsettled_messages") => (): string[] => {
     const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"), { readOnly: true });
     try {
       return (
-        db.prepare("SELECT message_key FROM seen_messages ORDER BY message_key").all() as {
+        db.prepare(`SELECT message_key FROM ${table} ORDER BY message_key`).all() as {
           message_key: string;
         }[]
       ).map((row) => row.message_key);
@@ -160,8 +183,50 @@ function gatewayFor(t: TestContext) {
     }
   };
   const catchUp = (now: number) => gateway.catchUp({ now, urgent: true, pause: async () => {} });
-  return { gateway, prompts, seen, catchUp };
+  return {
+    gateway,
+    prompts,
+    seen: keys("seen_messages"),
+    /** The messages received whose turn is not on record yet. */
+    unsettled: keys("unsettled_messages"),
+    catchUp,
+    /** Let the oldest waiting run end. */
+    release: () => held.shift()?.(),
+  };
 }
+
+/** A directory two workers use one after the other. */
+function sharedDir(t: TestContext): string {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-catch-up-test-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  return dataDir;
+}
+
+const dm = (at: string, text: string) => ({
+  type: "message",
+  channel: "DOWNER",
+  channel_type: "im",
+  ts: at,
+  user: OWNER,
+  text,
+});
+
+/** In an issue's channel, where a message waits for the turn before it. */
+const inIssue = (at: string, text: string) => ({
+  type: "message",
+  channel: "CISSUE",
+  ts: at,
+  user: OWNER,
+  text,
+});
+
+async function until(holds: () => boolean, what: string): Promise<void> {
+  for (let step = 0; step < 600 && !holds(); step++) await delay(5);
+  assert.ok(holds(), `never happened: ${what}`);
+}
+
+const mentioning = (prompts: string[], text: string): number =>
+  prompts.filter((prompt) => prompt.includes(text)).length;
 
 test("the first read only notes the time, since nothing is known about what came before", async (t) => {
   const slack = slackWorkspace(t);
@@ -452,4 +517,321 @@ test("the notice about missed messages opens like a gateway notice", () => {
     notice,
     /• <#C2>.*“\(no text\)”\n• and 3 more\nSend again any you still want me to handle\.$/,
   );
+});
+
+test("a message that waited for a running turn when the worker ended is answered by the next worker, once", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  slack.add("CISSUE", { name: "leon-702" }, [
+    { ts: first, user: OWNER, text: "what is on today?" },
+    { ts: second, user: OWNER, text: "and what about tomorrow?" },
+  ]);
+  const before = gatewayFor(t, { dataDir, hold: true });
+  await before.catchUp(NOW - HOUR);
+
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "what is on today?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.prompts.length === 1, "the first turn started");
+  void before.gateway
+    .handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 1, "the second message waits");
+  // The first has its turn on record, so only the second is held.
+  assert.deepEqual(before.unsettled(), [`CISSUE:${second}`]);
+  // A routine read while it waits covers the time it was sent in.
+  await before.catchUp(NOW - 5 * MINUTE);
+  assert.equal(before.prompts.length, 1);
+
+  // The worker ends here without notice, and the next one starts in its place.
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  assert.equal(after.gateway.status().unsettledMessagesAtBoot, 1);
+  assert.deepEqual(after.unsettled(), []);
+  assert.deepEqual(after.seen(), [`CISSUE:${first}`]);
+  await after.catchUp(NOW);
+  await until(() => after.prompts.length === 2, "the next worker sent both");
+  await after.gateway.settled();
+  // The first is sent again from its recorded turn, the second is read from Slack.
+  assert.equal(mentioning(after.prompts, "what is on today?"), 1);
+  assert.equal(mentioning(after.prompts, "and what about tomorrow?"), 1);
+  assert.deepEqual(after.unsettled(), []);
+
+  await after.catchUp(NOW + MINUTE);
+  await after.gateway.settled();
+  assert.equal(after.prompts.length, 2);
+  assert.equal(before.prompts.length, 1);
+});
+
+test("the messages one turn answers together are on record with it, and none is read again", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const [first, second, third] = [10, 9, 8].map((minutes) => ts(NOW - minutes * MINUTE));
+  assert.ok(first && second && third);
+  slack.add("CISSUE", { name: "leon-702" }, [
+    { ts: first, user: OWNER, text: "start the report" },
+    { ts: second, user: OWNER, text: "include the receipts" },
+    { ts: third, user: OWNER, text: "and send it to the accountant" },
+  ]);
+  const before = gatewayFor(t, { dataDir, hold: true });
+  await before.catchUp(NOW - HOUR);
+
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "start the report"), "TTEST")
+    .catch(() => {});
+  await until(() => before.prompts.length === 1, "the first turn started");
+  for (const [at, text] of [
+    [second, "include the receipts"],
+    [third, "and send it to the accountant"],
+  ] as const) {
+    void before.gateway.handleSlackMessage(inIssue(at, text), "TTEST").catch(() => {});
+  }
+  await until(() => before.unsettled().length === 2, "two messages wait");
+
+  // The first turn ends, and the two that waited start as one turn.
+  before.release();
+  await until(() => before.prompts.length === 2, "the joined turn started");
+  assert.equal(mentioning(before.prompts.slice(1), "include the receipts"), 1);
+  assert.equal(mentioning(before.prompts.slice(1), "and send it to the accountant"), 1);
+  assert.deepEqual(before.unsettled(), []);
+
+  // The worker ends while that turn runs. The next one sends the recorded turn again, and
+  // reads neither of its messages from Slack as well.
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  assert.equal(after.gateway.status().unsettledMessagesAtBoot, 0);
+  await after.catchUp(NOW);
+  await until(() => after.prompts.length === 1, "the joined turn was sent again");
+  await after.gateway.settled();
+  await after.catchUp(NOW + MINUTE);
+  await after.gateway.settled();
+  assert.equal(after.prompts.length, 1);
+  assert.equal(mentioning(after.prompts, "include the receipts"), 1);
+  assert.equal(mentioning(after.prompts, "and send it to the accountant"), 1);
+});
+
+test("a message the worker was still working out when it ended is read again", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const sent = ts(NOW - 10 * MINUTE);
+  slack.add("DOWNER", { is_im: true }, [{ ts: sent, user: OWNER, text: "draft the reply" }]);
+  const before = gatewayFor(t, { dataDir });
+  await before.catchUp(NOW - HOUR);
+
+  // Slack does not answer the gateway's own call, so the message gets no further than that.
+  slack.hangOn("reactions.add");
+  const handling = before.gateway
+    .handleSlackMessage(dm(sent, "draft the reply"), "TTEST")
+    .catch(() => {});
+  await until(() => slack.calls.includes("reactions.add"), "the handler reached Slack");
+  assert.deepEqual(before.unsettled(), [`DOWNER:${sent}`]);
+  assert.deepEqual(before.prompts, []);
+  slack.hangOn("");
+
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.equal(after.prompts.length, 1);
+  assert.match(after.prompts[0] ?? "", /draft the reply/);
+  assert.deepEqual(after.unsettled(), []);
+
+  before.gateway.stop();
+  slack.letGo();
+  await handling;
+  assert.deepEqual(before.prompts, []);
+});
+
+test("a held message more than two hours old is listed for the owner, not acted on", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const sent = ts(NOW - 3 * HOUR);
+  slack.add("DOWNER", { is_im: true }, [{ ts: sent, user: OWNER, text: "cancel the order" }]);
+  const before = gatewayFor(t, { dataDir });
+  await before.catchUp(NOW - 5 * HOUR);
+  slack.hangOn("reactions.add");
+  const handling = before.gateway
+    .handleSlackMessage(dm(sent, "cancel the order"), "TTEST")
+    .catch(() => {});
+  await until(() => slack.calls.includes("reactions.add"), "the handler reached Slack");
+  slack.hangOn("");
+  // Reads went on for hours while it was stuck.
+  await before.catchUp(NOW - HOUR);
+
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.deepEqual(after.prompts, []);
+  const notices = slack.posts.filter((post) => post.text.includes(MISSED_NOTICE_OPENING));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]?.text ?? "", /“cancel the order”/);
+  // Listed once: it is recorded again, and a later read leaves it alone.
+  assert.deepEqual(after.seen(), [`DOWNER:${sent}`]);
+  await after.catchUp(NOW + MINUTE);
+  assert.equal(slack.posts.filter((post) => post.text.includes(MISSED_NOTICE_OPENING)).length, 1);
+
+  before.gateway.stop();
+  slack.letGo();
+  await handling;
+});
+
+test("a worker that is stopping starts no turn, and the next worker reads what waited", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  slack.add("CISSUE", { name: "leon-702" }, [
+    { ts: first, user: OWNER, text: "what is on today?" },
+    { ts: second, user: OWNER, text: "and what about tomorrow?" },
+  ]);
+  const before = gatewayFor(t, { dataDir, hold: true });
+  await before.catchUp(NOW - HOUR);
+  const one = before.gateway
+    .handleSlackMessage(inIssue(first, "what is on today?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.prompts.length === 1, "the first turn started");
+  let failure: unknown;
+  const two = before.gateway
+    .handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST")
+    .catch((err: unknown) => {
+      failure = err;
+    });
+  await until(() => before.unsettled().length === 1, "the second message waits");
+
+  before.gateway.stop();
+  before.release();
+  await Promise.race([Promise.all([one, two]), delay(2_000)]);
+  assert.equal(failure, undefined);
+  assert.equal(before.prompts.length, 1);
+
+  const after = gatewayFor(t, { dataDir });
+  assert.deepEqual(after.unsettled(), [`CISSUE:${second}`]);
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(() => mentioning(after.prompts, "and what about tomorrow?") === 1, "it was read");
+  await after.gateway.settled();
+  await after.catchUp(NOW + MINUTE);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.prompts, "and what about tomorrow?"), 1);
+});
+
+test("a message whose handling failed before its turn started is left for the next worker", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const sent = ts(NOW - 10 * MINUTE);
+  slack.add("DOWNER", { is_im: true }, [{ ts: sent, user: OWNER, text: "!orca status" }]);
+  const before = gatewayFor(t, {
+    dataDir,
+    hooks: {
+      onOrcaCommand: async () => {
+        throw new Error("the bridge is down");
+      },
+    },
+  });
+  await before.catchUp(NOW - HOUR);
+  await assert.rejects(
+    before.gateway.handleSlackMessage(dm(sent, "!orca status"), "TTEST"),
+    /the bridge is down/,
+  );
+  assert.deepEqual(before.unsettled(), [`DOWNER:${sent}`]);
+
+  const asked: string[] = [];
+  const after = gatewayFor(t, {
+    dataDir,
+    hooks: {
+      onOrcaCommand: async ({ rawArgs }) => {
+        asked.push(rawArgs);
+        return "all quiet";
+      },
+    },
+  });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.deepEqual(asked, ["status"]);
+  assert.ok(slack.posts.some((post) => post.text === "all quiet"));
+  assert.deepEqual(after.unsettled(), []);
+});
+
+test("a second delivery of a message that waits does not let it go", async (t) => {
+  slackWorkspace(t);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  const g = gatewayFor(t, { hold: true });
+  void g.gateway.handleSlackMessage(inIssue(first, "what is on today?"), "TTEST").catch(() => {});
+  await until(() => g.prompts.length === 1, "the first turn started");
+  void g.gateway
+    .handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST")
+    .catch(() => {});
+  await until(() => g.unsettled().length === 1, "the second message waits");
+
+  // Slack delivers it again, later than the gateway remembers a delivery in memory.
+  const clock = Date.now;
+  t.mock.method(Date, "now", () => clock() + 3 * MINUTE);
+  await g.gateway.handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST");
+  assert.deepEqual(g.unsettled(), [`CISSUE:${second}`]);
+  assert.equal(g.prompts.length, 1);
+});
+
+test("a message the gateway let go, and one whose turn has ended, are not read again", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const ignored = ts(NOW - 12 * MINUTE);
+  const answered = ts(NOW - 10 * MINUTE);
+  slack.add("DOWNER", { is_im: true }, [
+    { ts: ignored, user: "USTRANGER", text: "not someone the gateway answers" },
+    { ts: answered, user: OWNER, text: "remind me at five" },
+  ]);
+  const before = gatewayFor(t, { dataDir });
+  await before.catchUp(NOW - HOUR);
+  await before.gateway.handleSlackMessage(
+    { ...dm(ignored, "not someone the gateway answers"), user: "USTRANGER" },
+    "TTEST",
+  );
+  await before.gateway.handleSlackMessage(dm(answered, "remind me at five"), "TTEST");
+  await before.gateway.settled();
+  assert.equal(before.prompts.length, 1);
+  assert.deepEqual(before.unsettled(), []);
+  before.gateway.stop();
+
+  const after = gatewayFor(t, { dataDir });
+  after.gateway.start();
+  assert.equal(after.gateway.status().unsettledMessagesAtBoot, 0);
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.deepEqual(after.prompts, []);
+});
+
+test("a message that arrives as the worker stops is left for the next worker to find", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const sent = ts(NOW - 10 * MINUTE);
+  slack.add("DOWNER", { is_im: true }, [{ ts: sent, user: OWNER, text: "draft the reply" }]);
+  const before = gatewayFor(t, { dataDir });
+  await before.catchUp(NOW - HOUR);
+
+  slack.hangOn("auth.test");
+  let failure: unknown;
+  const handling = before.gateway
+    .handleSlackMessage(dm(sent, "draft the reply"), "TTEST")
+    .catch((err: unknown) => {
+      failure = err;
+    });
+  await until(() => slack.calls.includes("auth.test"), "the handler reached Slack");
+  before.gateway.stop();
+  slack.letGo();
+  await handling;
+  assert.equal(failure, undefined);
+
+  // Nothing was recorded, so the read after the start takes it as a message that never arrived.
+  const after = gatewayFor(t, { dataDir });
+  assert.deepEqual(after.seen(), []);
+  assert.deepEqual(after.unsettled(), []);
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.prompts, "draft the reply"), 1);
 });

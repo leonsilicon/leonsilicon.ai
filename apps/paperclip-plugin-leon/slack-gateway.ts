@@ -167,6 +167,11 @@ interface SlackTurnRequest {
    * ran. This turn answers them together with its own message, in one reply.
    */
   earlier?: EarlierMessage[];
+  /**
+   * The received messages this turn answers, by their keys in `unsettled_messages`. They are
+   * settled once the turn is on record. Not kept in a stored turn.
+   */
+  unsettled?: string[];
 }
 
 /** A message that waited for a turn and is answered by the turn of a later one. */
@@ -295,6 +300,7 @@ function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
       .filter(Boolean)
       .join("\n\n"),
     earlier,
+    unsettled: ordered.flatMap((request) => request.unsettled ?? []),
   };
 }
 
@@ -342,6 +348,7 @@ export class SlackGateway {
   private turnsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private mostRecentTurn: SlackTurnContext | undefined;
   private settledLostTurnsCount = 0;
+  private forgottenAtBootCount = 0;
   private readonly api: PaperclipApi;
   private readonly timing: SlackGatewayTiming;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -409,6 +416,10 @@ export class SlackGateway {
         settled_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS seen_messages (
+        message_key TEXT PRIMARY KEY,
+        seen_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS unsettled_messages (
         message_key TEXT PRIMARY KEY,
         seen_at INTEGER NOT NULL
       );
@@ -527,6 +538,7 @@ export class SlackGateway {
       consecutiveFailures: this.consecutiveFailures,
       providerLimit: this.getState("provider_limit"),
       settledLostTurnsAtBoot: this.settledLostTurnsCount,
+      unsettledMessagesAtBoot: this.forgottenAtBootCount,
       codexRelayRunning: Boolean(this.codexRelay),
     };
   }
@@ -586,6 +598,7 @@ export class SlackGateway {
     // slack_lost_turns: pick up the turns a previous worker left unfinished
     if (!this.isDisabled("slack_lost_turns")) {
       this.settleTurnsAtBoot();
+      this.forgetUnsettledMessages();
     }
     this.db.prepare("DELETE FROM seen_messages WHERE seen_at < ?").run(nowSeconds() - 14 * 86_400);
     // A new worker has a fresh plugin host, so queued messages need not wait out their backoff.
@@ -777,6 +790,53 @@ export class SlackGateway {
       .prepare("INSERT OR IGNORE INTO seen_messages(message_key, seen_at) VALUES (?, ?)")
       .run(messageKey, nowSeconds());
     return Number(result.changes) > 0;
+  }
+
+  /**
+   * A received message is only in this worker's memory until its turn is on record: while the
+   * handler works out what to do with it, and while it waits for a running turn in its
+   * conversation. It is written down for that time, so a worker that ends then does not lose it.
+   * False when another delivery of the same message already holds it.
+   */
+  private holdUnsettled(messageKey: string): boolean {
+    const result = this.db
+      .prepare("INSERT OR IGNORE INTO unsettled_messages(message_key, seen_at) VALUES (?, ?)")
+      .run(messageKey, nowSeconds());
+    return Number(result.changes) > 0;
+  }
+
+  /** The message has a turn on record, or the handler let it go: nothing is left to lose. */
+  private settle(messageKeys: string[]): void {
+    for (const key of messageKeys) {
+      this.db.prepare("DELETE FROM unsettled_messages WHERE message_key = ?").run(key);
+    }
+  }
+
+  /**
+   * What the last worker received and never settled is forgotten, as if it had not arrived: the
+   * read of Slack's history that follows a start then finds each one and handles it, or lists it
+   * for the owner when it is too old to act on. That read starts where the last one ended, so the
+   * end is moved back before the oldest of them.
+   */
+  private forgetUnsettledMessages(): void {
+    const rows = this.db.prepare("SELECT message_key FROM unsettled_messages").all() as {
+      message_key: string;
+    }[];
+    if (!rows.length) return;
+    let oldest = Number.POSITIVE_INFINITY;
+    for (const { message_key: key } of rows) {
+      this.db.prepare("DELETE FROM seen_messages WHERE message_key = ?").run(key);
+      const sentAt = tsMs(key.slice(key.lastIndexOf(":") + 1));
+      if (sentAt > 0) oldest = Math.min(oldest, sentAt);
+    }
+    this.db.prepare("DELETE FROM unsettled_messages").run();
+    const through = Number(this.getState("catch_up")?.through ?? 0);
+    if (through && oldest < through) this.setState("catch_up", { through: oldest - 1 });
+    this.forgottenAtBootCount = rows.length;
+    this.log(
+      "info",
+      `slack-gateway: reading again ${rows.length} message(s) the last worker received and had not started`,
+    );
   }
 
   /**
@@ -1177,6 +1237,19 @@ export class SlackGateway {
   }
 
   async handleSlackMessage(rawEvent: Record<string, unknown>, teamId: string): Promise<void> {
+    const held: string[] = [];
+    await this.handleSlackEvent(rawEvent, teamId, held);
+    // The handler is done with it: it was let go, or its turn has ended. A message whose handling
+    // failed before its turn was on record stays held, and so does what a stopping worker had
+    // not started: the next worker reads both again.
+    if (!this.stopped) this.settle(held);
+  }
+
+  private async handleSlackEvent(
+    rawEvent: Record<string, unknown>,
+    teamId: string,
+    held: string[],
+  ): Promise<void> {
     const id = await this.slack.authTest().catch(() => ({
       userId: "",
       botId: "",
@@ -1226,8 +1299,18 @@ export class SlackGateway {
     for (const [k, t] of this.recentInbound) {
       if (now - t > UNSEEN_KEEP_MS) this.recentInbound.delete(k);
     }
+    // A worker that stopped while this waited records nothing: the next one finds the message
+    // in Slack's history, as one that never arrived.
+    if (this.stopped) return;
     // Slack redelivers an event it saw no acknowledgement for, which a restart can cause.
-    if (!this.firstSighting(dedupKey)) return;
+    // It is held before it counts as seen: a worker that ends between the two leaves a message
+    // the next one reads again, not one that is seen and nowhere else.
+    const holding = this.holdUnsettled(dedupKey);
+    if (!this.firstSighting(dedupKey)) {
+      if (holding) this.settle([dedupKey]);
+      return;
+    }
+    held.push(dedupKey);
 
     // 2. Capture replies in tracked agent threads (Codex, Muse, Orca) before mention/bot filters
     const reply = extractThreadReply(event, team);
@@ -1453,9 +1536,13 @@ export class SlackGateway {
       replyFlat,
       reportRoute,
       trackReaction,
+      unsettled: [dedupKey],
     });
     this.waitingTurns.set(convKey, waiting);
     await this.enqueueTurn(convKey, async () => {
+      // A worker that is stopping starts no turn. What waits stays unsettled, and the next
+      // worker reads it again.
+      if (this.stopped) return;
       const request = this.takeWaitingTurn(convKey);
       if (request) await this.executePaperclipTurn(request);
     });
@@ -1594,11 +1681,16 @@ export class SlackGateway {
     if (resume) {
       this.setTurn(turnId, { status: "running", next_check_at: null });
     } else {
+      // The keys are for this worker only, not part of the stored turn.
+      const unsettled = request.unsettled ?? [];
+      delete request.unsettled;
       this.db
         .prepare(
           "INSERT OR REPLACE INTO active_turns(turn_id, conv_key, channel, ts, started_at, status, payload, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)",
         )
         .run(turnId, convKey, channel, ts, nowSeconds(), JSON.stringify(request), nowSeconds());
+      // From here the turn's row is what a later worker goes by.
+      this.settle(unsettled);
     }
     this.activeTurnChats.set(channel, Date.now());
     this.mostRecentTurn = turnContext;
