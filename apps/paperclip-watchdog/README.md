@@ -258,3 +258,30 @@ PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdo
 Without `--start` it replaces the code (`watchdog.py`, `backup.py` and `end-leftover`). With it, it also writes the settings file, the outside monitor's address and token (which needs Infisical access in the root `.env`) and the systemd units, creates the API key when the host has none, starts the two timers, and sets up the host (above) and its security updates. It restarts no daemon: a changed drop-in takes effect at the daemon's next start.
 
 The Worker deploys on a push to `main`, like the other Workers. Its token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in Infisical's `/paperclip-watchdog`, is shared with the host: after changing it, deploy the Worker and run the host script with `--start`.
+
+## Backup model provider
+
+The agent runs Codex on its responsible user's default OpenAI connection in Paperclip, which is Leon's ChatGPT subscription. When the subscription's allowance runs out, every run fails until it resets, sometimes days later. So Leon has a second OpenAI connection in Paperclip, "OpenAI API key (backup)" (personal, added 2026-12-08). It holds the API key from Infisical `/gmail-feed` `OPENAI_API_KEY`, which feed screening also uses, and is billed per token. [`src/provider_failover.py`](src/provider_failover.py) on the host switches between the two:
+
+- Every two minutes it asks Paperclip whether the subscription can run the agent (`GET /api/companies/<id>/ai-connections/<id>/usage`, Paperclip's own probe of the ChatGPT allowance).
+- While the allowance is used up with no credits, or the subscription is signed out, it makes the API key Leon's default (`PUT /api/companies/<id>/ai-connections/default`). Once the allowance is back, it makes the subscription the default again. Each run takes the default when it starts, so nothing restarts. A switch needs two checks in a row that call for it.
+- After a switch to the key it starts one heartbeat of the agent. Paperclip holds the agent's new work for up to a day after a run hit the limit, unless a later run succeeded, and that heartbeat is the run that succeeds. Slack turns that already wait for a retry run at their retry time, within the hour.
+- It stops using the key once Paperclip's estimate of the key's cost this month (`GET /api/companies/<id>/costs/by-biller`, biller `openai`) reaches `failoverMonthlyCapUsd`, $50 by default. The agent then waits for the reset, as it did before.
+- Leon gets a Slack message at each switch, with the reset time and the month's cost so far. He also gets one when the agent has to wait because the cap is reached or the key's connection is broken.
+
+It leaves Leon's default alone when that is a third connection, when the watchdog is paused, and when `"failover": "off"` is in `/etc/paperclip-watchdog/config.json`. The same file takes `failoverMonthlyCapUsd`, and `failoverPrimaryGrant` and `failoverBackupGrant` for when Leon has more than one OpenAI subscription or key. It writes what is in use to `/var/lib/paperclip-watchdog/provider-failover.json` (`active`: `primary` or `backup`, `since`), which `watchdog.py` reads to word its message about the allowance.
+
+The model can differ. The agent's config names none, and Codex picks its own default: `gpt-6.1-terra` on the subscription, `gpt-6.1-sol` with the key. Paperclip estimated the first run on the key at $0.05 (26,000 tokens, no cache). The agent's use in the first week of December would have come to about $2–4 a day at that rate, most of it the email feed.
+
+| Piece    | Where                                                                                                                      |
+| -------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Code     | `/opt/paperclip-watchdog/provider_failover.py`, beside `watchdog.py`, whose helpers it imports                             |
+| Schedule | systemd `paperclip-provider-failover.timer`, every two minutes, runs `paperclip-provider-failover.service`                 |
+| State    | `/var/lib/paperclip-watchdog/provider-failover.json`: what is in use since when, a switch being confirmed, unsent messages |
+| Log      | `journalctl -u paperclip-provider-failover`: one line per switch and per message, nothing for a check that changes nothing |
+
+```sh
+python3 /opt/paperclip-watchdog/provider_failover.py --status  # what a check sees and would do; switches nothing
+```
+
+The deploy script copies it with the rest of the code, and installs and starts its timer with `--start`. To change the key, replace it in Paperclip → Connections and in Infisical.

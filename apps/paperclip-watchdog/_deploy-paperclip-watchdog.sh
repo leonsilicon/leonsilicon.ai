@@ -256,5 +256,38 @@ systemctl enable -q --now apt-daily.timer apt-daily-upgrade.timer
 APT
 fi
 
+# The backup model provider (src/provider_failover.py; README, "Backup model provider"): its code
+# every time, its units with --start. It imports watchdog.py, copied above.
+echo "provider failover → $app/provider_failover.py"
+vps "umask 022 && cat > $app/provider_failover.py.new && python3 -m py_compile $app/provider_failover.py.new && mv $app/provider_failover.py.new $app/provider_failover.py && rm -rf $app/__pycache__" <"$here/src/provider_failover.py"
+if [ -n "$start" ]; then
+  vps "cat > /etc/systemd/system/paperclip-provider-failover.service" <<UNIT
+[Unit]
+Description=Paperclip provider failover: one check of the ChatGPT allowance, switching the agent to its backup OpenAI API key and back
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $app/provider_failover.py
+TimeoutStartSec=180
+# It prints only when it switches or reports something. The start and finish of each run are not kept.
+SyslogLevel=notice
+LogLevelMax=notice
+UNIT
+  vps "cat > /etc/systemd/system/paperclip-provider-failover.timer" <<'UNIT'
+[Unit]
+Description=Paperclip provider failover, every two minutes
+
+[Timer]
+OnCalendar=*:0/2:45
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  vps "systemctl daemon-reload && systemctl enable -q --now paperclip-provider-failover.timer"
+fi
+vps "python3 $app/provider_failover.py --status >/dev/null && systemctl is-active paperclip-provider-failover.timer"
+
 echo "check"
 vps "python3 $app/watchdog.py --status && systemctl is-active paperclip-watchdog.timer paperclip-backup.timer"
