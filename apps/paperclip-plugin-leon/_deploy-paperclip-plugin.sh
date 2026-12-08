@@ -38,7 +38,8 @@ done
 c=$PAPERCLIP_CONTAINER
 data=/paperclip/leon-plugin
 incoming=$data/plugin-installs/incoming
-vps() { ssh "${ssh_opts[@]}" "$PAPERCLIP_SSH" "$@"; }
+# macOS's bash 3.2 calls an empty array unset: expand it only when it has options.
+vps() { ssh ${ssh_opts[@]+"${ssh_opts[@]}"} "$PAPERCLIP_SSH" "$@"; }
 # Runs a shell command in the container as node (Paperclip's user). Reads stdin.
 in_container() { vps "docker exec -i -u node $c sh -c $(printf '%q' "$1")"; }
 

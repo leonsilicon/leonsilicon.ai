@@ -48,6 +48,14 @@ const (
 	// silent through reachTries checks, reachPause apart, which outlasts a freeze.
 	reachTries = 6
 	reachPause = 6 * time.Second
+	// upgradeEveryMS: how often a box that runs the installed broker is asked for its build again.
+	upgradeEveryMS = 10 * 60_000
+	// upgradeTries: how often a box that keeps running another broker than the installed one is sent
+	// the setup for it, an hour apart.
+	upgradeTries = 3
+	// buildMarker is in a broker.mjs that names its build in /health. An older one never will, and
+	// sending its setup again would change nothing.
+	buildMarker = "build: BUILD"
 	// commandTimeout bounds one git or tailscale command, and one call to the Tailscale API.
 	commandTimeout = 20 * time.Second
 	commandOutput  = 4 << 20
@@ -62,6 +70,7 @@ const (
 var (
 	contentLength = regexp.MustCompile(`(?i)\r\ncontent-length:\s*(\d+)`)
 	healthyStatus = regexp.MustCompile(`^HTTP/1\.[01] 200`)
+	healthBuild   = regexp.MustCompile(`"build":"([0-9a-f]{12})"`)
 	fullCommit    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
@@ -128,6 +137,8 @@ type release struct {
 	commit string
 	up     string
 	broker string
+	// namesBuild: this broker.mjs reports the start of its sha256 as `build` in /health.
+	namesBuild bool
 }
 
 // setupCommand is the setup a bot runs in its terminal: download the pinned box files, check them,
@@ -146,6 +157,16 @@ func setupCommand(pinned release, token, joinKey string) string {
 		"umask 077; printf %s '" + token + "' > ../token" + key,
 		"bash up.sh",
 		"SETUP",
+	}, "\n")
+}
+
+// upgradeMessage is the parent bot's message when the box runs another broker than the installed one.
+func upgradeMessage(command string) string {
+	return strings.Join([]string{
+		"Run this in your own cloud computer's terminal and reply with only its last five lines. It updates my browser service in /workspace/hermes-browsers to its current version. Don't print the token or key files.",
+		"```bash",
+		command,
+		"```",
 	}, "\n")
 }
 
@@ -277,8 +298,21 @@ func runNC(ctx context.Context, settings *boxSettings, request string, timeout t
 }
 
 func boxHealthy(ctx context.Context, settings *boxSettings, deps boxDeps) bool {
+	ok, _ := boxAnswer(ctx, settings, deps)
+	return ok
+}
+
+// boxAnswer is whether the broker answers, and the build it names: empty from a broker older than
+// 1.2.0.
+func boxAnswer(ctx context.Context, settings *boxSettings, deps boxDeps) (ok bool, build string) {
 	answer := deps.nc(ctx, settings, healthRequest, healthTimeout)
-	return healthyStatus.MatchString(answer) && strings.Contains(answer, `"ok":true`)
+	if !healthyStatus.MatchString(answer) || !strings.Contains(answer, `"ok":true`) {
+		return false, ""
+	}
+	if named := healthBuild.FindStringSubmatch(answer); named != nil {
+		build = named[1]
+	}
+	return true, build
 }
 
 // boxOnline says whether the box is on the tailnet: known and not online means a fresh join key is
@@ -343,6 +377,9 @@ func installedRelease(ctx context.Context, settings *boxSettings, deps boxDeps) 
 		}
 		sum := sha256.Sum256(data)
 		*file.sum = hex.EncodeToString(sum[:])
+		if file.name == "broker.mjs" {
+			pinned.namesBuild = bytes.Contains(data, []byte(buildMarker))
+		}
 	}
 	return pinned, nil
 }
@@ -412,6 +449,9 @@ type keeperState struct {
 	Failures *int   `json:"failures,omitempty"`
 	Result   string `json:"result,omitempty"`
 	Detail   string `json:"detail,omitempty"`
+	// UpgradeBuild is the broker build the box was last sent the setup for, UpgradeTries how often.
+	UpgradeBuild string `json:"upgradeBuild,omitempty"`
+	UpgradeTries int    `json:"upgradeTries,omitempty"`
 }
 
 // repairStatus is repair-status.json: what the plugin tells Hermes when its browser can't reach the
@@ -424,8 +464,9 @@ type repairStatus struct {
 }
 
 type boxHealth struct {
-	at int64
-	ok bool
+	at    int64
+	ok    bool
+	build string
 }
 
 // reachable asks the broker until it answers, waking the box between checks: a check that meets a
@@ -472,6 +513,8 @@ type boxKeeper struct {
 	mu     sync.Mutex
 	state  keeperState
 	health *boxHealth
+	// currentAt is when the box last named the installed broker's build.
+	currentAt int64
 }
 
 func newBoxKeeper(stateFile string, log logFunc, settings func() *boxSettings, deps boxDeps) *boxKeeper {
@@ -531,7 +574,7 @@ func (k *boxKeeper) healthy(ctx context.Context, settings *boxSettings, fresh bo
 		return cached.ok
 	}
 	checked := &boxHealth{at: k.deps.now()}
-	checked.ok = boxHealthy(ctx, settings, k.deps)
+	checked.ok, checked.build = boxAnswer(ctx, settings, k.deps)
 	k.mu.Lock()
 	k.health = checked
 	k.mu.Unlock()
@@ -628,6 +671,16 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 		k.log(event, map[string]any{"failures": failures})
 	}
 
+	if err := k.repairOnRequest(ctx, settings, send); err != nil {
+		return err
+	}
+	return k.upgrade(ctx, settings, send)
+}
+
+// repairOnRequest sends the setup to the parent bot when the plugin asked for a repair and the box
+// stays silent.
+func (k *boxKeeper) repairOnRequest(ctx context.Context, settings *boxSettings, send func(ctx context.Context, bot, text string) error) error {
+	now := k.deps.now()
 	requestFile := filepath.Join(settings.shared, "repair-request.json")
 	data, err := k.deps.readFile(requestFile)
 	if err != nil {
@@ -686,6 +739,66 @@ func (k *boxKeeper) tick(ctx context.Context, send func(ctx context.Context, bot
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	return k.save(settings)
+}
+
+// upgrade sends the setup when the box answers with another broker than the installed plugin's:
+// up.sh replaces a running broker whose build differs from its broker.mjs. Nothing else brings a
+// new broker.mjs into the box while the old one keeps answering.
+func (k *boxKeeper) upgrade(ctx context.Context, settings *boxSettings, send func(ctx context.Context, bot, text string) error) error {
+	now := k.deps.now()
+	k.mu.Lock()
+	state, currentAt := k.state, k.currentAt
+	k.mu.Unlock()
+	if currentAt != 0 && now-currentAt < upgradeEveryMS {
+		return nil
+	}
+	// One message to the bot at a time, and an hour between two, as for repairs.
+	if state.VerifyAt != 0 || (state.RepairAt != 0 && now-state.RepairAt < repairEveryMS) || (state.RetryAt != 0 && now < state.RetryAt) {
+		return nil
+	}
+	pinned, err := installedRelease(ctx, settings, k.deps)
+	if err != nil || !pinned.namesBuild {
+		return nil
+	}
+	want := pinned.broker[:12]
+	if state.UpgradeBuild == want && state.UpgradeTries >= upgradeTries {
+		return nil
+	}
+	// A silent box is the repair's business, and its setup brings the installed broker too.
+	if !k.healthy(ctx, settings, true) {
+		return nil
+	}
+	k.mu.Lock()
+	running := k.health.build
+	if running == want {
+		k.currentAt = now
+	}
+	k.mu.Unlock()
+	if running == want {
+		return nil
+	}
+	command, err := k.command(ctx, settings)
+	if err == nil {
+		err = send(ctx, repairBot, upgradeMessage(command))
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err != nil {
+		k.state.RetryAt = now + retryAfterMS
+		k.log("grok_box_upgrade_error", map[string]any{"message": utf16Prefix(err.Error(), 300)})
+		return k.save(settings)
+	}
+	if k.state.UpgradeBuild != want {
+		k.state.UpgradeBuild, k.state.UpgradeTries = want, 0
+	}
+	k.state.UpgradeTries++
+	k.state.RepairAt = now
+	k.state.VerifyAt = now + verifyAfterMS
+	k.state.RetryAt = 0
+	k.state.Result = "sent"
+	k.state.Detail = ""
+	k.log("grok_box_upgrade_sent", map[string]any{"bot": repairBot, "running": running, "installed": want, "try": k.state.UpgradeTries})
 	return k.save(settings)
 }
 

@@ -73,6 +73,9 @@ type boxWorld struct {
 	// pauses counts the waits between checks of a silent box, which thaws at the thawsAfter-th.
 	pauses     int
 	thawsAfter int
+	// brokerFile is the installed plugin's broker.mjs when set, and build what the box's broker names.
+	brokerFile string
+	build      string
 	head       string
 	keys       int
 	now        int64
@@ -138,6 +141,9 @@ func newBoxWorld(t *testing.T) *boxWorld {
 		nc: func(context.Context, *boxSettings, string, time.Duration) string {
 			w.mu.Lock()
 			defer w.mu.Unlock()
+			if w.healthy && w.build != "" {
+				return "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"version\":\"1.2.0\",\"build\":\"" + w.build + "\",\"running\":0}"
+			}
 			if w.healthy {
 				return "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"
 			}
@@ -156,6 +162,12 @@ func newBoxWorld(t *testing.T) *boxWorld {
 		client:       api.Client(),
 		tailscaleAPI: api.URL,
 		readFile: func(path string) ([]byte, error) {
+			w.mu.Lock()
+			installed := w.brokerFile
+			w.mu.Unlock()
+			if installed != "" && filepath.Base(path) == "broker.mjs" {
+				return []byte(installed), nil
+			}
 			if content, held := files[path]; held {
 				return []byte(content), nil
 			}
@@ -666,6 +678,86 @@ func TestAFrozenBoxIsNotDownAndGetsNoSetupNoRepairAndNoFailedVerdict(t *testing.
 	}
 	mustEqual(t, w.keeper.state.Result, "ok")
 	mustEqual(t, *w.keeper.state.Failures, 0)
+}
+
+func TestABoxRunningAnotherBrokerThanTheInstalledOneIsSentItsSetupAtMostThreeTimes(t *testing.T) {
+	w := newBoxWorld(t)
+	ctx := context.Background()
+	var sent []string
+	send := func(_ context.Context, bot, text string) error {
+		sent = append(sent, bot+": "+text)
+		return nil
+	}
+	installed := "export const VERSION = \"1.2.0\";\njson(response, 200, { ok: true, build: BUILD });\n"
+	sum := sha256.Sum256([]byte(installed))
+	want := hex.EncodeToString(sum[:])[:12]
+	tick := func() {
+		t.Helper()
+		if err := w.keeper.tick(ctx, send); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The installed broker.mjs is one that never names its build: nothing to compare.
+	w.set(func() { w.healthy = true })
+	tick()
+	mustEqual(t, len(sent), 0)
+
+	// The box still runs the broker from before 1.2.0, which names none.
+	w.set(func() { w.brokerFile = installed })
+	tick()
+	mustEqual(t, len(sent), 1)
+	mustMatch(t, sent[0], `^Grok Bot: Run this in your own cloud computer's terminal`)
+	mustContain(t, sent[0], "It updates my browser service")
+	mustContain(t, sent[0], boxCommit)
+	mustEqual(t, w.keeper.state.Result, "sent")
+	mustEqual(t, w.keeper.state.UpgradeBuild, want)
+
+	// Nothing more while that one is checked, nor within the hour.
+	tick()
+	w.advance(6 * time.Minute)
+	tick()
+	mustEqual(t, w.keeper.state.Result, "ok")
+	w.advance(30 * time.Minute)
+	tick()
+	mustEqual(t, len(sent), 1)
+
+	// Still the old broker an hour on: twice more, then the keeper stops asking.
+	for range 5 {
+		w.advance(61 * time.Minute)
+		tick()
+		w.advance(6 * time.Minute)
+		tick()
+	}
+	mustEqual(t, len(sent), upgradeTries)
+	mustEqual(t, w.keeper.state.UpgradeTries, upgradeTries)
+
+	// A frozen box is not asked, and one that names the installed build needs nothing.
+	fresh := newBoxWorld(t)
+	fresh.set(func() { fresh.brokerFile, fresh.healthy = installed, false })
+	if err := fresh.keeper.tick(ctx, send); err != nil {
+		t.Fatal(err)
+	}
+	fresh.set(func() { fresh.healthy, fresh.build = true, want })
+	if err := fresh.keeper.tick(ctx, send); err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, len(sent), upgradeTries)
+	mustEqual(t, fresh.keeper.state.UpgradeBuild, "")
+
+	// A bot that can't take the message now is asked again in a few minutes.
+	busy := newBoxWorld(t)
+	busy.set(func() { busy.brokerFile, busy.healthy, busy.build = installed, true, "000000000000" })
+	refused := 0
+	refuse := func(context.Context, string, string) error { refused++; return errors.New("Grok Bot is busy") }
+	for range 3 {
+		if err := busy.keeper.tick(ctx, refuse); err != nil {
+			t.Fatal(err)
+		}
+		busy.advance(3 * time.Minute)
+	}
+	mustEqual(t, refused, 2)
+	mustEqual(t, busy.keeper.state.UpgradeTries, 0)
 }
 
 func TestABoxSilentThroughEveryCheckIsDown(t *testing.T) {
