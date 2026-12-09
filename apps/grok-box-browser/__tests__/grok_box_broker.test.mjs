@@ -664,6 +664,8 @@ test("an action that had sent something to a site is not carried out again, nor 
     epoch,
   });
   assert.equal(again.outcome.ok, true);
+  // Said to a caller that asks by itself, for the agent's next action.
+  assert.equal(again.outcome.held, true);
   assert.match(
     again.outcome.notice,
     /^The cloud computer came back from a pause as it was a few seconds earlier\. Your press before the pause had sent data to a site \(POST a\.example\), so it was not carried out again: the page is as it was before that press, and the site may already have what it sent\. Take a snapshot and check whether it went through\. Repeat it only if it did not\.$/,
@@ -691,6 +693,33 @@ test("an action that cannot be carried out again is said, and the next one waits
     next.outcome.error,
     /^The cloud computer came back from a pause .*\(navigate\)\. It has been carried out again\..* An earlier click could not be carried out again \(The element cannot be clicked\. Take a fresh snapshot\.\) Take a snapshot to see where the page is\.$/,
   );
+
+  // What followed the action that failed is not carried out either, then or with a later action:
+  // it was meant for a page that is not there.
+  const after = [
+    { id: "action-0005", action: { action: "click", tab_id: "tab-1", selector: "#go" } },
+    { id: "action-0006", action: { action: "type", tab_id: "tab-1", selector: "#q", text: "x" } },
+    { id: "action-0007", action: { action: "snapshot" }, sum: SAME },
+    { id: "action-0008", action: { action: "press", key: "Enter" } },
+  ];
+  const stopped = await send({ id: "action-0009", action: { action: "tabs" }, after, epoch });
+  assert.match(
+    stopped.outcome.error,
+    /^The cloud computer came back from a pause as it was a few seconds earlier\. An earlier click could not be carried out again \(The element cannot be clicked\. Take a fresh snapshot\.\) Nor was what followed it \(type, press\)\. Take a snapshot to see where the page is\.$/,
+  );
+  assert.deepEqual(ran.slice(4), ["click#go"]);
+  const look = await send({ id: "action-0010", action: { action: "snapshot" }, after, epoch });
+  assert.deepEqual(look.outcome.notice, undefined);
+  assert.deepEqual(ran.slice(5), ["snapshot"]);
+  // Nor are the refs of the snapshot that followed it used.
+  const stale = await send({
+    id: "action-0011",
+    action: { action: "type", tab_id: "tab-1", ref: 7, text: "x" },
+    after,
+    epoch,
+    from: "action-0007",
+  });
+  assert.match(stale.outcome.error, new RegExp(`^${STALE.source}$`));
 });
 
 test("only what this process answered and no longer knows is carried out again", async () => {

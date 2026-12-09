@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.9.1";
+export const VERSION = "1.9.2";
 /** The start of this file's sha256. up.sh compares it with /health to restart an older broker. */
 export const BUILD = (() => {
   try {
@@ -1616,6 +1616,7 @@ export function createBroker(config, deps = {}) {
       // says so, once.
       let lost = false;
       let held = null;
+      let failed = null;
       const redone = [];
       try {
         await open(task);
@@ -1645,15 +1646,17 @@ export function createBroker(config, deps = {}) {
           jobs.set(`${task}/${earlier.id}`, again);
           finished.set(`${task}/${earlier.id}`, now());
           const kind = earlier.action.action;
-          // An action that sent something to a site is not carried out a second time, and
-          // nothing after it can be: the page it acted on is not there.
-          if (held || (CHANGES.has(kind) && earlier.sent.length)) {
+          // An action that sent something to a site is not carried out a second time. Nothing
+          // after it can be, nor after one that could not be carried out again: the page it
+          // acted on is not there. It is known from here on, so no later action brings it back.
+          const stopped = held ?? failed;
+          if (stopped || (CHANGES.has(kind) && earlier.sent.length)) {
             again.outcome = {
               ok: false,
               error: "This action was undone by a pause of the cloud computer.",
             };
-            if (!held) held = { action: kind, sent: earlier.sent, rest: [] };
-            else if (CHANGES.has(kind)) held.rest.push(kind);
+            if (!stopped) held = { action: kind, sent: earlier.sent, rest: [] };
+            else if (CHANGES.has(kind)) stopped.rest.push(kind);
             // A snapshot of a page that is not there: its refs are not to be used.
             else if (kind === "snapshot") misfit.set(`${task}/${earlier.id}`, now());
             continue;
@@ -1685,17 +1688,23 @@ export function createBroker(config, deps = {}) {
               }).catch(() => {});
           } catch (error) {
             again.outcome = { ok: false, error: String(error?.message ?? error) };
-            log("warn", "the computer went back, and an action could not be carried out again", {
-              task,
-              redone,
-              failed: kind,
-              error: redact(again.outcome.error).slice(0, 300),
-            });
-            throw new Error(
-              `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${kind} could not be carried out again (${again.outcome.error}) Take a snapshot to see where the page is.`,
-              { cause: "went back" },
-            );
+            failed = { action: kind, error: again.outcome.error, rest: [] };
           }
+        }
+        if (failed) {
+          log("warn", "the computer went back, and an action could not be carried out again", {
+            task,
+            redone,
+            failed: failed.action,
+            notRedone: failed.rest,
+            error: redact(failed.error).slice(0, 300),
+          });
+          throw new Error(
+            `${redone.length ? `${wentBack(redone)} ` : "The cloud computer came back from a pause as it was a few seconds earlier. "}An earlier ${failed.action} could not be carried out again (${failed.error})${
+              failed.rest.length ? ` Nor was what followed it (${failed.rest.join(", ")}).` : ""
+            } Take a snapshot to see where the page is.`,
+            { cause: "went back" },
+          );
         }
         if (undone.length)
           log("warn", "the computer went back: earlier actions carried out again", {
@@ -1726,7 +1735,7 @@ export function createBroker(config, deps = {}) {
           ...(lost
             ? { notice: LOST }
             : held
-              ? { notice: heldBack(redone, held) }
+              ? { notice: heldBack(redone, held), held: true }
               : redone.length
                 ? { notice: wentBack(redone) }
                 : {}),
