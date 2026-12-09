@@ -674,6 +674,7 @@ async function nextWorkerStartsLate(
       ALTER TABLE active_turns DROP COLUMN start_asked_at;
       ALTER TABLE active_turns DROP COLUMN post_began_at;
       ALTER TABLE active_turns DROP COLUMN dm_began_at;
+      ALTER TABLE active_turns DROP COLUMN dm_delivered;
       DROP TABLE owed_marks;
       DROP TABLE own_posts;
       DELETE FROM gateway_state WHERE key = 'markers_kept';

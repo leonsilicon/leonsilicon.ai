@@ -163,7 +163,13 @@ test(
     }
     assert.equal(after.tables.slack_sessions?.rows, before.tables.slack_sessions?.rows);
     // What this build keeps on record that the build of 2026-12-09 (3401e72) did not.
-    for (const column of ["start_asked_at", "post_began_at", "dm_began_at", "redirect_asked"]) {
+    for (const column of [
+      "start_asked_at",
+      "post_began_at",
+      "dm_began_at",
+      "dm_delivered",
+      "redirect_asked",
+    ]) {
       assert.ok(after.tables.active_turns?.columns.includes(column), `no active_turns.${column}`);
     }
     for (const name of ["owed_marks", "own_posts", "unsettled_messages", "gateway_state"]) {
