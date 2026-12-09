@@ -654,6 +654,53 @@ test("every browser action names the task's last answered ones, for a box that c
   ]);
 });
 
+test("a task's last action is confirmed by the plugin itself, and what the box says then reaches the agent", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  type Sent = { id: string; action: { action: string }; after?: { id: string }[]; epoch?: string };
+  const sent: Sent[] = [];
+  const wentBack =
+    "The cloud computer came back from a pause as it was a few seconds earlier, before your last action (click). It has been carried out again.";
+  const broker = await listenLocal(async (request) => {
+    const body = (await request.json()) as Sent;
+    sent.push(body);
+    // The box came back without the click: asked about it, it carries it out again and says so.
+    const redone = body.action.action === "tabs" && body.after?.length === 2;
+    return Response.json({
+      state: "done",
+      outcome: { ok: true, ...(redone ? { notice: wentBack } : {}) },
+      epoch: "0123456789ab",
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, confirmAfterMs: 60 });
+  t.after(() => box.stop());
+  const scope = { task: "leon-813" };
+
+  // Two actions in a row: only the last is followed by a question, which names both.
+  await box.act({ action: "navigate", url: "https://example.com" }, scope);
+  await box.act({ action: "click", tab_id: "t", selector: "#send" }, scope);
+  assert.equal(sent.length, 2);
+  await delay(250);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[2]!.action, { action: "tabs" });
+  assert.deepEqual(
+    sent[2]!.after?.map((earlier) => earlier.id),
+    [sent[0]!.id, sent[1]!.id],
+  );
+  assert.equal(sent[2]!.epoch, "0123456789ab");
+  // The agent's next action, whenever it comes, carries what the box said, once.
+  const next = await box.act({ action: "snapshot" }, scope);
+  assert.equal(next.notice, wentBack);
+  assert.equal((await box.act({ action: "snapshot" }, scope)).notice, undefined);
+  // What only reads the page is followed by no question.
+  await delay(250);
+  assert.equal(sent.length, 5);
+});
+
 test("Paperclip asks local beeperd for a Grok box repair when opening a session fails", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));

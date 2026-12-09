@@ -55,6 +55,14 @@ const UNDONE_WINDOW_MS = 15_000;
 /** The broker knows an answered action's id for twelve hours. Older ones are not named. */
 const ANSWERED_KEEP_MS = 6 * 3_600_000;
 
+// An undone action is carried out again when the task's next action names it. A task's last
+// action has no next one (the click that sends the form), so the plugin asks by itself once the
+// hibernation that could have undone it is over: the sandbox stops within ten seconds of its
+// snapshot and, while the browser is in use, is woken at once.
+const CONFIRM_AFTER_MS = 25_000;
+/** How long a confirmation keeps asking a box that does not answer. */
+const CONFIRM_FOR_MS = 150_000;
+
 /** A task's last answered actions that changed something, and the broker process that answered. */
 interface Answered {
   epoch: string;
@@ -129,6 +137,11 @@ export class GrokBoxBrowserService {
   /** Per task: the actions sent whose results no call has returned yet. */
   private jobs = new Map<string, Job[]>();
   private answered = new Map<string, Answered>();
+  private confirmations = new Map<string, ReturnType<typeof setTimeout>>();
+  /** What the box said to a confirmation, kept for the agent: said with the task's next action. */
+  private notices = new Map<string, string>();
+  /** Null until the service runs: one that was only constructed asks nothing by itself. */
+  private confirmAfterMs: number | null;
   private readonly repairAfterMs: number;
   private readonly callMs: number;
   private readonly inUseMs: number;
@@ -147,12 +160,15 @@ export class GrokBoxBrowserService {
     callMs?: number;
     /** For tests: how long after its last use the browser counts as in use. */
     inUseMs?: number;
+    /** For tests: how long after an answered action the box is asked whether it still has it. */
+    confirmAfterMs?: number;
   }) {
     this.config = opts.config;
     this.log = opts.log;
     this.repairAfterMs = opts.repairAfterMs ?? REPAIR_AFTER_MS;
     this.callMs = opts.callMs ?? BROWSER_TOOL_TIMEOUT_MS;
     this.inUseMs = opts.inUseMs ?? IN_USE_MS;
+    this.confirmAfterMs = opts.confirmAfterMs ?? null;
     this.sharedDir = path.join(opts.config.dataDir, "grok-box-browser");
     if (!this.config.beeperRemote) mkdirSync(this.sharedDir, { recursive: true, mode: 0o700 });
   }
@@ -160,6 +176,7 @@ export class GrokBoxBrowserService {
   start(): void {
     if (!this.config.grokBoxToken) return;
     this.startForwarder();
+    this.confirmAfterMs ??= CONFIRM_AFTER_MS;
     this.keepaliveTimer = setInterval(() => this.tend(), WAKE_EVERY_MS);
     this.retireTimer = setInterval(() => {
       void this.retireCompletedLinearIssues();
@@ -170,6 +187,8 @@ export class GrokBoxBrowserService {
     this.stopped = true;
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
     if (this.retireTimer) clearInterval(this.retireTimer);
+    for (const timer of this.confirmations.values()) clearTimeout(timer);
+    this.confirmations.clear();
     if (this.server) {
       this.server.close();
       this.server = null;
@@ -490,6 +509,67 @@ export class GrokBoxBrowserService {
     const actions = known?.epoch === epoch ? known.actions : [];
     actions.push({ id: job.id, action, at: Date.now() });
     this.answered.set(task, { epoch, actions: actions.slice(-8) });
+    clearTimeout(this.confirmations.get(task));
+    if (this.confirmAfterMs === null || this.stopped) return;
+    const timer = setTimeout(() => {
+      this.confirmations.delete(task);
+      void this.confirm(task);
+    }, this.confirmAfterMs);
+    timer.unref();
+    this.confirmations.set(task, timer);
+  }
+
+  /**
+   * Asks the box, with an action that changes nothing, whether it still has the task's last
+   * answered actions. A box that came back without them carries them out again on being asked.
+   */
+  private async confirm(task: string): Promise<void> {
+    const follows = this.followed(task);
+    const last = follows.after?.at(-1)?.id;
+    const id = randomUUID();
+    const until = Date.now() + CONFIRM_FOR_MS;
+    while (last && !this.stopped && Date.now() < until) {
+      // A later action of the task has named them since, or the task's browser is given up.
+      if (this.answered.get(task)?.actions.at(-1)?.id !== last || !this.activeTasks.has(task))
+        return;
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions/${encodeURIComponent(task)}/actions`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${this.config.grokBoxToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              id,
+              action: { action: "tabs" },
+              wait_ms: ACTION_WAIT_MS,
+              ...follows,
+            }),
+            redirect: "error",
+            signal: AbortSignal.timeout(ACTION_WAIT_MS + ACTION_ANSWER_MS),
+          },
+        );
+        const body = (await res.json()) as {
+          state?: string;
+          outcome?: { ok?: boolean; notice?: unknown; error?: unknown };
+        } | null;
+        if (!res.ok) return;
+        if (body?.state === "done") {
+          // Said once by the box, and here to nobody: the agent hears it with its next action.
+          const said = body.outcome?.notice ?? (body.outcome?.ok ? undefined : body.outcome?.error);
+          if (typeof said === "string" && said) {
+            this.notices.set(task, said);
+            this.log("warn", `grok-box-browser: ${task}: ${said.slice(0, 160)}`);
+          }
+          return;
+        }
+      } catch {
+        // Frozen or thawing: ask again.
+      }
+      await delay(2_000);
+    }
   }
 
   private forget(task: string, job: Job): void {
@@ -554,6 +634,11 @@ export class GrokBoxBrowserService {
           this.activeTasks.add(task);
           const { ok, ...rest } = body.outcome;
           if (ok === true) this.remember(task, job, input, body.epoch);
+          const said = this.notices.get(task);
+          if (said) {
+            this.notices.delete(task);
+            rest.notice = typeof rest.notice === "string" ? `${said} ${rest.notice}` : said;
+          }
           return { ok: ok === true, task, ...rest };
         }
         if (res.ok && body?.state === "running") {
