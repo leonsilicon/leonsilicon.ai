@@ -425,8 +425,10 @@ test("an action runs once however often it is sent, and its result waits to be c
     send({ id: "action-0001", action, wait_ms: 30 }),
     send({ id: "action-0001", action, wait_ms: 30 }),
   ]);
-  assert.deepEqual(first.body, { state: "running" });
-  assert.deepEqual(second.body, { state: "running" });
+  const { epoch } = first.body;
+  assert.match(epoch, /^[0-9a-f]{12}$/);
+  assert.deepEqual(first.body, { state: "running", epoch });
+  assert.deepEqual(second.body, { state: "running", epoch });
   assert.equal(ran.length, 1);
   assert.equal(chromes.length, 1);
   assert.equal(ran[0].wsUrl, `ws://127.0.0.1:${chromes[0].port}/devtools/browser/abc`);
@@ -434,7 +436,11 @@ test("an action runs once however often it is sent, and its result waits to be c
   // A waiting request is answered the moment the action finishes.
   const waiting = send({ id: "action-0001", action, wait_ms: 20_000 });
   finish.resolve();
-  const done = { state: "done", outcome: { ok: true, tab_id: "tab-1", requested_url: action.url } };
+  const done = {
+    state: "done",
+    outcome: { ok: true, tab_id: "tab-1", requested_url: action.url },
+    epoch,
+  };
   assert.deepEqual((await waiting).body, done);
   // The caller never got that answer either: it asks again and the result is still there.
   assert.deepEqual((await send({ id: "action-0001", action })).body, done);
@@ -445,6 +451,147 @@ test("an action runs once however often it is sent, and its result waits to be c
   broker.sweep();
   await send({ id: "action-0001", action, wait_ms: 1_000 });
   assert.equal(ran.length, 2);
+});
+
+/** A broker whose actions are written down as they run, and the way to send it one. */
+async function recording(fail = () => null) {
+  await start();
+  const ran = [];
+  act = async (_wsUrl, input) => {
+    ran.push(input.action + (input.selector ?? input.url ?? input.ref ?? ""));
+    const failure = fail(input);
+    if (failure) throw new Error(failure);
+    return { tab_id: "tab-1" };
+  };
+  const send = async (body) =>
+    (await api("POST", "/v1/sessions/leon-7/actions", { wait_ms: 5_000, ...body })).body;
+  return { ran, send };
+}
+
+test("an action answered before the computer went back is carried out again before the next one", async () => {
+  const { ran, send } = await recording();
+  const navigate = { action: "navigate", url: "https://a.example/" };
+  const click = { action: "click", tab_id: "tab-1", selector: "#go" };
+  const look = { action: "snapshot" };
+  const first = await send({ id: "action-0001", action: navigate });
+  // The caller has answers for a click and a snapshot this process never heard of: the computer
+  // came back from a freeze in the state it had before them.
+  const after = [
+    { id: "action-0001", action: navigate },
+    { id: "action-0002", action: click },
+    { id: "action-0003", action: look },
+  ];
+  const next = await send({
+    id: "action-0004",
+    action: { action: "press", key: "Enter" },
+    after,
+    epoch: first.epoch,
+  });
+  // The click runs again, the snapshot (which changed nothing) does not, then the new action.
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "click#go", "press"]);
+  assert.equal(next.outcome.ok, true);
+  assert.match(
+    next.outcome.notice,
+    /^The cloud computer came back from a pause as it was a few seconds earlier, before your last action \(click\)\. It has been carried out again\. If one sent something/,
+  );
+  // The click is known again under its id, so nothing is carried out twice.
+  const later = await send({
+    id: "action-0005",
+    action: look,
+    after: [...after, { id: "action-0004", action: { action: "press", key: "Enter" } }],
+    epoch: first.epoch,
+  });
+  assert.equal(later.outcome.notice, undefined);
+  assert.deepEqual(ran.slice(3), ["snapshot"]);
+  assert.equal((await send({ id: "action-0002", action: click })).outcome.ok, true);
+  assert.equal(ran.length, 4);
+});
+
+test("a ref from before is not used after actions were carried out again", async () => {
+  const { ran, send } = await recording();
+  const { epoch } = await send({ id: "action-0001", action: { action: "tabs" } });
+  const next = await send({
+    id: "action-0003",
+    action: { action: "click", tab_id: "tab-1", ref: 7 },
+    after: [{ id: "action-0002", action: { action: "navigate", url: "https://a.example/" } }],
+    epoch,
+  });
+  assert.deepEqual(ran, ["tabs", "navigatehttps://a.example/"]);
+  assert.equal(next.outcome.ok, false);
+  assert.match(
+    next.outcome.error,
+    /before your last action \(navigate\)\. It has been carried out again\..* This action was not carried out: The refs of a snapshot from before may no longer fit: take a fresh snapshot, then go on\.$/,
+  );
+});
+
+test("an action that cannot be carried out again is said, and the next one waits for the agent", async () => {
+  const { ran, send } = await recording((input) =>
+    input.action === "click" ? "The element cannot be clicked. Take a fresh snapshot." : null,
+  );
+  const { epoch } = await send({ id: "action-0001", action: { action: "tabs" } });
+  const next = await send({
+    id: "action-0004",
+    action: { action: "press", key: "Enter" },
+    after: [
+      { id: "action-0002", action: { action: "navigate", url: "https://a.example/" } },
+      { id: "action-0003", action: { action: "click", tab_id: "tab-1", selector: "#go" } },
+    ],
+    epoch,
+  });
+  assert.deepEqual(ran, ["tabs", "navigatehttps://a.example/", "click#go"]);
+  assert.equal(next.outcome.ok, false);
+  assert.match(
+    next.outcome.error,
+    /^The cloud computer came back from a pause .*\(navigate\)\. It has been carried out again\..* An earlier click could not be carried out again \(The element cannot be clicked\. Take a fresh snapshot\.\) Take a snapshot to see where the page is\.$/,
+  );
+});
+
+test("only what this process answered and no longer knows is carried out again", async () => {
+  const { ran, send } = await recording();
+  const navigate = { action: "navigate", url: "https://a.example/" };
+  const { epoch } = await send({ id: "action-0001", action: navigate });
+  const unknown = [{ id: "action-0002", action: { action: "press", key: "Enter" } }];
+  // Another process answered it (a broker since replaced): its Chrome and its tabs are gone.
+  await send({
+    id: "action-0003",
+    action: { action: "tabs" },
+    after: unknown,
+    epoch: "0a0b0c0d0e0f",
+  });
+  // A caller that names nothing, or says what cannot be an action, has nothing carried out.
+  await send({ id: "action-0004", action: { action: "tabs" }, after: unknown });
+  await send({
+    id: "action-0005",
+    action: { action: "tabs" },
+    after: [
+      { id: "x", action: navigate },
+      { id: "action-0009", action: { action: "evaluate" } },
+    ],
+    epoch,
+  });
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "tabs", "tabs", "tabs"]);
+  // An answer is forgotten after ten minutes, and its id is not: it is not taken for undone.
+  clock += 11 * 60_000;
+  broker.sweep();
+  const calm = await send({
+    id: "action-0006",
+    action: { action: "tabs" },
+    after: [{ id: "action-0001", action: navigate }],
+    epoch,
+  });
+  assert.equal(calm.outcome.notice, undefined);
+  assert.equal(ran.length, 5);
+  // A Chrome that stopped in between has no tabs to carry anything out on: that is what is said.
+  clock += 31 * 60_000;
+  broker.sweep();
+  const stopped = await send({
+    id: "action-0007",
+    action: { action: "tabs" },
+    after: unknown,
+    epoch,
+  });
+  assert.match(stopped.outcome.notice, /Its tabs are gone/);
+  assert.equal(ran.length, 6);
 });
 
 test("a task's actions run one at a time in the order sent, and a failure is an answer too", async () => {
@@ -474,11 +621,11 @@ test("a task's actions run one at a time in the order sent, and a failure is an 
   assert.deepEqual(order, ["start click"]);
   gates[0].resolve();
   gates[1].resolve();
-  assert.deepEqual((await click).body, {
-    state: "done",
-    outcome: { ok: false, error: "The element cannot be clicked. Take a fresh snapshot." },
+  assert.deepEqual((await click).body.outcome, {
+    ok: false,
+    error: "The element cannot be clicked. Take a fresh snapshot.",
   });
-  assert.deepEqual((await snapshot).body, { state: "done", outcome: { ok: true } });
+  assert.deepEqual((await snapshot).body.outcome, { ok: true });
   assert.deepEqual(order, ["start click", "end click", "start snapshot", "end snapshot"]);
 });
 

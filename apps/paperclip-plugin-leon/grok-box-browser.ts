@@ -43,6 +43,24 @@ interface Job {
   callers: number;
 }
 
+// A hibernation takes its snapshot a few seconds before the sandbox stops, and the sandbox comes
+// back as it was then: an action answered in between is undone, in the page and in the broker's
+// memory alike (measured 2026-12-09: a job answered "done" was unknown to the broker 15 seconds
+// later, and a click it had answered was gone from the page). So every action names the task's last
+// answered ones, and a broker that no longer knows one carries it out again first and says so.
+// Only an action that changes the page or the tabs is worth naming.
+const CHANGING_ACTIONS = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
+/** Answered actions this close to the task's last one are named with it: the snapshot is never older. */
+const UNDONE_WINDOW_MS = 15_000;
+/** The broker knows an answered action's id for twelve hours. Older ones are not named. */
+const ANSWERED_KEEP_MS = 6 * 3_600_000;
+
+/** A task's last answered actions that changed something, and the broker process that answered. */
+interface Answered {
+  epoch: string;
+  actions: { id: string; action: BrowserAction; at: number }[];
+}
+
 const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
 // Leave room for Paperclip's 10-second Tool Gateway deadline.
 const BROWSER_TOOL_TIMEOUT_MS = 8_500;
@@ -110,6 +128,7 @@ export class GrokBoxBrowserService {
   private activeTasks = new Set<string>();
   /** Per task: the actions sent whose results no call has returned yet. */
   private jobs = new Map<string, Job[]>();
+  private answered = new Map<string, Answered>();
   private readonly repairAfterMs: number;
   private readonly callMs: number;
   private readonly inUseMs: number;
@@ -444,6 +463,35 @@ export class GrokBoxBrowserService {
     return job;
   }
 
+  /** What an action request says came before it: see `CHANGING_ACTIONS`. */
+  private followed(task: string): {
+    epoch?: string;
+    after?: { id: string; action: BrowserAction }[];
+  } {
+    const known = this.answered.get(task);
+    const last = known?.actions.at(-1);
+    if (!known || !last) return {};
+    if (Date.now() - last.at > ANSWERED_KEEP_MS) {
+      this.answered.delete(task);
+      return {};
+    }
+    return {
+      epoch: known.epoch,
+      after: known.actions
+        .filter((earlier) => last.at - earlier.at <= UNDONE_WINDOW_MS)
+        .map(({ id, action }) => ({ id, action })),
+    };
+  }
+
+  private remember(task: string, job: Job, action: BrowserAction, epoch: unknown): void {
+    if (typeof epoch !== "string" || !CHANGING_ACTIONS.has(action.action)) return;
+    const known = this.answered.get(task);
+    // Another broker process has other tabs: what the one before it answered is not its to redo.
+    const actions = known?.epoch === epoch ? known.actions : [];
+    actions.push({ id: job.id, action, at: Date.now() });
+    this.answered.set(task, { epoch, actions: actions.slice(-8) });
+  }
+
   private forget(task: string, job: Job): void {
     const left = (this.jobs.get(task) ?? []).filter((candidate) => candidate !== job);
     if (left.length) this.jobs.set(task, left);
@@ -466,12 +514,18 @@ export class GrokBoxBrowserService {
     this.inUse();
     const job = this.jobFor(task, input);
     job.callers++;
+    const follows = this.followed(task);
     // After a request that got no answer, the next ones only ask whether the box is back.
     let waitMs = ACTION_WAIT_MS;
     try {
       while (!patience.aborted) {
         let res: Response;
-        let body: { state?: string; outcome?: Record<string, unknown>; error?: string } | null;
+        let body: {
+          state?: string;
+          outcome?: Record<string, unknown>;
+          error?: string;
+          epoch?: unknown;
+        } | null;
         try {
           res = await fetch(
             `http://127.0.0.1:${this.config.grokBoxLocalPort}/v1/sessions/${encodeURIComponent(task)}/actions`,
@@ -481,7 +535,7 @@ export class GrokBoxBrowserService {
                 Authorization: `Bearer ${this.config.grokBoxToken}`,
                 "Content-Type": "application/json",
               },
-              body: JSON.stringify({ id: job.id, action: input, wait_ms: waitMs }),
+              body: JSON.stringify({ id: job.id, action: input, wait_ms: waitMs, ...follows }),
               redirect: "error",
               signal: AbortSignal.any([patience, AbortSignal.timeout(waitMs + ACTION_ANSWER_MS)]),
             },
@@ -499,6 +553,7 @@ export class GrokBoxBrowserService {
           this.forget(task, job);
           this.activeTasks.add(task);
           const { ok, ...rest } = body.outcome;
+          if (ok === true) this.remember(task, job, input, body.epoch);
           return { ok: ok === true, task, ...rest };
         }
         if (res.ok && body?.state === "running") {

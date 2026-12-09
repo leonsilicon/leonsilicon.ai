@@ -593,6 +593,67 @@ test("Paperclip opens a Grok broker profile and has the box run its browser acti
   assert.deepEqual(opens, [{ task: "leon-495", reconnect: true }]);
 });
 
+test("every browser action names the task's last answered ones, for a box that came back without them", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  type Sent = {
+    id: string;
+    action: { action: string };
+    epoch?: string;
+    after?: { id: string; action: { action: string } }[];
+  };
+  const sent: Sent[] = [];
+  let epoch = "0123456789ab";
+  const broker = await listenLocal(async (request) => {
+    const body = (await request.json()) as Sent;
+    sent.push(body);
+    const failed = body.action.action === "type";
+    return Response.json({
+      state: "done",
+      outcome: failed
+        ? { ok: false, error: "The element is no longer on the page." }
+        : { ok: true },
+      epoch,
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  const scope = { task: "leon-812" };
+  const navigate = { action: "navigate", url: "https://example.com" } as const;
+  const click = { action: "click", tab_id: "t", selector: "#go" } as const;
+
+  await box.act(navigate, scope);
+  await box.act({ action: "snapshot" }, scope);
+  await box.act({ action: "type", tab_id: "t", selector: "#q", text: "x" }, scope);
+  await box.act(click, scope);
+  await box.act({ action: "tabs" }, { task: "leon-813" });
+  await box.act({ action: "tabs" }, scope);
+  // Nothing came before the first. What only read the page, or failed, is not named afterwards.
+  assert.equal(sent[0]!.after, undefined);
+  const first = { id: sent[0]!.id, action: navigate };
+  for (const index of [1, 2, 3]) {
+    assert.deepEqual(sent[index]!.after, [first]);
+    assert.equal(sent[index]!.epoch, "0123456789ab");
+  }
+  // Each task has its own.
+  assert.equal(sent[4]!.after, undefined);
+  assert.deepEqual(sent[5]!.after, [first, { id: sent[3]!.id, action: click }]);
+
+  // A new broker process has new tabs: the actions the one before answered are not named to it
+  // as its own, and its first answered action starts the list again.
+  epoch = "ba9876543210";
+  await box.act({ action: "press", key: "Enter" }, scope);
+  await box.act({ action: "tabs" }, scope);
+  assert.equal(sent[6]!.epoch, "0123456789ab");
+  assert.equal(sent[7]!.epoch, "ba9876543210");
+  assert.deepEqual(sent[7]!.after, [
+    { id: sent[6]!.id, action: { action: "press", key: "Enter" } },
+  ]);
+});
+
 test("Paperclip asks local beeperd for a Grok box repair when opening a session fails", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
