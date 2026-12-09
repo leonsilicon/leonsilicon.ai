@@ -60,6 +60,10 @@ interface StoredRun {
   /** What Paperclip keeps of why the run was started. */
   contextSnapshot?: { taskKey: string; wakeReason: string };
   retryOfRunId?: string;
+  errorCode?: string;
+  scheduledRetryAt?: string;
+  /** Paperclip has the run, and its API shows it from this moment (ms). */
+  shownAt?: number;
 }
 
 /** Slack and Paperclip's REST API as every worker of one test sees them. */
@@ -113,11 +117,15 @@ function world(t: TestContext) {
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
         const run = runs.get(one[1] ?? "");
-        return run ? Response.json(run) : Response.json({ error: "not found" }, { status: 404 });
+        return run && (run.shownAt ?? 0) <= Date.now()
+          ? Response.json(run)
+          : Response.json({ error: "not found" }, { status: 404 });
       }
       if (url.pathname === "/api/companies/company-1/heartbeat-runs") {
         if (state.runsUnreadable-- > 0) return Response.json({ error: "busy" }, { status: 503 });
-        return Response.json([...runs.values()].reverse());
+        return Response.json(
+          [...runs.values()].filter((run) => (run.shownAt ?? 0) <= Date.now()).reverse(),
+        );
       }
       return Response.json({ error: "unexpected" }, { status: 500 });
     }
@@ -2242,11 +2250,17 @@ interface Outcome {
   notices: string[];
   /** Messages the fake Paperclip folded into a run that was already going: there must be none. */
   merged: string[];
+  /** Runs that failed with no retry whose turn the owner was not told about. */
+  untold: string[];
   /** What the sequence exercised. */
   exercised: Record<string, number>;
 }
 
 type WorkerEnds = "never" | "stop" | "kill";
+
+/** What a run that hit the provider's limit says, as Paperclip records it. */
+const SEQUENCE_QUOTA_ERROR =
+  "ACP agent reported a terminal limit failure.\nYou’ve hit your usage limit. Try again at Dec 12th, 2026 9:08 AM.";
 
 /** What the plugin's SDK says when Paperclip did not answer a request for a run in time. */
 const START_TIMED_OUT = 'Worker→host call "agents.sessions.sendMessage" timed out after 30000ms';
@@ -2275,6 +2289,10 @@ async function randomSequence(
   const emitters = new Map<string, Parameters<Send>[0]["emit"]>();
   const promptOf = new Map<string, string>();
   let runCount = 0;
+  // Run IDs name the sequence too: a gateway of an earlier sequence that is still ending asks
+  // the one mocked fetch, which is this sequence's by then, and must not find its runs.
+  const newRunId = (): string =>
+    `11111111-1111-4111-8111-${String(seed).padStart(5, "0")}${String(++runCount).padStart(7, "0")}`;
   let lateStarts = 0;
   let lostPosts = 0;
   let droppedPosts = 0;
@@ -2290,6 +2308,11 @@ async function randomSequence(
   let heldBehind = 0;
   let pending409 = 0;
   let queuedRuns = 0;
+  let failedRuns = 0;
+  let retries = 0;
+  let retriesThatSucceeded = 0;
+  let noRetry = 0;
+  const noRetryRuns = new Set<string>();
   // Paperclip passes on 12,000 characters of a prompt. The file a prompt names is the agent's to
   // read, so what it holds counts as carried by the run.
   const withFile = (prompt: string): string => {
@@ -2300,6 +2323,84 @@ async function randomSequence(
     } catch {
       return prompt;
     }
+  };
+
+  const retryIds = new Set<string>();
+  type RunRecord = { createdAt: string; contextSnapshot: StoredRun["contextSnapshot"] };
+  /** A run that is working ends: it answers, or it hits the provider's limit and may be retried. */
+  const endRun = (runId: string, record: RunRecord, depth: number, loseEvent: boolean): void => {
+    if (w.runs.get(runId)?.status !== "running") return;
+    if (next() < (depth ? 0.15 : 0.1)) {
+      failRun(runId, record, depth, loseEvent);
+      return;
+    }
+    const text = `answer of run ${runId.slice(-3)}`;
+    // A retry stays a retry of its run, as Paperclip records it.
+    w.runs.set(runId, {
+      ...w.runs.get(runId),
+      id: runId,
+      status: "succeeded",
+      resultJson: { summary: text },
+      ...record,
+    });
+    if (retryIds.has(runId)) retriesThatSucceeded++;
+    if (!loseEvent) emitters.get(runId)?.({ runId, eventType: "done", message: text });
+  };
+  const failRun = (runId: string, record: RunRecord, depth: number, loseEvent: boolean): void => {
+    failedRuns++;
+    w.runs.set(runId, {
+      id: runId,
+      status: "failed",
+      error: SEQUENCE_QUOTA_ERROR,
+      errorCode: "provider_quota",
+      finishedAt: new Date().toISOString(),
+      ...record,
+      ...(w.runs.get(runId)?.retryOfRunId && { retryOfRunId: w.runs.get(runId)?.retryOfRunId }),
+    });
+    if (!loseEvent) {
+      emitters.get(runId)?.({
+        runId,
+        eventType: "error",
+        message: "Run failed",
+        payload: {
+          status: "failed",
+          error: SEQUENCE_QUOTA_ERROR,
+          errorCode: "provider_quota",
+        },
+      });
+    }
+    // Paperclip makes a retry most of the time, up to twice; it shows in the list a moment later.
+    if (depth >= 2 || next() < 0.2) {
+      noRetry++;
+      noRetryRuns.add(runId);
+      return;
+    }
+    retries++;
+    // Paperclip has the retry at once and its API shows it up to 60 ms later, whenever the
+    // gateway asks: a timer that fires late does not keep it from the list.
+    const retryId = newRunId();
+    retryIds.add(retryId);
+    taskOf.set(retryId, taskOf.get(runId) ?? "");
+    const prompt = promptOf.get(runId);
+    if (prompt !== undefined) promptOf.set(retryId, prompt);
+    const mine = emitters.get(runId);
+    if (mine) emitters.set(retryId, mine);
+    const retryRecord = { ...record, createdAt: new Date().toISOString() };
+    const wait = between(20, 150);
+    w.runs.set(retryId, {
+      id: retryId,
+      status: "scheduled_retry",
+      retryOfRunId: runId,
+      scheduledRetryAt: new Date(Date.now() + wait).toISOString(),
+      shownAt: Date.now() + between(0, 60),
+      ...retryRecord,
+    });
+    setTimeout(() => {
+      const waiting = w.runs.get(retryId);
+      if (waiting?.status !== "scheduled_retry") return;
+      w.runs.set(retryId, { ...waiting, status: "running" });
+      setTimeout(() => endRun(retryId, retryRecord, depth + 1, next() < 0.2), between(10, 60));
+    }, wait);
   };
 
   const send: Send = async ({ prompt, emit, context }) => {
@@ -2321,7 +2422,7 @@ async function randomSequence(
     const late = doubts && next() < 0.1;
     const queuedFor = next() < 0.08 ? between(30, 120) : 0;
     if (queuedFor) queuedRuns++;
-    const runId = `11111111-1111-4111-8111-${String(++runCount).padStart(12, "0")}`;
+    const runId = newRunId();
     taskOf.set(runId, context.taskKey);
     const record = { createdAt: new Date().toISOString(), contextSnapshot: context };
     const appear = (): void => {
@@ -2339,20 +2440,7 @@ async function randomSequence(
     emitters.set(runId, emit);
     promptOf.set(runId, withFile(prompt.slice(0, 12_000)));
     const loseEvent = next() < 0.2;
-    setTimeout(
-      () => {
-        if (w.runs.get(runId)?.status !== "running") return;
-        const text = `answer of run ${runId.slice(-3)}`;
-        w.runs.set(runId, {
-          id: runId,
-          status: "succeeded",
-          resultJson: { summary: text },
-          ...record,
-        });
-        if (!loseEvent) emitters.get(runId)?.({ runId, eventType: "done", message: text });
-      },
-      appearsIn + queuedFor + between(10, 90),
-    );
+    setTimeout(() => endRun(runId, record, 0, loseEvent), appearsIn + queuedFor + between(10, 90));
     // The answer with the run's ID can take a moment.
     await delay(between(0, 12));
     if (late) {
@@ -2456,7 +2544,12 @@ async function randomSequence(
   // Slack's own list, which the bot's posts join.
   w.add("CISSUE", { name: "leon-702" }, [...messages]);
 
-  const timing: Partial<SlackGatewayTiming> = { redirectCheckMs: 3, runPollMs: 10 };
+  const timing: Partial<SlackGatewayTiming> = {
+    redirectCheckMs: 3,
+    runPollMs: 10,
+    // Paperclip shows the retry of a failed run up to 60 ms after the failure.
+    retryAppearsWithinMs: 150,
+  };
   const onLog = (line: string): void => {
     if (line.includes(" waits: run ")) heldBehind++;
   };
@@ -2550,10 +2643,34 @@ async function randomSequence(
       return laterFirst || behind;
     })
     .map((message) => message.text);
+  // A run that failed with no retry is told to the owner with a notice, which is not an answer.
+  const failureNotices = notices.filter((text) => text.startsWith(":x: I couldn't answer this"));
+  // The gateway tells the owner when a run of the owner's message failed for good; it posts no
+  // notice for someone else's message (its failure shows on the message's reaction alone).
+  const ownerTexts = messages.filter((message) => message.user === OWNER).map((m) => m.text);
+  const toldRuns = [...noRetryRuns].filter((id) =>
+    ownerTexts.some((text) => (promptOf.get(id) ?? "").includes(text)),
+  );
+  const toldOf = (text: string): boolean =>
+    [...noRetryRuns].some((id) => (promptOf.get(id) ?? "").includes(text));
+  let allowedFailureNotices = toldRuns.length;
+  const unexpectedNotices = notices.filter((text) => {
+    if (text.startsWith(":x: I couldn't answer this") && allowedFailureNotices > 0) {
+      allowedFailureNotices--;
+      return false;
+    }
+    return true;
+  });
   const outcome: Outcome = {
     silent: messages
-      .filter((message) => carried(message.text, succeeded) === 0)
+      .filter((message) => carried(message.text, succeeded) === 0 && !toldOf(message.text))
       .map((message) => message.text),
+    untold:
+      failureNotices.length < toldRuns.length
+        ? [
+            `${toldRuns.length} run(s) of the owner failed with no retry, ${failureNotices.length} notice(s)`,
+          ]
+        : [],
     twice: messages
       .filter((message) => carried(message.text, succeeded) > 1)
       .map((message) => message.text),
@@ -2571,7 +2688,7 @@ async function randomSequence(
         .map((run) => `no reply posted for run ${run.id.slice(-3)}`),
     ],
     outOfOrder,
-    notices,
+    notices: unexpectedNotices,
     merged,
     exercised: {
       messages: count,
@@ -2582,6 +2699,10 @@ async function randomSequence(
       joinedPrompts: [...promptOf.values()].filter((prompt) => prompt.includes("Message 1 of"))
         .length,
       queuedNotices: notices.filter((text) => text.includes("queued")).length,
+      failedRuns,
+      retries,
+      retriesThatSucceeded,
+      noRetry,
       refusedPosts,
       heldBehindRun: heldBehind,
       stop409Pending: pending409,
@@ -2600,6 +2721,7 @@ async function randomSequence(
     outcome.stuck,
     outcome.outOfOrder,
     outcome.merged,
+    outcome.untold,
     // A notice that a message is queued is no failure.
     outcome.notices.filter((text) => !text.includes("queued")),
   ].some((list) => list.length > 0);
@@ -2662,6 +2784,7 @@ async function answersEveryMessageOnce(
           outOfOrder: [],
           notices: [],
           merged: [],
+          untold: [],
         },
       );
     });
