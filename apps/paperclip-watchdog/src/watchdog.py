@@ -135,6 +135,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "linearTeam": "LEON",
     "pickUpStatuses": ["Awaiting Start", "Awaiting Paperclip"],
     "pickUpWaitMinutes": 60,
+    # The machines on the tailnet that are meant to be on at all times, by the name Tailscale
+    # shows for each. Set on the server: the repository names none, and none is watched then.
+    "watchPeers": [],
+    "peerOfflineMinutes": 30,
 }
 
 MINUTE = 60
@@ -192,6 +196,7 @@ RULES: dict[str, dict[str, int]] = {
     # An issue that waits for the agent and was not taken up. Leon may leave one there, so it is
     # repeated weekly. So is a status to look in that Linear does not have.
     "waiting": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
+    "peer_offline": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "waiting_status": {"alert": 3, "remind": 7 * 24 * 60 * MINUTE},
     # A refusal counts once a second answer has confirmed it (`credential_answers`).
     "credential": {"alert": 2, "remind": 7 * 24 * 60 * MINUTE},
@@ -549,6 +554,21 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             " and were not taken up. If it was renamed, an issue left in it under its new name is"
             " not reported. Set `pickUpStatuses` in `/etc/paperclip-watchdog/config.json` to the"
             " names Linear has now."
+        )
+
+    peers = obs.get("peers")
+    limit = obs.get("peerOfflineLimit")
+    limit = limit if finite(limit) else 30
+    for name, peer in sorted(peers.items() if isinstance(peers, dict) else []):
+        if not isinstance(peer, dict) or not finite(peer.get("since")) or not finite(peer.get("minutes")):
+            continue
+        if peer["minutes"] < limit:
+            continue
+        problems[f"peer_offline:{name}"] = (
+            f"`{name}` has not been on the tailnet since {slack_time(peer['since'])}: it is off,"
+            " asleep or without a network. What the agent reaches on it fails until it is back"
+            " (Orca's tools there, and what the KVM shows of it). If it is meant to be off, take it"
+            " out of `watchPeers` in `/etc/paperclip-watchdog/config.json` on the server."
         )
 
     key_days = obs.get("tailscaleKeyDays")
@@ -1225,6 +1245,9 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     if key.startswith(("waiting:", "waiting_status:")):
         # Over when Linear has answered and the issue is no longer there, not when it was not asked.
         return isinstance(obs.get("waiting"), dict)
+    if key.startswith("peer_offline:"):
+        # Over when Tailscale has answered and says the machine is connected, not when it did not.
+        return isinstance(obs.get("peers"), dict)
     family, _, rest = key.partition(":")
     if family in ("unit", "daemon", "service", "pairing", "crashing"):
         name, _, part = rest.partition("/")
@@ -1280,10 +1303,48 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     return fact is None or fact in obs
 
 
+def connected_peers(status: Any, names: list[str]) -> dict[str, bool] | None:
+    """Which of the named machines Tailscale says are connected (name -> yes or no). None when its
+    answer cannot be read. A name is a machine's host name or the first label of its DNS name,
+    whatever the case. Tailscale keeps the entry of a machine that was set up again under its old
+    name, so a name counts as connected when any machine of that name is. A name no machine has
+    counts as not connected."""
+    peers = status.get("Peer") if isinstance(status, dict) else None
+    if not isinstance(peers, dict):
+        return None
+    connected = {name: False for name in names}
+    for peer in peers.values():
+        if not isinstance(peer, dict) or peer.get("Online") is not True:
+            continue
+        known = {
+            str(peer.get("HostName") or "").strip().lower(),
+            str(peer.get("DNSName") or "").split(".")[0].strip().lower(),
+        }
+        for name in names:
+            if name.strip().lower() in known:
+                connected[name] = True
+    return connected
+
+
+def peers_since(was: Any, connected: dict[str, bool], now: float) -> dict[str, dict[str, float]]:
+    """Since when each machine that is not connected has been so (name -> {"since"}). One that is
+    connected again is forgotten, and so is one that is no longer watched. A time that cannot be
+    counted with, or lies ahead of the clock, counts from now."""
+    was = was if isinstance(was, dict) else {}
+    kept: dict[str, dict[str, float]] = {}
+    for name, on in connected.items():
+        if on:
+            continue
+        before = was.get(name)
+        since = before.get("since") if isinstance(before, dict) else None
+        kept[name] = {"since": float(since) if finite(since) and since <= now else now}
+    return kept
+
+
 def rule_for(key: str) -> dict[str, int]:
     for family in (
         "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high",
-        "waiting", "waiting_status",
+        "waiting", "waiting_status", "peer_offline",
     ):  # fmt: skip
         if key.startswith(family + ":"):
             return RULES[family]
@@ -1970,6 +2031,16 @@ class Host:
         )
         return waiting_answer(body, statuses) if status == 200 else None
 
+    def peers_online(self, names: list[str]) -> dict[str, bool] | None:
+        """Which of these machines Tailscale says are connected. None when it does not answer."""
+        code, out = run(["tailscale", "status", "--json"], timeout=15)
+        if code != 0:
+            return None
+        try:
+            return connected_peers(json.loads(out), names)
+        except ValueError:
+            return None
+
     def tailscale_key_days(self) -> tuple[bool, float | None]:
         """(Whether Tailscale answered, days until the host's key expires or None when it has no
         expiry)."""
@@ -2604,7 +2675,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
     shapes: dict[str, type] = {
         "problems": dict, "repairs": dict, "seen": dict, "slackAuth": dict, "connections": dict,
         "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict, "waiting": dict,
-        "pendingAlerts": list,
+        "peers": dict, "pendingAlerts": list,
     }  # fmt: skip
     kept = {key: value for key, value in state.items() if isinstance(value, shapes.get(key, object))}
     numbers = ("since", "count", "row", "at", "toldAt", "alertedAt", "actedAt")
@@ -2738,6 +2809,23 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
         obs["waitingLimit"] = config["pickUpWaitMinutes"]
         obs["waitingStatusesMissing"] = [str(name) for name in waiting.get("missing") or []]
 
+    # Tailscale is asked at every check which of the machines that are meant to be on are
+    # connected. It answers from the server itself, so the question costs nothing. With no machine
+    # to watch there is nothing to ask, and a machine that was told about is over.
+    names = [name for name in config.get("watchPeers") or [] if isinstance(name, str) and name.strip()]
+    peers = state.get("peers") if isinstance(state.get("peers"), dict) else {}
+    if not names:
+        peers = {}
+        obs["peers"] = {}
+    else:
+        connected = attempt(lambda: host.peers_online(names), None)
+        if isinstance(connected, dict):
+            peers = peers_since(peers, connected, now)
+            obs["peers"] = {
+                name: {**entry, "minutes": (now - entry["since"]) / 60} for name, entry in peers.items()
+            }
+            obs["peerOfflineLimit"] = config.get("peerOfflineMinutes")
+
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
@@ -2777,6 +2865,7 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     new_state["usage"] = usage
     new_state["credentials"] = credentials
     new_state["waiting"] = waiting
+    new_state["peers"] = peers
     new_state["outsideMonitor"] = outside
 
     # Messages that could not be sent wait for the next check. What this check decided is saved
