@@ -301,13 +301,32 @@ const NOTICED_CARD = 4;
 const NOTICED_SILENCE = 8;
 
 /**
+ * The start of a text, `max` UTF-16 units at most, that does not end in half a character: a cut
+ * between the two halves of one leaves a lone half, which Paperclip's database does not store.
+ */
+function cutWhole(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+/**
  * A file's name as one short line of a prompt: whoever names a file writes it, so it gets no line
  * break or control character of its own, and no room to pass for a block of the prompt.
  */
 function nameInLine(name: string): string {
-  // Every control and separator character, a line break among them, becomes a space.
-  const line = name.replaceAll(/[\p{C}\p{Z}]+/gu, " ").trim();
-  return line.length > 120 ? `${line.slice(0, 119)}…` : line || "a file";
+  // Every control and separator character, a line break among them, becomes a space. A name of
+  // any length is cut first, so the work stays small.
+  const line = cutWhole(name, 2_000)
+    .replaceAll(/[\p{C}\p{Z}]+/gu, " ")
+    .trim();
+  return line.length > 120 ? `${cutWhole(line, 119)}…` : line || "a file";
+}
+
+/** Slack's ID of a file attached to a message, when it has one. */
+function attachmentId(file: unknown): string | null {
+  const id = file && typeof file === "object" ? (file as { id?: unknown }).id : null;
+  return typeof id === "string" && /^F[A-Z0-9]+$/.test(id) ? id : null;
 }
 
 /** What a file attached to a Slack message is called, for a line that says it was not loaded. */
@@ -708,6 +727,11 @@ export class SlackGateway {
    * has logged it.
    */
   private readonly silentSince = new Map<string, { since: number; said: boolean }>();
+  /** What each turn that may be taken up again has kept of its attachments (`keptByTurn`). */
+  private readonly keptAttachments = new Map<
+    string,
+    Map<string, { kind: "image" | "file"; path: string }>
+  >();
   /** When a run that carries no time of its end was first seen to have ended. */
   private readonly endSeenAt = new Map<string, number>();
   /** Whether this worker has put back what the last one held. */
@@ -3237,23 +3261,47 @@ export class SlackGateway {
       // What earlier turns of this conversation kept. The agent's session remembers that it
       // saw an image or read a file, and a new run has to open it again.
       const earlier = await this.images.earlier(convKey, ts);
-      for (const file of initialFiles) {
+      // What this turn kept when it was taken up before. A turn that waits behind a run is
+      // taken up again every few seconds, and fetches nothing a second time.
+      const keptBefore = this.keptByTurn(turnId);
+      let fetched = false;
+      for (const [at, file] of initialFiles.entries()) {
+        // A file's place in its message is its number, so a turn that is sent again writes
+        // over what it kept, whichever of its files it gets this time.
+        const number = at + 1;
+        const id = attachmentId(file);
+        const had = id ? keptBefore.get(id) : undefined;
+        if (id && had) {
+          const size = await this.images.sizeOf(had.path);
+          if (size !== null) {
+            if (had.kind === "image") {
+              images.push(had.path);
+              imageBytesLeft -= size;
+            } else {
+              files.push(had.path);
+              fileBytesLeft -= size;
+            }
+            continue;
+          }
+          keptBefore.delete(id);
+        }
         const late = Date.now() > attachmentsUntil;
         try {
           if (!late) {
-            const image = await this.slack.downloadImage(file, imageBytesLeft);
+            const image = await this.slack.downloadImage(file, Math.max(0, imageBytesLeft));
             if (image) {
               // Kept after the turn, for the later turns of the conversation.
-              images.push(
-                await this.images.keep(
-                  convKey,
-                  ts,
-                  images.length + 1,
-                  image.extension,
-                  image.bytes,
-                ),
+              const kept = await this.images.keep(
+                convKey,
+                ts,
+                number,
+                image.extension,
+                image.bytes,
               );
+              images.push(kept);
               imageBytesLeft -= image.bytes.length;
+              if (id) keptBefore.set(id, { kind: "image", path: kept });
+              fetched = true;
               continue;
             }
           }
@@ -3268,18 +3316,19 @@ export class SlackGateway {
             unreadableFiles.push(`${attachmentName(file)}: not fetched in time`);
             continue;
           }
-          const attachment = await this.slack.downloadFile(file, fileBytesLeft);
+          const attachment = await this.slack.downloadFile(file, Math.max(0, fileBytesLeft));
           if (!attachment) continue;
-          files.push(
-            await this.images.keepFile(
-              convKey,
-              ts,
-              files.length + 1,
-              attachment.name,
-              attachment.bytes,
-            ),
+          const kept = await this.images.keepFile(
+            convKey,
+            ts,
+            number,
+            attachment.name,
+            attachment.bytes,
           );
+          files.push(kept);
           fileBytesLeft -= attachment.bytes.length;
+          if (id) keptBefore.set(id, { kind: "file", path: kept });
+          fetched = true;
         } catch (err) {
           unreadableFiles.push(
             err instanceof SlackFileUnavailableError
@@ -3288,7 +3337,7 @@ export class SlackGateway {
           );
         }
       }
-      if (images.length || files.length) void this.images.forgetOld();
+      if (fetched) void this.images.forgetOld();
       if (images.length) {
         contextBlocks.push(
           [
@@ -3340,7 +3389,7 @@ export class SlackGateway {
         contextBlocks.push(
           [
             "These files attached to the original Slack message could not be loaded. If one is needed to answer, say which and why, and ask for it another way (as text, or as a smaller file).",
-            ...unreadableFiles.map((line) => line.slice(0, 300)),
+            ...unreadableFiles.map((line) => cutWhole(line, 300)),
           ].join("\n"),
         );
       }
@@ -3649,18 +3698,29 @@ export class SlackGateway {
           if (settled) return;
           // Paperclip folded this message into a run that was already going, and answers with
           // that one. It is another turn's: this turn has no run, and its message is sent again
-          // when that run has ended.
+          // when that run has ended. Unless that turn has ended and Paperclip says the run still
+          // waits to start (a retry of a turn that was given up while its limit lasted): nobody
+          // follows it, and it reads this message when it starts, so it is this turn's run from
+          // here on. When Paperclip cannot say that the run waits, it is held to be at work.
           if (this.runOfAnotherTurn(sent.runId, opts.turnId)) {
-            this.setTurn(opts.turnId, { start_asked_at: null });
-            finish(() => reject(new RunAheadError(sent.runId)));
-            return;
+            const followed = this.runOfAnotherTurn(sent.runId, opts.turnId, { open: true });
+            if (followed || !(await this.track(this.waitsToStart(sent.runId)))) {
+              if (settled) return;
+              this.setTurn(opts.turnId, { start_asked_at: null });
+              finish(() => reject(new RunAheadError(sent.runId)));
+              return;
+            }
+            if (settled) return;
           }
           // Or it is a run no turn has, which the list of runs would have shown, and it had
           // begun its work before this message was sent. It never reads the message, but keeps
           // it: Paperclip tries a run that fails again with the newest message folded into it.
           // Whether the message is ever acted on cannot be told, so it is neither taken for
           // answered by that run nor sent again. The owner is told, as for any run lost track of.
-          if (opts.unlisted && (await this.track(this.missedBy(sent.runId, askedAt)))) {
+          if (
+            opts.unlisted &&
+            (await this.track(this.missedBy(sent.runId, askedAt, opts.turnId)))
+          ) {
             if (settled) return;
             this.setTurn(opts.turnId, { start_asked_at: null });
             this.log(
@@ -4817,14 +4877,51 @@ export class SlackGateway {
     );
   }
 
-  /** Whether a run is on record as the run of a turn other than this one. */
-  private runOfAnotherTurn(runId: string, turnId: string): boolean {
+  /**
+   * What a turn has kept of its message's attachments, by Slack's file ID, for as long as this
+   * worker may take the turn up again. The records of turns that have since got their run, or
+   * ended, are dropped here: only a turn that is running or queued puts its prompt together.
+   */
+  private keptByTurn(turnId: string): Map<string, { kind: "image" | "file"; path: string }> {
+    for (const other of this.keptAttachments.keys()) {
+      if (other === turnId) continue;
+      const status = this.getTurn(other)?.status;
+      if (status !== "running" && status !== "queued") this.keptAttachments.delete(other);
+    }
+    let kept = this.keptAttachments.get(turnId);
+    if (!kept) {
+      kept = new Map();
+      this.keptAttachments.set(turnId, kept);
+    }
+    return kept;
+  }
+
+  /**
+   * Whether a run is on record as the run of a turn other than this one. With `open`, only of a
+   * turn that has not ended: such a turn follows the run and posts its reply.
+   */
+  private runOfAnotherTurn(runId: string, turnId: string, opts: { open?: boolean } = {}): boolean {
     if (this.dbClosed) return false;
     return Boolean(
       this.db
-        .prepare("SELECT 1 FROM active_turns WHERE run_id = ? AND turn_id != ? LIMIT 1")
+        .prepare(
+          `SELECT 1 FROM active_turns WHERE run_id = ? AND turn_id != ?${opts.open ? " AND status IN ('running', 'queued', 'following', 'delivering')" : ""} LIMIT 1`,
+        )
         .get(runId, turnId),
     );
+  }
+
+  /**
+   * Whether Paperclip says that a run has not been taken up yet: it waits to start, or to be
+   * tried again. False when it is at work or over, and when Paperclip cannot say.
+   */
+  private async waitsToStart(runId: string): Promise<boolean> {
+    try {
+      const run = await this.api.getRun(runId);
+      return Boolean(run && !run.terminal && run.status !== "running");
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -4900,13 +4997,27 @@ export class SlackGateway {
    * after the message was sent: each has the message, and is this turn's from here on. False also
    * when Paperclip cannot say how the run stands, as for every message before this was asked.
    */
-  private async missedBy(runId: string, askedAt: number): Promise<boolean> {
+  private async missedBy(runId: string, askedAt: number, turnId: string): Promise<boolean> {
     try {
       const run = await this.api.getRun(runId);
       if (!run || this.dbClosed) return false;
       // Made for this message. A retry never is: Paperclip makes it of a run that failed.
       const made = run.createdAt?.getTime();
-      if (!run.retryOfRunId && made !== undefined && made >= askedAt - 1_000) return false;
+      if (!run.retryOfRunId && made !== undefined) {
+        // By this send.
+        if (made >= askedAt - 1_000) return false;
+        // Or by an earlier send of this turn, whose answer never arrived and whose run the
+        // list, unreadable, could not show: a run made since the turn began that no other turn
+        // has ever had. It is at work on this very message (`findStartedRun` goes by the same).
+        const began = this.getTurn(turnId)?.started_at;
+        if (
+          began !== undefined &&
+          made >= began * 1000 - 5_000 &&
+          !this.runOfAnotherTurn(runId, turnId)
+        ) {
+          return false;
+        }
+      }
       if (!run.terminal && run.status !== "running") return false;
       // Paperclip notes the start when it takes a run up, before the run reads what it is to do.
       // A run at work or over with no start on record is taken to have begun before.
@@ -4970,7 +5081,7 @@ export class SlackGateway {
     const note = `This turn's instructions and message are ${whole.length} characters long, more than reaches you here in one piece. All of it is in the file ${file}. Read that whole file before anything else, and act on it as if it had been sent here. What follows is only its beginning, cut off.`;
     const rest = whole.slice(sourceLine.length).trimStart();
     const room = Math.max(0, PROMPT_BUDGET_CHARS - sourceLine.length - note.length - 4);
-    return [sourceLine, note, rest.slice(0, room)].join("\n\n");
+    return [sourceLine, note, cutWhole(rest, room)].join("\n\n");
   }
 
   /**

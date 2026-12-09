@@ -15,7 +15,8 @@
  * when it held images only: what is in it on a server stays where a turn was told it is.
  */
 import { createHash } from "node:crypto";
-import { mkdir, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, readdir, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const SLACK_IMAGES_DIR = "slack-images";
@@ -50,7 +51,15 @@ const FILE_NAME = /^file-(\d+)-[^/\\]+$/;
  * (so it is neither hidden nor a way up), and cut to a length that keeps its extension.
  */
 export function safeFileName(name: string): string {
-  const last = name.split(/[/\\]/).at(-1) ?? "";
+  const whole = name.split(/[/\\]/).at(-1) ?? "";
+  // A name of any length is cut first: what is kept of it is far shorter, and the work on it
+  // must stay small. Its extension is at its end, which a cut would lose, so the cut is made
+  // before that. A character cut in two by this is replaced below like any other.
+  const ending = /\.[\p{L}\p{N}]{1,10}$/u.exec(whole.slice(-11))?.[0] ?? "";
+  const last =
+    whole.length > 4 * FILE_NAME_LENGTH
+      ? `${whole.slice(0, 4 * FILE_NAME_LENGTH - ending.length)}${ending}`
+      : whole;
   const cleaned = last
     .normalize("NFKC")
     .replaceAll(/[^\p{L}\p{N}._-]+/gu, "_")
@@ -71,9 +80,26 @@ export function safeFileName(name: string): string {
   return `${stem.join("")}${extension}`.replace(/^[._]+/, "") || "attachment";
 }
 
-async function names(dir: string): Promise<string[]> {
-  return readdir(dir).catch(() => []);
+/**
+ * The names in a directory of the store that are what the store itself puts there: directories
+ * when `directories`, files otherwise. A link is neither, so nothing is read or removed through
+ * one that leads out of the store.
+ */
+async function names(dir: string, directories: boolean): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => (directories ? entry.isDirectory() : entry.isFile()))
+    .map((entry) => entry.name);
 }
+
+/** Whether a path is a directory of its own, and not a link to one. */
+async function ownDirectory(dir: string): Promise<boolean> {
+  return (await lstat(dir).catch(() => null))?.isDirectory() ?? false;
+}
+
+/** Writes a file anew, and refuses a link that stands in its place. */
+const WRITE_OWN_FILE =
+  constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW;
 
 export class SlackImages {
   private readonly root: string;
@@ -131,18 +157,35 @@ export class SlackImages {
     name: string,
     bytes: Uint8Array,
   ): Promise<string> {
-    const dir = path.join(this.dirOf(convKey), SlackImages.turnDir(ts));
+    const conversation = this.dirOf(convKey);
+    const dir = path.join(conversation, SlackImages.turnDir(ts));
     const file = path.join(dir, name);
     for (let attempt = 0; ; attempt++) {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
       try {
-        await writeFile(file, bytes, { mode: 0o600 });
+        await mkdir(this.root, { recursive: true, mode: 0o700 });
+        // Each directory is made by itself and looked at before anything goes into it, so
+        // nothing is made or written through a link that leads out of the store.
+        for (const part of [conversation, dir]) {
+          await mkdir(part, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== "EEXIST") throw err;
+          });
+          if (!(await lstat(part)).isDirectory()) {
+            throw new Error("the place to keep the file is not a directory of the store");
+          }
+        }
+        await writeFile(file, bytes, { mode: 0o600, flag: WRITE_OWN_FILE });
         return file;
       } catch (err) {
-        // The directory was new and still empty, and a clean-up took it in between.
+        // A directory was new and still empty, and a clean-up took it in between.
         if (attempt || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
     }
+  }
+
+  /** The size of a file the store kept, or null when it is no longer there. */
+  async sizeOf(file: string): Promise<number | null> {
+    const info = await lstat(file).catch(() => null);
+    return info?.isFile() ? info.size : null;
   }
 
   /**
@@ -153,6 +196,8 @@ export class SlackImages {
   async earlier(convKey: string, ts: string): Promise<KeptImage[]> {
     try {
       const conversation = this.dirOf(convKey);
+      // A link in the conversation's place is not read through, like any other in the store.
+      if (!(await ownDirectory(conversation))) return [];
       const own = SlackImages.turnDir(ts);
       const before = Date.now() - this.keptMs;
       const kept: (KeptImage & { order: number; index: number })[] = [];
@@ -160,17 +205,17 @@ export class SlackImages {
         ["image", IMAGE_NAME],
         ["file", FILE_NAME],
       ] as const;
-      for (const turn of await names(conversation)) {
+      for (const turn of await names(conversation, true)) {
         if (turn === own) continue;
         const dir = path.join(conversation, turn);
-        for (const name of await names(dir)) {
+        for (const name of await names(dir, false)) {
           const found = kinds.flatMap(([kind, pattern]) => {
             const index = pattern.exec(name)?.[1];
             return index ? [{ kind, index: Number(index) }] : [];
           })[0];
           if (!found) continue;
           const file = path.join(dir, name);
-          const info = await stat(file).catch(() => null);
+          const info = await lstat(file).catch(() => null);
           if (!info?.isFile()) continue;
           if (info.mtimeMs < before) {
             await rm(file, { force: true }).catch(() => {});
@@ -209,16 +254,22 @@ export class SlackImages {
     try {
       const before = Date.now() - this.keptMs;
       const files: KeptFile[] = [];
-      for (const conversation of await names(this.root)) {
+      // One that cannot be removed is left for the next time, and the rest still go.
+      const remove = (file: string): Promise<boolean> =>
+        rm(file, { force: true }).then(
+          () => true,
+          () => false,
+        );
+      for (const conversation of await names(this.root, true)) {
         const conversationDir = path.join(this.root, conversation);
-        for (const turn of await names(conversationDir)) {
+        for (const turn of await names(conversationDir, true)) {
           const dir = path.join(conversationDir, turn);
-          for (const name of await names(dir)) {
+          for (const name of await names(dir, false)) {
             const file = path.join(dir, name);
-            const info = await stat(file).catch(() => null);
+            const info = await lstat(file).catch(() => null);
             if (!info?.isFile()) continue;
-            if (info.mtimeMs < before) await rm(file, { force: true });
-            else files.push({ path: file, modified: info.mtimeMs, size: info.size });
+            if (info.mtimeMs < before && (await remove(file))) continue;
+            files.push({ path: file, modified: info.mtimeMs, size: info.size });
           }
         }
       }
@@ -226,13 +277,12 @@ export class SlackImages {
       files.sort((a, b) => a.modified - b.modified);
       for (const file of files) {
         if (total <= this.maxBytes) break;
-        await rm(file.path, { force: true });
-        total -= file.size;
+        if (await remove(file.path)) total -= file.size;
       }
       // Directories left empty go. `rmdir` refuses one that got an image meanwhile.
-      for (const conversation of await names(this.root)) {
+      for (const conversation of await names(this.root, true)) {
         const conversationDir = path.join(this.root, conversation);
-        for (const turn of await names(conversationDir)) {
+        for (const turn of await names(conversationDir, true)) {
           await rmdir(path.join(conversationDir, turn)).catch(() => {});
         }
         await rmdir(conversationDir).catch(() => {});

@@ -920,6 +920,40 @@ test("without Paperclip's API, a run another turn has on record is not taken: th
   assert.equal(h.gateway.status().consecutiveFailures, 0);
 });
 
+test("with Paperclip's API, a run another turn has on record that is over is not taken either: the message is queued and answered once when a fresh run comes", async (t) => {
+  const w = world(t);
+  const h = worker(t, w);
+  const first = h.say("100.000001", "first question");
+  await until(() => h.turns()[0]?.run_id === idOf(1), "the first run started");
+  w.finish(idOf(1), "First.");
+  await first;
+  await until(() => h.turns()[0]?.status === "done", "the first turn is done");
+
+  // Paperclip answers the next message with the run of the first turn, which has succeeded.
+  w.state.sendRun = (n) => (n === 2 ? idOf(1) : undefined);
+  await h.say("100.000002", "second question");
+
+  assert.equal(w.sends.length, 2);
+  assert.deepEqual(
+    h.turns().map((turn) => [turn.status, turn.run_id, turn.failure_kind]),
+    [
+      ["done", idOf(1), null],
+      ["queued", null, "run_ahead"],
+    ],
+  );
+  assert.deepEqual(w.posts(), ["First."], "the run's reply is not posted for the second message");
+  assert.equal(h.gateway.status().consecutiveFailures, 0);
+  assert.equal(w.added("hourglass_flowing_sand", "100.000002"), 1);
+
+  w.state.answer = (n) => (n === 3 ? "Second." : undefined);
+  await h.follow(() => h.turns()[1]?.status === "done");
+  assert.equal(w.sends.length, 3);
+  assert.equal(w.sends[2]?.runId, idOf(2));
+  assert.deepEqual(w.posts(), ["First.", "Second."]);
+  assert.equal(h.turns()[1]?.run_id, idOf(2));
+  assert.equal(h.gateway.status().consecutiveFailures, 0);
+});
+
 // ── 7. A turn's run is not one made before it, nor one another turn has ─────────────────────
 
 /**
@@ -1140,6 +1174,23 @@ test("a prompt longer than 11,000 characters goes whole into a private file, and
   assert.ok(!prompt.includes(LAST_WORDS), "the end of the message is not sent");
   assert.deepEqual(readdirSync(path.dirname(file)), [path.basename(file)]);
   assert.deepEqual(w.posts(), ["Read it."]);
+});
+
+test("a prompt cut inside an emoji is cut before it, so what is sent has no lone half of a pair", async (t) => {
+  ownTmpdir(t);
+  const lengths = new Set<number>();
+  for (const pad of [0, 1, 2, 3]) {
+    const w = world(t);
+    const h = worker(t, w);
+    const prompt = await answered(t, w, h, `${"x".repeat(pad)}${"\u{1F600}".repeat(8_000)}`);
+    assert.ok(prompt.length <= 11_000, `pad ${pad}: ${prompt.length} characters`);
+    assert.ok(prompt.length > 9_000, `pad ${pad}: the beginning is sent`);
+    assert.ok(prompt.endsWith("\u{1F600}"), `pad ${pad}: the cut is in the emoji`);
+    assert.ok(prompt.isWellFormed(), `pad ${pad}: no lone surrogate in what is sent`);
+    lengths.add(prompt.length);
+    await h.gateway.stop();
+  }
+  assert.ok(lengths.size > 1, "one of the pads put the cut inside a pair and it was moved back");
 });
 
 test("a short message is sent unchanged and no file is written", async (t) => {

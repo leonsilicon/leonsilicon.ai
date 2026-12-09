@@ -223,7 +223,12 @@ function megabytes(bytes: number): string {
 
 function slackFilesUrl(value: string | undefined): URL | null {
   const url = typeof value === "string" ? URL.parse(value) : null;
-  return url?.origin === "https://files.slack.com" && !url.username && !url.password ? url : null;
+  return url?.protocol === "https:" &&
+    url.origin === "https://files.slack.com" &&
+    !url.username &&
+    !url.password
+    ? url
+    : null;
 }
 
 /**

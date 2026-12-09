@@ -427,6 +427,24 @@ test("an address on another host is never fetched, with the token or without", a
   assert.equal(seen.length, 0);
 });
 
+test("a blob: or http: address that names files.slack.com is never fetched", async (t) => {
+  const { client, seen } = clientThatFetches(t, () => pdfResponse());
+  for (const url of [
+    "blob:https://files.slack.com/files-pri/T0-F0/report.pdf",
+    "http://files.slack.com/files-pri/T0-F0/report.pdf",
+  ]) {
+    await unavailable(
+      client.downloadFile(
+        { name: "Report.pdf", mimetype: "application/pdf", url_private_download: url },
+        MB,
+      ),
+      "Report.pdf",
+      /no address/,
+    );
+  }
+  assert.equal(seen.length, 0);
+});
+
 // ── The gateway ───────────────────────────────────────────────────────────────────────────────
 
 let clock = 2000;
@@ -600,14 +618,15 @@ test("the owner's next message is told the earlier file, and a message in anothe
 
 test("a message with an image and a PDF gives each its own block and its own path", async (t) => {
   const h = gatewayThatLooks(t);
-  await h.say("CISSUE", "compare these", [pdf(), shot()]);
+  await h.say("CISSUE", "compare these", [shot(), pdf()]);
   const prompt = h.prompts[0] ?? "";
   const images = block(prompt, "Images attached to the original Slack message");
   const files = block(prompt, OWN_FILES);
   assert.equal(images?.length, 2);
   assert.equal(files?.length, 2);
   assert.match(images?.[1] ?? "", /\/image-1\.png$/);
-  assert.match(files?.[1] ?? "", /\/file-1-Report\.pdf$/);
+  // An attachment's number is its position in the message: the image is 1st, the PDF 2nd.
+  assert.match(files?.[1] ?? "", /\/file-2-Report\.pdf$/);
   assert.deepEqual(h.seen[0], [
     { path: images?.[1] ?? "", bytes: PNG },
     { path: files?.[1] ?? "", bytes: PDF },
@@ -674,6 +693,42 @@ test("two files of one message with the same name are both kept", async (t) => {
     { path: lines[0] ?? "", bytes: PDF },
     { path: lines[1] ?? "", bytes: Buffer.from("%PDF the other one") },
   ]);
+});
+
+test("of two files with the same name, the one whose download fails is named and the other keeps its position", async (t) => {
+  const h = gatewayThatLooks(t);
+  const first = pdf("report.pdf");
+  h.answers.set(
+    new URL(first.url_private_download).pathname,
+    () => new Response("oops", { status: 500 }),
+  );
+  await h.say("CISSUE", "two reports", [first, pdf("report.pdf")]);
+  const prompt = h.prompts[0] ?? "";
+  const lines = block(prompt, OWN_FILES)?.slice(1) ?? [];
+  assert.equal(lines.length, 1);
+  assert.match(lines[0] ?? "", /\/file-2-report\.pdf$/);
+  assert.deepEqual(h.seen[0], [{ path: lines[0] ?? "", bytes: PDF }]);
+  assert.equal((await filesUnder(path.join(h.dataDir, "slack-images"))).length, 1);
+  const missed = block(prompt, NOT_LOADED)?.slice(1) ?? [];
+  assert.equal(missed.length, 1);
+  assert.match(missed[0] ?? "", /^report\.pdf: /);
+});
+
+test("a file whose address is blob: or http: is not requested and is named as not loaded", async (t) => {
+  const h = gatewayThatLooks(t);
+  await h.say("CISSUE", "read these", [
+    pdf("Blob.pdf", {
+      url_private_download: "blob:https://files.slack.com/files-pri/T0-F0/report.pdf",
+    }),
+    pdf("Plain.pdf", { url_private_download: "http://files.slack.com/files-pri/T0-F1/report.pdf" }),
+  ]);
+  const prompt = h.prompts[0] ?? "";
+  assert.deepEqual(h.downloads, []);
+  assert.equal(block(prompt, OWN_FILES), null);
+  const missed = block(prompt, NOT_LOADED)?.slice(1) ?? [];
+  assert.equal(missed.length, 2);
+  assert.match(missed[0] ?? "", /^Blob\.pdf: /);
+  assert.match(missed[1] ?? "", /^Plain\.pdf: /);
 });
 
 test("a file with a hostile name stays inside the store, at the path in the prompt and on disk", async (t) => {

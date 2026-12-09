@@ -8,7 +8,17 @@
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { readdir, readFile, stat, utimes } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -16,7 +26,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import { config, OWNER } from "#fixtures";
 import { SlackGateway } from "#slack-gateway";
-import { EARLIER_IMAGES_TOLD, SlackImages } from "#slack-images";
+import { EARLIER_IMAGES_TOLD, safeFileName, SlackImages } from "#slack-images";
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+JM7sAAAAASUVORK5CYII=",
@@ -144,6 +154,173 @@ test("over the size limit the oldest images go first", async (t) => {
   await assert.rejects(stat(oldest), { code: "ENOENT" });
   assert.deepEqual(await readFile(middle), PNG);
   assert.deepEqual(await readFile(newest), PNG);
+});
+
+/** A directory outside the store, holding an old `image-1.png` and, inside a turn directory, another. */
+async function outsideWithOldImages(t: TestContext, dataDir: string) {
+  const outside = path.join(dataDir, "outside");
+  await mkdir(path.join(outside, "700.000001"), { recursive: true });
+  const direct = path.join(outside, "image-1.png");
+  const nested = path.join(outside, "700.000001", "image-1.png");
+  for (const file of [direct, nested]) {
+    await writeFile(file, PNG);
+    await age(file, 20);
+  }
+  await age(path.join(outside, "700.000001"), 20);
+  await age(outside, 20);
+  return { outside, direct, nested };
+}
+
+test("a link in the place of a message's directory is not followed, and what it leads to is not removed", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const real = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+  const { outside, direct } = await outsideWithOldImages(t, dataDir);
+  await symlink(outside, path.join(path.dirname(path.dirname(real)), "100.000002"));
+
+  assert.deepEqual(await images.earlier("slack:CISSUE", "200.000001"), [
+    { path: real, ts: "100.000001", kind: "image" },
+  ]);
+  await images.forgetOld();
+  assert.deepEqual(await readFile(direct), PNG);
+});
+
+test("a link in the place of a conversation's directory is not followed, and what it leads to is not removed", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const kept = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+  const conversation = path.dirname(path.dirname(kept));
+  const { outside, direct, nested } = await outsideWithOldImages(t, dataDir);
+  // The conversation's own directory is replaced by a link to the outside one.
+  await rm(conversation, { recursive: true });
+  await symlink(outside, conversation);
+
+  assert.deepEqual(await images.earlier("slack:CISSUE", "200.000001"), []);
+  await images.forgetOld();
+  assert.deepEqual(await readFile(direct), PNG);
+  assert.deepEqual(await readFile(nested), PNG);
+});
+
+test("a link named like a kept file is not listed, and its target is not removed", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const real = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+  const target = path.join(dataDir, "secret.png");
+  await writeFile(target, PNG);
+  await age(target, 20);
+  await symlink(target, path.join(path.dirname(real), "image-2.png"));
+
+  assert.deepEqual(await images.earlier("slack:CISSUE", "200.000001"), [
+    { path: real, ts: "100.000001", kind: "image" },
+  ]);
+  await age(real, 20);
+  await images.forgetOld();
+  assert.deepEqual(await readFile(target), PNG);
+});
+
+test("one file that cannot be removed does not end the clean-up", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root can remove anything");
+    return;
+  }
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const stuck = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+  const other = await images.keep("slack:CISSUE", "100.000002", 1, "png", PNG);
+  for (const file of [stuck, other]) {
+    await age(file, 20);
+    await age(path.dirname(file), 20);
+  }
+  // A directory that cannot be written to does not let its file go.
+  await chmod(path.dirname(stuck), 0o500);
+  try {
+    await images.forgetOld();
+    assert.deepEqual(await readFile(stuck), PNG);
+    await assert.rejects(stat(other), { code: "ENOENT" });
+  } finally {
+    // Before the temp directory is removed.
+    await chmod(path.dirname(stuck), 0o700);
+  }
+});
+
+/** The two ways to keep something, each with the name it writes under. */
+const KEEPS: [
+  what: string,
+  keep: (images: SlackImages, ts: string) => Promise<string>,
+  name: string,
+][] = [
+  ["an image", (images, ts) => images.keep("slack:CISSUE", ts, 1, "png", PNG), "image-1.png"],
+  [
+    "a file",
+    (images, ts) => images.keepFile("slack:CISSUE", ts, 1, "Report.pdf", PNG),
+    `file-1-${safeFileName("Report.pdf")}`,
+  ],
+];
+
+for (const [what, keep, name] of KEEPS) {
+  test(`keeping ${what} is refused where a link stands in the place of the conversation's directory`, async (t) => {
+    const dataDir = tempDir(t);
+    const images = new SlackImages(dataDir);
+    const probe = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+    const conversation = path.dirname(path.dirname(probe));
+    const outside = path.join(dataDir, "outside");
+    await rm(conversation, { recursive: true });
+    await mkdir(outside);
+    await symlink(outside, conversation);
+
+    await assert.rejects(keep(images, "100.000002"));
+    assert.deepEqual(await readdir(outside), []);
+  });
+
+  test(`keeping ${what} is refused where a link stands in the place of the message's directory`, async (t) => {
+    const dataDir = tempDir(t);
+    const images = new SlackImages(dataDir);
+    const probe = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+    const outside = path.join(dataDir, "outside");
+    await mkdir(outside);
+    await symlink(outside, path.join(path.dirname(path.dirname(probe)), "100.000002"));
+
+    await assert.rejects(keep(images, "100.000002"));
+    assert.deepEqual(await readdir(outside), []);
+  });
+
+  test(`keeping ${what} is refused where a link stands in the place of the file itself`, async (t) => {
+    const dataDir = tempDir(t);
+    const images = new SlackImages(dataDir);
+    const probe = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+    const target = path.join(dataDir, "precious.txt");
+    await writeFile(target, "known content");
+    const dir = path.join(path.dirname(path.dirname(probe)), "100.000002");
+    await mkdir(dir, { mode: 0o700 });
+    await symlink(target, path.join(dir, name));
+
+    await assert.rejects(keep(images, "100.000002"));
+    assert.equal(await readFile(target, "utf8"), "known content");
+  });
+}
+
+test("after refusals, a normal image and file are still kept, privately, inside the store", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const probe = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG);
+  const conversation = path.dirname(path.dirname(probe));
+  const outside = path.join(dataDir, "outside");
+  await mkdir(outside);
+  await symlink(outside, path.join(conversation, "100.000002"));
+  await assert.rejects(images.keep("slack:CISSUE", "100.000002", 1, "png", PNG));
+  await assert.rejects(images.keepFile("slack:CISSUE", "100.000002", 1, "Report.pdf", PNG));
+
+  const store = path.join(dataDir, "slack-images");
+  for (const kept of [
+    await images.keep("slack:CISSUE", "100.000003", 1, "png", PNG),
+    await images.keepFile("slack:CISSUE", "100.000003", 2, "Report.pdf", PNG),
+  ]) {
+    assert.ok(kept.startsWith(store + path.sep), kept);
+    assert.deepEqual(await readFile(kept), PNG);
+    assert.equal((await stat(kept)).mode & 0o777, 0o600);
+    assert.equal((await stat(path.dirname(kept))).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(await readdir(outside), []);
 });
 
 test("nothing kept, and a store that cannot be read, list no images and fail no turn", async (t) => {
