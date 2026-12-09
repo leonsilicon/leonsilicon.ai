@@ -184,6 +184,8 @@ RULES: dict[str, dict[str, int]] = {
     # The warning that comes before that limit is told once too.
     "usage_high": {"alert": 1, "remind": 0},
     "turn_failures": {"alert": 1},
+    # The gateway posts a reply again by itself for hours. Two checks are past its first tries.
+    "replies_unposted": {"alert": 2},
     "api_key": {"alert": 3},
     "slack_auth": {"alert": 2},
     "outside_monitor": {"alert": 10},
@@ -438,6 +440,15 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
                 problems["turn_failures"] = (
                     f"The last {failures} tries to answer in Slack failed"
                     f" ({last.get('kind') or 'unknown reason'})."
+                )
+            unposted = gateway.get("repliesNotPosted")
+            if isinstance(unposted, str) and unposted.strip():
+                # Nothing to repair on the host: the gateway keeps each reply and posts it when
+                # Slack takes it. Leon should know his answers are late, or where one is kept.
+                problems["replies_unposted"] = (
+                    f"Slack is not taking the agent's replies: {unposted.strip()}. A reply that waits"
+                    " is posted when Slack takes it. One that could be posted nowhere is kept in the"
+                    " gateway's database (`active_turns.reply`)."
                 )
 
     if obs.get("pluginFiles") is False:
@@ -1284,6 +1295,8 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
         gateway = obs.get("gateway")
         last = gateway.get("lastTurn") if isinstance(gateway, dict) else None
         return isinstance(last, dict) and last.get("ok") is True
+    if key == "replies_unposted":
+        return isinstance(obs.get("gateway"), dict)
     if key == "provider_limit":
         return isinstance(obs.get("runs"), list)
     if key == "usage_high" or key.startswith("usage_high:"):

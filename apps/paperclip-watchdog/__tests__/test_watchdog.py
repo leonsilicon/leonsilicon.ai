@@ -780,6 +780,27 @@ class Repairs(unittest.TestCase):
         seen, state = checks([worked], state=state)
         self.assertIn("Recovered", seen[0][1][0])
 
+    def test_replies_slack_does_not_take_are_reported_and_nothing_is_reloaded(self):
+        gateway = healthy()["gateway"]
+        waiting = "2 replies are waiting for Slack to take them (Slack did not take the reply (internal_error))"
+        refused = healthy(gateway={**gateway, "repliesNotPosted": waiting})
+        self.assertEqual(list(find_problems(refused)), ["replies_unposted"])
+        # One check is within the gateway's own first tries, and no repair on the host helps.
+        seen, state = checks([refused] * 4)
+        self.assertTrue(all(not actions for actions, _ in seen))
+        self.assertEqual([len(alerts) for _, alerts in seen], [0, 1, 0, 0])
+        self.assertIn("Slack is not taking the agent's replies: 2 replies are waiting", seen[1][1][0])
+        # A gateway that does not answer says nothing of its replies, so the problem is kept.
+        silent = healthy(gateway=None)
+        _, state = checks([silent], state=state)
+        self.assertIn("replies_unposted", state["problems"])
+        seen, state = checks([healthy(gateway={**gateway, "repliesNotPosted": None})], state=state)
+        self.assertIn("Recovered", "".join(seen[0][1]))
+        self.assertNotIn("replies_unposted", state["problems"])
+        # An older gateway has no such field, and other shapes of it are no finding.
+        for odd in ({}, {"repliesNotPosted": ""}, {"repliesNotPosted": 3}, {"repliesNotPosted": ["x"]}):
+            self.assertNotIn("replies_unposted", find_problems(healthy(gateway={**gateway, **odd})))
+
     def test_a_warning_about_usage_is_not_over_because_the_reset_came_near(self):
         window = {"account": "A", "label": "Weekly limit", "usedPercent": 93.0, "resetsAt": 2.0e9}
         key = "usage_high:A/Weekly limit"
