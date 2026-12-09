@@ -22,9 +22,9 @@ Each site is a private workspace application with an empty `exports` map. Its `i
 
 A service Worker serves its hostname's pages by uploading `dist/www` as its assets and calling `serveSite` from [`@-/ai.leonsilicon.configs.cloudflare`](packages/ai/leonsilicon/configs/cloudflare/README.md) before its own handler. Browsers (GET with `Accept: text/html`) get the page; every other request, MCP included, goes to the handler.
 
-The apex site at `www/ai/leonsilicon/index.html` deploys as an assets-only Worker. Its deploy task builds the apex page and its assets into `dist/landing`.
+The apex domain, leonsilicon.ai, is the `landing` Worker: a redirect to the portfolio. The page at `www/ai/leonsilicon/index.html` is built with the other sites but isn't served there.
 
-To add a site, create `www/<reversed host>/index.html` and its `package.json`. If the site serves a new Custom Domain on a Worker, add the route to that Worker's `wrangler.jsonc`. Tests check that every Custom Domain has a page and that the site packages have no exports or dependents.
+To add a site, create `www/<reversed host>/index.html` and its `package.json`. If the site serves a new Custom Domain on a Worker, add it to `worker.domains` in that Worker's `cloudflare.config.ts`. Tests check that every Custom Domain has a page and that the site packages have no exports or dependents.
 
 `vp dev` serves the pages at `http://localhost:5173/<reversed host>/`. A page's own requests to its service, such as the status check against `/healthz`, only work when the Worker serves it.
 
@@ -49,6 +49,8 @@ vp check
 vp build
 ```
 
+Each Cloudflare Worker in `apps/` is configured by its `cloudflare.config.ts` and built and deployed with [`cf`](https://developers.cloudflare.com/cf/), the Cloudflare CLI, through Vite+ and the Cloudflare Vite plugin (the app's `vite.config.ts`). From a Worker's directory, `vpx cf dev` runs it locally, `vpx cf build` builds it into `.cloudflare/`, and `vpx cf deploy --dry-run` checks its bindings without credentials; CI runs that last check for every Worker. The four Workers held for the Beeper rollout (`beeper-inbox`, `beeper-to-slack`, `slack22grokbot`, `slack22linear`) still use Wrangler and their `wrangler.jsonc`.
+
 Tests need no credentials. Runtime dependencies belong to the consuming package, so a production install (`bun install --production`) doesn't need root development tooling.
 
 ## Secrets and config
@@ -58,7 +60,7 @@ This repository is public, so nothing private is committed: not secrets, and not
 - **Infisical.** The project whose ID is in `.env.schema`, environment `prod` (override with `INFISICAL_ENVIRONMENT`), one folder per app (`/slack-as-leon`, `/linear-slack-sync`, `/autolinear`, `/dailylinear`, `/gmail-feed`, `/orca-bridge`, `/agents-vault`, `/todoist-automations`, `/cronometer`, `/grok-bot-roster`, `/paperclip-watchdog`) and `/shared` for values several apps use, such as Leon's Slack session. The schema says which keys each folder needs.
 - **Access.** A Machine Identity (Universal Auth) in the project: `leonsilicon.com-repo` (named before the move to leonsilicon.ai), role Member, so it can write values as well as read them. Its `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` go in `.env` at the root (gitignored); add a client secret on the identity's Universal Auth page for another machine. `vpx varlock load --filter '#gmail2slack'` checks one app's values, with secrets redacted.
 - **Tags.** Every schema item is tagged with the app that uses it, and an app loads only its own tag. A filtered load resolves nothing else, so one app's deploy never fetches, or uploads, another's secrets.
-- **Workers.** `vpr -w deploy:slack-as-leon`, `vpr -w deploy:slack22linear`, `vpr -w deploy:autolinear`, `vpr -w deploy:dailylinear`, `vpr -w deploy:gmail2slack`, `vpr -w deploy:cronometer` and `vpr -w deploy:grok-bot-roster` run `varlock-wrangler deploy` in the app's directory, whose `package.json` sets `varlock.filter`. Sensitive values become Worker secrets and the rest vars, replacing everything the Worker had, so change values in Infisical rather than with `wrangler secret put`. It also uploads `__VARLOCK_ENV`, the same values as one secret, which the Worker doesn't read.
+- **Workers.** `vpr -w deploy:slack-as-leon`, `vpr -w deploy:autolinear`, `vpr -w deploy:dailylinear`, `vpr -w deploy:gmail2slack`, `vpr -w deploy:cronometer` and `vpr -w deploy:grok-bot-roster` run [`_varlock-cf deploy`](packages/ai/leonsilicon/configs/varlock-cf/README.md) in the app's directory, whose `package.json` sets `varlock.filter`: varlock resolves the app's items and `cf deploy` uploads them, sensitive values as Worker secrets and the rest as vars. A deploy replaces every var and sets every secret, so change values in Infisical rather than with `cf workers secrets update`. A secret dropped from the schema stays on the Worker until deleted with `cf workers secrets delete`. `vpr -w deploy:slack22linear`, held for the Beeper rollout, still runs `varlock-wrangler deploy`, which also uploads `__VARLOCK_ENV`; the Workers moved to cf keep that old secret, unread, until it is deleted.
 - **Env files.** [`_env-file`](packages/ai/leonsilicon/configs/env-file/README.md) renders an app's items as a `KEY='value'` file. The retired Mac mini Orca bridge read it from `~/.config/orca-bridge/env`, written over SSH by its `--start` deploy script.
 - **The Paperclip plugin and agents-vault.** The plugin's settings are set by hand, in Paperclip's plugin settings or the env file on the Paperclip host ([its README](apps/paperclip-plugin-leon/README.md#configuration)), and the agents-vault installer takes `#agents-vault` through `vpx varlock run --filter '#agents-vault' --`.
 - **Adding a value.** Add the item to `.env.schema` with its app's tag: a literal for anything public, `infisical(leonsilicon, "<KEY>", "/<app>")` and `@sensitive` for anything private. Then add the value to Infisical.

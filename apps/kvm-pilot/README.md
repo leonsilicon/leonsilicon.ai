@@ -20,7 +20,7 @@ Paperclip ──HTTPS + bearer──▶ kvm-pilot.leonsilicon.ai: Worker "kvm-pi
 
 | Piece     | Where                                                                                                                                                                                                                         |
 | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker    | `kvm-pilot`, config in [`wrangler.jsonc`](wrangler.jsonc); Custom Domain `kvm-pilot.leonsilicon.ai`                                                                                                                           |
+| Worker    | `kvm-pilot`, config in [`cloudflare.config.ts`](cloudflare.config.ts); Custom Domain `kvm-pilot.leonsilicon.ai`                                                                                                               |
 | VPC       | Workers VPC service `paperclip-kvm-pilot` (`01a23748-b141-7782-a037-1b6a3150f0e7`): HTTP to `127.0.0.1:7902` through tunnel `paperclip-host`, shared with Cronometer (see [its README](../cronometer/README.md#pieces))       |
 | Server    | Paperclip container, `/paperclip/kvm-pilot`: `src/serve.py`, `.venv` (synced to `uv.lock`), `env` (mode 600); host systemd unit `kvm-pilot.service`                                                                           |
 | Tailnet   | Policy grant `tag:paperclip-host` (the Paperclip host's Orca device) → the Comet's `tcp:443`                                                                                                                                  |
@@ -51,5 +51,5 @@ Locally: `KVM_PILOT_HOME=<dir with an env file> uv run src/serve.py` in this dir
 
 - **Change the Comet's password.** In the Comet's console, then `KVM_PILOT_PASSWD` in Infisical, then the server deploy with `--start`. On the MacBook, also `security add-generic-password -U -s kvm-pilot-comet -a admin -w` (its own kvm-pilot MCP).
 - **Rotate the token.** A new `openssl rand -hex 32` as `KVM_PILOT_HTTP_TOKEN` in Infisical, deploy the Worker, run the server deploy with `--start`, then reconnect Paperclip's connection with it.
-- **Logs.** `journalctl -u kvm-pilot -u paperclip-tunnel` on the Paperclip host; the Worker's in Cloudflare (`wrangler tail kvm-pilot`).
-- **Turn it off.** `systemctl disable --now kvm-pilot` on the host; for good, also `vpx wrangler delete --config apps/kvm-pilot/wrangler.jsonc` and `vpx wrangler vpc service delete 01a23748-b141-7782-a037-1b6a3150f0e7`, and drop the tailnet grant.
+- **Logs.** `journalctl -u kvm-pilot -u paperclip-tunnel` on the Paperclip host; the Worker's in Cloudflare (`vpx cf observability tail --worker kvm-pilot`).
+- **Turn it off.** `systemctl disable --now kvm-pilot` on the host; for good, also `vpx cf workers delete kvm-pilot` and `vpx cf workers-vpc services delete 01a23748-b141-7782-a037-1b6a3150f0e7`, and drop the tailnet grant.

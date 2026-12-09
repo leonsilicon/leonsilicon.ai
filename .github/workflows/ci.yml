@@ -40,16 +40,17 @@ jobs:
             --rootdir=. --import-mode=importlib apps/paperclip-plugin-leon/__tests__/test_museweb.py
       - run: vp build
       - run: vpr -w build:beeper-sites
+      # The Workers held for the Beeper rollout are still deployed with Wrangler.
       - name: Bundle the Beeper bootstrap and connected Worker configs offline
         run: |
           for app in beeper-inbox beeper-to-slack slack22grokbot; do
             node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.bootstrap.jsonc" || exit
           done
-          for app in beeper-inbox beeper-to-slack slack22grokbot slack22linear slack-as-leon grok-bot-roster feedwaker autolinear grokbot22zami; do
+          for app in beeper-inbox beeper-to-slack slack22grokbot slack22linear; do
             node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.jsonc" || exit
           done
-      # The Workers deployed with cf: cf builds each through Vite+ and checks its bindings, without
-      # credentials. Their vars and secrets come from Infisical only at deploy time, so aren't checked here.
+      # Every other Worker: cf builds it through Vite+ and checks its bindings, without credentials.
+      # Its vars and secrets come from Infisical only at deploy time, so they aren't checked here.
       - name: Build and check the cf Workers offline
         env:
           CF_SEND_TELEMETRY: "false"

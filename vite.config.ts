@@ -147,9 +147,9 @@ export default defineConfig({
       },
       "deploy:autolinear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #autolinear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #autolinear items.
         command:
-          "tsc --noEmit && vp build && cd apps/autolinear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/autolinear && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:cronometer": {
         cache: false,
@@ -161,46 +161,46 @@ export default defineConfig({
       "deploy:kvm-pilot": {
         cache: false,
         // The Worker only: kvm-pilot's MCP server runs on the Paperclip host and is deployed with
-        // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. varlock-wrangler uploads the #kvm-pilot items.
+        // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. _varlock-cf uploads the #kvm-pilot items.
         command:
-          "tsc --noEmit && vp build && cd apps/kvm-pilot && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/kvm-pilot && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:paperclip-watchdog": {
         cache: false,
         // The Worker only, the outside monitor: the watchdog itself runs on the Paperclip host and is
-        // deployed with apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh. varlock-wrangler
+        // deployed with apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh. _varlock-cf
         // uploads the #paperclip-watchdog items.
         command:
-          "tsc --noEmit && vp build && cd apps/paperclip-watchdog && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/paperclip-watchdog && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:dailylinear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #dailylinear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #dailylinear items.
         command:
-          "tsc --noEmit && vp build && cd apps/dailylinear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/dailylinear && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:feedwaker": {
         cache: false,
         command:
-          "tsc --noEmit && vp build && cd apps/feedwaker && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/feedwaker && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:gmail2slack": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #gmail2slack items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #gmail2slack items.
         command:
-          "tsc --noEmit && vp build && cd apps/gmail2slack && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/gmail2slack && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:grok-bot-roster": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #grok-bot-roster items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #grok-bot-roster items.
         command:
-          "tsc --noEmit && vp build && cd apps/grok-bot-roster && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/grok-bot-roster && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:grokbot22zami": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #grokbot22zami items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #grokbot22zami items.
         command:
-          "tsc --noEmit && vp build && cd apps/grokbot22zami && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/grokbot22zami && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:landing": {
         cache: false,
@@ -209,11 +209,11 @@ export default defineConfig({
       },
       "deploy:slack-as-leon": {
         cache: false,
-        // varlock-wrangler uploads the #slack-as-leon items of .env.schema (values from Infisical) as
-        // the Worker's vars and secrets, replacing any others. It loads env from its working
-        // directory, whose package.json sets that filter.
+        // _varlock-cf (@-/ai.leonsilicon.configs.varlock-cf) resolves the #slack-as-leon items of
+        // .env.schema (values from Infisical) and deploys them with cf as the Worker's vars and
+        // secrets. It loads env from its working directory, whose package.json sets that filter.
         command:
-          "tsc --noEmit && vp build && cd apps/slack-as-leon && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/slack-as-leon && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:slack22linear": {
         cache: false,
