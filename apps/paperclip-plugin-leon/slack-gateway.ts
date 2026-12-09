@@ -1496,10 +1496,15 @@ export class SlackGateway {
    * new one, so it is in its conversation first. What is too old to act on is left to the recall
    * that lists it for the owner.
    */
-  private async recallAhead(channel: string): Promise<void> {
+  private async recallAhead(channel: string, before: string): Promise<void> {
     if (this.stopped || this.dbClosed || !channel) return;
     const now = this.timing.clock();
     const tooOld = (ts: unknown): boolean => now - tsMs(ts) > CATCH_UP.actWithinMs;
+    // Only what came before the message that is taken in. Slack can deliver an earlier message
+    // after a later one, and the history read finds one that never arrived: a later message that
+    // is held then does not go ahead of it, and is taken up by its own recall.
+    const later = (ts: unknown): boolean =>
+      before !== "" && typeof ts === "string" && compareTs(ts, before) >= 0;
     const requests = new Map<string, { request: SlackTurnRequest; keys: string[] }>();
     const events: { key: string; event: Record<string, unknown>; team: string }[] = [];
     for (const row of this.heldOutOfHand()) {
@@ -1508,13 +1513,14 @@ export class SlackGateway {
         const here =
           request.turnContext.chat_id === channel || row.message_key.startsWith(`${channel}:`);
         if (!here || tooOld(request.turnContext.message_id)) continue;
+        if (later(request.turnContext.message_id)) continue;
         const known = requests.get(row.request);
         if (known) known.keys.push(row.message_key);
         else requests.set(row.request, { request, keys: [row.message_key] });
         continue;
       }
       const event = parseHeldEvent(row.event);
-      if (!event || event.channel !== channel || tooOld(event.ts)) continue;
+      if (!event || event.channel !== channel || tooOld(event.ts) || later(event.ts)) continue;
       events.push({ key: row.message_key, event, team: row.team ?? "" });
     }
     if (!requests.size && !events.length) return;
@@ -1533,7 +1539,7 @@ export class SlackGateway {
     for (const { key, event, team } of events) {
       if (this.stopped) return;
       try {
-        const convKey = await this.takeIn(event, team, true);
+        const convKey = await this.takeIn(event, team, key);
         if (convKey) this.startWaiting(convKey);
       } catch (err) {
         // Held still, and handled again shortly. The newer message does not wait for that.
@@ -2199,19 +2205,19 @@ export class SlackGateway {
     const received = recalled ? "held" : this.holdOnReceipt(rawEvent, teamId);
     if (received === "duplicate") return;
     const ts = typeof rawEvent.ts === "string" ? rawEvent.ts : "";
+    const key = `${channel}:${ts}`;
     const convKey = await this.inOrder(channel, async () => {
       // What is held of this channel and in nobody's hand came before this message.
-      if (!recalled) await this.recallAhead(channel);
+      if (!recalled) await this.recallAhead(channel, ts);
       if (received === "held" && !this.stopped && this.earlierHeld(channel, ts)) {
         // An earlier message of this channel could not be taken up, just now or shortly before,
         // and is tried again soon. This one does not go ahead of it: it stays held, and the
         // recall that takes the earlier one takes this one after it.
-        const key = `${channel}:${ts}`;
         this.inHand.delete(key);
         this.ownFailed.add(key);
         return undefined;
       }
-      return this.takeIn(rawEvent, teamId, received === "held");
+      return this.takeIn(rawEvent, teamId, received === "held" ? key : null);
     });
     if (convKey) await this.enqueueTurn(convKey, () => this.runWaitingTurn(convKey));
   }
@@ -2230,8 +2236,8 @@ export class SlackGateway {
     if (subtype && !["bot_message", "thread_broadcast", "file_share"].includes(subtype)) {
       return "pass";
     }
-    const channel = String(rawEvent.channel ?? "");
-    const ts = String(rawEvent.ts ?? "");
+    const channel = typeof rawEvent.channel === "string" ? rawEvent.channel : "";
+    const ts = typeof rawEvent.ts === "string" ? rawEvent.ts : "";
     if (!channel || !ts) return "pass";
     // Dedup app_mention + message duplicate delivery
     const dedupKey = `${channel}:${ts}`;
@@ -2275,18 +2281,18 @@ export class SlackGateway {
 
   /**
    * Take a message in: work out whether it gets a turn, and put it among those waiting in its
-   * conversation. Resolves to that conversation, or to nothing when the message gets no turn.
+   * conversation. `heldKey` is the key it is held under, or null for one that is not held.
+   * Resolves to that conversation, or to nothing when the message gets no turn.
    */
   private async takeIn(
     rawEvent: Record<string, unknown>,
     teamId: string,
-    recalled: boolean,
+    heldKey: string | null,
   ): Promise<string | undefined> {
-    const held: string[] = [];
-    if (recalled) held.push(`${String(rawEvent.channel ?? "")}:${String(rawEvent.ts ?? "")}`);
+    const held: string[] = heldKey ? [heldKey] : [];
     let convKey: string | undefined;
     try {
-      convKey = await this.handleSlackEvent(rawEvent, teamId, held, recalled);
+      convKey = await this.handleSlackEvent(rawEvent, teamId, held);
     } catch (err) {
       // It stays held, and nobody has it in hand now: the next recall handles it again.
       this.letGo(held);
@@ -2304,7 +2310,6 @@ export class SlackGateway {
     rawEvent: Record<string, unknown>,
     teamId: string,
     held: string[],
-    recalled: boolean,
   ): Promise<string | undefined> {
     const id = await this.botIdentity();
     const team = teamId || id?.teamId || "";

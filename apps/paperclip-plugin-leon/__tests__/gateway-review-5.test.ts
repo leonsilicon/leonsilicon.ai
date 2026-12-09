@@ -778,6 +778,41 @@ test("3: an earlier message whose handling fails again when it is taken up befor
   );
 });
 
+// Slack can deliver an earlier message after a later one (it sends an event again a minute later
+// when it saw no acknowledgement), and the read of the history finds one that never arrived. A
+// later message of the channel that is held then, because its handling failed, is not taken up
+// ahead of the earlier one that is being taken in.
+test("3c: a later message that is held is not taken up ahead of an earlier one that arrives after it (about 1.5 s)", async (t) => {
+  const w = world(t);
+  w.add("CISSUE", { name: "leon-711" });
+  // Slack does not say who the bot is for the first message, which is the later one.
+  let asked = 0;
+  w.state.anonymous = () => asked++ < 3;
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: answering(w.runs, (n) => `Answer ${n}.`),
+    timing: { recallAfterMs: [1_500, 3_000], clock: () => NOW },
+  });
+  only.gateway.start();
+  await only.gateway
+    .handleSlackMessage(inChannel("CISSUE", ts(NOW - MINUTE), NEWER), "TTEST")
+    .catch(() => {});
+  assert.deepEqual(only.unsettled().length, 1, "the later message is held");
+  await only.gateway
+    .handleSlackMessage(inChannel("CISSUE", ts(NOW - 2 * MINUTE), OLDER), "TTEST")
+    .catch(() => {});
+  await until(
+    () =>
+      only.sent.some((prompt) => prompt.includes(OLDER)) &&
+      only.sent.some((prompt) => prompt.includes(NEWER)) &&
+      only.turns().every((turn) => turn.status === "done") &&
+      only.unsettled().length === 0,
+    "both messages were answered",
+  );
+  await only.gateway.settled();
+  assert.deepEqual(given(only.sent), ["older", "newer"]);
+});
+
 // ── 4. A reply that goes to the owner's DM, as the worker is killed ───────────────────────────
 // A reply Slack will never take in its channel goes to the owner's DM (`replyRefused`,
 // `tellOwner`). That post has no owner and is not on record as sent: `tellOwner` posts under a
