@@ -439,11 +439,20 @@ async function until(holds: () => boolean, what: string): Promise<void> {
 const mentioning = (prompts: string[], text: string): number =>
   prompts.filter((prompt) => prompt.includes(text)).length;
 
+/**
+ * The times Paperclip records for a run it makes for a message and takes up at once. It always
+ * records when a run was made, and when it was taken up: the gateway goes by both.
+ */
+const madeNow = (): { createdAt: string; startedAt: string } => {
+  const now = new Date().toISOString();
+  return { createdAt: now, startedAt: now };
+};
+
 /** A run that never reports, as one that is still working. */
 const neverAnswers =
   (runs: Map<string, StoredRun>, runId: string): Send =>
   async () => {
-    runs.set(runId, { id: runId, status: "running" });
+    runs.set(runId, { id: runId, status: "running", ...madeNow() });
     return { runId };
   };
 
@@ -451,7 +460,12 @@ const neverAnswers =
 const answers =
   (runs: Map<string, StoredRun>, runId: string, text: string): Send =>
   async ({ emit }) => {
-    runs.set(runId, { id: runId, status: "succeeded", resultJson: { summary: text } });
+    runs.set(runId, {
+      id: runId,
+      status: "succeeded",
+      resultJson: { summary: text },
+      ...madeNow(),
+    });
     setImmediate(() => emit({ runId, eventType: "done", message: text }));
     return { runId };
   };
