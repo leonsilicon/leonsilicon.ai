@@ -609,7 +609,8 @@ test("a ref is not used when its snapshot shows another page, is unknown, or is 
     after: [{ id: "action-0012", action: navigate }],
     epoch,
   });
-  assert.deepEqual(ran.slice(5), ["click7", "click7", "navigatehttps://a.example/"]);
+  // The page it opened again is waited for, then the ref is refused.
+  assert.deepEqual(ran.slice(5), ["click7", "click7", "navigatehttps://a.example/", "settle"]);
   assert.match(
     unnamed.outcome.error,
     /before your last action \(navigate\)\. It has been carried out again\..* This action was not carried out: The snapshot this ref is from did not survive a pause of the cloud computer\. Take a fresh snapshot, then go on\.$/,
@@ -684,7 +685,7 @@ test("an action that cannot be carried out again is said, and the next one waits
     ],
     epoch,
   });
-  assert.deepEqual(ran, ["tabs", "navigatehttps://a.example/", "click#go"]);
+  assert.deepEqual(ran, ["tabs", "navigatehttps://a.example/", "settle", "click#go"]);
   assert.equal(next.outcome.ok, false);
   assert.match(
     next.outcome.error,
@@ -757,13 +758,15 @@ test("a task's actions run one at a time in the order sent, and a failure is an 
     action: { action: "click", tab_id: "t", ref: 4 },
     wait_ms: 5_000,
   });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  // However busy this machine is: the click has begun before the snapshot is sent.
+  for (let waited = 0; waited < 200 && order.length === 0; waited++)
+    await new Promise((resolve) => setTimeout(resolve, 25));
   const snapshot = api("POST", "/v1/sessions/leon-8/actions", {
     id: "snapshot-01",
     action: { action: "snapshot" },
     wait_ms: 5_000,
   });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(order, ["start click"]);
   gates[0].resolve();
   gates[1].resolve();
@@ -1289,6 +1292,14 @@ test("an action drives Chrome through its DevTools socket and leaves the tab ope
     snapshotSum([{ role: "textbox", name: "Subject", ref: 42 }]),
     snapshotSum([{ role: "textbox", ref: 42 }]),
   );
+  // After this program opened a page again, it waits until the page has loaded. No agent can
+  // ask for that.
+  const states = ["loading", "interactive"];
+  responses["Runtime.evaluate"] = () => ({ result: { value: states.shift() ?? "complete" } });
+  commands.length = 0;
+  await run({ action: "settle", tab_id: "tab-id" });
+  assert.equal(commands.filter(({ method }) => method === "Runtime.evaluate").length, 3);
+  assert.throws(() => checkAction({ action: "settle" }), /supported browser action/);
   commands.length = 0;
   await run({ action: "click", tab_id: "tab-id", ref: 42 });
   await run({ action: "type", tab_id: "tab-id", ref: 42, text: "Correction" });
