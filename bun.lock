@@ -214,6 +214,16 @@
         "@-/ai.leonsilicon.services.orca-device": "workspace:*",
       },
     },
+    "apps/orcarouter": {
+      "name": "@-apps/orcarouter",
+      "bin": {
+        "_orcarouter": "./_orcarouter.ts",
+      },
+      "dependencies": {
+        "@-/ai.leonsilicon.services.orcarouter": "workspace:*",
+        "@-/com.npmjs.citty-universal": "workspace:*",
+      },
+    },
     "apps/paperclip-plugin-leon": {
       "name": "@-apps/paperclip-plugin-leon",
       "version": "1.0.0",
@@ -584,6 +594,13 @@
       "dependencies": {
         "@-/ai.leonsilicon.services.orca-bridge": "workspace:*",
         "@-/com.npmjs.modelcontextprotocol__sdk": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/orcarouter": {
+      "name": "@-/ai.leonsilicon.services.orcarouter",
+      "version": "0.1.0",
+      "dependencies": {
+        "@-/com.npmjs.citty-universal": "workspace:*",
       },
     },
     "packages/ai/leonsilicon/services/reddit2slack": {
@@ -961,6 +978,8 @@
 
     "@-/ai.leonsilicon.services.orca-device": ["@-/ai.leonsilicon.services.orca-device@workspace:packages/ai/leonsilicon/services/orca-device"],
 
+    "@-/ai.leonsilicon.services.orcarouter": ["@-/ai.leonsilicon.services.orcarouter@workspace:packages/ai/leonsilicon/services/orcarouter"],
+
     "@-/ai.leonsilicon.services.reddit2slack": ["@-/ai.leonsilicon.services.reddit2slack@workspace:packages/ai/leonsilicon/services/reddit2slack"],
 
     "@-/ai.leonsilicon.services.slack-as-leon": ["@-/ai.leonsilicon.services.slack-as-leon@workspace:packages/ai/leonsilicon/services/slack-as-leon"],
@@ -1070,6 +1089,8 @@
     "@-apps/orca-bridge": ["@-apps/orca-bridge@workspace:apps/orca-bridge"],
 
     "@-apps/orca-device": ["@-apps/orca-device@workspace:apps/orca-device"],
+
+    "@-apps/orcarouter": ["@-apps/orcarouter@workspace:apps/orcarouter"],
 
     "@-apps/paperclip-plugin-leon": ["@-apps/paperclip-plugin-leon@workspace:apps/paperclip-plugin-leon"],
 

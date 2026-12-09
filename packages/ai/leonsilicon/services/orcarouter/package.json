@@ -1,0 +1,16 @@
+{
+  "name": "@-/ai.leonsilicon.services.orcarouter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Orca Router: in Orca's GitHub Copilot slot, sends each chat task to the Claude, Codex or Antigravity plan with room for it, with Copilot Fusion picking the model for free.",
+  "type": "module",
+  "imports": {
+    "#*": "./*.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/com.npmjs.citty-universal": "workspace:*"
+  }
+}

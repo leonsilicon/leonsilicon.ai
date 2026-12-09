@@ -1,0 +1,13 @@
+{
+  "name": "@-apps/orcarouter",
+  "private": true,
+  "bin": {
+    "_orcarouter": "./_orcarouter.ts"
+  },
+  "type": "module",
+  "imports": {},
+  "dependencies": {
+    "@-/ai.leonsilicon.services.orcarouter": "workspace:*",
+    "@-/com.npmjs.citty-universal": "workspace:*"
+  }
+}
