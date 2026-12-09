@@ -63,17 +63,55 @@ export function splitSlackMrkdwn(text: string, maxChars = 3500): string[] {
   return chunks;
 }
 
-/** A message's text as it compares with the same text read back from Slack. */
+/**
+ * What is left of a message's text when everything Slack writes its own way is taken out, to
+ * compare a text as it was posted with the same text read back. Slack returns an emoji by its
+ * name, puts a link it finds between angle brackets, with a label when the text was an address
+ * or a domain, adds a channel's name to a mention of it, and escapes `&`, `<` and `>`. Letters
+ * and digits come back as they went. Empty for a text that has none.
+ */
 export function comparableText(text: string): string {
   return (
     text
-      // Slack puts a link it finds in plain text between angle brackets.
-      .replace(/<((?:https?:\/\/|mailto:)[^<>\s|]+)>/g, "$1")
+      // A link with a label reads as its label, as it does to the reader.
+      .replace(/<(?:https?:\/\/|mailto:)[^<>|]*\|([^<>]*)>/g, "$1")
+      .replace(/<mailto:([^<>|]*)>/g, "$1")
+      // A mention of a channel, a user or a group, without the name Slack adds.
+      .replace(/<([@#!][^<>|]*)\|[^<>]*>/g, "$1")
       .replaceAll("&lt;", "<")
       .replaceAll("&gt;", ">")
       .replaceAll("&amp;", "&")
-      .replace(/\s+/g, " ")
-      .trim()
+      // An emoji's name, which stands where the emoji was posted, and the emoji themselves: a
+      // few of them count as a letter or hold a digit.
+      .replace(/:[a-z0-9_+'-]+:/g, "")
+      .replace(/[0-9#*]️?⃣/g, "")
+      .replace(/\p{Extended_Pictographic}/gu, "")
+      .replace(/[^\p{L}\p{N}]+/gu, "")
+  );
+}
+
+/** How many pages of 200 messages are read through for a text this bot posted. */
+const OWN_POST_PAGES = 10;
+
+/**
+ * Slack's answers to a read that say this bot cannot read the place at all. Asking again would
+ * bring the same answer, so nothing is to be found there.
+ */
+const UNREADABLE_ERRORS = new Set([
+  "channel_not_found",
+  "not_in_channel",
+  "thread_not_found",
+  "missing_scope",
+]);
+
+/**
+ * Whether Slack may have done what a call asked although it did not say so: the request got no
+ * answer, or Slack answered with an error after which, by its own account, part of the operation
+ * may have succeeded.
+ */
+export function mayHaveTaken(res: SlackApiResponse): boolean {
+  return (
+    res.requestFailed === true || res.error === "internal_error" || res.error === "fatal_error"
   );
 }
 
@@ -278,35 +316,51 @@ export class SlackWebClient {
 
   /**
    * The `ts` of a text this bot posted in a channel, or in one of its threads, since `since`
-   * (seconds), as Slack holds it now. Undefined when it is not there, and when Slack cannot say.
+   * (seconds), as Slack holds it now. Null when Slack says it is not there, or that this bot
+   * cannot read the place at all. Undefined when Slack cannot say now: it did not answer, or more
+   * was posted there since than is read through here. The two are not the same to a caller that
+   * must not post a text twice.
    */
   async findOwnPost(where: {
     channel: string;
     thread?: string;
     since: number;
     text: string;
-  }): Promise<string | undefined> {
+  }): Promise<string | null | undefined> {
+    const wanted = comparableText(where.text);
+    // A text of emoji and signs alone has nothing to know it by.
+    if (!wanted) return null;
     try {
       const identity = await this.authTest();
-      const res = await this.call(
-        where.thread ? "conversations.replies" : "conversations.history",
-        {
-          channel: where.channel,
-          ...(where.thread && { ts: where.thread }),
-          oldest: String(where.since),
-          limit: 200,
-        },
-      );
-      if (!res.ok || !Array.isArray(res.messages)) return undefined;
-      const wanted = comparableText(where.text);
-      const found = (res.messages as (Record<string, unknown> | null)[]).find(
-        (message) =>
-          message &&
-          (message.user === identity.userId ||
-            (Boolean(identity.botId) && message.bot_id === identity.botId)) &&
-          comparableText(typeof message.text === "string" ? message.text : "") === wanted,
-      );
-      return typeof found?.ts === "string" ? found.ts : undefined;
+      let cursor = "";
+      for (let page = 0; page < OWN_POST_PAGES; page++) {
+        const res = await this.call(
+          where.thread ? "conversations.replies" : "conversations.history",
+          {
+            channel: where.channel,
+            ...(where.thread && { ts: where.thread }),
+            oldest: String(where.since),
+            limit: 200,
+            ...(cursor && { cursor }),
+          },
+        );
+        if (!res.ok) return UNREADABLE_ERRORS.has(res.error ?? "") ? null : undefined;
+        if (!Array.isArray(res.messages)) return undefined;
+        const found = (res.messages as (Record<string, unknown> | null)[]).find(
+          (message) =>
+            message &&
+            (message.user === identity.userId ||
+              (Boolean(identity.botId) && message.bot_id === identity.botId)) &&
+            // A thread's first message comes with every page of it, whenever it was posted.
+            Number(message.ts) >= where.since &&
+            comparableText(typeof message.text === "string" ? message.text : "") === wanted,
+        );
+        if (typeof found?.ts === "string") return found.ts;
+        const next = (res.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
+        if (res.has_more !== true || typeof next !== "string" || !next) return null;
+        cursor = next;
+      }
+      return undefined;
     } catch {
       return undefined;
     }

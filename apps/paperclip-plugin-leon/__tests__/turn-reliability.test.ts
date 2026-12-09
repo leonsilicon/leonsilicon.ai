@@ -1098,45 +1098,20 @@ test("Socket Mode opens the replacement connection before the old one closes", a
   assert.equal(client.connected, true);
 });
 
-test("a stopped turn's messages stay held while another turn of the conversation runs before the one that takes them", async (t) => {
-  // A message queued earlier in the conversation is sent again between the stopped turn and the
-  // turn that takes its messages over. For that whole turn the stopped messages are in memory
-  // only, so they stay on record as received and not started.
-  let emitSecond: Parameters<Send>[0]["emit"] = () => {};
-  let emitQueued: Parameters<Send>[0]["emit"] = () => {};
+test("a message that arrives while an earlier one of its conversation waits to be sent again is started after it", async (t) => {
+  // Paperclip refused the first message, which is queued. Started at once, the second would be
+  // given to the agent first, and the first after it, as if it were the later word. It waits,
+  // held, until the first has been sent.
   let hostDisposed = true;
   const h = harness(t, {
     overrides: { paperclipApiKey: "board-key" },
     send: async ({ emit }) => {
       if (hostDisposed) throw new Error(HOST_DISPOSED_MESSAGE);
-      if (h.sent.length === 2) {
-        emitSecond = emit;
-        h.runs.set(RUN.one, { id: RUN.one, status: "running" });
-        return { runId: RUN.one };
-      }
-      if (h.sent.length === 3) {
-        emitQueued = emit;
-        h.runs.set(RUN.two, { id: RUN.two, status: "running" });
-        return { runId: RUN.two };
-      }
-      h.runs.set(RUN.later, { id: RUN.later, status: "running" });
-      return { runId: RUN.later };
-    },
-    cancel: (runId) => {
-      setTimeout(() => {
-        h.runs.set(runId, {
-          id: runId,
-          status: "cancelled",
-          error: "Cancelled by a board operator",
-        });
-        emitSecond({
-          runId,
-          eventType: "error",
-          message: "Cancelled by a board operator",
-          payload: { status: "cancelled", error: "Cancelled by a board operator" },
-        });
-      }, 20);
-      return { id: runId, status: "running" };
+      const runId = h.sent.length === 2 ? RUN.one : RUN.two;
+      const answer = h.sent.length === 2 ? "Yes, until Sunday." : "Added.";
+      h.runs.set(runId, { id: runId, status: "succeeded", resultJson: { summary: answer } });
+      setImmediate(() => emit({ runId, eventType: "done", message: answer }));
+      return { runId };
     },
   });
   const say = sayIn(h);
@@ -1160,25 +1135,21 @@ test("a stopped turn's messages stay held while another turn of the conversation
   );
   hostDisposed = false;
 
-  void say("100.000002", "add my classes to todoist").catch(() => {});
-  for (let step = 0; step < 100 && h.turns()[1]?.run_id !== RUN.one; step++) await delay(5);
-  // The queued message is due and takes its place behind the running turn.
+  await say("100.000002", "add my classes to todoist");
+  await delay(30);
+  assert.equal(h.sent.length, 1, "nothing is sent while the first message is queued");
+  assert.deepEqual(unsettled(), ["CISSUE:100.000002"]);
+
+  // The queued message is due. The one that waited starts behind it.
   await h.gateway.followDueTurns({ all: true });
-  void say("100.000003", "actually only the monday ones").catch(() => {});
   for (let step = 0; step < 200 && h.sent.length < 3; step++) await delay(5);
-
-  assert.deepEqual(h.cancels, [RUN.one]);
-  assert.equal(h.sent.length, 3, "the queued message runs before the turn that takes over");
-  assert.match(h.sent[2]?.prompt ?? "", /can i submit late\?/);
-  await delay(20);
-  assert.deepEqual(unsettled(), ["CISSUE:100.000002", "CISSUE:100.000003"]);
-
-  // The queued message is answered, and the turn that takes both over goes on record.
-  emitQueued({ runId: RUN.two, eventType: "done", message: "Yes, until Sunday." });
-  for (let step = 0; step < 200 && h.sent.length < 4; step++) await delay(5);
-  assert.match(
-    h.sent[3]?.prompt ?? "",
-    /add my classes to todoist[\s\S]*actually only the monday ones/,
+  await h.gateway.settled();
+  assert.match(h.sent[1]?.prompt ?? "", /can i submit late\?/);
+  assert.doesNotMatch(h.sent[1]?.prompt ?? "", /add my classes to todoist/);
+  assert.match(h.sent[2]?.prompt ?? "", /add my classes to todoist/);
+  assert.deepEqual(
+    h.turns().map((turn) => turn.status),
+    ["done", "done"],
   );
   assert.deepEqual(unsettled(), []);
 });

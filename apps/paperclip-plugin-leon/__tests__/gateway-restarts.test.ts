@@ -4,7 +4,7 @@
  * reach Slack. Each test states what should hold. The first seven are the sequences in which a
  * review of 2026-12-08 found a message lost, answered twice or reported wrongly.
  *
- * Three more run random sequences and are skipped unless GATEWAY_SEQUENCES=<count> is set: one
+ * Six more run random sequences and are skipped unless GATEWAY_SEQUENCES=<count> is set: one
  * worker throughout, a worker stopped at a random moment, and a worker killed at one.
  */
 import assert from "node:assert/strict";
@@ -31,6 +31,7 @@ const ts = (ms: number, n = 0): string => `${Math.floor(ms / 1000)}.${String(n).
 const RUN = {
   one: "11111111-1111-4111-8111-000000000001",
   two: "11111111-1111-4111-8111-000000000002",
+  three: "11111111-1111-4111-8111-000000000003",
 } as const;
 
 /**
@@ -79,6 +80,12 @@ function world(t: TestContext) {
     keepPosts: false,
     /** How many reads of Paperclip's runs fail before one answers. */
     runsUnreadable: 0,
+    /** A post Slack takes whose answer never reaches the worker. */
+    lost: (_method: string, _body: Record<string, unknown>): boolean => false,
+    /** A post that never reaches Slack. */
+    dropped: (_method: string, _body: Record<string, unknown>): boolean => false,
+    /** A read of what was posted in the last minutes that Slack does not answer. */
+    unreadable: (): boolean => false,
   };
   /** The messages Slack took, as `[channel, text]`. */
   const taken: [string, string][] = [];
@@ -126,6 +133,13 @@ function world(t: TestContext) {
       const found = conversations.get(param("channel"));
       return Response.json({ ok: true, channel: found?.info ?? { id: param("channel") } });
     }
+    if (method === "conversations.history" || method === "conversations.replies") {
+      // A read since a time on the machine's own clock asks for a post made just now. The reads
+      // of what the worker missed ask since the test's time, and are always answered.
+      if (Number(param("oldest")) > (NOW + HOUR) / 1000 && state.unreadable()) {
+        return Response.json({ ok: false, error: "internal_error" });
+      }
+    }
     if (method === "conversations.history") {
       const found = conversations.get(param("channel"));
       const oldest = Number(param("oldest"));
@@ -148,6 +162,7 @@ function world(t: TestContext) {
     }
     const refused = state.refuse(method, body);
     if (refused) return Response.json(refused);
+    if (state.dropped(method, body)) throw new TypeError("fetch failed");
     if (method === "chat.postMessage") {
       taken.push([String(body.channel), String(body.text)]);
       if (state.keepPosts) {
@@ -158,6 +173,7 @@ function world(t: TestContext) {
           text: String(body.text),
           ...(typeof body.thread_ts === "string" && { thread_ts: body.thread_ts }),
         });
+        if (state.lost(method, body)) throw new TypeError("fetch failed");
         return Response.json({ ok: true, ts: at });
       }
     }
@@ -316,6 +332,11 @@ function worker(
       ),
     /** The read of Slack's history that follows a start. */
     catchUp: (now: number) => gateway.catchUp({ now, urgent: true, pause: async () => {} }),
+    /** The turns that have not ended, each with what its record says of where it is. */
+    openTurns: () =>
+      read<Record<string, string | number | null>>(
+        "SELECT status, failure_kind, run_id IS NOT NULL AS run, attempts, noticed, redirect_asked, delivered, reply IS NOT NULL AS reply, start_asked_at IS NOT NULL AS asked, post_began_at IS NOT NULL AS posting, next_check_at IS NOT NULL AS due, last_error FROM active_turns WHERE status IN ('running', 'queued', 'following', 'delivering') ORDER BY rowid",
+      ).map((row) => JSON.stringify(row)),
     /**
      * End the worker as a kill does: nothing of it runs again, nothing more is written, and what
      * it was waiting for is never heard.
@@ -1276,31 +1297,61 @@ test("while Paperclip cannot say whether it started a run, the message is not se
   );
 });
 
-test("a message Paperclip cannot be asked about for long is sent all the same", async (t) => {
+/** A worker killed with a turn on record that has no run, and whether it had asked Paperclip for one. */
+async function endedWithoutARun(t: TestContext, startWasAsked: boolean) {
   const w = world(t);
   const dataDir = sharedDir(t);
   const before = worker(t, {
     dataDir,
     apiKey: "board-key",
+    // The request never reaches Paperclip.
     send: async () => new Promise<{ runId: string }>(() => {}),
   });
   void before.gateway
     .handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "add my classes to todoist"), "TTEST")
     .catch(() => {});
-  await until(() => before.turns().length === 1, "the turn is on record");
+  await until(() => before.sent.length === 1, "the request was made");
   before.kill();
-
-  w.state.runsUnreadable = 1_000;
+  if (!startWasAsked) {
+    // As when the worker ended while the prompt was put together.
+    const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+    db.exec("UPDATE active_turns SET start_asked_at = NULL");
+    db.close();
+  }
   const after = worker(t, {
     dataDir,
     apiKey: "board-key",
     send: answers(w.runs, RUN.two, "Added."),
   });
   after.gateway.start();
-  for (let look = 0; look < 12 && after.turns()[0]?.status !== "done"; look++) {
-    await after.gateway.followDueTurns({ all: true });
-    await delay(20);
-  }
+  /** Follower passes until the message is sent again, `most` at most. How many it took. */
+  const passes = async (most: number): Promise<number> => {
+    let made = 0;
+    while (made < most && after.sent.length === 0) {
+      await after.gateway.followDueTurns({ all: true });
+      await delay(20);
+      made++;
+    }
+    return made;
+  };
+  return { w, after, passes };
+}
+
+test("a message Paperclip was never asked to start is sent again at the next worker's first look", async (t) => {
+  const { w, after, passes } = await endedWithoutARun(t, false);
+  assert.equal(await passes(12), 1);
+  await until(() => after.turns()[0]?.status === "done", "the next worker answered it");
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Added."],
+  );
+});
+
+test("a message Paperclip was never asked to start, and cannot be asked about for long, is sent all the same", async (t) => {
+  const { w, after, passes } = await endedWithoutARun(t, false);
+  w.state.runsUnreadable = 1_000;
+  await passes(12);
+  await until(() => after.turns()[0]?.status === "done", "the next worker answered it");
   assert.deepEqual(
     w.taken.map(([, text]) => text),
     ["Added."],
@@ -1308,39 +1359,45 @@ test("a message Paperclip cannot be asked about for long is sent all the same", 
   assert.equal(after.sent.length, 1);
 });
 
-test("a message Paperclip started no run for is sent again by the next worker", async (t) => {
-  const w = world(t);
-  const dataDir = sharedDir(t);
-  const sentAt = ts(NOW - 10 * MINUTE);
-  const before = worker(t, {
-    dataDir,
-    apiKey: "board-key",
-    // The request never reaches Paperclip.
-    send: () => new Promise<{ runId: string }>(() => {}),
-  });
-  void before.gateway
-    .handleSlackMessage(inIssue(sentAt, "add my classes to todoist"), "TTEST")
-    .catch(() => {});
-  await until(() => before.sent.length === 1, "the request was made");
+test("a message Paperclip was asked to start, with no run come of it, is sent again only after four looks", async (t) => {
+  const { w, after, passes } = await endedWithoutARun(t, true);
   // Another conversation's run is no reason to hold this message back.
-  w.runs.set(RUN.two, {
-    id: RUN.two,
+  w.runs.set(RUN.three, {
+    id: RUN.three,
     status: "running",
     contextSnapshot: {
       taskKey: "plugin:leonsilicon.leon:session:slack:COTHER:top",
       wakeReason: "x",
     },
   });
-
-  const after = worker(t, {
-    dataDir,
-    apiKey: "board-key",
-    send: answers(w.runs, RUN.one, "Added."),
-  });
-  after.gateway.start();
+  assert.equal(await passes(12), 4);
   await until(() => after.turns()[0]?.status === "done", "the next worker answered it");
   assert.equal(mentioning(after.sent, "add my classes to todoist"), 1);
-  await before.gateway.stop(0);
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Added."],
+  );
+});
+
+test("a message Paperclip was asked to start is not sent again while Paperclip cannot be asked for its runs", async (t) => {
+  const { w, after, passes } = await endedWithoutARun(t, true);
+  w.state.runsUnreadable = 1_000;
+  assert.equal(await passes(12), 12);
+  // Still waiting, and after two minutes of it the owner was told so, once.
+  assert.deepEqual(
+    after.turns().map((turn) => [turn.status, turn.run_id]),
+    [["queued", null]],
+  );
+  assert.equal(after.sent.length, 0);
+  const told = w.taken.map(([, text]) => text);
+  assert.equal(told.length, 1);
+  assert.match(told[0] ?? "", /^:hourglass_flowing_sand: I couldn't start on this yet/);
+  // Paperclip answers again: no run came of the request, so the message is sent, once.
+  w.state.runsUnreadable = 0;
+  assert.equal(await passes(12), 4);
+  await until(() => after.turns()[0]?.status === "done", "the next worker answered it");
+  assert.equal(after.sent.length, 1);
+  assert.deepEqual(w.taken.map(([, text]) => text).slice(1), ["Added."]);
 });
 
 // ── Held messages nobody has in hand ──────────────────────────────────────────────────────────
@@ -2033,7 +2090,10 @@ test("an answer that pings the owner, posted as the worker ended, is posted when
 // ── What held: random sequences ───────────────────────────────────────────────────────────────
 // Messages of the owner and of someone else arrive in one issue's channel at random moments while
 // Paperclip, at random, finishes a run, refuses to stop it, stops it late, loses the final event
-// or skips the wakeup, and Slack, at random, does not take a reply. With "stop", the worker is stopped at a random moment, as Paperclip stops
+// or skips the wakeup, and Slack, at random, does not take a reply. With "doubts", Slack also takes
+// a reply without its answer arriving, or never gets it, and then for a few reads cannot say what
+// it has; and Paperclip starts a run and answers too late, and then for a few reads cannot be
+// asked for its runs. With "stop", the worker is stopped at a random moment, as Paperclip stops
 // it for an install or a restart, and another one starts on the same database and reads Slack's
 // history. With "kill" it ends there without notice, as when it is out of memory or its host goes
 // down: whatever it had asked of Slack or Paperclip is done, and it never hears of it.
@@ -2064,7 +2124,15 @@ interface Outcome {
 
 type WorkerEnds = "never" | "stop" | "kill";
 
-async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): Promise<Outcome> {
+/** What the plugin's SDK says when Paperclip did not answer a request for a run in time. */
+const START_TIMED_OUT = 'Worker→host call "agents.sessions.sendMessage" timed out after 30000ms';
+
+async function randomSequence(
+  t: TestContext,
+  seed: number,
+  ends: WorkerEnds,
+  doubts = false,
+): Promise<Outcome> {
   const restart = ends !== "never";
   const next = random(seed);
   const between = (low: number, high: number) => low + Math.floor(next() * (high - low + 1));
@@ -2074,12 +2142,24 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
   const emitters = new Map<string, Parameters<Send>[0]["emit"]>();
   const promptOf = new Map<string, string>();
   let runCount = 0;
+  let lateStarts = 0;
+  let lostPosts = 0;
+  let droppedPosts = 0;
+  let unansweredReads = 0;
 
   const send: Send = async ({ prompt, emit, context }) => {
     if (next() < 0.12) throw new Error("Agent wakeup was skipped by heartbeat policy");
+    // Paperclip starts the run and answers too late for the worker. A Paperclip that slow may
+    // also show the run only a moment later.
+    const late = doubts && next() < 0.1;
     const runId = `11111111-1111-4111-8111-${String(++runCount).padStart(12, "0")}`;
     const record = { createdAt: new Date().toISOString(), contextSnapshot: context };
-    w.runs.set(runId, { id: runId, status: "running", ...record });
+    const appear = (): void => {
+      w.runs.set(runId, { id: runId, status: "running", ...record });
+    };
+    const appearsIn = late ? between(0, 15) : 0;
+    if (late) setTimeout(appear, appearsIn);
+    else appear();
     emitters.set(runId, emit);
     promptOf.set(runId, prompt);
     const loseEvent = next() < 0.2;
@@ -2095,10 +2175,15 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
         });
         if (!loseEvent) emitters.get(runId)?.({ runId, eventType: "done", message: text });
       },
-      between(10, 90),
+      appearsIn + between(10, 90),
     );
     // The answer with the run's ID can take a moment.
     await delay(between(0, 12));
+    if (late) {
+      lateStarts++;
+      if (next() < 0.5) w.state.runsUnreadable = between(1, 3);
+      throw new Error(START_TIMED_OUT);
+    }
     return { runId };
   };
   w.state.cancel = (runId) => {
@@ -2142,6 +2227,31 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
     return { ok: false, error: "internal_error" };
   };
 
+  if (doubts) {
+    const isAnswer = (method: string, body: Record<string, unknown>): boolean =>
+      method === "chat.postMessage" && String(body.text).startsWith("answer of run");
+    // After a post without an answer, Slack cannot say for a few reads what it has.
+    let unreadableFor = 0;
+    w.state.dropped = (method, body) => {
+      if (!isAnswer(method, body) || next() >= 0.08) return false;
+      droppedPosts++;
+      unreadableFor = between(0, 3);
+      return true;
+    };
+    w.state.lost = (method, body) => {
+      if (!isAnswer(method, body) || next() >= 0.08) return false;
+      lostPosts++;
+      unreadableFor = between(0, 3);
+      return true;
+    };
+    w.state.unreadable = () => {
+      if (unreadableFor <= 0) return false;
+      unreadableFor--;
+      unansweredReads++;
+      return true;
+    };
+  }
+
   const count = between(3, 7);
   const messages = Array.from({ length: count }, (_, n) => ({
     ts: ts(NOW - 10 * MINUTE, n + 1),
@@ -2167,6 +2277,7 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
     await current.catchUp(NOW);
   };
   let restarted = false;
+  let lastPass = 0;
   for (const message of messages) {
     await delay(between(0, 45));
     if (!restarted && Date.now() - began >= stopAt) {
@@ -2177,6 +2288,12 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
     void current.gateway
       .handleSlackMessage({ type: "message", channel: "CISSUE", ...message }, "TTEST")
       .catch(() => {});
+    // The follower's passes also come while messages arrive, so a run is looked for before
+    // Paperclip shows it. At least 10 ms apart: the four looks take longer than the run does.
+    if (doubts && next() < 0.5 && Date.now() - lastPass >= 10) {
+      lastPass = Date.now();
+      void current.gateway.followDueTurns({ all: true }).catch(() => {});
+    }
   }
   if (restart && !restarted) {
     await delay(Math.max(0, stopAt - (Date.now() - began)));
@@ -2199,7 +2316,8 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
     internals.runningTurns.size === 0 &&
     internals.conversationChains.size === 0 &&
     current.unsettled().length === 0;
-  for (let step = 0; step < 400 && !(quiet() && step > 20); step++) {
+  // A post without an answer is asked for after a second, and again after two and four.
+  for (let step = 0; step < (doubts ? 3_000 : 400) && !(quiet() && step > 20); step++) {
     await current.gateway.followDueTurns({ all: true });
     await delay(10);
   }
@@ -2223,7 +2341,7 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
       (answer) => posts.filter((text) => text === answer).length > 1,
     ),
     stuck: [
-      ...(open() ? [`${open()} turn(s) not ended`] : []),
+      ...(open() ? [`${open()} turn(s) not ended: ${current.openTurns().join(" ")}`] : []),
       ...(internals.waitingTurns.size ? ["waitingTurns"] : []),
       ...(internals.runningTurns.size ? ["runningTurns"] : []),
       ...(internals.conversationChains.size ? ["conversationChains"] : []),
@@ -2243,6 +2361,7 @@ async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): P
         .length,
       queuedNotices: notices.filter((text) => text.includes("queued")).length,
       refusedPosts,
+      ...(doubts && { lateStarts, lostPosts, droppedPosts, unansweredReads }),
     },
   };
 }
@@ -2255,12 +2374,17 @@ const seeds = (): number[] =>
 const sequences = { skip: SEEDS || ONLY ? false : "set GATEWAY_SEQUENCES=<count> to run" };
 
 /** Every message is answered once, every reply posted once, and nothing is left waiting. */
-async function answersEveryMessageOnce(t: TestContext, ends: WorkerEnds, firstSeed: number) {
+async function answersEveryMessageOnce(
+  t: TestContext,
+  ends: WorkerEnds,
+  firstSeed: number,
+  doubts = false,
+) {
   const total: Record<string, number> = {};
   t.after(() => t.diagnostic(`exercised over ${SEEDS} sequences: ${JSON.stringify(total)}`));
   for (const seed of seeds()) {
     await t.test(`seed ${seed}`, async (st) => {
-      const { exercised, ...outcome } = await randomSequence(st, firstSeed + seed, ends);
+      const { exercised, ...outcome } = await randomSequence(st, firstSeed + seed, ends, doubts);
       for (const [what, n] of Object.entries(exercised)) total[what] = (total[what] ?? 0) + n;
       assert.deepEqual(
         { ...outcome, notices: outcome.notices.filter((text) => !text.includes("queued")) },
@@ -2286,4 +2410,22 @@ test(
   "with the worker killed at a random moment, random sequences answer every message once",
   sequences,
   (t) => answersEveryMessageOnce(t, "kill", 20_000),
+);
+
+test(
+  "in one worker, random sequences with posts and starts in doubt answer every message once",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "never", 30_000, true),
+);
+
+test(
+  "with the worker stopped at a random moment, random sequences with posts and starts in doubt answer every message once",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "stop", 40_000, true),
+);
+
+test(
+  "with the worker killed at a random moment, random sequences with posts and starts in doubt answer every message once",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "kill", 50_000, true),
 );

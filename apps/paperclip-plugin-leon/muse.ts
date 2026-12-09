@@ -9,6 +9,7 @@ import { openAgentThread } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
 import {
   markdownToSlack,
+  mayHaveTaken,
   type SlackApiResponse,
   SlackWebClient,
   splitSlackMrkdwn,
@@ -39,6 +40,15 @@ function toolWaitSeconds(seconds = MAX_TOOL_WAIT_SECONDS): number {
 function slackError(res: SlackApiResponse): string {
   return res.error ?? (res.requestFailed ? "request_failed" : "unknown_error");
 }
+
+/** How far this machine's clock may be ahead of Slack's, in seconds, when Slack is asked for a card. */
+const CARD_CLOCK_SECONDS = 30;
+
+/**
+ * After this many turns in a row at which Slack could not say whether it has a card that is on
+ * record as being opened, a card is opened all the same.
+ */
+const CARD_ASKS = 3;
 
 /** Whether the same call may work a little later: Slack was busy or out of reach. */
 function passing(res: SlackApiResponse): boolean {
@@ -255,6 +265,8 @@ export class MuseService {
   private polling = false;
   private pollingSchedules = false;
   private readonly startingSchedules = new Map<string, Promise<string>>();
+  /** How often in a row Slack could not say whether it has a channel's card. */
+  private readonly cardAsks = new Map<string, number>();
   private rekeyed: { id: string; channel: string; root: string | null }[] = [];
   private routesCache: { method: string; http: string; path: string }[] | null = null;
 
@@ -324,6 +336,10 @@ export class MuseService {
         answer TEXT NOT NULL DEFAULT '',
         revision INTEGER NOT NULL DEFAULT 1,
         notice TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS task_progress_opening (
+        channel TEXT PRIMARY KEY,
+        since REAL NOT NULL
       );
       CREATE TABLE IF NOT EXISTS muse_schedules (
         id TEXT PRIMARY KEY,
@@ -523,38 +539,71 @@ elif action == "file":
         blocks: unknown[];
       };
       // A card Slack took and nobody recorded, because its answer was lost or the worker ended
-      // just then, is taken up again. Opening a second one would leave the first saying
-      // "Thinking…" for good.
-      // Since the oldest message this turn answers: an earlier try at any of them may have opened it.
-      const since = Math.floor(
-        Math.min(...[turn.message_id, ...(turn.earlier_message_ids ?? [])].map(Number)),
-      );
-      const unrecorded = (): Promise<string | undefined> =>
-        Number.isFinite(since)
-          ? this.slack.findOwnPost({ channel: turn.chat_id, since, text: rendered.text })
-          : Promise.resolve(undefined);
-      let cardTs = await unrecorded();
-      if (!cardTs) {
+      // just then, is taken up again: a second one would leave the first saying "Thinking…" for
+      // good. A card is on record as being opened from before its post until it is recorded, so
+      // whichever turn comes next in the channel asks Slack for it, also a later message's.
+      const opening = this.db
+        .prepare("SELECT since FROM task_progress_opening WHERE channel = ?")
+        .get(turn.chat_id) as { since: number } | undefined;
+      const posted = (since: number): Promise<string | null | undefined> =>
+        this.slack.findOwnPost({
+          channel: turn.chat_id,
+          since: since - CARD_CLOCK_SECONDS,
+          text: rendered.text,
+        });
+      let cardTs: string | undefined;
+      // Slack cannot say whether it has the card: none is opened on top, and this turn has none.
+      let unsure = false;
+      if (opening) {
+        const found = await posted(opening.since);
+        cardTs = found ?? undefined;
+        // After `CARD_ASKS` turns in a row without an answer, one is opened all the same.
+        const asks = found === undefined ? (this.cardAsks.get(turn.chat_id) ?? 0) + 1 : 0;
+        unsure = asks > 0 && asks < CARD_ASKS;
+        if (unsure) this.cardAsks.set(turn.chat_id, asks);
+        else this.cardAsks.delete(turn.chat_id);
+      }
+      if (!cardTs && !unsure) {
+        const since = Math.floor(Date.now() / 1000);
+        this.db
+          .prepare("INSERT OR REPLACE INTO task_progress_opening(channel, since) VALUES (?, ?)")
+          .run(turn.chat_id, since);
         const res = await this.slack.postMessage({
           channel: turn.chat_id,
           text: rendered.text,
           blocks: rendered.blocks,
         });
         if (res.ok && typeof res.ts === "string") cardTs = res.ts;
-        else if (res.requestFailed) cardTs = await unrecorded();
+        else if (mayHaveTaken(res)) {
+          const found = await posted(since);
+          unsure = found === undefined;
+          cardTs = found ?? undefined;
+        }
       }
       if (cardTs) {
-        this.db
-          .prepare(
-            "INSERT OR REPLACE INTO task_progress(channel, root_ts, request_ts, quick_answer, summary, reports_json, answer, revision) VALUES (?, ?, ?, '', '', '[]', '', 1)",
-          )
-          .run(turn.chat_id, cardTs, turn.message_id);
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          this.db
+            .prepare(
+              "INSERT OR REPLACE INTO task_progress(channel, root_ts, request_ts, quick_answer, summary, reports_json, answer, revision) VALUES (?, ?, ?, '', '', '[]', '', 1)",
+            )
+            .run(turn.chat_id, cardTs, turn.message_id);
+          this.db.prepare("DELETE FROM task_progress_opening WHERE channel = ?").run(turn.chat_id);
+          this.db.exec("COMMIT");
+        } catch (err) {
+          this.db.exec("ROLLBACK");
+          throw err;
+        }
         return {
           progressTs: cardTs,
           needsPlan: true,
           taskThread: true,
           existingHandoff,
         };
+      }
+      // Slack refused the card, or says it has none.
+      if (!unsure) {
+        this.db.prepare("DELETE FROM task_progress_opening WHERE channel = ?").run(turn.chat_id);
       }
     }
 
@@ -629,14 +678,15 @@ elif action == "file":
   /**
    * Show a turn's answer on the task's card, or as a channel message when it pings the owner.
    * `failed` says why Slack did not take it. The caller then calls again later, which is safe:
-   * nothing is recorded as shown until Slack took it. With `since` (seconds), a worker that ended
-   * may have posted the message from then on, and Slack is asked before it is posted.
+   * nothing is recorded as shown until Slack took it. `unsure` with it says Slack may have taken
+   * a message all the same. With `since` (seconds), an earlier try may have posted the message
+   * from then on: Slack is asked before it is posted, and while it cannot say, nothing is.
    */
   async onTaskTurnFinished(
     turn: SlackTurnContext,
     finalText: string,
     opts: { since?: number } = {},
-  ): Promise<{ handled: boolean; postedTs?: string; failed?: string }> {
+  ): Promise<{ handled: boolean; postedTs?: string; failed?: string; unsure?: boolean }> {
     if (!paperclip22muse.publishTaskAnswer(finalText)) return { handled: false };
     const card = this.db
       .prepare("SELECT * FROM task_progress WHERE channel = ?")
@@ -649,14 +699,25 @@ elif action == "file":
     // Answers mentioning Leon MUST go out as a new channel message so Slack notifies him (2026-11-27)
     if (paperclip22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
       const text = markdownToSlack(finalText);
-      let postedTs =
-        opts.since === undefined
-          ? undefined
-          : await this.slack.findOwnPost({ channel: turn.chat_id, since: opts.since, text });
+      let postedTs: string | undefined;
+      if (opts.since !== undefined) {
+        const found = await this.slack.findOwnPost({
+          channel: turn.chat_id,
+          since: opts.since,
+          text,
+        });
+        if (found === undefined) return { handled: false, failed: "no_answer", unsure: true };
+        postedTs = found ?? undefined;
+      }
       if (!postedTs) {
         const res = await this.slack.postMessage({ channel: turn.chat_id, text });
         // Not taken: the gateway posts the answer itself, later when Slack was only busy.
-        if (!res.ok) return { handled: false, ...(passing(res) && { failed: slackError(res) }) };
+        if (!res.ok) {
+          return {
+            handled: false,
+            ...(passing(res) && { failed: slackError(res), unsure: mayHaveTaken(res) }),
+          };
+        }
         postedTs = typeof res.ts === "string" ? res.ts : undefined;
       }
       const note = paperclip22muse.pingedOwnerNote(turn.chat_id, postedTs);
