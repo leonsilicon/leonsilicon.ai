@@ -764,6 +764,8 @@ test("when the box did not carry an action out again, the agent's next action wa
 
   await box.act(send, scope);
   for (let waited = 0; waited < 100 && sent.length < 2; waited++) await delay(50);
+  // The box has the question: a moment more, and the plugin has its answer.
+  await delay(300);
   assert.equal(sent.length, 2);
   // The page is as it was before the click: an action that would change it is not sent to the
   // box, and its answer says why.
