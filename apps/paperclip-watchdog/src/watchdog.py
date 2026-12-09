@@ -1188,10 +1188,13 @@ def provider_limit(runs: Any) -> str | None:
                 lines = [line.strip() for line in error.splitlines() if line.strip()]
                 own = [line for line in lines if not line.startswith("ACP agent reported")]
                 hint = " ".join(own or lines)[:300]
-        elif status in ("failed", "cancelled", "timed_out"):
+        elif status in ("failed", "timed_out"):
             # Another kind of failure came after the limit, so the limit is not what stops it now.
             if not limited:
                 break
+        # A run that was stopped (by an operator, or by the gateway for a newer message of Leon's)
+        # says nothing of the provider: the runs before it still speak. Read as the end of the
+        # limit, it would call the limit over between a stopped run and the next refused one.
     return hint if limited else None
 
 

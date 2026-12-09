@@ -360,6 +360,32 @@ class WatchdogRules(unittest.TestCase):
         )
         self.assertIsNone(provider_limit(None))
 
+    def test_a_stopped_run_says_nothing_of_the_limit(self):
+        stopped = {"status": "cancelled", "errorCode": None, "error": "Cancelled by a board operator"}
+        refused = {"status": "failed", "errorCode": "provider_quota", "error": QUOTA}
+        # The gateway stops a run for a newer message of Leon's: the limit before it still holds.
+        self.assertEqual(provider_limit([stopped, refused]), provider_limit([refused]))
+        self.assertIsNotNone(provider_limit([stopped, stopped, refused]))
+        # And it does not make a limit of runs that had none.
+        self.assertIsNone(provider_limit([stopped]))
+        self.assertIsNone(provider_limit([stopped, {"status": "succeeded"}, refused]))
+        self.assertIsNone(provider_limit([stopped, {"status": "failed", "errorCode": "adapter_failed"}, refused]))
+        self.assertIsNone(provider_limit([stopped, {"status": "timed_out"}, refused]))
+
+    def test_a_run_stopped_during_the_limit_does_not_end_it_for_leon(self):
+        refused = {"status": "failed", "errorCode": "provider_quota", "error": QUOTA}
+        stopped = {"status": "cancelled", "errorCode": None}
+        seen, state = checks([healthy(runs=[refused])] * 2)
+        self.assertIn("provider_limit", state["problems"])
+        seen, state = checks([healthy(runs=[stopped, refused])] * 2, start=2_000_000.0, state=state)
+        self.assertIn("provider_limit", state["problems"])
+        self.assertEqual([alerts for _, alerts in seen], [[], []])
+        # The next run that works ends it, as before.
+        seen, state = checks(
+            [healthy(runs=[{"status": "succeeded"}, stopped, refused])], start=2_001_000.0, state=state
+        )
+        self.assertNotIn("provider_limit", state["problems"])
+
     def test_a_lasting_problem_is_repeated_after_a_day(self):
         full = healthy(diskPercent=95.0)
         seen, _ = checks([full] * (24 * 60 + 2))
