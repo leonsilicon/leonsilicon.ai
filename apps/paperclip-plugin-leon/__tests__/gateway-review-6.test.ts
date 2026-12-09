@@ -864,7 +864,8 @@ const imageFile = {
   mimetype: "image/png",
   url_private_download: "https://files.slack.com/files-pri/TTEST-FIMAGE/download/image.png",
 };
-const imagePathIn = (prompt: string) => /^\/.*\/image-1\.png$/m.exec(prompt)?.[0] ?? "";
+const imagePathIn = (prompt: string) =>
+  /^\/.*\/image-1(?:\.F[A-Z0-9]+)?\.png$/m.exec(prompt)?.[0] ?? "";
 
 function ownTmpdir(t: TestContext): string {
   const dir = mkdtempSync(path.join(BASE_TMP, "paperclip-review-6-tmp-"));

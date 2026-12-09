@@ -1513,7 +1513,9 @@ test("T5 (4,000 made-up file names, and names of a million units built to cost t
       wrong.push(JSON.stringify({ name: name.slice(0, 60), safe, took: Math.round(took) }));
   };
   for (let n = 0; n < 4_000; n++) check(made(12));
-  for (const name of slow) check(name, 250);
+  // The limit is one a busy machine keeps. Work that grows with the square of the length, as
+  // it did before the cut, takes hours for names of this length.
+  for (const name of slow) check(name, 5_000);
   assert.deepEqual(wrong, []);
   // A long name keeps the extension at its end. (A name of signs only, like 500,000 emoji before
   // ".docx", becomes "docx" without its dot; the same before the commit.)

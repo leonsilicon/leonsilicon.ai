@@ -91,7 +91,7 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
           options: { prompt: string; onEvent: (event: AgentSessionEvent) => void },
         ) {
           prompts.push(options.prompt);
-          const imagePath = options.prompt.match(/^\/(?:.*)\/image-1\.png$/m)?.[0];
+          const imagePath = options.prompt.match(/^\/(?:.*)\/image-1(?:\.F[A-Z0-9]+)?\.png$/m)?.[0];
           if (imagePath) {
             paths.push(imagePath);
             receivedImages.push(await readFile(imagePath));

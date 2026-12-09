@@ -5148,6 +5148,9 @@ export class SlackGateway {
     // either. After two minutes of it the owner is told the message is waiting.
     const blind =
       canAsk && started === undefined && nowSeconds() - row.started_at <= RESEND_WINDOW_SECONDS;
+    // No look has been had at the list, and a request of this turn's own is on record: a run
+    // may have come of it that nothing here has seen.
+    const inDoubt = started === undefined && row.start_asked_at !== null;
     const lookBlind = async (): Promise<void> => {
       wait(15);
       const looks = (this.blindLooks.get(row.turn_id) ?? 0) + 1;
@@ -5194,6 +5197,9 @@ export class SlackGateway {
       }
       // The worker that asked ended before any answer, or Paperclip answered with an error
       // nobody has classified, and no run has come of the request: the message is sent again.
+      // A request Paperclip answered is over once a look has found no run of it: none comes
+      // later, and the turn has no request in doubt any more.
+      if (answered && started === null) this.setTurn(row.turn_id, { start_asked_at: null });
     } else if (started === undefined) {
       const looks = (this.runLooks.get(row.turn_id) ?? 0) + 1;
       if (looks <= RUN_LOOKS) {
@@ -5232,9 +5238,10 @@ export class SlackGateway {
       inLine(-1);
       try {
         if (nowSeconds() - row.started_at > RESEND_WINDOW_SECONDS) {
-          if ((this.getTurn(row.turn_id)?.start_asked_at ?? null) !== null) {
-            // A request to start it is still on record, and Paperclip never said what came of
-            // it: a run may have done the work. Not a message to send again as it is.
+          if (inDoubt) {
+            // A request to start it is on record, and Paperclip's list, which would show what
+            // came of it, cannot be read: a run may have done the work. Not a message to send
+            // again as it is.
             await this.failTurn(row.turn_id, request, {
               kind: "outcome_unknown",
               resend: false,
