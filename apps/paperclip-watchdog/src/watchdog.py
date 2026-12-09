@@ -139,6 +139,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # shows for each. Set on the server: the repository names none, and none is watched then.
     "watchPeers": [],
     "peerOfflineMinutes": 30,
+    # The agent's tools whose server runs on this host while what they reach is somewhere else
+    # (`FAR_ENDS`). The server's own health check says nothing of what is behind it, so each is
+    # asked through its server with one small read, the way a call of the agent's would, every
+    # this many hours. An empty list turns the question off. `farEndPeers` says which machine on
+    # the tailnet a far end is (far end -> its name in `watchPeers`, set on the server): while
+    # that machine is off the tailnet it is told as that, and not asked.
+    "farEnds": ["kvm-pilot", "cronometer"],
+    "farEndHours": 6,
+    "farEndPeers": {},
 }
 
 MINUTE = 60
@@ -197,6 +206,7 @@ RULES: dict[str, dict[str, int]] = {
     # repeated weekly. So is a status to look in that Linear does not have.
     "waiting": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "peer_offline": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
+    "far_end": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "waiting_status": {"alert": 3, "remind": 7 * 24 * 60 * MINUTE},
     # A refusal counts once a second answer has confirmed it (`credential_answers`).
     "credential": {"alert": 2, "remind": 7 * 24 * 60 * MINUTE},
@@ -269,6 +279,34 @@ CREDENTIALS: dict[str, tuple[str, str, str]] = {
         " deploy script needs the same key",
     ),
 }
+# The tools whose far end is asked: name -> (the port of its server inside the container, its env
+# file under Paperclip's volume, the name of its bearer token there, a tool of it that reads and
+# changes nothing, what is behind the server, what stops without it, where to look).
+FAR_ENDS: dict[str, tuple[int, str, str, str, str, str, str]] = {
+    "kvm-pilot": (
+        7902,
+        "kvm-pilot/env",
+        "KVM_PILOT_HTTP_TOKEN",
+        "info",
+        "the Comet KVM",
+        "the agent can neither see nor control the Mac mini through the KVM",
+        "If the Comet's password was changed, `apps/kvm-pilot/README.md` (“Change the Comet's"
+        " password”) says where the new one goes.",
+    ),
+    "cronometer": (
+        7901,
+        "cronometer/env",
+        "CRONOMETER_HTTP_TOKEN",
+        "get_streak",
+        "Cronometer",
+        "the agent's food diary tools fail",
+        "Its server signs in again by itself when a session ends; when it cannot, or Cronometer"
+        " has changed its app, `apps/cronometer/README.md` says what to do.",
+    ),
+}
+# How long after a far end's first failure it is asked again. The second failure stands, and from
+# then on it is asked at the usual pace: a sign-in that is refused is not tried every few minutes.
+FAR_END_RETRY = 10 * MINUTE
 # Where the watchdog notes that it told Leon of its own failure, when it cannot beside its state.
 OWN_FAILURE_FALLBACK = "/run/paperclip-watchdog-own-failure"
 # In a daemon's trouble, the words that say no restart mends it.
@@ -554,6 +592,20 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             " and were not taken up. If it was renamed, an issue left in it under its new name is"
             " not reported. Set `pickUpStatuses` in `/etc/paperclip-watchdog/config.json` to the"
             " names Linear has now."
+        )
+
+    far_ends = obs.get("farEnds")
+    for name, entry in sorted(far_ends.items() if isinstance(far_ends, dict) else []):
+        if name not in FAR_ENDS or not isinstance(entry, dict):
+            continue
+        why, fails = entry.get("why"), entry.get("fails")
+        # One failure is asked about again before it stands: a far end can be busy for a moment.
+        if not isinstance(why, str) or not why or not finite(fails) or fails < 2:
+            continue
+        what, effect, hint = FAR_ENDS[name][4:]
+        problems[f"far_end:{name}"] = (
+            f"The agent's `{name}` tool does not work, though its server on the Paperclip host"
+            f" answers: {what} behind it does not ({why}), so {effect}. {hint}"
         )
 
     peers = obs.get("peers")
@@ -1248,6 +1300,9 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     if key.startswith(("waiting:", "waiting_status:")):
         # Over when Linear has answered and the issue is no longer there, not when it was not asked.
         return isinstance(obs.get("waiting"), dict)
+    if key.startswith("far_end:"):
+        # Over only by an answer: a far end whose server did not answer keeps what it said last.
+        return isinstance(obs.get("farEnds"), dict)
     if key.startswith("peer_offline:"):
         # Over when Tailscale has answered and says the machine is connected, not when it did not.
         return isinstance(obs.get("peers"), dict)
@@ -1306,6 +1361,67 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     return fact is None or fact in obs
 
 
+def far_end_answer(status: int, body: Any) -> str | None:
+    """What one call of a tool, made through its server on the host, says of what is behind the
+    server: "" when the tool worked, why when it did not, None when the server gave no answer that
+    can be read (which says nothing of the far end, and is the server's own health to tell).
+
+    A tool says that it failed in the answer's `isError`, or, as Cronometer's do, in a `status` of
+    its own inside the text.
+    """
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("result"), dict):
+        return None
+    result = body["result"]
+    parts = result.get("content")
+    text = " ".join(
+        str(part.get("text") or "")
+        for part in (parts if isinstance(parts, list) else [])
+        if isinstance(part, dict)
+    )
+    silent = "it failed and did not say why"
+    if result.get("isError") is True:
+        why = text or silent
+    else:
+        try:
+            said = json.loads(text)
+        except ValueError:
+            said = None
+        if not isinstance(said, dict) or said.get("status") != "error":
+            return ""
+        why = str(said.get("message") or "") or silent
+    return " ".join(why.split())[:200] or silent
+
+
+def far_end_due(entry: Any, now: float, every: float) -> bool:
+    """Whether a far end is to be asked at this check. One never asked is, and so is one whose
+    next time cannot be counted with or lies further ahead than any wait (a clock that was
+    ahead)."""
+    at = entry.get("next") if isinstance(entry, dict) else None
+    return not finite(at) or at <= now or at > now + max(every, FAR_END_RETRY)
+
+
+def far_end_after(entry: Any, answer: str | None, now: float, every: float) -> dict[str, Any]:
+    """A far end's record after one question: {"why": what it said last ("" when it worked),
+    "fails": how many times in a row it has failed, "next": when it is asked again}.
+
+    A first failure is asked about again ten minutes later. No answer changes nothing but the time
+    of the next question, so a far end that was failing is neither over nor counted again.
+    """
+    entry = entry if isinstance(entry, dict) else {}
+    why = entry.get("why")
+    fails = entry.get("fails")
+    fails = int(fails) if finite(fails) and fails > 0 and isinstance(why, str) and why else 0
+    if answer is None:
+        kept: dict[str, Any] = {"next": now + FAR_END_RETRY}
+        if isinstance(why, str):
+            kept.update(why=why, fails=fails)
+        return kept
+    if not answer:
+        return {"why": "", "fails": 0, "next": now + every}
+    fails = min(fails + 1, 1000)
+    return {"why": answer, "fails": fails, "next": now + (FAR_END_RETRY if fails < 2 else every)}
+
+
 def connected_peers(status: Any, names: list[str]) -> dict[str, bool] | None:
     """Which of the named machines Tailscale says are connected (name -> yes or no). None when its
     answer cannot be read. A name is a machine's host name or the first label of its DNS name,
@@ -1347,7 +1463,7 @@ def peers_since(was: Any, connected: dict[str, bool], now: float) -> dict[str, d
 def rule_for(key: str) -> dict[str, int]:
     for family in (
         "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high",
-        "waiting", "waiting_status", "peer_offline",
+        "waiting", "waiting_status", "peer_offline", "far_end",
     ):  # fmt: skip
         if key.startswith(family + ":"):
             return RULES[family]
@@ -2034,6 +2150,40 @@ class Host:
         )
         return waiting_answer(body, statuses) if status == 200 else None
 
+    def far_end(self, name: str) -> str | None:
+        """What is behind one of the agent's tools, asked through the tool's server from inside the
+        container: "" when it works, why when it does not, None when the server gave no answer or
+        its token cannot be read. A server that takes the request and has not answered after 20
+        seconds is an answer too: what is behind it keeps it waiting."""
+        port, env_file, token_name, tool = FAR_ENDS[name][:4]
+        root = self.volume()
+        token = read_env_file(os.path.join(root, env_file)).get(token_name) if root else None
+        if not token:
+            return None
+        script = (
+            'curl -sS -m "$W" -o /dev/stdout -w "\\n%{http_code}" -X POST '
+            '-H "Authorization: Bearer $T" -H "Content-Type: application/json" '
+            '-H "Accept: application/json, text/event-stream" -d "$B" "$U"'
+        )
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+        call["params"] = {"name": tool, "arguments": {}}
+        code, out = run(
+            ["docker", "exec", "-e", "T", "-e", "U", "-e", "B", "-e", "W"]
+            + [self.container, "sh", "-c", script],
+            timeout=30,
+            env={"T": token, "U": f"http://127.0.0.1:{port}/mcp", "B": json.dumps(call), "W": "20"},
+        )
+        if code == 28:  # curl's own: the time ran out with the request taken
+            return "no answer within 20 seconds"
+        if code != 0:
+            return None
+        body, _, status = out.rpartition("\n")
+        try:
+            parsed: Any = json.loads(body) if body else None
+        except ValueError:
+            parsed = None
+        return far_end_answer(int(status) if status.isdigit() else 0, parsed)
+
     def peers_online(self, names: list[str]) -> dict[str, bool] | None:
         """Which of these machines Tailscale says are connected. None when it does not answer."""
         code, out = run(["tailscale", "status", "--json"], timeout=15)
@@ -2678,7 +2828,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
     shapes: dict[str, type] = {
         "problems": dict, "repairs": dict, "seen": dict, "slackAuth": dict, "connections": dict,
         "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict, "waiting": dict,
-        "peers": dict, "pendingAlerts": list,
+        "peers": dict, "farEnds": dict, "pendingAlerts": list,
     }  # fmt: skip
     kept = {key: value for key, value in state.items() if isinstance(value, shapes.get(key, object))}
     numbers = ("since", "count", "row", "at", "toldAt", "alertedAt", "actedAt")
@@ -2829,6 +2979,27 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
             }
             obs["peerOfflineLimit"] = config.get("peerOfflineMinutes")
 
+    # What is behind a tool's server is asked through the server every few hours. One whose
+    # machine is off the tailnet is told as that and not asked: the question would only say it
+    # again. One that is no longer asked is forgotten, and what was told of it is over.
+    asked = [name for name in config.get("farEnds") or [] if isinstance(name, str) and name in FAR_ENDS]
+    before = state.get("farEnds") if isinstance(state.get("farEnds"), dict) else {}
+    far_ends = {name: before[name] for name in asked if isinstance(before.get(name), dict)}
+    hours = config.get("farEndHours")
+    every = (hours if finite(hours) and hours > 0 else 6) * 60 * MINUTE
+    machines = config.get("farEndPeers") if isinstance(config.get("farEndPeers"), dict) else {}
+    for name in asked:
+        machine = machines.get(name)
+        if isinstance(machine, str) and machine in peers:
+            continue
+        if args.status or far_end_due(far_ends.get(name), now, every):
+            answer = attempt(lambda name=name: host.far_end(name), None)
+            answer = answer if isinstance(answer, str) else None
+            far_ends[name] = far_end_after(far_ends.get(name), answer, now, every)
+    obs["farEnds"] = {
+        name: entry for name, entry in far_ends.items() if isinstance(entry.get("why"), str)
+    }
+
     # The outside monitor hears from every check, a paused one too. `--status` shows the last
     # answer and sends nothing.
     outside = state.get("outsideMonitor")
@@ -2869,6 +3040,7 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     new_state["credentials"] = credentials
     new_state["waiting"] = waiting
     new_state["peers"] = peers
+    new_state["farEnds"] = far_ends
     new_state["outsideMonitor"] = outside
 
     # Messages that could not be sent wait for the next check. What this check decided is saved

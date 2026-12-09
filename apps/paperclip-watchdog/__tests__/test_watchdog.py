@@ -108,6 +108,7 @@ def a_host(state=None, **answers):
             "usage": lambda self: None,
             "waiting_issues": lambda self: None,
             "credentials": lambda self, only=None: {},
+            "far_end": lambda self, name: None,
             "heartbeat": lambda self, report: None,
             "notify": lambda self, text: sent.append(text) or True,
             **answers,

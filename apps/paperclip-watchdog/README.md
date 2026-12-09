@@ -25,6 +25,7 @@ A problem must be seen on several checks in a row before anything happens, so a 
 | 80% of one of the agent's allowances with its model provider is used, with its reset more than 12 hours away (asked every 30 minutes)          | None                                                                                                        | at once, one time for each allowance |
 | The backup provider has cost 80% of its monthly limit (the switch's record, `backupCostWarnPercent`)                                           | None                                                                                                        | at once, one time                    |
 | A machine named in `watchPeers` has been off the tailnet for 30 minutes (`peerOfflineMinutes`; asked of the server's Tailscale at every check) | None                                                                                                        | at once, weekly while it lasts       |
+| What is behind a tool's server on this host (the Comet KVM, Cronometer) fails twice in a row, ten minutes apart (`farEnds`, asked every `farEndHours`) | None | at once, weekly while it lasts |
 | The plugin's bundle is not the one its installer recorded: a hand copy                                                                         | None                                                                                                        | after 5 checks                       |
 | The last 3 tries to answer in Slack failed (the gateway tries one message several times)                                                       | None                                                                                                        | at once                              |
 | Slack refuses the bot's token (asked every 15 minutes, and every check while it refuses)                                                       | None                                                                                                        | after 2 refusals                     |
@@ -102,6 +103,16 @@ The names are the sync's (`PING_PAPERCLIP_STATES`; a test compares them). A name
 The agent reaches other machines through the server's Tailscale: Orca on a Mac, and the Mac that the KVM shows. One that is off, asleep or without a network showed only as a tool that failed when it was next used. The server's own Tailscale knows which machines are connected (`tailscale status --json`, `Online`), so the watchdog asks it at every check about the machines named in `watchPeers` and tells Leon when one has not been connected for `peerOfflineMinutes` (30) at a stretch, once and then weekly, and again when it is back.
 
 The repository names no machine, and none is watched then. The names are in `/etc/paperclip-watchdog/config.json` on the server, as Tailscale shows them: a machine's host name, or the first label of its DNS name, in any case. A name counts as connected when any machine of that name is, because Tailscale keeps the entry of a machine that was set up again. Name only a machine that is meant to be on at all times: a laptop that sleeps would be reported every time. A check Tailscale does not answer says nothing and keeps the count. Taking a name off the list ends its report.
+
+### What is behind a tool's server
+
+kvm-pilot and Cronometer have their server on this host and their far end somewhere else: the Comet KVM on the tailnet, and the API of Cronometer's app. The server's health check answers while the far end refuses its password, has changed its API or does not answer, and that showed only as a tool that failed when the agent next used it. So every six hours (`farEndHours`) the watchdog makes one small read through each server from inside the container, the way a call of the agent's would: kvm-pilot's `info`, which signs in to the Comet, and Cronometer's `get_streak`, which uses the session the server has saved. `FAR_ENDS` in `watchdog.py` holds the port, the env file with the server's token, the tool and the words of the message.
+
+- A tool says that it failed in the answer's `isError`, or, as Cronometer's do, in a `status` of its own inside the text. A request the server took and had not answered after 20 seconds counts as a failure too.
+- A first failure is asked about again ten minutes later, and Leon is told at the second. From then on the far end is asked at the usual pace: a sign-in that is refused is not tried every few minutes.
+- A server that gives no answer says nothing of its far end (its own health is the daemon's rule): what was known is kept, neither over nor new.
+- `farEndPeers` on the server says which machine in `watchPeers` a far end is. While that machine is off the tailnet the far end is not asked: the machine is told by itself.
+- `"farEnds": []` in `/etc/paperclip-watchdog/config.json` turns the question off, and a list with one name asks only that one.
 
 ## Outside monitor
 
