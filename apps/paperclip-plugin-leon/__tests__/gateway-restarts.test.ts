@@ -1515,6 +1515,71 @@ test("an answer for a Task Progress card Slack will not update goes out as a mes
   assert.deepEqual(shown.messages, ["Added all of them."]);
 });
 
+// ── A database an older build made ────────────────────────────────────────────────────────────
+// The tables as they were on the server on 2026-12-09, before a held message kept its event and a
+// turn its reply. The build that follows adds its columns and takes over what it finds.
+
+const OLDER_TABLES = `
+  CREATE TABLE active_turns ( turn_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL, started_at INTEGER NOT NULL, status TEXT NOT NULL , run_id TEXT, payload TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_check_at INTEGER, noticed INTEGER NOT NULL DEFAULT 0, failure_kind TEXT, last_error TEXT, updated_at INTEGER);
+  CREATE INDEX active_turns_status ON active_turns(status);
+  CREATE TABLE gateway_state ( key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL );
+  CREATE TABLE pending_recovery_notes ( conv_key TEXT PRIMARY KEY, settled_at INTEGER NOT NULL );
+  CREATE TABLE seen_messages ( message_key TEXT PRIMARY KEY, seen_at INTEGER NOT NULL );
+  CREATE TABLE slack_sessions ( conv_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, channel TEXT NOT NULL, thread_key TEXT NOT NULL, updated_at INTEGER NOT NULL );
+  CREATE TABLE unsettled_messages ( message_key TEXT PRIMARY KEY, seen_at INTEGER NOT NULL );
+`;
+
+test("a database an older build made is taken over, with the message that build held", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const held = ts(NOW - 10 * MINUTE);
+  const answered = ts(NOW - 30 * MINUTE);
+  w.add("CISSUE", { name: "leon-702" }, [
+    { ts: answered, user: OWNER, text: "what was on yesterday?" },
+    { ts: held, user: OWNER, text: "what is on today?" },
+  ]);
+  const seconds = Math.floor(NOW / 1000);
+  const older = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+  older.exec(OLDER_TABLES);
+  const seen = older.prepare("INSERT INTO seen_messages(message_key, seen_at) VALUES (?, ?)");
+  seen.run(`CISSUE:${answered}`, seconds);
+  seen.run(`CISSUE:${held}`, seconds);
+  // Received by the older build and not started when it ended: a key, and nothing else.
+  older
+    .prepare("INSERT INTO unsettled_messages(message_key, seen_at) VALUES (?, ?)")
+    .run(`CISSUE:${held}`, seconds);
+  older
+    .prepare(
+      "INSERT INTO active_turns(turn_id, conv_key, channel, ts, started_at, status, run_id, updated_at) VALUES (?, ?, ?, ?, ?, 'done', ?, ?)",
+    )
+    .run("CISSUE:top:1", "CISSUE:top", "CISSUE", answered, seconds - 1_800, RUN.one, seconds);
+  older
+    .prepare("INSERT INTO gateway_state(key, value, updated_at) VALUES ('catch_up', ?, ?)")
+    .run(JSON.stringify({ through: NOW - MINUTE }), seconds);
+  older.close();
+
+  const next = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Two meetings.") });
+  next.gateway.start();
+  await next.catchUp(NOW);
+  await until(() => next.sent.length === 1, "the held message got its turn");
+  await next.gateway.settled();
+  assert.equal(mentioning(next.sent, "what is on today?"), 1);
+  assert.equal(mentioning(next.sent, "what was on yesterday?"), 0);
+  assert.deepEqual(next.unsettled(), []);
+  assert.deepEqual(
+    next.turns().map((turn) => [turn.status, turn.run_id, turn.delivered]),
+    [
+      ["done", RUN.one, 0],
+      ["done", RUN.two, 1],
+    ],
+  );
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Two meetings."],
+  );
+  assert.equal(next.gateway.status().unsettledMessagesAtBoot, 1);
+});
+
 // ── What held: random sequences ───────────────────────────────────────────────────────────────
 // Messages of the owner and of someone else arrive in one issue's channel at random moments while
 // Paperclip, at random, finishes a run, refuses to stop it, stops it late, loses the final event
