@@ -685,7 +685,13 @@ test("every browser action names the task's last answered ones, for a box that c
 test("a task's last action is confirmed by the plugin itself, and what the box says then reaches the agent", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  type Sent = { id: string; action: { action: string }; after?: { id: string }[]; epoch?: string };
+  type Sent = {
+    id: string;
+    action: { action: string };
+    after?: { id: string }[];
+    epoch?: string;
+    ask?: boolean;
+  };
   const sent: Sent[] = [];
   const wentBack =
     "The cloud computer came back from a pause as it was a few seconds earlier, before your last action (click). It has been carried out again.";
@@ -724,6 +730,11 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
     [sent[0]!.id, sent[1]!.id],
   );
   assert.equal(sent[2]!.epoch, "0123456789ab");
+  // It only asks: what the box will not carry out again is left for the agent's next action,
+  // which never says so.
+  assert.equal(sent[2]!.ask, true);
+  assert.equal(sent[0]!.ask, undefined);
+  assert.equal(sent[1]!.ask, undefined);
   // The agent's next action, whenever it comes, carries what the box said, once.
   const next = await box.act({ action: "snapshot" }, scope);
   assert.equal(next.notice, wentBack);
@@ -731,63 +742,6 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
   // What only reads the page is followed by no question.
   await delay(800);
   assert.equal(sent.length, 5);
-});
-
-test("when the box did not carry an action out again, the agent's next action waits until it has looked", async (t) => {
-  const dataDir = makeTempDir();
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  type Sent = { id: string; action: { action: string }; after?: { id: string }[] };
-  const sent: Sent[] = [];
-  const heldBack =
-    "The cloud computer came back from a pause as it was a few seconds earlier. Your click before the pause had sent data to a site (POST example.com), so it was not carried out again.";
-  let asked = false;
-  const broker = await listenLocal(async (request) => {
-    const body = (await request.json()) as Sent;
-    sent.push(body);
-    // The plugin's own question finds the click gone: it had sent a form, so the box leaves it.
-    const question = body.action.action === "tabs" && !asked;
-    if (question) asked = true;
-    return Response.json({
-      state: "done",
-      outcome: { ok: true, ...(question ? { notice: heldBack, held: true } : {}) },
-      epoch: "0123456789ab",
-    });
-  });
-  t.after(() => broker.close());
-  const cfg = baseConfig(dataDir);
-  cfg.grokBoxToken = "broker-token";
-  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
-  const box = new GrokBoxBrowserService({ config: cfg, log() {}, confirmAfterMs: 100 });
-  t.after(() => box.stop());
-  const scope = { task: "leon-814" };
-  const send = { action: "click", tab_id: "t", selector: "#send" } as const;
-
-  await box.act(send, scope);
-  for (let waited = 0; waited < 100 && sent.length < 2; waited++) await delay(50);
-  // The box has the question: a moment more, and the plugin has its answer.
-  await delay(300);
-  assert.equal(sent.length, 2);
-  // The page is as it was before the click: an action that would change it is not sent to the
-  // box, and its answer says why.
-  const next = await box.act({ action: "press", key: "Enter" }, scope);
-  assert.deepEqual(next, {
-    ok: false,
-    task: "leon-814",
-    error: `${heldBack} This action was not carried out.`,
-  });
-  assert.equal(sent.length, 2);
-  // Said once: the agent goes on from there, and what the box flags is not shown to it.
-  assert.deepEqual(await box.act(send, scope), { ok: true, task: "leon-814" });
-  assert.equal(sent.length, 3);
-
-  // An agent that looks first is told with what it sees, and then acts.
-  asked = false;
-  for (let waited = 0; waited < 100 && sent.length < 4; waited++) await delay(50);
-  assert.deepEqual(sent[3]!.action, { action: "tabs" });
-  const look = await box.act({ action: "snapshot" }, scope);
-  assert.equal(look.ok, true);
-  assert.equal(look.notice, heldBack);
-  assert.equal((await box.act(send, scope)).ok, true);
 });
 
 test("Paperclip asks local beeperd for a Grok box repair when opening a session fails", async (t) => {

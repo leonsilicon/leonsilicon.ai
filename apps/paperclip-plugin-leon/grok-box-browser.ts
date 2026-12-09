@@ -159,13 +159,8 @@ export class GrokBoxBrowserService {
   private jobs = new Map<string, Job[]>();
   private answered = new Map<string, Answered>();
   private confirmations = new Map<string, ReturnType<typeof setTimeout>>();
-  /**
-   * What the box said to a confirmation, kept for the agent: said with the task's next action.
-   * `hold` when the box did not carry an action out again because it had sent something to a
-   * site: the page is then as it was before that action, and the agent's next action is not
-   * carried out either if it would change the page. The agent looks first.
-   */
-  private notices = new Map<string, { said: string; hold: boolean }>();
+  /** What the box said to a confirmation, kept for the agent: said with the task's next action. */
+  private notices = new Map<string, string>();
   /** Null until the service runs: one that was only constructed asks nothing by itself. */
   private confirmAfterMs: number | null;
   private readonly repairAfterMs: number;
@@ -626,6 +621,10 @@ export class GrokBoxBrowserService {
               action: { action: "tabs" },
               wait_ms: ACTION_WAIT_MS,
               ...follows,
+              // Only a question: what the box will not carry out again (an action that had
+              // sent a form, or one that fails) it leaves for the agent's own next action,
+              // which is then the one kept back and told.
+              ask: true,
             }),
             redirect: "error",
             signal: AbortSignal.timeout(ACTION_WAIT_MS + ACTION_ANSWER_MS),
@@ -633,14 +632,14 @@ export class GrokBoxBrowserService {
         );
         const body = (await res.json()) as {
           state?: string;
-          outcome?: { ok?: boolean; notice?: unknown; error?: unknown; held?: unknown };
+          outcome?: { ok?: boolean; notice?: unknown; error?: unknown };
         } | null;
         if (!res.ok) return;
         if (body?.state === "done") {
           // Said once by the box, and here to nobody: the agent hears it with its next action.
           const said = body.outcome?.notice ?? (body.outcome?.ok ? undefined : body.outcome?.error);
           if (typeof said === "string" && said) {
-            this.notices.set(task, { said, hold: body.outcome?.held === true });
+            this.notices.set(task, said);
             this.log("warn", `grok-box-browser: ${task}: ${said.slice(0, 160)}`);
           }
           return;
@@ -669,12 +668,6 @@ export class GrokBoxBrowserService {
     const task = browserTaskKey(scope);
     const unavailable = this.unavailable();
     if (unavailable) return unavailable;
-    // The box, asked by this plugin, said that the page is not where the agent left it.
-    const kept = this.notices.get(task);
-    if (kept?.hold && CHANGING_ACTIONS.has(input.action)) {
-      this.notices.delete(task);
-      return { ok: false, task, error: `${kept.said} This action was not carried out.` };
-    }
     const deadline = AbortSignal.timeout(this.callMs);
     const patience = AbortSignal.timeout(this.callMs - ACTION_REPLY_MS);
     this.inUse();
@@ -720,13 +713,12 @@ export class GrokBoxBrowserService {
           this.activeTasks.add(task);
           // These are for this plugin, to say to a box that lost the action: what a snapshot
           // showed, and what a click made the page send.
-          const { ok, sum: _sum, sent: _sent, held: _held, ...rest } = body.outcome;
+          const { ok, sum: _sum, sent: _sent, ...rest } = body.outcome;
           if (ok === true) this.remember(task, job, input, body.epoch, body.outcome);
-          const kept = this.notices.get(task);
-          if (kept) {
+          const said = this.notices.get(task);
+          if (said) {
             this.notices.delete(task);
-            rest.notice =
-              typeof rest.notice === "string" ? `${kept.said} ${rest.notice}` : kept.said;
+            rest.notice = typeof rest.notice === "string" ? `${said} ${rest.notice}` : said;
           }
           return { ok: ok === true, task, ...rest };
         }
