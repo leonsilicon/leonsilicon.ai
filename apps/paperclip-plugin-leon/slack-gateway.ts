@@ -300,12 +300,22 @@ const NOTICED_CARD = 4;
  */
 const NOTICED_SILENCE = 8;
 
+/**
+ * A file's name as one short line of a prompt: whoever names a file writes it, so it gets no line
+ * break or control character of its own, and no room to pass for a block of the prompt.
+ */
+function nameInLine(name: string): string {
+  // Every control and separator character, a line break among them, becomes a space.
+  const line = name.replaceAll(/[\p{C}\p{Z}]+/gu, " ").trim();
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line || "a file";
+}
+
 /** What a file attached to a Slack message is called, for a line that says it was not loaded. */
 function attachmentName(file: unknown): string {
   const named =
     file && typeof file === "object" ? (file as { name?: unknown; title?: unknown }) : {};
   const name = typeof named.name === "string" ? named.name : named.title;
-  return (typeof name === "string" && name.trim()) || "a file";
+  return nameInLine(typeof name === "string" ? name : "");
 }
 
 /** A session ID no plugin session has. Sending to it tests the plugin host without waking an agent. */
@@ -3273,7 +3283,7 @@ export class SlackGateway {
         } catch (err) {
           unreadableFiles.push(
             err instanceof SlackFileUnavailableError
-              ? `${err.fileName}: ${err.message}`
+              ? `${nameInLine(err.fileName)}: ${err.message}`
               : `${attachmentName(file)}: it could not be saved`,
           );
         }
