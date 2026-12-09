@@ -19,6 +19,7 @@ import { PLUGIN_ID, TOOL_NAMES } from "#constants";
 import { PaperclipApi, type RunInfo } from "#paperclip-api";
 import {
   CATCH_UP,
+  compareTs,
   findMissedMessages,
   lasting,
   type MissedMessage,
@@ -641,6 +642,8 @@ export class SlackGateway {
   private recallBusy = false;
   /** How often a held message's handling failed in this worker. */
   private readonly recallTries = new Map<string, number>();
+  /** When the last quick try on record for a held message is due, by this worker's clock. */
+  private readonly recallDueAt = new Map<string, number>();
   /** The turns whose run this worker asked Paperclip to stop for the owner's newer message. */
   private readonly ownRedirects = new Set<string>();
   /** The held messages a handler of this worker failed on, which this worker handles again. */
@@ -1318,6 +1321,7 @@ export class SlackGateway {
       this.db.prepare("DELETE FROM unsettled_messages WHERE message_key = ?").run(key);
       this.inHand.delete(key);
       this.recallTries.delete(key);
+      this.recallDueAt.delete(key);
       this.ownFailed.delete(key);
     }
   }
@@ -1345,7 +1349,10 @@ export class SlackGateway {
     const tries = Math.max(...messageKeys.map((key) => this.recallTries.get(key) ?? 0));
     const delayMs = this.timing.recallAfterMs[tries];
     if (delayMs === undefined) return;
-    for (const key of messageKeys) this.recallTries.set(key, tries + 1);
+    for (const key of messageKeys) {
+      this.recallTries.set(key, tries + 1);
+      this.recallDueAt.set(key, Date.now() + delayMs);
+    }
     this.later(delayMs, () => {
       void this.recallHeld(this.timing.clock()).catch((err: unknown) => {
         this.log("warn", `slack-gateway: could not recall the held messages: ${errorText(err)}`);
@@ -2106,7 +2113,8 @@ export class SlackGateway {
 
   /**
    * Handle a message Slack sent. `recalled` is for a held message that is handled again: it is
-   * already held and counted as seen, by the worker that received it.
+   * already held and counted as seen, by the worker that received it. Any other is held here,
+   * on receipt.
    */
   async handleSlackMessage(
     rawEvent: Record<string, unknown>,
@@ -2115,12 +2123,84 @@ export class SlackGateway {
   ): Promise<void> {
     const channel = typeof rawEvent.channel === "string" ? rawEvent.channel : "";
     const recalled = opts.recalled === true;
+    // Held the moment it is received, before anything is waited for. Slack has its
+    // acknowledgement by now, and a worker that ends while this message waits for the one before
+    // it in its channel must leave it on record: the history read does not return every thread.
+    const received = recalled ? "held" : this.holdOnReceipt(rawEvent, teamId);
+    if (received === "duplicate") return;
+    const ts = typeof rawEvent.ts === "string" ? rawEvent.ts : "";
     const convKey = await this.inOrder(channel, async () => {
       // What is held of this channel and in nobody's hand came before this message.
       if (!recalled) await this.recallAhead(channel);
-      return this.takeIn(rawEvent, teamId, recalled);
+      if (received === "held" && !this.stopped && this.earlierHeld(channel, ts)) {
+        // An earlier message of this channel could not be taken up, just now or shortly before,
+        // and is tried again soon. This one does not go ahead of it: it stays held, and the
+        // recall that takes the earlier one takes this one after it.
+        const key = `${channel}:${ts}`;
+        this.inHand.delete(key);
+        this.ownFailed.add(key);
+        return undefined;
+      }
+      return this.takeIn(rawEvent, teamId, received === "held");
     });
     if (convKey) await this.enqueueTurn(convKey, () => this.runWaitingTurn(convKey));
+  }
+
+  /**
+   * Hold a message as it is received, and count it as seen. "duplicate" for a second delivery of
+   * one already received, which is dropped, and for what a stopping worker receives, which it
+   * records nothing of. "pass" for what is never held: an edit, and an event the handler lets go
+   * at once.
+   */
+  private holdOnReceipt(
+    rawEvent: Record<string, unknown>,
+    teamId: string,
+  ): "held" | "duplicate" | "pass" {
+    const subtype = typeof rawEvent.subtype === "string" ? rawEvent.subtype : undefined;
+    if (subtype && !["bot_message", "thread_broadcast", "file_share"].includes(subtype)) {
+      return "pass";
+    }
+    const channel = String(rawEvent.channel ?? "");
+    const ts = String(rawEvent.ts ?? "");
+    if (!channel || !ts) return "pass";
+    // Dedup app_mention + message duplicate delivery
+    const dedupKey = `${channel}:${ts}`;
+    const now = Date.now();
+    if (this.processedTs.has(dedupKey)) return "duplicate";
+    const seenAt = this.recentInbound.get(dedupKey);
+    if (seenAt && now - seenAt < UNSEEN_KEEP_MS) return "duplicate";
+    this.recentInbound.set(dedupKey, now);
+    for (const [k, t] of this.recentInbound) {
+      if (now - t > UNSEEN_KEEP_MS) this.recentInbound.delete(k);
+    }
+    // A worker that has stopped records nothing: the next one finds the message in Slack's
+    // history, as one that never arrived.
+    if (this.stopped || this.dbClosed) return "duplicate";
+    // Slack redelivers an event it saw no acknowledgement for, which a restart can cause.
+    // It is held before it counts as seen: a worker that ends between the two leaves a message
+    // the next one handles again, not one that is seen and nowhere else.
+    const holding = this.holdUnsettled(dedupKey, rawEvent, teamId);
+    if (!this.firstSighting(dedupKey)) {
+      if (holding) this.settle([dedupKey]);
+      return "duplicate";
+    }
+    return "held";
+  }
+
+  /**
+   * Whether a message of this channel that came before `ts` is held, in nobody's hand, and
+   * still tried again shortly: its handling failed, and a try is on a timer. Once its last quick
+   * try is past it holds nothing back any more.
+   */
+  private earlierHeld(channel: string, ts: string): boolean {
+    if (this.dbClosed || !channel || !ts) return false;
+    const now = this.timing.clock();
+    return this.heldOutOfHand().some((row) => {
+      if (!row.message_key.startsWith(`${channel}:`)) return false;
+      const theirs = row.message_key.slice(channel.length + 1);
+      if (compareTs(theirs, ts) >= 0 || now - tsMs(theirs) > CATCH_UP.actWithinMs) return false;
+      return (this.recallDueAt.get(row.message_key) ?? 0) > Date.now();
+    });
   }
 
   /**
@@ -2194,32 +2274,11 @@ export class SlackGateway {
     // Dedup app_mention + message duplicate delivery
     const dedupKey = `${channel}:${ts}`;
     const now = Date.now();
-    if (recalled) {
-      // Held and seen already. A later delivery of the same event is the duplicate.
-      if (this.stopped) return;
-      this.recentInbound.set(dedupKey, now);
-      this.firstSighting(dedupKey);
-    } else {
-      if (this.processedTs.has(dedupKey)) return;
-      const seenAt = this.recentInbound.get(dedupKey);
-      if (seenAt && now - seenAt < UNSEEN_KEEP_MS) return;
-      this.recentInbound.set(dedupKey, now);
-      for (const [k, t] of this.recentInbound) {
-        if (now - t > UNSEEN_KEEP_MS) this.recentInbound.delete(k);
-      }
-      // A worker that stopped while this waited records nothing: the next one finds the message
-      // in Slack's history, as one that never arrived.
-      if (this.stopped) return;
-      // Slack redelivers an event it saw no acknowledgement for, which a restart can cause.
-      // It is held before it counts as seen: a worker that ends between the two leaves a message
-      // the next one handles again, not one that is seen and nowhere else.
-      const holding = this.holdUnsettled(dedupKey, rawEvent, team);
-      if (!this.firstSighting(dedupKey)) {
-        if (holding) this.settle([dedupKey]);
-        return;
-      }
-      held.push(dedupKey);
-    }
+    // Held and counted as seen already: when it was received, or by the worker before this one.
+    // A later delivery of the same event is the duplicate.
+    if (this.stopped) return;
+    this.recentInbound.set(dedupKey, now);
+    this.firstSighting(dedupKey);
 
     // Who this bot is decides which posts are its own and which messages address it. When Slack
     // did not say, the message stays held and is handled again shortly: judged without it, a
