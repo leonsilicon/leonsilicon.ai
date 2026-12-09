@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import type {
   DecryptionResult,
   JsonObject,
@@ -9,6 +8,7 @@ import type {
 } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   createWorkerdHarness,
+  reserveInspector,
   dropReply,
   listenLocal,
   type WorkerdInstance,
@@ -18,7 +18,7 @@ import type { BridgeKeyShare } from "#bridge-device";
 import type { OutboundRoom } from "#outbound";
 import type { Profile } from "#workerd-worker";
 import { KeyServer } from "#test-key-server";
-import { createProfileConfig, profileHeap } from "#workerd-profile";
+import { profileHeap } from "#workerd-profile";
 import {
   bridge,
   backupVersion,
@@ -33,8 +33,7 @@ import {
   unrelated,
   wire,
 } from "#test-values";
-
-const config = fileURLToPath(new URL("./wrangler.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 const MiB = 1024 * 1024;
 const readyTimeoutMs = 45_000;
 
@@ -70,7 +69,7 @@ void test(
     const http = await listenLocal(server.serve);
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
-    const options = { configs: [config], vars: { MATRIX_ORIGIN: http.origin }, readyTimeoutMs };
+    const options = { workers: [config], vars: { MATRIX_ORIGIN: http.origin }, readyTimeoutMs };
     try {
       let account = await accounts.start(options);
       const peer = await peers.start(options);
@@ -509,12 +508,17 @@ void test("profiles 2,400 rooms across real workerd cold opens", { timeout: 180_
   const server = new KeyServer();
   const http = await listenLocal(server.serve);
   const harness = await createWorkerdHarness();
-  const profile = await createProfileConfig();
-  const options = { configs: [profile.path], vars: { MATRIX_ORIGIN: http.origin }, readyTimeoutMs };
+  const inspector = await reserveInspector(config);
+  const options = {
+    workers: [config],
+    inspectorPort: inspector.port,
+    vars: { MATRIX_ORIGIN: http.origin },
+    readyTimeoutMs,
+  };
   try {
     let runtime = await harness.start(options);
-    const fresh = await profileHeap(profile.inspector, () => call<Profile>(runtime, "/open"));
-    const seeded = await profileHeap(profile.inspector, async () => {
+    const fresh = await profileHeap(inspector.url, () => call<Profile>(runtime, "/open"));
+    const seeded = await profileHeap(inspector.url, async () => {
       await call(runtime, "/flush");
       const slices: Profile[] = [];
       for (let i = 0; i < 2400; i += 400)
@@ -526,7 +530,7 @@ void test("profiles 2,400 rooms across real workerd cold opens", { timeout: 180_
     assert.equal(populated.stats.growthGuardReached, false);
     await runtime.stop();
     runtime = await harness.start(options);
-    const cold = await profileHeap(profile.inspector, () => call<Profile>(runtime, "/open"));
+    const cold = await profileHeap(inspector.url, () => call<Profile>(runtime, "/open"));
     assert.equal(cold.result.stats.recordBytes, populated.stats.recordBytes);
     assert.ok(cold.result.stats.idb.hydratedRecords >= 2400);
     const peakHeapBytes = Math.max(fresh.peakHeapBytes, cold.peakHeapBytes, seeded.peakHeapBytes);
@@ -551,6 +555,5 @@ void test("profiles 2,400 rooms across real workerd cold opens", { timeout: 180_
     );
   } finally {
     await Promise.all([harness.close(), http.close()]);
-    await profile.close();
   }
 });

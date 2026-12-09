@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -7,23 +7,19 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { createWorkerdHarness } from "@-/ai.leonsilicon.testing.beeper-integrations";
+import { bindings, defineWorker, exports } from "cf/config";
+import { createWorkerdHarness, loadWorker } from "@-/ai.leonsilicon.testing.beeper-integrations";
 
 test("bootstrap handlers serve only health and inactive responses without credentials", async (t) => {
-  const scratch = fileURLToPath(new URL("../../../.wrangler/", import.meta.url));
-  await mkdir(scratch, { recursive: true });
-  const dir = await mkdtemp(join(scratch, "bootstrap-http-"));
+  // Outside the workspace's .cloudflare/, which the Vite plugin won't serve modules from.
+  const dir = await mkdtemp(join(tmpdir(), "bootstrap-http-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const probe = join(dir, "feed-probe.json");
-  await writeFile(
-    probe,
-    JSON.stringify({
-      name: "bootstrap-review-probe",
-      main: "feed-probe.mjs",
-      compatibility_date: "2026-11-11",
-      services: [{ binding: "FEED", service: "beeper-to-slack" }],
-    }),
-  );
+  const probe = defineWorker({
+    name: "bootstrap-review-probe",
+    entrypoint: join(dir, "feed-probe.mjs"),
+    compatibilityDate: "2026-11-11",
+    env: { FEED: bindings.worker({ worker: "beeper-to-slack" }) },
+  });
   await writeFile(
     join(dir, "feed-probe.mjs"),
     `export default { fetch(request, env) {
@@ -56,9 +52,10 @@ test("bootstrap handlers serve only health and inactive responses without creden
   for (const [app, routes] of Object.entries(profiles)) {
     const harness = await createWorkerdHarness();
     try {
-      const config = `apps/${app}/wrangler.bootstrap.jsonc`;
+      // The bootstrap upload, `cf deploy --mode bootstrap`.
+      const config = await loadWorker(`apps/${app}/cloudflare.config.ts`, "bootstrap");
       const runtime = await harness.start({
-        configs: app === "beeper-to-slack" ? [probe, config] : [config],
+        workers: app === "beeper-to-slack" ? [probe, config] : [config],
       });
       for (const [method, path, status] of routes) {
         const response = await runtime.fetch(new URL(path, runtime.origin), {
@@ -84,9 +81,7 @@ test("bootstrap handlers serve only health and inactive responses without creden
 });
 
 test("inbox reader bindings do not return a raw account capability", async (t) => {
-  const scratch = fileURLToPath(new URL("../../../.wrangler/", import.meta.url));
-  await mkdir(scratch, { recursive: true });
-  const dir = await mkdtemp(join(scratch, "safety-review-"));
+  const dir = await mkdtemp(join(tmpdir(), "safety-review-"));
   const harness = await createWorkerdHarness();
   t.after(async () => {
     await harness.close();
@@ -94,35 +89,29 @@ test("inbox reader bindings do not return a raw account capability", async (t) =
   });
 
   const common = {
-    compatibility_date: "2026-11-11",
-    compatibility_flags: ["nodejs_compat"],
+    compatibilityDate: "2026-11-11",
+    compatibilityFlags: ["nodejs_compat"],
   };
-  const inbox = join(dir, "inbox.json");
-  const caller = join(dir, "caller.json");
-  await writeFile(
-    inbox,
-    JSON.stringify({
-      ...common,
-      name: "review-inbox",
-      main: fileURLToPath(new URL("../worker.ts", import.meta.url)),
-      vars: { BEEPER_INBOX_ADMIN_TOKEN: "synthetic-admin" },
-      durable_objects: { bindings: [{ name: "ACCOUNT", class_name: "BeeperAccount" }] },
-      migrations: [{ tag: "v1", new_sqlite_classes: ["BeeperAccount"] }],
-    }),
-  );
-  await writeFile(
-    caller,
-    JSON.stringify({
-      ...common,
-      name: "review-caller",
-      main: "caller.mjs",
-      services: [
-        { binding: "FEEDS", service: "review-inbox", entrypoint: "BeeperFeedReader" },
-        { binding: "GROK", service: "review-inbox", entrypoint: "GrokInbox" },
-        { binding: "ADMIN_HTTP", service: "review-inbox" },
-      ],
-    }),
-  );
+  const inbox = defineWorker({
+    ...common,
+    name: "review-inbox",
+    entrypoint: fileURLToPath(new URL("../worker.ts", import.meta.url)),
+    env: {
+      BEEPER_INBOX_ADMIN_TOKEN: bindings.text("synthetic-admin"),
+      ACCOUNT: bindings.durableObject({ worker: "review-inbox", exportName: "BeeperAccount" }),
+    },
+    exports: { BeeperAccount: exports.durableObject({ storage: "sqlite" }) },
+  });
+  const caller = defineWorker({
+    ...common,
+    name: "review-caller",
+    entrypoint: join(dir, "caller.mjs"),
+    env: {
+      FEEDS: bindings.worker({ worker: "review-inbox", exportName: "BeeperFeedReader" }),
+      GROK: bindings.worker({ worker: "review-inbox", exportName: "GrokInbox" }),
+      ADMIN_HTTP: bindings.worker({ worker: "review-inbox" }),
+    },
+  });
   await writeFile(
     join(dir, "caller.mjs"),
     `
@@ -158,7 +147,7 @@ export default {
 };
 `,
   );
-  const runtime = await harness.start({ configs: [caller, inbox], readyTimeoutMs: 60_000 });
+  const runtime = await harness.start({ workers: [caller, inbox], readyTimeoutMs: 60_000 });
   const response = await runtime.fetch(runtime.origin + "/check");
   assert.equal(response.status, 200, runtime.diagnostics());
   const { modes, hasAccount, denied, heads, preflight } = await response.json();
@@ -182,39 +171,34 @@ function peersAtZero() {
 }
 
 test("migration payloads expire off, promotion receipts survive, and oversized consumers fail before local replacement", async (t) => {
-  const scratch = fileURLToPath(new URL("../../../.wrangler/", import.meta.url));
-  await mkdir(scratch, { recursive: true });
-  const dir = await mkdtemp(join(scratch, "migration-retention-"));
   const harness = await createWorkerdHarness();
-  t.after(async () => {
-    await harness.close();
-    await rm(dir, { recursive: true, force: true });
+  t.after(() => harness.close());
+  const config = defineWorker({
+    compatibilityDate: "2026-11-11",
+    compatibilityFlags: ["nodejs_compat"],
+    name: "migration-fixture",
+    entrypoint: fileURLToPath(new URL("retention-worker.mjs", import.meta.url)),
+    env: {
+      MIGRATION: bindings.durableObject({
+        worker: "migration-fixture",
+        exportName: "MigrationFixture",
+      }),
+      RETENTION: bindings.durableObject({
+        worker: "migration-fixture",
+        exportName: "AccountRetentionFixture",
+      }),
+      BEEPER_ATTACHMENTS: bindings.r2({ name: "retention-fixture" }),
+      BEEPER_GROK_RESERVATIONS_PER_HOUR: bindings.text("1"),
+      BEEPER_INBOX_BRIDGE_ROOMS: bindings.text(
+        JSON.stringify({ "!approved:matrix.test": { network: "grok" } }),
+      ),
+    },
+    exports: {
+      MigrationFixture: exports.durableObject({ storage: "sqlite" }),
+      AccountRetentionFixture: exports.durableObject({ storage: "sqlite" }),
+    },
   });
-  const config = join(dir, "migration.json");
-  await writeFile(
-    config,
-    JSON.stringify({
-      compatibility_date: "2026-11-11",
-      compatibility_flags: ["nodejs_compat"],
-      name: "migration-fixture",
-      main: fileURLToPath(new URL("retention-worker.mjs", import.meta.url)),
-      durable_objects: {
-        bindings: [
-          { name: "MIGRATION", class_name: "MigrationFixture" },
-          { name: "RETENTION", class_name: "AccountRetentionFixture" },
-        ],
-      },
-      migrations: [
-        { tag: "v1", new_sqlite_classes: ["MigrationFixture", "AccountRetentionFixture"] },
-      ],
-      r2_buckets: [{ binding: "BEEPER_ATTACHMENTS", bucket_name: "retention-fixture" }],
-      vars: {
-        BEEPER_GROK_RESERVATIONS_PER_HOUR: "1",
-        BEEPER_INBOX_BRIDGE_ROOMS: JSON.stringify({ "!approved:matrix.test": { network: "grok" } }),
-      },
-    }),
-  );
-  const runtime = await harness.start({ configs: [config], readyTimeoutMs: 60_000 });
+  const runtime = await harness.start({ workers: [config], readyTimeoutMs: 60_000 });
   const response = await runtime.fetch(runtime.origin + "/check");
   assert.equal(response.status, 200, runtime.diagnostics());
   assert.deepEqual(await response.json(), {
@@ -232,7 +216,7 @@ test("migration payloads expire off, promotion receipts survive, and oversized c
   assert.equal(seeded.status, 200);
   assert.deepEqual(await seeded.json(), ["allowed", "refused"]);
   await runtime.stop();
-  const reopened = await harness.start({ configs: [config], readyTimeoutMs: 60_000 });
+  const reopened = await harness.start({ workers: [config], readyTimeoutMs: 60_000 });
   const expired = await reopened.fetch(reopened.origin + "/expire");
   assert.equal(expired.status, 200, reopened.diagnostics());
   assert.deepEqual(await expired.json(), {
@@ -270,7 +254,7 @@ test("the runbook shadow abort fences and drains only the Worker", () => {
     /\x60\x60\x60bash\n(\s*# Check inactive callbacks after verified provider revocation[\s\S]*?)\x60\x60\x60/,
   )?.[1];
   assert.ok(fence && remove && revoked && branch);
-  assert.doesNotMatch(branch, /stop_checked|writer-fence|wrangler|deploy:|rollback-fence/);
+  assert.doesNotMatch(branch, /stop_checked|writer-fence|wrangler|\bcf |deploy:|rollback-fence/);
   const run = (sends, providerRevoked = false, pusherEnabled = false) =>
     spawnSync(
       "bash",

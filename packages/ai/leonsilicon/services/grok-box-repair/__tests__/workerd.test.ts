@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import type { BoxRepairStatus } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   createFakeUpstreams,
   createWorkerdHarness,
   listenLocal,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 const release = {
   commit: "7508f60af76104d31450f3b599138d0581ea8179",
   upSha256: "a".repeat(64),
@@ -36,7 +34,7 @@ test(
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
     const options = {
-      configs: [config],
+      workers: [config],
       vars: { FAKE_ROSTER: upstreams.origin },
       readyTimeoutMs: 40_000,
     };

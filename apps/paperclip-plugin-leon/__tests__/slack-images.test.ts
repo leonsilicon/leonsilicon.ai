@@ -1,0 +1,334 @@
+/**
+ * A conversation's images stay where the agent can open them again.
+ *
+ * On 2026-12-09 the owner posted a screenshot in an issue channel and got an answer about it. A
+ * minute later he asked for more about the same screenshot, and the agent asked him to upload it
+ * again: the first turn had removed its copy when it ended, and the second turn's run had only
+ * the session's memory of a path.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { readdir, readFile, stat, utimes } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
+import { config, OWNER } from "#fixtures";
+import { SlackGateway } from "#slack-gateway";
+import { EARLIER_IMAGES_TOLD, SlackImages } from "#slack-images";
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+JM7sAAAAASUVORK5CYII=",
+  "base64",
+);
+const EARLIER_BLOCK = /Images attached to earlier messages of this conversation are still at/;
+
+function tempDir(t: TestContext): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paperclip-slack-images-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (let waited = 0; waited < 10_000; waited += 10) {
+    if (done()) return;
+    await delay(10);
+  }
+  assert.fail(`timed out waiting until ${what}`);
+}
+
+async function age(file: string, days: number): Promise<void> {
+  const then = new Date(Date.now() - days * 86_400_000);
+  await utimes(file, then, then);
+}
+
+// ── The store ─────────────────────────────────────────────────────────────────────────────────
+
+test("an image a turn kept is listed for the later turns of its conversation, and for no other", async (t) => {
+  const images = new SlackImages(tempDir(t));
+  const first = await images.keep("slack:CISSUE", "100.000100", 1, "png", PNG);
+  const second = await images.keep("slack:CISSUE", "100.000100", 2, "jpg", PNG);
+  const later = await images.keep("slack:CISSUE", "100.000300", 1, "png", PNG);
+  await images.keep("slack:COTHER", "100.000200", 1, "png", PNG);
+
+  assert.deepEqual(await readFile(first), PNG);
+  assert.match(first, /\/image-1\.png$/);
+  // The turn that kept them is not told of its own.
+  assert.deepEqual(await images.earlier("slack:CISSUE", "100.000100"), [
+    { path: later, ts: "100.000300" },
+  ]);
+  // A later turn is told of all of them, oldest first.
+  assert.deepEqual(await images.earlier("slack:CISSUE", "100.000400"), [
+    { path: first, ts: "100.000100" },
+    { path: second, ts: "100.000100" },
+    { path: later, ts: "100.000300" },
+  ]);
+  assert.deepEqual(await images.earlier("slack:CNEVER", "100.000400"), []);
+});
+
+test("a turn that is sent again writes over what it kept, and its directory says nothing of the channel", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const once = await images.keep("slack:CSECRETNAME:200.000001", "200.000001", 1, "png", PNG);
+  const twice = await images.keep(
+    "slack:CSECRETNAME:200.000001",
+    "200.000001",
+    1,
+    "png",
+    Buffer.from("again"),
+  );
+  assert.equal(once, twice);
+  assert.deepEqual(await readFile(twice), Buffer.from("again"));
+  assert.ok(once.startsWith(path.join(dataDir, "slack-images") + path.sep));
+  assert.doesNotMatch(once, /CSECRETNAME/);
+  assert.equal((await stat(once)).mode & 0o077, 0, "only the plugin's user can read it");
+});
+
+test("a message time or an extension that is no file name cannot leave the conversation's directory", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const kept = await images.keep("slack:CISSUE", "../../../escape", 1, "../sh", PNG);
+  assert.ok(kept.startsWith(path.join(dataDir, "slack-images") + path.sep));
+  assert.equal(path.relative(path.join(dataDir, "slack-images"), kept).split(path.sep).length, 3);
+  assert.match(kept, /\/image-1\.bin$/);
+});
+
+test("only the newest earlier images are listed", async (t) => {
+  const images = new SlackImages(tempDir(t));
+  const kept: string[] = [];
+  for (let n = 1; n <= EARLIER_IMAGES_TOLD + 3; n++) {
+    kept.push(
+      await images.keep("slack:CISSUE", `300.${String(n).padStart(6, "0")}`, 1, "png", PNG),
+    );
+  }
+  const listed = await images.earlier("slack:CISSUE", "400.000001");
+  assert.deepEqual(
+    listed.map((image) => image.path),
+    kept.slice(-EARLIER_IMAGES_TOLD),
+  );
+});
+
+test("an image past its two weeks is not listed and is removed, with the directories it leaves empty", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const old = await images.keep("slack:CISSUE", "500.000001", 1, "png", PNG);
+  const fresh = await images.keep("slack:CISSUE", "500.000002", 1, "png", PNG);
+  const otherOld = await images.keep("slack:COTHER", "500.000003", 1, "png", PNG);
+  await age(old, 15);
+  await age(otherOld, 15);
+
+  assert.deepEqual(await images.earlier("slack:CISSUE", "600.000001"), [
+    { path: fresh, ts: "500.000002" },
+  ]);
+  await assert.rejects(stat(old), { code: "ENOENT" });
+
+  await images.forgetOld();
+  await assert.rejects(stat(otherOld), { code: "ENOENT" });
+  assert.deepEqual(await readFile(fresh), PNG);
+  // One conversation is left, with one turn's directory in it.
+  const root = path.join(dataDir, "slack-images");
+  const conversations = await readdir(root);
+  assert.equal(conversations.length, 1);
+  assert.deepEqual(await readdir(path.join(root, conversations[0] ?? "")), ["500.000002"]);
+});
+
+test("over the size limit the oldest images go first", async (t) => {
+  const images = new SlackImages(tempDir(t), { maxBytes: PNG.length * 2 });
+  const oldest = await images.keep("slack:CISSUE", "700.000001", 1, "png", PNG);
+  const middle = await images.keep("slack:COTHER", "700.000002", 1, "png", PNG);
+  const newest = await images.keep("slack:CISSUE", "700.000003", 1, "png", PNG);
+  await age(oldest, 3);
+  await age(middle, 2);
+  await images.forgetOld();
+  await assert.rejects(stat(oldest), { code: "ENOENT" });
+  assert.deepEqual(await readFile(middle), PNG);
+  assert.deepEqual(await readFile(newest), PNG);
+});
+
+test("nothing kept, and a store that cannot be read, list no images and fail no turn", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  assert.deepEqual(await images.earlier("slack:CISSUE", "800.000001"), []);
+  await images.forgetOld();
+  // A file where the store's directory should be.
+  const blocked = new SlackImages(path.join(await images.keep("slack:C", "1.1", 1, "png", PNG)));
+  assert.deepEqual(await blocked.earlier("slack:CISSUE", "800.000001"), []);
+  await blocked.forgetOld();
+  await assert.rejects(blocked.keep("slack:CISSUE", "800.000001", 1, "png", PNG));
+});
+
+// ── The gateway ───────────────────────────────────────────────────────────────────────────────
+
+/** Slack's clock: every message of a test file has a time of its own. */
+let clock = 1000;
+
+/** A gateway whose agent records each prompt, and what the image paths in it held at the time. */
+function gatewayThatLooks(t: TestContext, dataDir = tempDir(t)) {
+  const prompts: string[] = [];
+  const seen: { path: string; bytes: Buffer | null }[][] = [];
+  const downloads: string[] = [];
+  let slackFiles = true;
+
+  t.mock.method(globalThis, "fetch", async (input: URL | string) => {
+    const url = new URL(input);
+    if (url.hostname === "files.slack.com") {
+      downloads.push(url.pathname);
+      if (!slackFiles) return new Response("gone", { status: 404 });
+      return new Response(new Uint8Array(PNG), { headers: { "content-type": "image/png" } });
+    }
+    if (url.pathname === "/api/auth.test") {
+      return Response.json({ ok: true, user_id: "UBOT", bot_id: "BBOT", team_id: "TTEST" });
+    }
+    return Response.json({ ok: true });
+  });
+
+  let runs = 0;
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    agents: {
+      sessions: {
+        async create(_agentId: string, _companyId: string, session: { taskKey: string }) {
+          return { sessionId: `session:${session.taskKey}` };
+        },
+        async sendMessage(
+          sessionId: string,
+          _companyId: string,
+          options: { prompt: string; onEvent: (event: AgentSessionEvent) => void },
+        ) {
+          const runId = `run-${++runs}`;
+          const looked: { path: string; bytes: Buffer | null }[] = [];
+          for (const [file] of options.prompt.matchAll(/^\/\S*\/image-\d+\.\w+/gm)) {
+            looked.push({ path: file, bytes: await readFile(file).catch(() => null) });
+          }
+          prompts.push(options.prompt);
+          seen.push(looked);
+          setImmediate(() =>
+            options.onEvent({
+              sessionId,
+              runId,
+              seq: 1,
+              eventType: "done",
+              stream: "system",
+              message: "NO_REPLY",
+              payload: null,
+            }),
+          );
+          return { runId };
+        },
+      },
+    },
+  } as unknown as PluginContext;
+  const gateway = new SlackGateway({ ctx, config: config(dataDir), hooks: {} });
+  t.after(() => gateway.stop());
+
+  const say = async (channel: string, text: string, files = 0) => {
+    const ts = `${++clock}.000100`;
+    const before = prompts.length;
+    await gateway.handleSlackMessage(
+      {
+        type: "message",
+        ...(files && { subtype: "file_share" }),
+        channel,
+        ts,
+        user: OWNER,
+        text,
+        ...(files && {
+          files: Array.from({ length: files }, (_, n) => ({
+            id: `F${clock}${n}`,
+            mimetype: "image/png",
+            url_private_download: `https://files.slack.com/files-pri/TTEST-F${clock}${n}/download/shot.png`,
+          })),
+        }),
+      },
+      "TTEST",
+    );
+    await until(() => prompts.length > before, `the agent is given "${text}"`);
+    return ts;
+  };
+  return {
+    dataDir,
+    prompts,
+    seen,
+    downloads,
+    say,
+    stop: () => gateway.stop(),
+    slackLosesItsFiles: () => {
+      slackFiles = false;
+    },
+  };
+}
+
+test("the owner's next message in a conversation is answered with the earlier screenshot still at hand", async (t) => {
+  const h = gatewayThatLooks(t);
+  const first = await h.say("CISSUE", "what did i do wrong here", 1);
+  assert.match(h.prompts[0] ?? "", /Inspect them with the image-viewing tool before answering/);
+  assert.doesNotMatch(h.prompts[0] ?? "", EARLIER_BLOCK);
+  assert.equal(h.seen[0]?.length, 1);
+  assert.deepEqual(h.seen[0]?.[0]?.bytes, PNG);
+  const shot = h.seen[0]?.[0]?.path ?? "";
+
+  // The turn is over, and its image is still there.
+  assert.deepEqual(await readFile(shot), PNG);
+
+  await h.say("CISSUE", "give me a full corrected proof i'd write");
+  const second = h.prompts[1] ?? "";
+  assert.match(second, EARLIER_BLOCK);
+  assert.ok(second.includes(`${shot} (Slack message ts=${first})`), "the earlier image is named");
+  assert.doesNotMatch(second, /Images attached to the original Slack message/);
+  // The second run opens the same file and reads the picture.
+  assert.deepEqual(h.seen[1], [{ path: shot, bytes: PNG }]);
+  // Slack was asked for the image once.
+  assert.equal(h.downloads.length, 1);
+});
+
+test("a message with its own image is given both, each under what it is", async (t) => {
+  const h = gatewayThatLooks(t);
+  await h.say("CISSUE", "first shot", 1);
+  await h.say("CISSUE", "second shot", 2);
+  const second = h.prompts[1] ?? "";
+  const own = second.slice(
+    second.indexOf("Images attached to the original Slack message"),
+    second.indexOf("Images attached to earlier messages"),
+  );
+  const earlier = second.slice(second.indexOf("Images attached to earlier messages"));
+  assert.equal(own.match(/image-\d+\.png/g)?.length, 2);
+  assert.equal(earlier.match(/image-\d+\.png/g)?.length, 1);
+  assert.ok(earlier.includes(h.seen[0]?.[0]?.path ?? "none"));
+  assert.ok(h.seen[1]?.every((image) => image.bytes?.equals(PNG)));
+  assert.equal(h.seen[1]?.length, 3);
+});
+
+test("another conversation is not given the image", async (t) => {
+  const h = gatewayThatLooks(t);
+  const first = await h.say("CISSUE", "what did i do wrong here", 1);
+  await h.say("COTHER", "unrelated");
+  assert.doesNotMatch(h.prompts[1] ?? "", EARLIER_BLOCK);
+  assert.deepEqual(h.seen[1], []);
+  // The conversation the image was posted in still has it afterwards.
+  await h.say("CISSUE", "and now?");
+  assert.match(h.prompts[2] ?? "", EARLIER_BLOCK);
+  assert.ok((h.prompts[2] ?? "").includes(`ts=${first}`));
+});
+
+test("an image Slack no longer serves is still at hand for the conversation's later turns", async (t) => {
+  const h = gatewayThatLooks(t);
+  await h.say("CISSUE", "what did i do wrong here", 1);
+  h.slackLosesItsFiles();
+  await h.say("CISSUE", "give me a full corrected proof i'd write");
+  assert.deepEqual(h.seen[1], [{ path: h.seen[0]?.[0]?.path ?? "", bytes: PNG }]);
+});
+
+test("a new worker on the same data directory still gives the conversation its earlier image", async (t) => {
+  const before = gatewayThatLooks(t);
+  const first = await before.say("CISSUE", "what did i do wrong here", 1);
+  const shot = before.seen[0]?.[0]?.path ?? "";
+  await before.stop();
+
+  const after = gatewayThatLooks(t, before.dataDir);
+  await after.say("CISSUE", "give me a full corrected proof i'd write");
+  assert.match(after.prompts[0] ?? "", EARLIER_BLOCK);
+  assert.ok((after.prompts[0] ?? "").includes(`${shot} (Slack message ts=${first})`));
+  assert.deepEqual(after.seen[0], [{ path: shot, bytes: PNG }]);
+  assert.equal(after.downloads.length, 0);
+});

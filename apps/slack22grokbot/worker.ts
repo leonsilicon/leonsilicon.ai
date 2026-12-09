@@ -1,6 +1,10 @@
 import { setTimeout } from "node:timers/promises";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import type { DurableObjectState, ScheduledController } from "@cloudflare/workers-types/index.ts";
+import type {
+  DurableObjectNamespace,
+  DurableObjectState,
+  ScheduledController,
+} from "@cloudflare/workers-types/index.ts";
 import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import {
   isRecord,
@@ -59,7 +63,17 @@ type ApprovalAdmin = ApprovalStatePort & {
   abortLegacy(dataset: string): Promise<void>;
   exportLegacy(): Promise<JsonObject>;
 };
-interface RelayEnv extends Pick<GrokRelayBindings, "GROK_RELAY"> {
+/**
+ * A Durable Object stub's RPC methods, each returning a promise. workers-types' own stub type
+ * recurses too deep on `JsonObject`.
+ */
+type Stub<T> = {
+  [K in keyof T]: T[K] extends (...args: infer A) => infer R
+    ? (...args: A) => Promise<Awaited<R>>
+    : never;
+};
+interface RelayEnv {
+  GROK_RELAY: { getByName(name: string): Stub<GrokRelay> };
   ASSETS?: Assets;
   BEEPER_INBOX?: InboxService & { maintenanceDue?(): Promise<boolean> };
   BEEPER_GROK_SENDER?: GrokSender;
@@ -344,14 +358,15 @@ export class GrokControls extends WorkerEntrypoint<RelayEnv> {
   }
   async exportLegacy(): Promise<JsonObject> {
     const env = this.env;
-    const files = await relay(env).exportLegacy();
+    // The approval and repair exports are JSON too, typed by their own shapes.
+    const files: Record<string, unknown> = await relay(env).exportLegacy();
     if (env.APPROVAL_STATE && env.SLACK22GROKBOT_WORKER_BOT_TOKEN) {
       files["slack22grokbot/state/approvals.json"] =
         await env.APPROVAL_STATE.getByName("approvals").exportLegacy();
     }
     const box = await env.GROK_BOX_STATE?.getByName("repair").exportLegacy();
     if (box) files["slack22grokbot/state/grok-box.json"] = box;
-    return files;
+    return files as JsonObject;
   }
   async status() {
     return { ...(await relay(this.env).status()), approvals: await this.#approvals() };

@@ -1,3 +1,4 @@
+import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import type { Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import type {
   FeedName,
@@ -13,7 +14,7 @@ export interface Settings {
   ACCOUNT: NamedObject<BeeperAccount>;
   CODEX: NamedObject<CodexRelay>;
   LINEAR: NamedObject<LinearMetadata>;
-  BEEPER_ATTACHMENTS?: BeeperInboxBindings["BEEPER_ATTACHMENTS"];
+  BEEPER_ATTACHMENTS?: R2Bucket;
   BEEPER_JOURNAL_WAKE?: { send(wake: JournalWake): Promise<void> };
   BEEPER_MATRIX_PUSH_LIMIT?: { limit(input: { key: string }): Promise<{ success: boolean }> };
   BEEPER_TO_SLACK?: JournalWakeSink;

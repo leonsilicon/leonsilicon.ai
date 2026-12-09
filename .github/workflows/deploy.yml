@@ -1,17 +1,19 @@
 name: Deploy
 
 # Deploys the Cloudflare Workers (autolinear, cronometer, dailylinear, feedwaker, gmail2slack,
-# grok-bot-roster, grokbot22zami, kvm-pilot, landing, paperclip-watchdog, slack-as-leon / slack-puppet, slack22linear) whose code
+# grok-bot-roster, grokbot22zami, kvm-pilot, landing, orcarouter, paperclip-watchdog, slack-as-leon / slack-puppet, slack22linear) whose code
 # changed since the last successful run on main, and publishes the Todoist Automations on every run. CI
 # calls this after its checks pass on a push to main; it can also be run by hand (Actions → Deploy → Run
 # workflow) for all or chosen Workers, or to delete a Worker that is no longer in the repository
 # (`retire`). What runs on the Paperclip host is deployed by hand (DEVELOPMENT.md).
 #
+# Each Worker deploys with cf (the Cloudflare CLI) from its cloudflare.config.ts, built through Vite+.
+#
 # Secrets live in the `production` environment, which only main can use: CLOUDFLARE_API_TOKEN (an
 # account-owned token: Workers Scripts edit, Workers Routes edit on leonsilicon.ai, Account Settings read,
 # Queues Write on this account for consumer registration (also permits queue lookup), and Connectivity
 # Directory bind for the cronometer and kvm-pilot Workers' VPC bindings to the Paperclip host), INFISICAL_CLIENT_ID and
-# INFISICAL_CLIENT_SECRET (varlock resolves #slack-as-leon / #slack22linear / #autolinear / #dailylinear / #feedwaker / #gmail2slack / #cronometer / #grok-bot-roster / #grokbot22zami / #kvm-pilot / #paperclip-watchdog / #todoist-automations,
+# INFISICAL_CLIENT_SECRET (varlock, through _varlock-cf, resolves #slack-as-leon / #slack22linear / #autolinear / #dailylinear / #feedwaker / #gmail2slack / #cronometer / #grok-bot-roster / #grokbot22zami / #kvm-pilot / #paperclip-watchdog / #todoist-automations,
 # Todoist's API token included, from Infisical), and the CLOUDFLARE_ACCOUNT_ID variable.
 
 on:
@@ -19,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       workers:
-        description: "Workers to deploy: all, or a comma-separated list (autolinear, cronometer, dailylinear, feedwaker, gmail2slack, grok-bot-roster, grokbot22zami, kvm-pilot, landing, paperclip-watchdog, slack-as-leon, slack22linear)"
+        description: "Workers to deploy: all, or a comma-separated list (autolinear, cronometer, dailylinear, feedwaker, gmail2slack, grok-bot-roster, grokbot22zami, kvm-pilot, landing, orcarouter, paperclip-watchdog, slack-as-leon, slack22linear)"
         required: true
         default: all
       retire:
@@ -94,6 +96,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
       INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+      CF_SEND_TELEMETRY: "false"
     steps:
       # Fails rather than skips: a run that deployed nothing must not count as the last good deploy.
       - name: Check credentials
@@ -154,12 +157,13 @@ jobs:
             echo "::error title=Not deleted::'$RETIRE' is not a Worker name."
             exit 1
           fi
-          if grep -Eq "\"deploy:$RETIRE\"" vite.config.ts || git grep -q "\"name\": *\"$RETIRE\"" -- '*wrangler.jsonc'; then
+          if grep -Eq "\"deploy:$RETIRE\"" vite.config.ts ||
+            git grep -q "name: *\"$RETIRE\"" -- 'apps/*/cloudflare.config.ts'; then
             echo "::error title=Not deleted::$RETIRE is still deployed from this repository."
             exit 1
           fi
-      # Cloudflare's API rather than `wrangler delete`, which also lists KV namespaces and so needs a
-      # permission the token doesn't have. The Worker's routes and Custom Domains go with it.
+      # Cloudflare's API directly, with the deploy token. The Worker's routes and Custom Domains go
+      # with it.
       - name: Delete the Worker
         run: |
           answer=$(curl -sS -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \

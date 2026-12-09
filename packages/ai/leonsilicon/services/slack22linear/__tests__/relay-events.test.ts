@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { hmacHex } from "@-/ai.leonsilicon.services.slack22linear";
 import {
   createWorkerdHarness,
@@ -9,10 +8,7 @@ import {
   readFakeObject,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import type { WorkerdInstance } from "@-/ai.leonsilicon.testing.beeper-integrations";
-
-const config = fileURLToPath(
-  new URL("../../../../../../apps/slack22linear/__tests__/relay-worker.jsonc", import.meta.url),
-);
+import config from "./relay-worker.config.ts";
 
 async function eventually(check: () => boolean | Promise<boolean>, wait = 5000) {
   const end = Date.now() + wait;
@@ -42,7 +38,7 @@ test(
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
     const start = () =>
-      harness.start({ configs: [config], vars: { RELAY_TEST_UPSTREAM: receiver.origin } });
+      harness.start({ workers: [config], vars: { RELAY_TEST_UPSTREAM: receiver.origin } });
     const first = await start();
     const event = {
       type: "message",
@@ -205,7 +201,7 @@ test(
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
     const runtime = await harness.start({
-      configs: [config],
+      workers: [config],
       vars: { RELAY_TEST_UPSTREAM: receiver.origin },
       readyTimeoutMs: 45_000,
     });

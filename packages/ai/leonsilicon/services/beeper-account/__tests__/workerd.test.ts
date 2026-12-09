@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import type {
   JournalPage,
   JournalWake,
@@ -12,6 +11,7 @@ import type { CryptoDeviceStats } from "@-/ai.leonsilicon.services.beeper-crypto
 import type { KeyBackupSession } from "@-/ai.leonsilicon.services.beeper-matrix";
 import {
   createWorkerdHarness,
+  reserveInspector,
   listenLocal,
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
@@ -19,10 +19,9 @@ import {
   createFakeHomeserver,
   type ToDeviceEvent,
 } from "@-/ai.leonsilicon.testing.matrix-homeserver";
-import { accountProfileConfig, sampleHeap } from "./profile.ts";
+import { sampleHeap } from "./profile.ts";
 import { bridge, owner, recovery, secure, version } from "./values.ts";
-
-const config = fileURLToPath(new URL("./wrangler.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 const MiB = 1024 * 1024;
 type State = {
   coverage: CoverageReport;
@@ -123,7 +122,7 @@ void test(
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
     const options = {
-      configs: [config],
+      workers: [config],
       vars: { MATRIX_ORIGIN: http.origin },
       readyTimeoutMs: 45_000,
     };
@@ -309,7 +308,7 @@ void test(
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
     const options = {
-      configs: [config],
+      workers: [config],
       vars: { MATRIX_ORIGIN: http.origin },
       readyTimeoutMs: 55_000,
     };
@@ -416,12 +415,13 @@ void test(
   "profiles real account directory streaming and a 2,400-room crypto store in workerd",
   { timeout: 155_000 },
   async (t) => {
-    const profile = await accountProfileConfig();
+    const inspector = await reserveInspector(config);
     const { server, http } = await fixture();
     const accounts = await createWorkerdHarness();
     const peers = await createWorkerdHarness();
     const options = {
-      configs: [profile.path],
+      workers: [config],
+      inspectorPort: inspector.port,
       vars: { MATRIX_ORIGIN: http.origin, ACCOUNT_PROFILE: "1" },
       readyTimeoutMs: 45_000,
     };
@@ -433,7 +433,7 @@ void test(
     try {
       server.addRoom(secure, { encrypted: true, members: [bridge.userId] });
       let account = await accounts.start(options);
-      const peer = await peers.start({ ...options, configs: [config] });
+      const peer = await peers.start({ ...options, inspectorPort: undefined });
       const status = () => call<State>(account, "/status");
       await call(account, "/start");
       await waitFor(status, (value) => value.coverage.state === "covered");
@@ -458,7 +458,7 @@ void test(
         });
       await account.stop();
       account = await accounts.start(options);
-      const { result: stats, peak } = await sampleHeap(profile.inspector, async () => {
+      const { result: stats, peak } = await sampleHeap(inspector.url, async () => {
         const before = await status();
         await call(account, "/directory");
         await waitFor(
@@ -485,7 +485,7 @@ void test(
       );
       assert.ok(combined < 128, "Sampled account and crypto exceed 128 MiB");
     } finally {
-      await Promise.all([accounts.close(), peers.close(), http.close(), profile.close()]);
+      await Promise.all([accounts.close(), peers.close(), http.close()]);
     }
   },
 );

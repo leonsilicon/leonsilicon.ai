@@ -592,7 +592,8 @@ test("2a: a run Paperclip stops at the second request does not have its message 
   const second = h.say(at(2), NEWER);
   await until(() => w.cancels.length === 1, "Paperclip was asked to stop the run");
   await second;
-  await until(() => h.turns().length === 2, "the newer message got a turn");
+  // Its turn is on record before its prompt is put together and the run ahead is seen.
+  await until(() => h.turns()[1]?.failure_kind === "run_ahead", "the newer message is held");
   assert.deepEqual(
     h.turns().map((turn) => [turn.status, turn.failure_kind]),
     [

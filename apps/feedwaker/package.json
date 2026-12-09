@@ -8,6 +8,13 @@
     "@-/ai.leonsilicon.services.slack22linear": "workspace:*",
     "@-/ai.leonsilicon.services.waker": "workspace:*"
   },
+  "devDependencies": {
+    "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
+    "@cloudflare/vite-plugin": "catalog:",
+    "cf": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  },
   "varlock": {
     "loadPath": "../../",
     "filter": "#feedwaker"

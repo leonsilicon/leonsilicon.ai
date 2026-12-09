@@ -1,9 +1,0 @@
-{
-  "$schema": "../../node_modules/wrangler/config-schema.json",
-  "name": "leonsilicon-landing",
-  "main": "worker.ts",
-  "compatibility_date": "2026-11-11",
-  "workers_dev": false,
-  "preview_urls": false,
-  "routes": [{ "pattern": "leonsilicon.ai", "custom_domain": true }],
-}

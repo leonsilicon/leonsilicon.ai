@@ -4,7 +4,7 @@ The Worker serves authenticated Grok MCP over Streamable HTTP and exports the SQ
 Durable Object under the fixed name `relay`. Its private `GrokJournalWakes` and `GrokService` receive journal and Slack
 thread wake hints. Its private `GrokRepairHost` provides the box module's budgeted parent send.
 
-The checked `wrangler.jsonc` describes the connected topology, including approval and repair state.
+The checked `cloudflare.config.ts` describes the connected topology, including approval and repair state.
 The persisted relay switch starts off and requires complete settings and a matching live account
 generation before outbound work. A minute Cron rearms enabled work after a lost alarm. See the
 [relay ports](../../packages/ai/leonsilicon/services/slack22grokbot/README.md) for binding and readback

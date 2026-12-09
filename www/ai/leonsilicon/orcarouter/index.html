@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Runs each task in Orca's GitHub Copilot chat on whichever of your Claude Code, Codex and Antigravity plans has room for it, in the same chat."
+    />
+    <title>Orca Router · orcarouter.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://github.com/leonsilicon/leonsilicon.ai">Leon's AI setup</a>
+      <nav aria-label="On this page">
+        <a href="#how-it-works">How it works</a>
+        <a href="#setup">Setup</a>
+        <a href="#using-it">Using it</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </nav>
+    </header>
+
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">orcarouter.leonsilicon.ai</p>
+          <h1>Orca Router</h1>
+          <p class="summary">
+            Give a task to <a href="https://orca.dev">Orca</a>’s GitHub Copilot chat, and it runs on
+            whichever of your Claude Code, Codex and Antigravity plans has room for it, in the same
+            chat.
+          </p>
+          <div class="hero-actions">
+            <a class="primary" href="#setup">Set it up <span aria-hidden="true">↓</span></a>
+            <span class="health"
+              >Latest build <span data-build-status role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="What happens to a task">
+          <li>
+            <strong>You give the chat a task</strong><small>A GitHub Copilot chat in Orca</small>
+          </li>
+          <li>
+            <strong>Copilot Fusion picks a model</strong
+            ><small>Copilot is stopped before that model runs: no credits used</small>
+          </li>
+          <li>
+            <strong>Your plans’ limits are read</strong><small>Live, without a model call</small>
+          </li>
+          <li>
+            <strong>The agent works in the chat</strong
+            ><small>Claude Code, Codex or Antigravity, on a plan with room</small>
+          </li>
+        </ol>
+      </div>
+
+      <section class="guide" id="how-it-works">
+        <h2>How it works</h2>
+        <div class="guide-body">
+          <p>
+            Orca Router takes the place of the GitHub Copilot agent in Orca. When you give its chat
+            a task, it asks Copilot Fusion which model suits it, then stops Copilot before that
+            model runs, so no Copilot credits are used. It reads how much of each plan you have used
+            (Claude, ChatGPT through Codex, and Antigravity’s two pools) and starts the agent that
+            has that model on a plan with room. If that plan is used up, it falls back to the next.
+          </p>
+          <p>
+            The agent works inside the same chat rather than in a new tab: its messages, tool calls
+            and plan stream in, the chat shows as working until the agent finishes, and your
+            follow-ups go to it. Claude Code runs as its terminal program in a hidden terminal, so
+            it uses your plan as Claude Code in a terminal would. Codex runs through
+            <code>codex exec</code> and Antigravity through <code>agy acp</code>. Effort never goes
+            above <code>xhigh</code>.
+          </p>
+          <p>
+            Without the Copilot CLI, Claude Haiku rates each task instead (a small call on your
+            Claude plan), or keyword rules if Claude Code isn’t installed either.
+          </p>
+        </div>
+      </section>
+
+      <section class="guide" id="setup">
+        <h2>Setup</h2>
+        <div class="guide-body">
+          <p>
+            You need macOS, Orca and Node 24 or newer, and at least one of these agents signed in to
+            its plan: Claude Code (Claude Pro or Max), Codex (a ChatGPT plan) or Antigravity. The
+            GitHub Copilot CLI is optional; with it, Copilot Fusion picks the models.
+          </p>
+          <ol>
+            <li>
+              <strong>Sign in to your agents.</strong> Install
+              <a href="https://code.claude.com/docs/en/setup">Claude Code</a>,
+              <a href="https://developers.openai.com/codex/cli">Codex</a>,
+              <a href="https://antigravity.google">Antigravity</a> and the
+              <a href="https://github.com/github/copilot-cli">Copilot CLI</a>, whichever you have
+              plans for, and run each once in a terminal (<code>claude</code>, <code>codex</code>,
+              <code>agy</code>, <code>copilot</code>) to sign in. Tasks only go to the agents the
+              router finds.
+            </li>
+            <li>
+              <strong>Download the router.</strong> It’s one file that needs only Node.
+              <div class="snippet">
+                <code id="download-command"
+                  >mkdir -p ~/.local/bin && curl -fsSL
+                  https://orcarouter.leonsilicon.ai/orcarouter.mjs -o ~/.local/bin/orcarouter &&
+                  chmod +x ~/.local/bin/orcarouter</code
+                >
+                <button
+                  type="button"
+                  aria-describedby="download-command"
+                  data-copy
+                  aria-live="polite"
+                  hidden
+                >
+                  Copy
+                </button>
+              </div>
+              <span data-build-only hidden
+                >This is version <code data-build="version"></code>. To check the file, compare
+                <code>shasum -a 256 ~/.local/bin/orcarouter</code> with
+                <code data-build="sha256"></code>.</span
+              >
+            </li>
+            <li>
+              <strong>Check what it finds.</strong> It lists the agents it found and each plan’s
+              limits, tries Copilot Fusion, and prints the path for the next step.
+              <div class="snippet">
+                <code id="check-command">~/.local/bin/orcarouter --check</code>
+                <button
+                  type="button"
+                  aria-describedby="check-command"
+                  data-copy
+                  aria-live="polite"
+                  hidden
+                >
+                  Copy
+                </button>
+              </div>
+            </li>
+            <li>
+              <strong>Point Orca at it.</strong> In Orca, open Settings → Agents → GitHub Copilot
+              and set Command to the path <code>--check</code> printed, such as
+              <code>/Users/you/.local/bin/orcarouter</code>. Orca’s version check and Copilot’s
+              terminal mode still reach the real <code>copilot</code>.
+            </li>
+            <li>
+              <strong>Try it.</strong> Open a GitHub Copilot chat in Orca, send
+              <code>/limits</code>, then give it a task.
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="guide" id="using-it">
+        <h2>Using it</h2>
+        <div class="guide-body">
+          <ul>
+            <li>
+              Follow-ups go to the agent already working in the chat.
+              <code>/new &lt;task&gt;</code> starts over with a fresh choice.
+            </li>
+            <li>
+              <code>@claude</code>, <code>@codex</code>, <code>@gemini</code> or
+              <code>@antigravity</code> before a task chooses the agent; the router still chooses
+              the model.
+            </li>
+            <li>
+              <code>/dry &lt;task&gt;</code> shows where a task would go, and why, without starting
+              it. <code>/limits</code> shows every plan’s limits.
+            </li>
+            <li>
+              Permissions follow the chat’s setting. Manual asks in Orca for Claude Code and
+              Antigravity, and keeps Codex in a workspace-write sandbox. Assisted uses each agent’s
+              automatic mode. Allow All skips approvals.
+            </li>
+            <li>
+              To leave a plan out, list the ones to use in
+              <code>~/.config/orcarouter/config.json</code>, such as
+              <code>{"pools": ["claude", "codex", "agy-claude", "agy-gemini"]}</code>.
+            </li>
+            <li>
+              To update, run the download command again. To stop using it, put Orca’s Command
+              setting back.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="guide" id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <div class="guide-body">
+          <ul>
+            <li>
+              <strong>Orca can’t start it.</strong> Orca may not have Node on its <code>PATH</code>.
+              Replace the file’s first line, <code>#!/usr/bin/env node</code>, with
+              <code>#!</code> followed by the output of <code>command -v node</code>. Updating puts
+              the line back.
+            </li>
+            <li>
+              <strong>A plan shows “couldn’t read”.</strong> Sign in to that agent again in a
+              terminal. Until then, the router uses that plan only after those with room.
+            </li>
+            <li>
+              <strong>Claude Code uses the wrong account.</strong> It uses the Claude account Orca
+              has active when Orca manages your accounts, and Claude Code’s own login otherwise.
+            </li>
+            <li>
+              <strong>Logs.</strong> Each choice is written to
+              <code>~/Library/Logs/orcarouter.log</code>. For more detail, run
+              <code>touch ~/Library/Logs/orcarouter.log.debug</code>.
+            </li>
+            <li>
+              <strong>Linux and Windows</strong> aren’t supported yet: the hidden terminal Claude
+              Code runs in uses macOS’s <code>script</code>.
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shell site-footer">
+      <a href="https://github.com/leonsilicon/leonsilicon.ai/tree/main/apps/orcarouter"
+        >Source and README</a
+      >
+      <a
+        href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/packages/ai/leonsilicon/services/orcarouter/README.md"
+        >How the routing works</a
+      >
+    </footer>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      // A command wrapped in the source copies as one line, as it shows.
+      for (const code of document.querySelectorAll(".snippet code"))
+        code.textContent = code.textContent.replace(/\s+/g, " ").trim();
+      void mountServicePage();
+
+      /** The build on offer: its version and SHA-256, from the file the Worker serves beside it. */
+      async function showBuild() {
+        const status = document.querySelector("[data-build-status]");
+        try {
+          const response = await fetch("/orcarouter.json", { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const build = await response.json();
+          for (const field of document.querySelectorAll("[data-build]"))
+            field.textContent = String(build[field.dataset.build] ?? "");
+          for (const part of document.querySelectorAll("[data-build-only]")) part.hidden = false;
+          status.textContent = `${build.version} · ${Math.round(build.bytes / 1024)} KB`;
+          status.dataset.health = "up";
+        } catch {
+          status.textContent = "Unavailable";
+          status.dataset.health = "down";
+        }
+      }
+      void showBuild();
+    </script>
+  </body>
+</html>

@@ -25,6 +25,7 @@
     "#slack-catch-up": "./slack-catch-up.ts",
     "#slack-client": "./slack-client.ts",
     "#slack-gateway": "./slack-gateway.ts",
+    "#slack-images": "./slack-images.ts",
     "#slack-own-thread-reply": "./slack-own-thread-reply.ts",
     "#slack22orca": "./slack22orca.ts",
     "#turn-failures": "./turn-failures.ts"

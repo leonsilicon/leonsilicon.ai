@@ -1,4 +1,8 @@
-import type { DurableObjectState, DurableObjectStub } from "@cloudflare/workers-types/index.ts";
+import type {
+  DurableObjectNamespace,
+  DurableObjectState,
+  DurableObjectStub,
+} from "@cloudflare/workers-types/index.ts";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   feedNames,
@@ -12,7 +16,7 @@ import type { FeedEngine } from "@-/ai.leonsilicon.services.beeper-to-slack";
 import { networks } from "#networks";
 import { feedEngine, type FeedRuntime } from "#runtime";
 
-type Env = Pick<BeeperFeedBindings, "SLACK_FEEDS"> & FeedRuntime;
+type Env = { SLACK_FEEDS: DurableObjectNamespace<SlackFeed> } & FeedRuntime;
 
 function feedName(name: unknown): FeedName {
   const found = feedNames.find((candidate) => name === candidate);
@@ -114,7 +118,8 @@ export class FeedControls extends WorkerEntrypoint<Env> {
     return this.env.SLACK_FEEDS.getByName(feedName(name));
   }
 
-  setEnabled(name: FeedName, enabled: boolean) {
+  // The feed's own status type, so a test can override this with an async method.
+  setEnabled(name: FeedName, enabled: boolean): ReturnType<SlackFeed["setEnabled"]> {
     return this.#feed(name).setEnabled(enabled);
   }
 

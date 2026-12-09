@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { isRecord } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   createFakeUpstreams,
@@ -23,8 +22,7 @@ import {
   submit,
 } from "#fixtures";
 import { approvalMarkerType } from "#sweep";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 
 async function eventually<T>(
   read: () => T | Promise<T>,
@@ -107,7 +105,7 @@ test(
     });
     const start = Date.now();
     const options = {
-      configs: [config],
+      workers: [config],
       vars: { TEST_START: String(start), FAKE_ORIGIN: listener.origin },
       readyTimeoutMs: 40_000,
     };

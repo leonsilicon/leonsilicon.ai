@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { InboxAdmin, ImportStatus } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   createWorkerdHarness,
@@ -21,6 +20,7 @@ import {
 } from "@-/ai.leonsilicon.services.beeper-migration";
 import { inspectBundle } from "#audit";
 import { row, setupGo } from "#__tests__/fixtures";
+import config from "./workerd.config.ts";
 
 function port(instance: WorkerdInstance, loseFirstChunk = false) {
   let uploads = 0;
@@ -73,8 +73,7 @@ test(
     db.close();
     const baseline = join(temp, "baseline");
     await exportGo({ source: go, output: baseline, generation: 3 });
-    const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
-    const options = { configs: [config], readyTimeoutMs: 60_000 };
+    const options = { workers: [config], readyTimeoutMs: 60_000 };
     const first = await harness.start(options);
     const dropped = port(first, true);
     await assert.rejects(stageImport(dropped.admin, baseline), /injected connection loss/);
@@ -100,7 +99,7 @@ test(
     });
     await second.stop();
 
-    const third = await harness.start({ configs: [config] });
+    const third = await harness.start({ workers: [config] });
     const reverse = join(temp, "reverse");
     const manifest = await exportWorker(port(third).admin, reverse);
     assert.equal(manifest.journalHead, 60);

@@ -1,8 +1,8 @@
 # @-apps/beeper-to-slack
 
-The private Worker runs one SQLite `SlackFeed` Durable Object under each of the seven exact service names. Its default HTTP handler returns 404 and Wrangler disables public routing. The Worker has no tools.
+The private Worker runs one SQLite `SlackFeed` Durable Object under each of the seven exact service names. Its default HTTP handler returns 404, and its config disables public routing (no domain, workers.dev or preview URLs). The Worker has no tools.
 
-`wrangler.jsonc` registers the private Worker and the seven named feed objects. The account binding supplies each feed's additional writer gate. `FeedControls` is available only to authorized Worker bindings. The optional Slack Puppet binding looks up exact feed-delivery metadata when the configured bot cannot read it.
+`cloudflare.config.ts` registers the private Worker and the seven named feed objects. The account binding supplies each feed's additional writer gate. `FeedControls` is available only to authorized Worker bindings. The optional Slack Puppet binding looks up exact feed-delivery metadata when the configured bot cannot read it.
 
 ## Assembly contracts
 

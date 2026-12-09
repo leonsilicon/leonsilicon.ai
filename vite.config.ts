@@ -53,10 +53,6 @@ export default defineConfig({
       // its tests compare against them byte for byte.
       "apps/beeperd/**/testdata/**",
       "apps/beeperd/**/tools.json",
-      // What pywrangler puts beside a Python Worker: its packages, its environment and its lock.
-      "**/python_modules/**",
-      "**/.venv-workers/**",
-      "**/pylock.toml",
     ],
   },
   test: {
@@ -66,20 +62,22 @@ export default defineConfig({
   run: {
     tasks: {
       "build:beeper-sites": { command: "vp build --config beeper-sites.vite.config.mjs" },
+      // Like deploy:slack-as-leon: _varlock-cf uploads each app's items. The first upload of each
+      // Worker is `_varlock-cf deploy --mode bootstrap` from its directory, by hand: the script and
+      // its SQLite classes without the services the three Workers bind to each other.
       "deploy:beeper-inbox": {
         cache: false,
         command:
-          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:beeper-to-slack": {
         cache: false,
-        command:
-          "tsc --noEmit && cd apps/beeper-to-slack && varlock-wrangler deploy -c wrangler.jsonc",
+        command: "tsc --noEmit && cd apps/beeper-to-slack && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:slack22grokbot": {
         cache: false,
         command:
-          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && node_modules/.bin/_varlock-cf deploy",
       },
       test: {
         cache: false,
@@ -94,6 +92,7 @@ export default defineConfig({
           `${ai}/configs/silicon-dot/agents-vault/__tests__/*.test.ts`,
           `${ai}/configs/silicon-dot/paperclip-thread/__tests__/*.test.ts`,
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
+          `${ai}/configs/varlock-cf/__tests__/*.test.ts`,
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/autolinear/__tests__/*.test.ts",
@@ -101,6 +100,7 @@ export default defineConfig({
           "apps/gmail2slack/__tests__/*.test.ts",
           "apps/cronometer/__tests__/*.test.ts",
           "apps/kvm-pilot/__tests__/*.test.ts",
+          "apps/orcarouter/__tests__/*.test.ts",
           "apps/grok-box-browser/__tests__/*.test.mjs",
           "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
@@ -146,83 +146,87 @@ export default defineConfig({
       },
       "deploy:autolinear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #autolinear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #autolinear items.
         command:
-          "tsc --noEmit && vp build && cd apps/autolinear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/autolinear && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:cronometer": {
         cache: false,
         // The Worker only: Cronometer's MCP server itself runs on the Paperclip host and is deployed with
-        // apps/cronometer/_deploy-cronometer-host.sh. varlock-wrangler uploads the #cronometer items.
+        // apps/cronometer/_deploy-cronometer-host.sh. _varlock-cf uploads the #cronometer items.
         command:
-          "tsc --noEmit && vp build && cd apps/cronometer && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/cronometer && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:kvm-pilot": {
         cache: false,
         // The Worker only: kvm-pilot's MCP server runs on the Paperclip host and is deployed with
-        // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. varlock-wrangler uploads the #kvm-pilot items.
+        // apps/kvm-pilot/_deploy-kvm-pilot-host.sh. _varlock-cf uploads the #kvm-pilot items.
         command:
-          "tsc --noEmit && vp build && cd apps/kvm-pilot && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/kvm-pilot && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:paperclip-watchdog": {
         cache: false,
         // The Worker only, the outside monitor: the watchdog itself runs on the Paperclip host and is
-        // deployed with apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh. varlock-wrangler
+        // deployed with apps/paperclip-watchdog/_deploy-paperclip-watchdog.sh. _varlock-cf
         // uploads the #paperclip-watchdog items.
         command:
-          "tsc --noEmit && vp build && cd apps/paperclip-watchdog && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/paperclip-watchdog && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:dailylinear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #dailylinear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #dailylinear items.
         command:
-          "tsc --noEmit && vp build && cd apps/dailylinear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/dailylinear && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:feedwaker": {
         cache: false,
         command:
-          "tsc --noEmit && vp build && cd apps/feedwaker && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/feedwaker && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:gmail2slack": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #gmail2slack items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #gmail2slack items.
         command:
-          "tsc --noEmit && vp build && cd apps/gmail2slack && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/gmail2slack && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:grok-bot-roster": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #grok-bot-roster items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #grok-bot-roster items.
         command:
-          "tsc --noEmit && vp build && cd apps/grok-bot-roster && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/grok-bot-roster && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:grokbot22zami": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #grokbot22zami items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #grokbot22zami items.
         command:
-          "tsc --noEmit && vp build && cd apps/grokbot22zami && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/grokbot22zami && node_modules/.bin/_varlock-cf deploy",
+      },
+      "deploy:orcarouter": {
+        cache: false,
+        // The setup page, and beside it the router as one file to download
+        // (apps/orcarouter/bundle.vite.config.ts), built after the site because that empties
+        // dist/www. No vars.
+        command:
+          "tsc --noEmit && vp build && vp build --config apps/orcarouter/bundle.vite.config.ts && cd apps/orcarouter && node_modules/.bin/cf deploy",
       },
       "deploy:landing": {
         cache: false,
-        command: [
-          "vp build www/ai/leonsilicon --outDir ../../../dist/landing --emptyOutDir",
-          "cp www/ai/leonsilicon/@assets/space-grotesk-OFL.txt dist/landing/assets/",
-          "cd apps/landing",
-          "wrangler deploy -c wrangler.jsonc",
-        ].join(" && "),
+        // A redirect only: no assets and no vars.
+        command: "cd apps/landing && node_modules/.bin/cf deploy",
       },
       "deploy:slack-as-leon": {
         cache: false,
-        // varlock-wrangler uploads the #slack-as-leon items of .env.schema (values from Infisical) as
-        // the Worker's vars and secrets, replacing any others. It loads env from its working
-        // directory, whose package.json sets that filter.
+        // _varlock-cf (@-/ai.leonsilicon.configs.varlock-cf) resolves the #slack-as-leon items of
+        // .env.schema (values from Infisical) and deploys them with cf as the Worker's vars and
+        // secrets. It loads env from its working directory, whose package.json sets that filter.
         command:
-          "tsc --noEmit && vp build && cd apps/slack-as-leon && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/slack-as-leon && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:slack22linear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #slack22linear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #slack22linear items.
         command:
-          "tsc --noEmit && vp build && cd apps/slack22linear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/slack22linear && node_modules/.bin/_varlock-cf deploy",
       },
     },
   },

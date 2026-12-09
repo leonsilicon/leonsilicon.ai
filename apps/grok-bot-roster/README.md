@@ -10,7 +10,7 @@ Runs the [Grok Bot admin](../../packages/ai/leonsilicon/services/grok-bot-roster
 
 ## Deploy
 
-Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster` (typecheck, build, then `varlock-wrangler deploy`, which uploads the `#grok-bot-roster` items).
+Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster` (typecheck, build, then `_varlock-cf deploy`, which uploads the `#grok-bot-roster` items with cf).
 
 ## Health
 
@@ -23,6 +23,6 @@ Only needed if `/healthz` says `signed_out` (Leon signed out every Cursor sessio
 1. Make a PKCE pair: a random `verifier` (base64url of 32 bytes), `challenge` = base64url(SHA-256(verifier)), and a random UUID.
 2. Open `https://cursor.com/loginDeepControl?challenge=<challenge>&uuid=<uuid>&mode=login&redirectTarget=cli` in Neko `gws-domains` (signed in to Google as leon@leonsilicon.com): Continue to sign in → Continue with Google → leon@leonsilicon.com → Sign in. It asked for no password or code on 2026-11-21.
 3. Poll `https://api2.cursor.sh/auth/poll?uuid=<uuid>&verifier=<verifier>` until it answers 200 with `accessToken` and `refreshToken`.
-4. Write them to KV without printing them: `vpx wrangler kv key put session --namespace-id d3d601cd3e194d688510d90f77c1daf0 --remote --path <file with {"accessToken","refreshToken"}>`.
+4. Write them to KV without printing them: `vpx cf kv keys put session --namespace-id d3d601cd3e194d688510d90f77c1daf0 --file <file with {"accessToken","refreshToken"}>`.
 
 To revoke it, sign that session out in Cursor's dashboard, or delete the `session` key.

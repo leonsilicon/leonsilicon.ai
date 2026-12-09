@@ -87,7 +87,7 @@ verified device for approved rotation if the nonprunable state keeps growing.
 
 Run `node --test packages/ai/leonsilicon/services/beeper-crypto-device/__tests__/crypto.workerd.test.ts`
 from the workspace. Both tests also run through `vp test`. They use the shared loopback fault
-helpers and Wrangler runner, SQLite persistence and independent memory-only SDK devices.
+helpers and workerd runner, SQLite persistence and independent memory-only SDK devices.
 
 - `persistent crypto receives, shares only with fresh eligible recipients and restores backup in workerd`
   covers receive and reopen, sender mismatch and encrypted control handling, a lost room-key share

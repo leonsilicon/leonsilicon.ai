@@ -26,9 +26,14 @@
     "@-/ai.leonsilicon.services.slack22chatgpt": "workspace:*"
   },
   "devDependencies": {
+    "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
     "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
-    "@cloudflare/workers-types": "catalog:"
+    "@cloudflare/vite-plugin": "catalog:",
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
   "varlock": {
     "loadPath": "../../",

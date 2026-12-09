@@ -1,6 +1,6 @@
+.venv/
+.dev.vars
+# Left in checkouts by the Python Worker build this app had before it moved to worker.ts.
 python_modules/
 .venv-workers/
-.venv/
 pylock.toml
-.dev.vars
-wrangler.test.jsonc

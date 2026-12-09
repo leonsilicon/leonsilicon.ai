@@ -14,6 +14,7 @@ Runs the shared TypeScript policies of [`@-/ai.leonsilicon.configs.leon-policies
   - `slack_auto_join` (instant join on `channel_created`/`channel_unarchive` + periodic sweep + optional private-channel inviter)
   - `slack_lost_turns` (automatic startup settlement of interrupted Slack turns)
   - `slack_catch_up` (reads Slack's history for messages that never arrived; see [Reliability](#reliability))
+  - images attached to a message, downloaded for the agent and kept under `<dataDir>/slack-images` for two weeks (1 GiB in all, oldest removed first). A later message of the same conversation is answered by a new run, which has only the session's memory of a path, so each later turn is given the paths of the conversation's earlier images (the newest 12). Until 2026-12-09 a turn removed its images when it ended, and the agent asked for a screenshot again one message later.
   - `agent_threads` (dedicated top-level Slack threads per agent handoff + SQLite Codex reply relay via `beeperd`)
 - **Tools registered in Paperclip Tool Gateway:**
   - `gmail_{search,get_thread,get_message,download_attachment,attach_to_slack}`

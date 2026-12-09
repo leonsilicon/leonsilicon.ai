@@ -626,7 +626,8 @@ test("when Paperclip refuses to stop a followed run, the newer message is held b
   const second = h.say("100.000002", "make it shorter");
   await until(() => w.cancels.length === 1, "Paperclip was asked to stop the run");
   await second;
-  await until(() => h.turns().length === 2, "the newer message got a turn");
+  // Its turn is on record before its prompt is put together and the run ahead is seen.
+  await until(() => h.turns()[1]?.failure_kind === "run_ahead", "the newer message is held");
 
   assert.deepEqual(w.cancels, [running]);
   assert.equal(h.turns()[0]?.redirect_asked, 0, "the request to stop is taken back");
@@ -1219,18 +1220,20 @@ test("the queued notice for a run ahead differs from the one for a Paperclip tha
   assert.doesNotMatch(ahead, /as soon as Paperclip recovers/);
 });
 
-// ── Images of a turn whose run goes on ───────────────────────────────────────────────────────
+// ── Images of a turn, which are kept for the conversation's later turns ───────────────────────
 
 const imageFile = {
   id: "FIMAGE",
   mimetype: "image/png",
   url_private_download: "https://files.slack.com/files-pri/TTEST-FIMAGE/download/image.png",
 };
+/** What the gateway used to leave in the system's temporary directory, and no longer does. */
 const imageDirs = (tmp: string) =>
   readdirSync(tmp).filter((name) => name.startsWith("paperclip-slack-images-"));
 const imagePathIn = (prompt: string) => /^\/.*\/image-1\.png$/m.exec(prompt)?.[0] ?? "";
+const KEPT = `${path.sep}slack-images${path.sep}`;
 
-test("the image directory of a turn that ends in hand is removed", async (t) => {
+test("the image of a turn that ends in hand is kept, in the plugin's own directory", async (t) => {
   const tmp = ownTmpdir(t);
   const w = world(t);
   w.state.answer = (n) => (n === 1 ? "I saw it." : undefined);
@@ -1241,9 +1244,10 @@ test("the image directory of a turn that ends in hand is removed", async (t) => 
   });
   await h.follow(() => h.turns()[0]?.status === "done");
 
-  assert.ok(imagePathIn(w.sends[0]?.prompt ?? ""), "the prompt names the image");
+  const file = imagePathIn(w.sends[0]?.prompt ?? "");
+  assert.ok(file.includes(KEPT), "the prompt names the image, in the plugin's directory");
+  assert.ok(existsSync(file), "the file is there for the conversation's next turn");
   assert.deepEqual(imageDirs(tmp), []);
-  assert.equal(existsSync(imagePathIn(w.sends[0]?.prompt ?? "")), false);
 });
 
 test("the image of a turn whose run fails and is retried by Paperclip stays, and the retry's prompt names it", async (t) => {
@@ -1261,48 +1265,17 @@ test("the image of a turn whose run fails and is retried by Paperclip stays, and
   assert.equal(h.turns()[0]?.status, "following");
 
   const file = imagePathIn(w.sends[0]?.prompt ?? "");
-  assert.ok(file);
+  assert.ok(file.includes(KEPT));
   assert.ok(existsSync(file), "the file is still there after the turn's handler returned");
-  assert.equal(imageDirs(tmp).length, 1);
+  assert.deepEqual(imageDirs(tmp), []);
   // Paperclip runs the retry with the prompt of the run it retries.
   retry.prompt = w.runs.get(idOf(1))?.prompt ?? "";
   assert.ok(retry.prompt.includes(file), "the retry's prompt names the file");
 
   w.finish(RETRY, "I saw it.");
   await h.follow(() => h.turns()[0]?.status === "done");
-  assert.ok(existsSync(file), "the file stays until it is old");
+  assert.ok(existsSync(file), "the file stays for the conversation's later turns");
   assert.deepEqual(w.posts().slice(-1), ["I saw it."]);
-});
-
-test("a followed turn's image directory clears away image directories older than two days, and only those", async (t) => {
-  const tmp = ownTmpdir(t);
-  const make = (name: string, ageMs: number) => {
-    const dir = path.join(tmp, name);
-    mkdirSync(dir);
-    writeFileSync(path.join(dir, "image-1.png"), "x");
-    const at = new Date(Date.now() - ageMs);
-    utimesSync(dir, at, at);
-    return dir;
-  };
-  const old = make("paperclip-slack-images-OLD111", 3 * 86_400_000);
-  const recent = make("paperclip-slack-images-NEW222", 3_600_000);
-  const unrelated = make("somebody-elses-directory", 3 * 86_400_000);
-
-  const w = world(t);
-  const h = worker(t, w);
-  const first = h.sayIn("CISSUE", "100.000001", "what is this?", OWNER, {
-    subtype: "file_share",
-    files: [imageFile],
-  });
-  await until(() => h.turns()[0]?.run_id === idOf(1), "the first run started");
-  providerLimit(w, idOf(1));
-  await first;
-  await until(() => !existsSync(old), "the old image directory was removed");
-
-  assert.ok(existsSync(recent));
-  assert.ok(existsSync(unrelated), "a directory that is not an image directory is left alone");
-  assert.ok(existsSync(path.join(unrelated, "image-1.png")));
-  assert.equal(imageDirs(tmp).length, 2, "the recent one and this turn's own");
 });
 
 // ── A run nobody waits for, ahead in a conversation ──────────────────────────────────────────

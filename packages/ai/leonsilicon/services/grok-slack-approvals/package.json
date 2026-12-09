@@ -21,6 +21,7 @@
   "devDependencies": {
     "@-/ai.leonsilicon.services.grokbot22zami": "workspace:*",
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
-    "@cloudflare/workers-types": "catalog:"
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:"
   }
 }

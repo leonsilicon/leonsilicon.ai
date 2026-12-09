@@ -25,6 +25,8 @@ export {
 } from "#upstreams";
 export {
   createWorkerdHarness,
+  loadWorker,
+  reserveInspector,
   type WorkerdHarness,
   type WorkerdInstance,
   type WorkerdOptions,

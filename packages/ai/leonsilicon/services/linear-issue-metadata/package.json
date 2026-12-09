@@ -15,6 +15,7 @@
     "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "cf": "catalog:"
   }
 }

@@ -13,13 +13,15 @@ import type {
 import { maxDownloadBytes, maxUploadBytes } from "@-/ai.leonsilicon.services.beeper-media";
 import {
   createWorkerdHarness,
+  reserveInspector,
   listenLocal,
   waitForAbort,
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { createFakeHomeserver } from "@-/ai.leonsilicon.testing.matrix-homeserver";
 import { bridgeUser, fakeWriter, plainRoom, roomId } from "./support.ts";
-import { createProfileConfig, profileHeap } from "./workerd-profile.ts";
+import config from "./workerd.config.ts";
+import { profileHeap } from "./workerd-profile.ts";
 
 const mediaHeaders = { authorization: "Bearer fixture-media" };
 const part = Buffer.alloc(256 * 1024, 239);
@@ -131,14 +133,12 @@ test(
       return Response.json({});
     });
     const harness = await createWorkerdHarness();
-    const config = await createProfileConfig();
     t.after(async () => {
       await harness.close();
       await loopback.close();
-      await config.close();
     });
     const options = {
-      configs: [config.path],
+      workers: [config],
       vars: { MATRIX_ORIGIN: loopback.origin },
       readyTimeoutMs: 35_000,
     };
@@ -242,13 +242,15 @@ test(
     });
 
     const harness = await createWorkerdHarness();
-    const accountConfig = await createProfileConfig();
-    t.after(async () => {
-      await harness.close();
-      await accountConfig.close();
-    });
+    const inspector = await reserveInspector(config);
+    t.after(() => harness.close());
     const vars = { MATRIX_ORIGIN: loopback.origin };
-    const options = { configs: [accountConfig.path], vars, readyTimeoutMs: 35_000 };
+    const options = {
+      workers: [config],
+      inspectorPort: inspector.port,
+      vars,
+      readyTimeoutMs: 35_000,
+    };
     const first = await harness.start(options);
     await json(first, "/flush");
     await json(first, "/peer/flush", { who: bridge });
@@ -362,7 +364,7 @@ test(
       });
     }
 
-    const { peakHeapBytes } = await profileHeap(accountConfig.inspector, async () => {
+    const { peakHeapBytes } = await profileHeap(inspector.url, async () => {
       const fullFile = await upload(restarted, maxUploadBytes);
       const sentFile = ok(
         await result(restarted, "send_file", {

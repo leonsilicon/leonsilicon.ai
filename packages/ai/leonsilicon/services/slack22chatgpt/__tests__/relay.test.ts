@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import {
   codexHandoffBlock,
   formatCodexDispatch,
@@ -19,8 +18,7 @@ import {
   readFakeObject,
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 
 async function read(worker: WorkerdInstance, path: string, body?: unknown): Promise<unknown> {
   const response = await worker.fetch(
@@ -134,7 +132,7 @@ test(
     t.after(() => server.close());
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
-    const start = () => harness.start({ configs: [config], vars: { UPSTREAM: server.origin } });
+    const start = () => harness.start({ workers: [config], vars: { UPSTREAM: server.origin } });
     const first = await start();
     const awaiting = await read(first, "/reserve", params);
     assert.ok(isRecord(awaiting) && awaiting.ok && isRecord(awaiting.value));

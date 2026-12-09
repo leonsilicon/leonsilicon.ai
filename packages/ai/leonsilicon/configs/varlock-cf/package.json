@@ -1,0 +1,23 @@
+{
+  "name": "@-/ai.leonsilicon.configs.varlock-cf",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deploys a Worker with cf, its vars and secrets resolved by varlock from the root .env.schema: what varlock-wrangler did for Wrangler.",
+  "bin": {
+    "_varlock-cf": "./_varlock-cf.ts"
+  },
+  "type": "module",
+  "imports": {
+    "#bindings": "./bindings.ts",
+    "#varlock-cf": "./varlock-cf.ts",
+    "#varlock-cf-command": "./varlock-cf-command.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/com.npmjs.citty-universal": "workspace:*",
+    "cf": "catalog:",
+    "varlock": "catalog:"
+  }
+}
