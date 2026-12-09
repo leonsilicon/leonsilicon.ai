@@ -406,7 +406,10 @@ function worker(
         delivered: number;
         reply: string | null;
         channel: string;
-      }>("SELECT status, run_id, ts, delivered, reply, channel FROM active_turns ORDER BY rowid"),
+        failure_kind: string | null;
+      }>(
+        "SELECT status, run_id, ts, delivered, reply, channel, failure_kind FROM active_turns ORDER BY rowid",
+      ),
     catchUp: (now: number) => gateway.catchUp({ now, urgent: true, pause: async () => {} }),
     /** End the worker as a kill does: nothing of it runs again, and nothing more is written. */
     kill: () => {
@@ -752,9 +755,10 @@ test("a worker that ran for hours leaves a turn under way that the next worker s
 // ── A run that is being stopped and goes on ───────────────────────────────────────────────────
 // A newer message asks Paperclip to stop the running turn's run, and the run goes on. The turn
 // does not hold its conversation for good: once it lets go of the run (the follower takes the run
-// from there), the newer message starts, though the run is not over.
+// from there), the newer message gets its turn. That turn sends nothing while the run still goes,
+// because Paperclip would fold the message into it, and sends it when the run has ended.
 
-test("a message that arrives while a run is being stopped starts once the turn lets go of a run that goes on", async (t) => {
+test("a message that arrives while a run is being stopped gets its turn once the turn lets go of a run that goes on, and is sent when that run has ended", async (t) => {
   const w = world(t);
   w.add("CISSUE", { name: "leon-711" });
   // Paperclip takes the request to stop the run, and the run goes on.
@@ -780,14 +784,30 @@ test("a message that arrives while a run is being stopped starts once the turn l
     .handleSlackMessage(inChannel("CISSUE", ts(NOW - 9 * MINUTE), NEWER), "TTEST")
     .catch(() => {});
   await until(() => w.cancels.length === 1, "Paperclip was asked to stop the run");
-  await until(() => only.sent.length === 2, "the newer message started");
+  await until(
+    () =>
+      only.turns().some((turn) => turn.status === "queued" && turn.failure_kind === "run_ahead"),
+    "the newer message has its turn, which waits for the run to end",
+  );
+  assert.equal(only.sent.length, 1, "nothing is sent into the run that goes on");
+
+  // The run ends with its answer after all.
+  w.runs.set(RUN.one, {
+    ...w.runs.get(RUN.one),
+    id: RUN.one,
+    status: "succeeded",
+    resultJson: { summary: "First." },
+  });
+  for (let pass = 0; pass < 200 && only.sent.length < 2; pass++) {
+    await only.gateway.followDueTurns({ all: true });
+    await delay(10);
+  }
+  assert.equal(only.sent.length, 2, "the newer message is sent once the run has ended");
   assert.ok(only.sent[1]?.includes(NEWER));
   assert.ok(!only.sent[1]?.includes(OLDER));
-  await until(
-    () => only.turns().some((turn) => turn.status === "done"),
-    "the newer message is answered",
-  );
-  assert.deepEqual(w.texts(), ["Done."]);
+  await until(() => only.turns().every((turn) => turn.status === "done"), "both are answered");
+  await only.gateway.settled();
+  assert.deepEqual(w.texts(), ["First.", "Done."]);
 });
 
 // ── The marks of a turn, when its worker ends at the end of the turn ──────────────────────────
