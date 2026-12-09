@@ -22,6 +22,7 @@ import {
   queuedNotice,
   resendDelaySeconds,
   TurnRunError,
+  unseenRetryNotice,
   waitingNotice,
 } from "#turn-failures";
 
@@ -277,10 +278,11 @@ test("every notice opens with a phrase the relays to Grok bots and Codex skip", 
     queuedNotice(failure),
     waitingNotice(failure, null),
     waitingNotice(failure, new Date(1_796_663_585_000)),
+    unseenRetryNotice(failure),
     failedNotice(failure),
     failedNotice(failure, { gaveUp: true }),
   ]);
-  assert.equal(notices.length, 40);
+  assert.equal(notices.length, 48);
   for (const notice of notices) {
     const opening = /^:[a-z_]+: ([^:.]+)[:.]/.exec(notice)?.[1] ?? "";
     assert.ok(

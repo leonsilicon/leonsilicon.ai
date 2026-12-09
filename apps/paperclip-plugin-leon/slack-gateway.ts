@@ -51,6 +51,7 @@ import {
   RunAheadError,
   TurnRunError,
   UNCLASSIFIED_RESENDS,
+  unseenRetryNotice,
   waitingNotice,
   type TurnFailure,
 } from "#turn-failures";
@@ -661,8 +662,11 @@ export class SlackGateway {
    * queue and not yet run by it. Such a turn is on record as running, with no run.
    */
   private readonly resendsInLine = new Map<string, number>();
-  /** Since when a turn's failed run has had its retry looked for without Paperclip's list. */
-  private readonly retryUnseenSince = new Map<string, number>();
+  /**
+   * Since when a turn's failed run has had its retry looked for without Paperclip's list, and
+   * whether this worker has said so.
+   */
+  private readonly retryUnseenSince = new Map<string, { since: number; said: boolean }>();
   /** Whether this worker has put back what the last one held. */
   private recalledOnce = false;
   /** The held messages this worker has in hand: with its handler, or waiting for a turn. */
@@ -2769,7 +2773,11 @@ export class SlackGateway {
         });
         continue;
       }
-      this.setTurn(row.turn_id, { redirect_asked: nowSeconds(), next_check_at: nowSeconds() });
+      // Nor when the request is made again because Paperclip did not say that it took the last.
+      this.setTurn(row.turn_id, {
+        ...(!row.redirect_asked && { redirect_asked: nowSeconds() }),
+        next_check_at: nowSeconds(),
+      });
       this.followedStops.add(stop);
       void this.stopFollowedRun(row.turn_id, row.run_id, convKey, row.redirect_asked).catch(
         (err: unknown) => {
@@ -5043,6 +5051,9 @@ export class SlackGateway {
     );
     const recent = await this.api.listRuns(this.config.companyId, this.config.agentId);
     if (this.stopped) return;
+    // How long the list has not been had counts from the first read that failed since it last
+    // answered, for this run or an earlier one of the turn.
+    if (recent) this.retryUnseenSince.delete(row.turn_id);
     if (failure.kind === "provider_limit") {
       // A run refused while the limit is known carries no provider message; the run that hit
       // the limit does.
@@ -5082,24 +5093,46 @@ export class SlackGateway {
     // Paperclip creates a retry within seconds of the run ending. Until then, none may yet exist.
     const endedAt = run.finishedAt?.getTime() ?? now;
     if (recent === null) {
-      // Its runs could not be listed, so a retry cannot be looked for. That is waited out for a
-      // while, not for good: the run has failed, and a turn that is followed keeps every later
-      // message of its conversation waiting.
-      const since = this.retryUnseenSince.get(row.turn_id) ?? now;
-      this.retryUnseenSince.set(row.turn_id, since);
-      if (now - since < this.timing.retryListWaitMs && ageSeconds <= FOLLOW_WINDOW_SECONDS) {
-        this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
+      // Its runs could not be listed, so a retry cannot be looked for, and the failure cannot be
+      // taken as final: Paperclip may be trying the run again, and the next message of the
+      // conversation would be taken into that retry with its reply posted as the answer to the
+      // wrong message. The turn stays followed, which keeps what comes after it waiting, for as
+      // long as a run is followed, like a turn whose run cannot be read.
+      if (ageSeconds > FOLLOW_WINDOW_SECONDS) {
+        this.retryUnseenSince.delete(row.turn_id);
+        this.log(
+          "warn",
+          `slack-gateway: Paperclip's runs could not be listed for a day after run ${run.id} ended ${run.status}; giving its turn up`,
+        );
+        await lose("the run failed, and Paperclip could not say whether it tried again");
         return;
       }
-      this.log(
-        "warn",
-        `slack-gateway: Paperclip's runs could not be listed for ${Math.round((now - since) / 60_000)} min after run ${run.id} ended ${run.status}; taking its failure as final`,
-      );
-    } else if (now - endedAt < this.timing.retryAppearsWithinMs) {
+      const unseen = this.retryUnseenSince.get(row.turn_id) ?? { since: now, said: false };
+      this.retryUnseenSince.set(row.turn_id, unseen);
+      this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
+      // Said once, when the list has not been had for a while: the hourglass alone says nothing
+      // of a run that has failed. It is said also when the conversation had another notice a
+      // moment ago, which was about something else, and tried again while Slack does not take it.
+      if (now - unseen.since >= this.timing.retryListWaitMs) {
+        if (!unseen.said) {
+          unseen.said = true;
+          this.log(
+            "warn",
+            `slack-gateway: Paperclip's runs could not be listed for ${Math.round((now - unseen.since) / 60_000)} min after run ${run.id} ended ${run.status}; its turn waits for the list`,
+          );
+        }
+        if (!(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
+          await this.noticeTurn(row.turn_id, request, unseenRetryNotice(failure), false, {
+            always: true,
+          });
+        }
+      }
+      return;
+    }
+    if (now - endedAt < this.timing.retryAppearsWithinMs) {
       this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 5 });
       return;
     }
-    this.retryUnseenSince.delete(row.turn_id);
     this.activeTurnsByRun.delete(runId);
     await this.failTurn(row.turn_id, request, failure);
   }

@@ -256,6 +256,14 @@ export function waitingNotice(failure: TurnFailure, retryAt: Date | null): strin
   return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}. Paperclip will try again${when}, and I'll post the answer here.`;
 }
 
+/**
+ * What the owner reads when a run has failed and Paperclip does not return its list of runs, so
+ * nobody can say whether it is trying the run again.
+ */
+export function unseenRetryNotice(failure: TurnFailure): string {
+  return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}, and Paperclip isn't telling me whether it is trying again. I'm still watching, and I'll post the answer or the failure here.`;
+}
+
 /** What the owner reads when a turn has failed for good. */
 export function failedNotice(failure: TurnFailure, opts: { gaveUp?: boolean } = {}): string {
   if (opts.gaveUp) {

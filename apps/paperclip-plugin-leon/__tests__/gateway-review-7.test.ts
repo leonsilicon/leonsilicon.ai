@@ -461,7 +461,7 @@ function gate() {
 const SPIN = 2_000;
 
 function watchForSpin(gateway: SlackGateway) {
-  const inner = gateway as unknown as { runWaitingTurn: (convKey: string) => Promise<void> };
+  const inner = gateway as unknown as { runWaitingTurn: (convKey: string) => Promise<boolean> };
   const original = inner.runWaitingTurn.bind(gateway);
   const seen = { inOneGo: 0, most: 0 };
   let clearing = false;
@@ -477,9 +477,10 @@ function watchForSpin(gateway: SlackGateway) {
     }
     if (seen.inOneGo >= SPIN) {
       void gateway.stop(0);
-      return;
+      return false;
     }
-    await original(convKey);
+    // The answer is passed on: the loop that starts the waiting turns goes by it.
+    return original(convKey);
   };
   return seen;
 }
@@ -632,11 +633,19 @@ test("B: while Paperclip's list of runs fails, a turn whose run has failed is no
     firstTurn: "failed",
     sent: 2,
     toldTheRunIsStillGoing: false,
-    replies: ["Friday is free."],
+    // Nobody could say for a day whether Paperclip tried the run again, and the owner is told
+    // that, not that it failed for good.
+    replies: [
+      ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.",
+      "Friday is free.",
+    ],
   });
 });
 
-test("B, sooner: a turn whose run has failed waits a limited time for Paperclip's list of runs, then ends as failed, and the next message is answered", async (t) => {
+// The eighth review showed what ending the turn after a limited time cost: Paperclip's retry of
+// the run, which only the list shows, was then on no turn's record, and the next message was sent
+// into it. The turn now stays followed for its day, and the owner is told once what it waits for.
+test("B, sooner: a turn whose run has failed tells the owner after a limited time that Paperclip does not say whether it tries again, stays followed, and ends as failed when the list shows no retry", async (t) => {
   const w = world(t);
   // Ten minutes in production.
   const h = worker(t, w, { timing: { retryListWaitMs: 80 } });
@@ -647,17 +656,31 @@ test("B, sooner: a turn whose run has failed waits a limited time for Paperclip'
   await first;
   await h.tick(3);
   assert.deepEqual(statuses(h), ["following"], "the list is waited for at first");
+  assert.deepEqual(w.posts(), [], "and nothing is said yet");
 
   await delay(100);
   await h.tick(3);
-  assert.deepEqual(statuses(h), ["failed"]);
+  await h.tick(3);
+  const told = w.posts().filter((text) => text.includes("isn't telling me whether it is trying"));
+  assert.deepEqual(statuses(h), ["following"], "the turn is still followed");
+  assert.equal(told.length, 1, "the owner is told once what the turn waits for");
+  assert.ok(told[0]?.startsWith(":hourglass_flowing_sand: I hit a temporary problem: "));
+
+  // The owner writes again while the list still fails: nothing is sent.
+  w.state.answer = (n) => (n >= 2 ? "Friday is free." : undefined);
+  h.say(at(2), "and what about Friday?").catch(() => {});
+  await delay(30);
+  assert.equal(w.sends.length, 1, "the next message is not sent while a retry may be going");
+
+  // The list can be read again and shows no retry: the turn ends as failed, and the message
+  // that waited is answered.
+  w.state.apiDown = () => 0;
+  await h.follow(() => h.ended());
+  assert.deepEqual(statuses(h)[0], "failed");
   assert.ok(
     w.posts().some((text) => text.startsWith(":x:")),
     "the owner is told the run failed",
   );
-  w.state.answer = (n) => (n >= 2 ? "Friday is free." : undefined);
-  await h.say(at(2), "and what about Friday?");
-  await h.follow(() => h.ended());
   assert.deepEqual(w.replies(), ["Friday is free."]);
 });
 
