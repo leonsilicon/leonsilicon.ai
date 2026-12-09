@@ -1,6 +1,4 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
@@ -34,6 +32,7 @@ import {
   type SlackFileShare,
   type SocketEnvelope,
 } from "#slack-client";
+import { SlackImages } from "#slack-images";
 import {
   classifyTurnFailure,
   failedNotice,
@@ -469,6 +468,8 @@ export class SlackGateway {
   private readonly config: LeonPluginConfig;
   private readonly hooks: SlackGatewayHooks;
   private readonly db: DatabaseSync;
+  /** The images of each conversation, kept for its later turns. */
+  private readonly images: SlackImages;
   private readonly socket: SlackSocketModeClient | null;
   private readonly recentInbound = new Map<string, number>();
   private readonly processedTs = new Set<string>();
@@ -549,6 +550,7 @@ export class SlackGateway {
       : null;
 
     mkdirSync(opts.config.dataDir, { recursive: true, mode: 0o700 });
+    this.images = new SlackImages(opts.config.dataDir);
     this.db = new DatabaseSync(path.join(opts.config.dataDir, "slack-gateway.db"));
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -2271,7 +2273,6 @@ export class SlackGateway {
 
     let runId = "";
     let followed = false;
-    let imageDir: string | undefined;
     try {
       // Optional paperclip22muse Task Progress opening / routing metadata
       let taskProgressInfo:
@@ -2354,24 +2355,36 @@ export class SlackGateway {
       const images: string[] = [];
       let unreadableImages = 0;
       let imageBytesLeft = MAX_SLACK_IMAGE_BYTES;
+      // What earlier turns of this conversation kept. The agent's session remembers that it
+      // saw an image, and a new run has to open the file again to see it.
+      const earlierImages = await this.images.earlier(convKey, ts);
       for (const file of initialFiles) {
         try {
           const image = await this.slack.downloadImage(file, imageBytesLeft);
           if (!image) continue;
-          imageDir ??= await mkdtemp(path.join(tmpdir(), "paperclip-slack-images-"));
-          const imagePath = path.join(imageDir, `image-${images.length + 1}.${image.extension}`);
-          await writeFile(imagePath, image.bytes, { mode: 0o600 });
-          images.push(imagePath);
+          // Kept after the turn, for the later turns of the conversation.
+          images.push(
+            await this.images.keep(convKey, ts, images.length + 1, image.extension, image.bytes),
+          );
           imageBytesLeft -= image.bytes.length;
         } catch {
           unreadableImages++;
         }
       }
       if (images.length) {
+        void this.images.forgetOld();
         contextBlocks.push(
           [
             "Images attached to the original Slack message are available at these local paths. Inspect them with the image-viewing tool before answering.",
             ...images,
+          ].join("\n"),
+        );
+      }
+      if (earlierImages.length) {
+        contextBlocks.push(
+          [
+            "Images attached to earlier messages of this conversation are still at these local paths, oldest first. Open one again with the image-viewing tool when this message refers to it or you need it to answer. Do not ask for an image to be sent again while it is listed here.",
+            ...earlierImages.map((image) => `${image.path} (Slack message ts=${image.ts})`),
           ].join("\n"),
         );
       }
@@ -2459,11 +2472,6 @@ export class SlackGateway {
     } finally {
       if (runId && !followed) this.activeTurnsByRun.delete(runId);
       this.activeTurnChats.delete(channel);
-      if (imageDir) {
-        await rm(imageDir, { recursive: true, force: true }).catch(() => {
-          this.log("warn", "slack-gateway: could not clean up temporary image attachments");
-        });
-      }
     }
     if (followed) void this.followDueTurns();
   }

@@ -146,7 +146,9 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
   assert.match(prompts[0], /Inspect them with the image-viewing tool before answering/);
   assert.match(prompts[0], /How do I do this\?$/);
   assert.deepEqual(receivedImages, [image]);
-  await assert.rejects(stat(paths[0]), { code: "ENOENT" });
+  // Kept for the conversation's later turns, in the plugin's own directory.
+  assert.ok(paths[0]?.startsWith(path.join(dataDir, "slack-images") + path.sep));
+  assert.deepEqual(await readFile(paths[0]), image);
 });
 
 test("Paperclip uploads a Gmail PDF to the original request thread after AutoLinear moves it", async (t) => {
