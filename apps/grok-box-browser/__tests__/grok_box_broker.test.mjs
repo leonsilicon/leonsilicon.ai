@@ -19,6 +19,7 @@ import {
   runAction,
   seedCookies,
   settings,
+  snapshotSum,
   tunnelWorks,
   upstreamHeaders,
 } from "../box/broker.mjs";
@@ -453,15 +454,25 @@ test("an action runs once however often it is sent, and its result waits to be c
   assert.equal(ran.length, 2);
 });
 
-/** A broker whose actions are written down as they run, and the way to send it one. */
-async function recording(fail = () => null) {
+const SAME = "0123456789abcdef";
+const OTHER = "fedcba9876543210";
+const STALE =
+  /The snapshot this ref is from did not survive a pause of the cloud computer\. Take a fresh snapshot, then go on\./;
+
+/**
+ * A broker whose actions are written down as they run, and the way to send it one. `shows` says
+ * what each snapshot shows, as its sum.
+ */
+async function recording(fail = () => null, shows = () => SAME) {
   await start();
   const ran = [];
   act = async (_wsUrl, input) => {
     ran.push(input.action + (input.selector ?? input.url ?? input.ref ?? ""));
     const failure = fail(input);
     if (failure) throw new Error(failure);
-    return { tab_id: "tab-1" };
+    return input.action === "snapshot"
+      ? { tab_id: "tab-1", snapshot: [], next_offset: null, sum: shows() }
+      : { tab_id: "tab-1" };
   };
   const send = async (body) =>
     (await api("POST", "/v1/sessions/leon-7/actions", { wait_ms: 5_000, ...body })).body;
@@ -487,8 +498,8 @@ test("an action answered before the computer went back is carried out again befo
     after,
     epoch: first.epoch,
   });
-  // The click runs again, the snapshot (which changed nothing) does not, then the new action.
-  assert.deepEqual(ran, ["navigatehttps://a.example/", "click#go", "press"]);
+  // The click runs again and the snapshot is taken again, each in its place, then the new action.
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "click#go", "snapshot", "press"]);
   assert.equal(next.outcome.ok, true);
   assert.match(
     next.outcome.notice,
@@ -502,25 +513,106 @@ test("an action answered before the computer went back is carried out again befo
     epoch: first.epoch,
   });
   assert.equal(later.outcome.notice, undefined);
-  assert.deepEqual(ran.slice(3), ["snapshot"]);
+  assert.deepEqual(ran.slice(4), ["snapshot"]);
   assert.equal((await send({ id: "action-0002", action: click })).outcome.ok, true);
-  assert.equal(ran.length, 4);
+  assert.equal(ran.length, 5);
 });
 
-test("a ref from before is not used after actions were carried out again", async () => {
+test("a ref whose snapshot the computer went back over is used once the snapshot shows the same again", async () => {
   const { ran, send } = await recording();
-  const { epoch } = await send({ id: "action-0001", action: { action: "tabs" } });
+  const navigate = { action: "navigate", url: "https://a.example/" };
+  const look = { action: "snapshot" };
+  const add = { action: "click", tab_id: "tab-1", ref: 7 };
+  const { epoch } = await send({ id: "action-0001", action: navigate });
+  // The caller has a snapshot and a click on one of its refs that this process never heard of.
+  // Chrome came back without having handed out the snapshot's refs: taken again, it hands them out.
+  const after = [
+    { id: "action-0001", action: navigate },
+    { id: "action-0002", action: look, sum: SAME },
+    { id: "action-0003", action: add, from: "action-0002" },
+  ];
   const next = await send({
-    id: "action-0003",
-    action: { action: "click", tab_id: "tab-1", ref: 7 },
-    after: [{ id: "action-0002", action: { action: "navigate", url: "https://a.example/" } }],
+    id: "action-0004",
+    action: { action: "type", tab_id: "tab-1", ref: 9, text: "x" },
+    after,
+    epoch,
+    from: "action-0002",
+  });
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "snapshot", "click7", "type9"]);
+  assert.equal(next.outcome.ok, true);
+  assert.match(
+    next.outcome.notice,
+    /before your last action \(click\)\. It has been carried out again\./,
+  );
+  // From then on the snapshot is one this process knows.
+  const later = await send({
+    id: "action-0005",
+    action: add,
+    after: [...after, { id: "action-0004", action: { action: "press", key: "Enter" } }],
+    epoch,
+    from: "action-0002",
+  });
+  assert.deepEqual(later.outcome, { ok: true, tab_id: "tab-1" });
+  assert.equal(ran.length, 5);
+});
+
+test("a ref is not used when its snapshot shows another page, is unknown, or is not named after the computer went back", async () => {
+  const { ran, send } = await recording(
+    () => null,
+    () => OTHER,
+  );
+  const navigate = { action: "navigate", url: "https://a.example/" };
+  const look = { action: "snapshot" };
+  const add = { action: "click", tab_id: "tab-1", ref: 7 };
+  const { epoch } = await send({ id: "action-0001", action: navigate });
+  await send({ id: "action-0002", action: look });
+  // A ref from a snapshot this process knows is used after another action was carried out again.
+  const known = await send({
+    id: "action-0004",
+    action: add,
+    after: [{ id: "action-0003", action: { action: "press", key: "Enter" } }],
+    epoch,
+    from: "action-0002",
+  });
+  assert.equal(known.outcome.ok, true);
+  assert.match(known.outcome.notice, /before your last action \(press\)/);
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "snapshot", "press", "click7"]);
+
+  // The snapshot taken again shows another page than the caller's: the click on its ref is not
+  // carried out again, and that is said.
+  const after = [
+    { id: "action-0005", action: look, sum: SAME },
+    { id: "action-0006", action: add, from: "action-0005" },
+  ];
+  const moved = await send({ id: "action-0007", action: { action: "tabs" }, after, epoch });
+  assert.equal(moved.outcome.ok, false);
+  assert.match(
+    moved.outcome.error,
+    /^The cloud computer came back from a pause as it was a few seconds earlier\. An earlier click could not be carried out again \(The snapshot this ref is from did not survive .*\) Take a snapshot to see where the page is\.$/,
+  );
+  assert.deepEqual(ran.slice(4), ["snapshot"]);
+  // Nor is any later action on one of that snapshot's refs, with nothing more to carry out again.
+  const stale = await send({ id: "action-0008", action: add, after, epoch, from: "action-0005" });
+  assert.equal(stale.outcome.ok, false);
+  assert.match(stale.outcome.error, new RegExp(`^${STALE.source}$`));
+  // A snapshot this process never heard of, and that the caller does not name among the last ones.
+  const unknown = await send({ id: "action-0009", action: add, after, epoch, from: "action-0042" });
+  assert.match(unknown.outcome.error, new RegExp(`^${STALE.source}$`));
+  assert.equal(ran.length, 5);
+  // A caller that does not say where a ref is from is believed while nothing went back...
+  assert.equal((await send({ id: "action-0010", action: add, after, epoch })).outcome.ok, true);
+  assert.equal((await send({ id: "action-0011", action: add })).outcome.ok, true);
+  // ...and not after something did.
+  const unnamed = await send({
+    id: "action-0013",
+    action: add,
+    after: [{ id: "action-0012", action: navigate }],
     epoch,
   });
-  assert.deepEqual(ran, ["tabs", "navigatehttps://a.example/"]);
-  assert.equal(next.outcome.ok, false);
+  assert.deepEqual(ran.slice(5), ["click7", "click7", "navigatehttps://a.example/"]);
   assert.match(
-    next.outcome.error,
-    /before your last action \(navigate\)\. It has been carried out again\..* This action was not carried out: The refs of a snapshot from before may no longer fit: take a fresh snapshot, then go on\.$/,
+    unnamed.outcome.error,
+    /before your last action \(navigate\)\. It has been carried out again\..* This action was not carried out: The snapshot this ref is from did not survive a pause of the cloud computer\. Take a fresh snapshot, then go on\.$/,
   );
 });
 
@@ -1123,7 +1215,18 @@ test("an action drives Chrome through its DevTools socket and leaves the tab ope
     url: "https://example.com",
     snapshot: [{ role: "textbox", name: "Subject", ref: 42 }],
     next_offset: null,
+    sum: snapshotSum([{ role: "textbox", name: "Subject", ref: 42 }]),
   });
+  // The sum says which elements got which refs: another ref or another name is another sum.
+  assert.match(snapshotSum([]), /^[0-9a-f]{16}$/);
+  assert.notEqual(
+    snapshotSum([{ role: "textbox", name: "Subject", ref: 42 }]),
+    snapshotSum([{ role: "textbox", name: "Subject", ref: 43 }]),
+  );
+  assert.notEqual(
+    snapshotSum([{ role: "textbox", name: "Subject", ref: 42 }]),
+    snapshotSum([{ role: "textbox", ref: 42 }]),
+  );
   commands.length = 0;
   await run({ action: "click", tab_id: "tab-id", ref: 42 });
   await run({ action: "type", tab_id: "tab-id", ref: 42, text: "Correction" });
