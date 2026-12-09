@@ -250,7 +250,7 @@ test("/health names the broker's build and the keeper's counts, without a token"
   assert.match(BUILD, /^[0-9a-f]{12}$/);
   assert.deepEqual(await health.json(), {
     ok: true,
-    version: "1.6.1",
+    version: "1.6.2",
     build: BUILD,
     running: 0,
     max: 6,

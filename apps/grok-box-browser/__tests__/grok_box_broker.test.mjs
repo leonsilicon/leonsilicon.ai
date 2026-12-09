@@ -830,6 +830,29 @@ test("the proxy makes a request to a site without TLS again from here", async (t
   assert.equal((await through("GET", "http://127.0.0.1:1/")).status, 502);
 });
 
+test("a Chrome is started with no D-Bus bus to connect to, whatever this program has", async (t) => {
+  // Chrome aborts when a bus it is connected to goes away, and the one here is the sandbox's.
+  const chrome = path.join(home, "chrome.sh");
+  fs.writeFileSync(
+    chrome,
+    '#!/bin/sh\necho "session $DBUS_SESSION_BUS_ADDRESS" >&2\necho "system $DBUS_SYSTEM_BUS_ADDRESS" >&2\n',
+    { mode: 0o755 },
+  );
+  const before = process.env.DBUS_SESSION_BUS_ADDRESS;
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus";
+  t.after(() => {
+    if (before === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = before;
+  });
+  const launch = chromeLauncher(
+    { home, chrome, headless: true, displayBase: 100, cdpBase: 9400 },
+    () => {},
+  );
+  const started = await launch({ task: "leon-1", slot: 0, profile: path.join(home, "p1") });
+  await started.exited;
+  assert.deepEqual(started.lastWords(), ["session disabled:", "system disabled:"]);
+});
+
 test("a Chrome is started behind the proxy once there is one", async () => {
   // A script stands in for Chrome and writes down what it was started with.
   const chrome = path.join(home, "chrome.sh");
