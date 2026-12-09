@@ -32,6 +32,7 @@ import {
   mayHaveTaken,
   passing,
   SlackFileShareUnconfirmedError,
+  SlackFileUnavailableError,
   SlackSocketModeClient,
   SlackWebClient,
   splitSlackMrkdwn,
@@ -298,6 +299,14 @@ const NOTICED_CARD = 4;
  * notices, which are about something else: a turn that had one of those is told this too, once.
  */
 const NOTICED_SILENCE = 8;
+
+/** What a file attached to a Slack message is called, for a line that says it was not loaded. */
+function attachmentName(file: unknown): string {
+  const named =
+    file && typeof file === "object" ? (file as { name?: unknown; title?: unknown }) : {};
+  const name = typeof named.name === "string" ? named.name : named.title;
+  return (typeof name === "string" && name.trim()) || "a file";
+}
 
 /** A session ID no plugin session has. Sending to it tests the plugin host without waking an agent. */
 const HOST_PROBE_SESSION_ID = "00000000-0000-4000-8000-000000000000";
@@ -612,6 +621,13 @@ function joinedTurnNote(request: SlackTurnRequest): string | null {
 
 const UNSEEN_KEEP_MS = 120_000;
 const MAX_SLACK_IMAGE_BYTES = 20 * 1024 * 1024;
+/** The same for the files of one message that are not images. They are held in memory once. */
+const MAX_SLACK_FILE_BYTES = 25 * 1024 * 1024;
+/**
+ * How long a turn spends fetching what is attached to its message before it starts without the
+ * rest: Slack can hold each download for its full time limit, and the message has waited by then.
+ */
+const ATTACHMENTS_WITHIN_MS = 90_000;
 const FILE_SHARE_WAIT_MS = 5_000; // Keep the first response inside the Tool Gateway timeout.
 const LOST_TURN_NOTE =
   "[Notice: The previous Slack turn in this conversation was interrupted by a gateway restart. " +
@@ -3201,26 +3217,69 @@ export class SlackGateway {
 
       const text = turnText(request);
       const images: string[] = [];
+      const files: string[] = [];
+      /** The files that are not images and could not be handed over, each with why. */
+      const unreadableFiles: string[] = [];
       let unreadableImages = 0;
       let imageBytesLeft = MAX_SLACK_IMAGE_BYTES;
+      let fileBytesLeft = MAX_SLACK_FILE_BYTES;
+      const attachmentsUntil = Date.now() + ATTACHMENTS_WITHIN_MS;
       // What earlier turns of this conversation kept. The agent's session remembers that it
-      // saw an image, and a new run has to open the file again to see it.
-      const earlierImages = await this.images.earlier(convKey, ts);
+      // saw an image or read a file, and a new run has to open it again.
+      const earlier = await this.images.earlier(convKey, ts);
       for (const file of initialFiles) {
+        const late = Date.now() > attachmentsUntil;
         try {
-          const image = await this.slack.downloadImage(file, imageBytesLeft);
-          if (!image) continue;
-          // Kept after the turn, for the later turns of the conversation.
-          images.push(
-            await this.images.keep(convKey, ts, images.length + 1, image.extension, image.bytes),
-          );
-          imageBytesLeft -= image.bytes.length;
+          if (!late) {
+            const image = await this.slack.downloadImage(file, imageBytesLeft);
+            if (image) {
+              // Kept after the turn, for the later turns of the conversation.
+              images.push(
+                await this.images.keep(
+                  convKey,
+                  ts,
+                  images.length + 1,
+                  image.extension,
+                  image.bytes,
+                ),
+              );
+              imageBytesLeft -= image.bytes.length;
+              continue;
+            }
+          }
         } catch {
           unreadableImages++;
+          continue;
+        }
+        // Not an image, or not looked at in time: any other file Slack holds is handed over the
+        // same way, and one that cannot be is named, so the agent can say so.
+        try {
+          if (late) {
+            unreadableFiles.push(`${attachmentName(file)}: not fetched in time`);
+            continue;
+          }
+          const attachment = await this.slack.downloadFile(file, fileBytesLeft);
+          if (!attachment) continue;
+          files.push(
+            await this.images.keepFile(
+              convKey,
+              ts,
+              files.length + 1,
+              attachment.name,
+              attachment.bytes,
+            ),
+          );
+          fileBytesLeft -= attachment.bytes.length;
+        } catch (err) {
+          unreadableFiles.push(
+            err instanceof SlackFileUnavailableError
+              ? `${err.fileName}: ${err.message}`
+              : `${attachmentName(file)}: it could not be saved`,
+          );
         }
       }
+      if (images.length || files.length) void this.images.forgetOld();
       if (images.length) {
-        void this.images.forgetOld();
         contextBlocks.push(
           [
             "Images attached to the original Slack message are available at these local paths. Inspect them with the image-viewing tool before answering.",
@@ -3228,11 +3287,29 @@ export class SlackGateway {
           ].join("\n"),
         );
       }
+      if (files.length) {
+        contextBlocks.push(
+          [
+            "Files attached to the original Slack message are available at these local paths. Read what you need of them before answering.",
+            ...files,
+          ].join("\n"),
+        );
+      }
+      const earlierImages = earlier.filter((kept) => kept.kind === "image");
       if (earlierImages.length) {
         contextBlocks.push(
           [
             "Images attached to earlier messages of this conversation are still at these local paths, oldest first. Open one again with the image-viewing tool when this message refers to it or you need it to answer. Do not ask for an image to be sent again while it is listed here.",
             ...earlierImages.map((image) => `${image.path} (Slack message ts=${image.ts})`),
+          ].join("\n"),
+        );
+      }
+      const earlierFiles = earlier.filter((kept) => kept.kind === "file");
+      if (earlierFiles.length) {
+        contextBlocks.push(
+          [
+            "Files attached to earlier messages of this conversation are still at these local paths, oldest first. Read one again when this message refers to it or you need it to answer. Do not ask for a file to be sent again while it is listed here.",
+            ...earlierFiles.map((file) => `${file.path} (Slack message ts=${file.ts})`),
           ].join("\n"),
         );
       }
@@ -3243,6 +3320,18 @@ export class SlackGateway {
         );
         contextBlocks.push(
           `${unreadableImages} Slack image attachment(s) could not be loaded. If needed to answer, ask the user to reattach the image.`,
+        );
+      }
+      if (unreadableFiles.length) {
+        this.log(
+          "warn",
+          `slack-gateway: ${unreadableFiles.length} file attachment(s) unavailable in ${channel}/${ts}`,
+        );
+        contextBlocks.push(
+          [
+            "These files attached to the original Slack message could not be loaded. If one is needed to answer, say which and why, and ask for it another way (as text, or as a smaller file).",
+            ...unreadableFiles.map((line) => line.slice(0, 300)),
+          ].join("\n"),
         );
       }
       const whole = [sourceLine, ...contextBlocks, "---", text || "(empty message)"].join("\n\n");

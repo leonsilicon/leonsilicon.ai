@@ -183,6 +183,8 @@ const IMAGE_EXTENSIONS = new Map([
 
 interface SlackFile {
   id?: string;
+  name?: string;
+  title?: string;
   mimetype?: string;
   is_external?: boolean;
   mode?: string;
@@ -192,6 +194,31 @@ interface SlackFile {
   thumb_1024?: string;
   thumb_960?: string;
   thumb_720?: string;
+}
+
+/** A file attached to a Slack message that is not an image, as it is handed to the agent. */
+export interface SlackAttachment {
+  bytes: Buffer;
+  /** The file's own name at Slack. Not safe as a name on disk as it is. */
+  name: string;
+}
+
+/**
+ * A file Slack has that could not be fetched for the agent, with a reason the agent can pass on
+ * to the person who sent it.
+ */
+export class SlackFileUnavailableError extends Error {
+  readonly fileName: string;
+  constructor(fileName: string, reason: string) {
+    super(reason);
+    this.name = "SlackFileUnavailableError";
+    this.fileName = fileName;
+  }
+}
+
+/** How a file's size reads in a sentence. */
+function megabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function slackFilesUrl(value: string | undefined): URL | null {
@@ -566,6 +593,105 @@ export class SlackWebClient {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
+  }
+
+  /**
+   * Fetch a file attached to a message that is not an image: a document, a text file, an archive.
+   * Null for what is no such file: an image (`downloadImage` has those), or a file that is only
+   * linked from elsewhere and that Slack does not hold. Throws `SlackFileUnavailableError`, with
+   * the file's name, for a file Slack holds that could not be fetched or is larger than
+   * `maxBytes`.
+   */
+  async downloadFile(input: unknown, maxBytes: number): Promise<SlackAttachment | null> {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    let file = input as SlackFile;
+    if (file.is_external || file.mode === "external") return null;
+    if (file.mimetype?.startsWith("image/")) return null;
+    const privateUrl = () =>
+      slackFilesUrl(file.url_private_download) ?? slackFilesUrl(file.url_private);
+    const nameOf = () => (file.name ?? file.title ?? "").trim() || "attachment";
+    if (
+      (!file.mimetype || !privateUrl()) &&
+      typeof file.id === "string" &&
+      /^F[A-Z0-9]+$/.test(file.id)
+    ) {
+      const info = await this.call("files.info", { file: file.id });
+      if (!info.ok || !info.file || typeof info.file !== "object") {
+        throw new SlackFileUnavailableError(
+          nameOf(),
+          `Slack did not say what it is (${info.error ?? "no answer"})`,
+        );
+      }
+      file = info.file as SlackFile;
+      if (file.is_external || file.mode === "external") return null;
+      if (file.mimetype?.startsWith("image/")) return null;
+    }
+    const name = nameOf();
+    const url = privateUrl();
+    // Not a file at all: what a message carries beside its files has no address at Slack's.
+    if (!url && !file.id && !file.name) return null;
+    if (!url || !this.token)
+      throw new SlackFileUnavailableError(name, "Slack gave no address for it");
+    if (typeof file.size === "number" && file.size > maxBytes) {
+      throw new SlackFileUnavailableError(
+        name,
+        `it is ${megabytes(file.size)}, more than the ${megabytes(maxBytes)} still loaded for one message`,
+      );
+    }
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        headers: { Authorization: `Bearer ${this.token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      throw new SlackFileUnavailableError(name, "Slack did not answer the download");
+    }
+    const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    // Slack answers a download it does not allow with a page to sign in on, and status 200.
+    const signInPage = contentType === "text/html" && file.mimetype !== "text/html";
+    if (!response.ok || !response.body || signInPage) {
+      await response.body?.cancel().catch(() => {});
+      throw new SlackFileUnavailableError(
+        name,
+        signInPage
+          ? "Slack did not let the bot download it"
+          : `Slack refused the download (HTTP ${response.status})`,
+      );
+    }
+    if (Number(response.headers.get("content-length")) > maxBytes) {
+      await response.body.cancel().catch(() => {});
+      throw new SlackFileUnavailableError(
+        name,
+        `it is larger than the ${megabytes(maxBytes)} still loaded for one message`,
+      );
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) {
+          throw new SlackFileUnavailableError(
+            name,
+            `it is larger than the ${megabytes(maxBytes)} still loaded for one message`,
+          );
+        }
+        chunks.push(value);
+      }
+    } catch (err) {
+      if (err instanceof SlackFileUnavailableError) throw err;
+      throw new SlackFileUnavailableError(name, "the download broke off");
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    if (!size) throw new SlackFileUnavailableError(name, "Slack sent it empty");
+    return { bytes: Buffer.concat(chunks, size), name };
   }
 
   /**

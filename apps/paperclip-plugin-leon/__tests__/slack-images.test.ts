@@ -56,13 +56,13 @@ test("an image a turn kept is listed for the later turns of its conversation, an
   assert.match(first, /\/image-1\.png$/);
   // The turn that kept them is not told of its own.
   assert.deepEqual(await images.earlier("slack:CISSUE", "100.000100"), [
-    { path: later, ts: "100.000300" },
+    { path: later, ts: "100.000300", kind: "image" },
   ]);
   // A later turn is told of all of them, oldest first.
   assert.deepEqual(await images.earlier("slack:CISSUE", "100.000400"), [
-    { path: first, ts: "100.000100" },
-    { path: second, ts: "100.000100" },
-    { path: later, ts: "100.000300" },
+    { path: first, ts: "100.000100", kind: "image" },
+    { path: second, ts: "100.000100", kind: "image" },
+    { path: later, ts: "100.000300", kind: "image" },
   ]);
   assert.deepEqual(await images.earlier("slack:CNEVER", "100.000400"), []);
 });
@@ -119,7 +119,7 @@ test("an image past its two weeks is not listed and is removed, with the directo
   await age(otherOld, 15);
 
   assert.deepEqual(await images.earlier("slack:CISSUE", "600.000001"), [
-    { path: fresh, ts: "500.000002" },
+    { path: fresh, ts: "500.000002", kind: "image" },
   ]);
   await assert.rejects(stat(old), { code: "ENOENT" });
 

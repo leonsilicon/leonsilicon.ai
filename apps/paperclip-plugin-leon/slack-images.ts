@@ -1,16 +1,18 @@
 /**
- * The images of a Slack conversation, kept where the agent can open them again.
+ * The images and other files of a Slack conversation, kept where the agent can open them again.
  *
- * A turn gives the agent the local paths of the images attached to its message. The agent's
- * session remembers a path, not the picture: a later message of the same conversation ("now write
+ * A turn gives the agent the local paths of what was attached to its message. The agent's
+ * session remembers a path, not the content: a later message of the same conversation ("now write
  * it out in full") is answered by a new run, which has to open the file again. So a conversation's
- * images stay on disk after their turn, in the plugin's data directory (which outlives a restart
- * of the container), and each later turn of the conversation is told where they are.
+ * attachments stay on disk after their turn, in the plugin's data directory (which outlives a
+ * restart of the container), and each later turn of the conversation is told where they are.
  *
  * They are removed after two weeks, and the oldest go first when all of them together pass a
  * size limit, so the disk the gateway's own record is on cannot fill up with them.
  *
- * Layout: `<data>/slack-images/<conversation>/<message time>/image-<n>.<extension>`.
+ * Layout: `<data>/slack-images/<conversation>/<message time>/`, holding `image-<n>.<extension>`
+ * for an image and `file-<n>-<its name>` for any other file. The directory keeps the name it had
+ * when it held images only: what is in it on a server stays where a turn was told it is.
  */
 import { createHash } from "node:crypto";
 import { mkdir, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
@@ -19,13 +21,18 @@ import path from "node:path";
 export const SLACK_IMAGES_DIR = "slack-images";
 export const SLACK_IMAGES_KEPT_MS = 14 * 86_400_000;
 export const SLACK_IMAGES_MAX_BYTES = 1024 * 1024 * 1024;
-/** How many earlier images a turn is told of: the newest. */
+/** How many earlier images and files a turn is told of: the newest. */
 export const EARLIER_IMAGES_TOLD = 12;
+/** The longest a kept file's own name may be, after `file-<n>-`: in characters, and in bytes. */
+const FILE_NAME_LENGTH = 80;
+const FILE_NAME_BYTES = 200;
 
 export interface KeptImage {
   path: string;
   /** The Slack time of the message whose turn kept it. */
   ts: string;
+  /** An image, which the agent looks at, or any other file, which it reads. */
+  kind: "image" | "file";
 }
 
 interface KeptFile {
@@ -35,6 +42,34 @@ interface KeptFile {
 }
 
 const IMAGE_NAME = /^image-(\d+)\.[a-z0-9]+$/i;
+const FILE_NAME = /^file-(\d+)-[^/\\]+$/;
+
+/**
+ * A file's own name as part of a name on this disk: its last path segment, with every character
+ * that is not a letter, a digit, a dot, a dash or an underscore replaced, no dot at its start
+ * (so it is neither hidden nor a way up), and cut to a length that keeps its extension.
+ */
+export function safeFileName(name: string): string {
+  const last = name.split(/[/\\]/).at(-1) ?? "";
+  const cleaned = last
+    .normalize("NFKC")
+    .replaceAll(/[^\p{L}\p{N}._-]+/gu, "_")
+    .replace(/^[._]+/, "")
+    .replace(/[._]+$/, "");
+  if (!cleaned) return "attachment";
+  const extension = /\.[\p{L}\p{N}]{1,10}$/u.exec(cleaned)?.[0] ?? "";
+  // By code point, so no character is cut in two.
+  const stem = Array.from(cleaned.slice(0, cleaned.length - extension.length));
+  const fits = (): boolean => {
+    const whole = `${stem.join("")}${extension}`;
+    return (
+      stem.length + extension.length <= FILE_NAME_LENGTH &&
+      Buffer.byteLength(whole) <= FILE_NAME_BYTES
+    );
+  };
+  while (stem.length > 1 && !fits()) stem.pop();
+  return `${stem.join("")}${extension}`.replace(/^[._]+/, "") || "attachment";
+}
 
 async function names(dir: string): Promise<string[]> {
   return readdir(dir).catch(() => []);
@@ -72,9 +107,32 @@ export class SlackImages {
     extension: string,
     bytes: Uint8Array,
   ): Promise<string> {
-    const dir = path.join(this.dirOf(convKey), SlackImages.turnDir(ts));
     const safeExtension = /^[a-z0-9]{1,8}$/i.test(extension) ? extension : "bin";
-    const file = path.join(dir, `image-${index}.${safeExtension}`);
+    return this.write(convKey, ts, `image-${index}.${safeExtension}`, bytes);
+  }
+
+  /**
+   * Keep a file of a turn that is not an image, under its own name made safe, and return its
+   * path. The number keeps two files of one message apart when their names are the same.
+   */
+  async keepFile(
+    convKey: string,
+    ts: string,
+    index: number,
+    name: string,
+    bytes: Uint8Array,
+  ): Promise<string> {
+    return this.write(convKey, ts, `file-${index}-${safeFileName(name)}`, bytes);
+  }
+
+  private async write(
+    convKey: string,
+    ts: string,
+    name: string,
+    bytes: Uint8Array,
+  ): Promise<string> {
+    const dir = path.join(this.dirOf(convKey), SlackImages.turnDir(ts));
+    const file = path.join(dir, name);
     for (let attempt = 0; ; attempt++) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       try {
@@ -88,9 +146,9 @@ export class SlackImages {
   }
 
   /**
-   * The images earlier turns of a conversation kept, oldest first: all but those of the turn at
-   * `ts`, and at most the newest `EARLIER_IMAGES_TOLD`. One that is past its time is removed.
-   * Never throws: a turn is answered without them when they cannot be listed.
+   * What earlier turns of a conversation kept, oldest first: all but what the turn at `ts` has,
+   * and at most the newest `EARLIER_IMAGES_TOLD`. One that is past its time is removed. Never
+   * throws: a turn is answered without them when they cannot be listed.
    */
   async earlier(convKey: string, ts: string): Promise<KeptImage[]> {
     try {
@@ -98,12 +156,19 @@ export class SlackImages {
       const own = SlackImages.turnDir(ts);
       const before = Date.now() - this.keptMs;
       const kept: (KeptImage & { order: number; index: number })[] = [];
+      const kinds = [
+        ["image", IMAGE_NAME],
+        ["file", FILE_NAME],
+      ] as const;
       for (const turn of await names(conversation)) {
         if (turn === own) continue;
         const dir = path.join(conversation, turn);
         for (const name of await names(dir)) {
-          const index = IMAGE_NAME.exec(name)?.[1];
-          if (!index) continue;
+          const found = kinds.flatMap(([kind, pattern]) => {
+            const index = pattern.exec(name)?.[1];
+            return index ? [{ kind, index: Number(index) }] : [];
+          })[0];
+          if (!found) continue;
           const file = path.join(dir, name);
           const info = await stat(file).catch(() => null);
           if (!info?.isFile()) continue;
@@ -114,22 +179,31 @@ export class SlackImages {
           kept.push({
             path: file,
             ts: turn,
+            kind: found.kind,
             order: Number.parseFloat(turn) || 0,
-            index: Number(index),
+            index: found.index,
           });
         }
       }
-      kept.sort((a, b) => a.order - b.order || a.index - b.index);
-      return kept.slice(-EARLIER_IMAGES_TOLD).map((image) => ({ path: image.path, ts: image.ts }));
+      // Within a message, its images before its other files, each in the order they came.
+      kept.sort(
+        (a, b) =>
+          a.order - b.order ||
+          Number(a.kind === "file") - Number(b.kind === "file") ||
+          a.index - b.index,
+      );
+      return kept
+        .slice(-EARLIER_IMAGES_TOLD)
+        .map(({ path: file, ts: turn, kind }) => ({ path: file, ts: turn, kind }));
     } catch {
       return [];
     }
   }
 
   /**
-   * Remove every conversation's images that are past their time, then the oldest of the rest
-   * while all together are over the size limit. Nothing depends on it: the next turn that keeps
-   * an image tries again.
+   * Remove every conversation's images and files that are past their time, then the oldest of
+   * the rest while all together are over the size limit. Nothing depends on it: the next turn
+   * that keeps one tries again.
    */
   async forgetOld(): Promise<void> {
     try {
