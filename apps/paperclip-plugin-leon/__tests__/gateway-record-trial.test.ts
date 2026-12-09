@@ -168,6 +168,7 @@ test(
       "post_began_at",
       "dm_began_at",
       "dm_delivered",
+      "start_failed_at",
       "redirect_asked",
     ]) {
       assert.ok(after.tables.active_turns?.columns.includes(column), `no active_turns.${column}`);

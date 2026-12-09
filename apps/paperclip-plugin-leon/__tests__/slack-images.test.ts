@@ -323,6 +323,111 @@ test("after refusals, a normal image and file are still kept, privately, inside 
   assert.deepEqual(await readdir(outside), []);
 });
 
+// ── What a message's directory remembers: kept.json ───────────────────────────────────────────
+
+test("a kept file with a Slack file ID is listed by that ID with its path, kind and size, and one without is not listed", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const image = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0IMAGE1");
+  const file = await images.keepFile("slack:CISSUE", "100.000001", 2, "Report.pdf", PNG, "F0FILE1");
+  const without = await images.keep("slack:CISSUE", "100.000002", 1, "png", PNG);
+
+  const own = await images.own("slack:CISSUE", "100.000001");
+  assert.deepEqual([...own].sort(), [
+    ["F0FILE1", { path: file, kind: "file", size: PNG.length }],
+    ["F0IMAGE1", { path: image, kind: "image", size: PNG.length }],
+  ]);
+  assert.equal((await images.own("slack:CISSUE", "100.000002")).size, 0);
+  assert.deepEqual(await readdir(path.dirname(without)), ["image-1.png"]);
+  assert.deepEqual((await readdir(path.dirname(image))).sort(), [
+    "file-2-Report.pdf",
+    "image-1.png",
+    "kept.json",
+  ]);
+});
+
+test("a kept file that is removed from disk is no longer given by own()", async (t) => {
+  const images = new SlackImages(tempDir(t));
+  const gone = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0GONE1");
+  const stays = await images.keepFile("slack:CISSUE", "100.000001", 2, "a.pdf", PNG, "F0STAYS1");
+  await rm(gone);
+  assert.deepEqual([...(await images.own("slack:CISSUE", "100.000001")).keys()], ["F0STAYS1"]);
+  assert.deepEqual(await readFile(stays), PNG);
+});
+
+test("a kept.json that is a link, not JSON, or names what the store never writes gives nothing for those entries and does not throw", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const first = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0GOOD1");
+  const dir = path.dirname(first);
+  const list = path.join(dir, "kept.json");
+  const outside = path.join(dataDir, "outside.json");
+  await writeFile(outside, JSON.stringify({ F0LINKED1: "image-1.png" }));
+
+  // A link to a file outside the store.
+  await rm(list);
+  await symlink(outside, list);
+  assert.equal((await images.own("slack:CISSUE", "100.000001")).size, 0);
+
+  // Not JSON.
+  await rm(list);
+  await writeFile(list, "this is not json {");
+  assert.equal((await images.own("slack:CISSUE", "100.000001")).size, 0);
+
+  // Names that are not the store's: a climb, an absolute path, a name of another kind, the right one.
+  await writeFile(
+    list,
+    JSON.stringify({
+      F0CLIMB1: "../x",
+      F0ABS1: path.join(dataDir, "outside.json"),
+      F0NOTES1: "notes.txt",
+      F0NUMBER1: 5,
+      F0GOOD1: "image-1.png",
+    }),
+  );
+  assert.deepEqual([...(await images.own("slack:CISSUE", "100.000001")).keys()], ["F0GOOD1"]);
+});
+
+test("after a keep no part file is left in the message directory, and none after a refused one either", async (t) => {
+  const images = new SlackImages(tempDir(t));
+  const kept = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0GOOD1");
+  const dir = path.dirname(kept);
+  assert.deepEqual(
+    (await readdir(dir)).filter((name) => name.startsWith("part-")),
+    [],
+  );
+
+  // A directory stands in the place of the file: the keep is refused.
+  await mkdir(path.join(dir, "image-2.png"));
+  await assert.rejects(images.keep("slack:CISSUE", "100.000001", 2, "png", PNG, "F0BAD1"));
+  assert.deepEqual(
+    (await readdir(dir)).filter((name) => name.startsWith("part-")),
+    [],
+  );
+});
+
+test("earlier() lists the kept files of a later message's conversation and never kept.json", async (t) => {
+  const images = new SlackImages(tempDir(t));
+  const image = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0IMAGE1");
+  const file = await images.keepFile("slack:CISSUE", "100.000001", 2, "a.pdf", PNG, "F0FILE1");
+  assert.deepEqual(await images.earlier("slack:CISSUE", "100.000002"), [
+    { path: image, ts: "100.000001", kind: "image" },
+    { path: file, ts: "100.000001", kind: "file" },
+  ]);
+});
+
+test("forgetOld() removes an old kept.json with its old files, and the directories go", async (t) => {
+  const dataDir = tempDir(t);
+  const images = new SlackImages(dataDir);
+  const kept = await images.keep("slack:CISSUE", "100.000001", 1, "png", PNG, "F0OLD1");
+  const dir = path.dirname(kept);
+  await age(kept, 20);
+  await age(path.join(dir, "kept.json"), 20);
+  await age(dir, 20);
+  await images.forgetOld();
+  assert.deepEqual(await readdir(path.join(dataDir, "slack-images")), []);
+});
+
 test("nothing kept, and a store that cannot be read, list no images and fail no turn", async (t) => {
   const dataDir = tempDir(t);
   const images = new SlackImages(dataDir);

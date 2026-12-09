@@ -12,11 +12,13 @@
  *
  * Layout: `<data>/slack-images/<conversation>/<message time>/`, holding `image-<n>.<extension>`
  * for an image and `file-<n>-<its name>` for any other file. The directory keeps the name it had
- * when it held images only: what is in it on a server stays where a turn was told it is.
+ * when it held images only: what is in it on a server stays where a turn was told it is. Beside
+ * them, `kept.json` says which of Slack's files each one is, so a message that is taken up again
+ * (it waited behind a run, or the worker was restarted) fetches nothing it already has.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, readdir, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const SLACK_IMAGES_DIR = "slack-images";
@@ -36,11 +38,27 @@ export interface KeptImage {
   kind: "image" | "file";
 }
 
+/** A file a message's own turn kept before. */
+export interface OwnKept {
+  path: string;
+  kind: "image" | "file";
+  size: number;
+}
+
 interface KeptFile {
   path: string;
   modified: number;
   size: number;
 }
+
+/** The list, in a message's directory, of which of Slack's files each kept file is. */
+const KEPT_LIST = "kept.json";
+const SLACK_FILE_ID = /^F[A-Z0-9]+$/;
+/**
+ * How often a file is tried when a directory it needs is gone: a clean-up that runs beside it
+ * takes a directory that is still empty, the message's and then the conversation's.
+ */
+const WRITE_TRIES = 5;
 
 const IMAGE_NAME = /^image-(\d+)\.[a-z0-9]+$/i;
 const FILE_NAME = /^file-(\d+)-[^/\\]+$/;
@@ -97,14 +115,15 @@ async function ownDirectory(dir: string): Promise<boolean> {
   return (await lstat(dir).catch(() => null))?.isDirectory() ?? false;
 }
 
-/** Writes a file anew, and refuses a link that stands in its place. */
-const WRITE_OWN_FILE =
-  constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW;
+/** Writes a file that is not there yet, and refuses anything that stands in its place. */
+const WRITE_NEW_FILE =
+  constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 
 export class SlackImages {
   private readonly root: string;
   private readonly keptMs: number;
   private readonly maxBytes: number;
+  private forgetting: Promise<void> | null = null;
 
   constructor(dataDir: string, opts: { keptMs?: number; maxBytes?: number } = {}) {
     this.root = path.join(dataDir, SLACK_IMAGES_DIR);
@@ -124,7 +143,7 @@ export class SlackImages {
 
   /**
    * Keep an image of a turn and return its path. A turn that is sent again writes over what it
-   * kept before, under the same names.
+   * kept before, under the same names. `id` is Slack's ID of the file, when it has one.
    */
   async keep(
     convKey: string,
@@ -132,9 +151,10 @@ export class SlackImages {
     index: number,
     extension: string,
     bytes: Uint8Array,
+    id?: string | null,
   ): Promise<string> {
     const safeExtension = /^[a-z0-9]{1,8}$/i.test(extension) ? extension : "bin";
-    return this.write(convKey, ts, `image-${index}.${safeExtension}`, bytes);
+    return this.write(convKey, ts, `image-${index}.${safeExtension}`, bytes, id);
   }
 
   /**
@@ -147,8 +167,9 @@ export class SlackImages {
     index: number,
     name: string,
     bytes: Uint8Array,
+    id?: string | null,
   ): Promise<string> {
-    return this.write(convKey, ts, `file-${index}-${safeFileName(name)}`, bytes);
+    return this.write(convKey, ts, `file-${index}-${safeFileName(name)}`, bytes, id);
   }
 
   private async write(
@@ -156,6 +177,7 @@ export class SlackImages {
     ts: string,
     name: string,
     bytes: Uint8Array,
+    id?: string | null,
   ): Promise<string> {
     const conversation = this.dirOf(convKey);
     const dir = path.join(conversation, SlackImages.turnDir(ts));
@@ -173,13 +195,87 @@ export class SlackImages {
             throw new Error("the place to keep the file is not a directory of the store");
           }
         }
-        await writeFile(file, bytes, { mode: 0o600, flag: WRITE_OWN_FILE });
+        const there = await lstat(file).catch(() => null);
+        if (there && !there.isFile()) {
+          throw new Error("the place to keep the file is taken by something that is not a file");
+        }
+        await this.put(dir, name, bytes);
+        if (id && SLACK_FILE_ID.test(id)) await this.note(dir, id, name);
         return file;
       } catch (err) {
         // A directory was new and still empty, and a clean-up took it in between.
-        if (attempt || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        if (attempt + 1 >= WRITE_TRIES || (err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
       }
     }
+  }
+
+  /**
+   * Write a file beside its place and move it there, so that a file with the name is always
+   * whole: a worker that ends in the middle leaves no half of it for a later look to hand on.
+   */
+  private async put(dir: string, name: string, bytes: Uint8Array | string): Promise<void> {
+    const part = path.join(dir, `part-${randomBytes(8).toString("hex")}`);
+    try {
+      await writeFile(part, bytes, { mode: 0o600, flag: WRITE_NEW_FILE });
+      await rename(part, path.join(dir, name));
+    } catch (err) {
+      await rm(part, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Which of Slack's files the kept files of a message's directory are: ID to name. */
+  private async listOf(dir: string): Promise<Map<string, string>> {
+    const list = new Map<string, string>();
+    try {
+      const file = path.join(dir, KEPT_LIST);
+      if (!(await lstat(file)).isFile()) return list;
+      const read: unknown = JSON.parse(await readFile(file, "utf8"));
+      if (!read || typeof read !== "object") return list;
+      for (const [id, name] of Object.entries(read)) {
+        // Only a name the store itself gives a file: one plain segment of the directory.
+        if (!SLACK_FILE_ID.test(id) || typeof name !== "string") continue;
+        if (IMAGE_NAME.test(name) || FILE_NAME.test(name)) list.set(id, name);
+      }
+    } catch {
+      // No list, or one that cannot be read: nothing is known to be kept.
+    }
+    return list;
+  }
+
+  /** Put on the list that a kept file is this one of Slack's. Never throws. */
+  private async note(dir: string, id: string, name: string): Promise<void> {
+    try {
+      const list = await this.listOf(dir);
+      list.set(id, name);
+      await this.put(dir, KEPT_LIST, JSON.stringify(Object.fromEntries(list)));
+    } catch {
+      // The file is kept all the same. A later look fetches it again.
+    }
+  }
+
+  /**
+   * What the turn of a message kept before, by Slack's file ID: on its list, and still there.
+   * Never throws: a message that cannot tell fetches its files.
+   */
+  async own(convKey: string, ts: string): Promise<Map<string, OwnKept>> {
+    const kept = new Map<string, OwnKept>();
+    try {
+      const conversation = this.dirOf(convKey);
+      const dir = path.join(conversation, SlackImages.turnDir(ts));
+      if (!(await ownDirectory(conversation)) || !(await ownDirectory(dir))) return kept;
+      for (const [id, name] of await this.listOf(dir)) {
+        const file = path.join(dir, name);
+        const size = await this.sizeOf(file);
+        if (size === null) continue;
+        kept.set(id, { path: file, kind: IMAGE_NAME.test(name) ? "image" : "file", size });
+      }
+    } catch {
+      // Nothing is known to be kept.
+    }
+    return kept;
   }
 
   /** The size of a file the store kept, or null when it is no longer there. */
@@ -248,9 +344,16 @@ export class SlackImages {
   /**
    * Remove every conversation's images and files that are past their time, then the oldest of
    * the rest while all together are over the size limit. Nothing depends on it: the next turn
-   * that keeps one tries again.
+   * that keeps one tries again. One runs at a time: a call during one joins it.
    */
   async forgetOld(): Promise<void> {
+    this.forgetting ??= this.forget().finally(() => {
+      this.forgetting = null;
+    });
+    return this.forgetting;
+  }
+
+  private async forget(): Promise<void> {
     try {
       const before = Date.now() - this.keptMs;
       const files: KeptFile[] = [];

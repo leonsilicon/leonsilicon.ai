@@ -558,6 +558,9 @@ const QUOTA_ERROR =
 const listOfRunsFails = (w: World) => {
   w.state.apiDown = (what) => (what.startsWith("GET /api/companies/") ? 503 : 0);
 };
+const listOfRunsAnswers = (w: World) => {
+  w.state.apiDown = () => 0;
+};
 
 /** The run's process is lost. */
 function lost(w: World, id: string): FakeRun {
@@ -705,7 +708,9 @@ test("R1: the same when the turn that was given up a day ago still has the retry
 // look finds nothing, the message is sent again, Paperclip folds it into the run the first send
 // started, which is at work on this very message, and the turn is given up: "I lost track of
 // this run", and the run's reply, the answer to the message, is never posted. 494baec went by
-// when the turn began and took that run for the turn's.
+// when the turn began and took that run for the turn's. The fix that shipped is that the message
+// waits for the list (it is not sent again while the list cannot be read, then the run the first
+// send made is found and followed), not an exemption in `missedBy`.
 
 /**
  * Paperclip starts the run for a message and then fails the request (a statement after the run
@@ -713,10 +718,10 @@ test("R1: the same when the turn that was given up a day ago still has the retry
  */
 async function aSendFailsAfterItsRunWasMade(
   t: TestContext,
-  list: "can be read" | "cannot be read",
+  list: "can be read" | "cannot be read at first",
 ) {
   const w = world(t);
-  if (list === "cannot be read") listOfRunsFails(w);
+  if (list === "cannot be read at first") listOfRunsFails(w);
   const h = worker(t, w, { timing: { inTurnCapMs: 40 } });
   const { sessions } = (h.gateway as unknown as { ctx: PluginContext }).ctx.agents;
   const send = sessions.sendMessage.bind(sessions);
@@ -738,9 +743,25 @@ async function aSendFailsAfterItsRunWasMade(
   run.createdAt = new Date(Date.now() - 60_000).toISOString();
   run.startedAt = run.createdAt;
   h.rewrite("UPDATE active_turns SET started_at = started_at - 60");
+  if (list === "cannot be read at first") {
+    // Several rounds of the follower with the list failing: the message is not sent again.
+    for (let round = 0; round < 4; round++) await h.pass(16);
+    assert.equal(w.sends.length, 1, "the message was not sent again while the list failed");
+    assert.deepEqual(statuses(h), ["queued"]);
+    assert.deepEqual(
+      w.replies().filter((text) => !text.startsWith(":warning:")),
+      [],
+      "nothing was posted as an answer",
+    );
+    listOfRunsAnswers(w);
+  }
   const settled = () => ["following", "failed", "done"].includes(statuses(h)[0] ?? "");
-  for (let look = 0; look < 40 && !settled(); look++) await h.tick(1);
+  for (let look = 0; look < 40 && !settled(); look++) {
+    await h.pass(16);
+    await h.tick(1);
+  }
   await delay(80);
+  assert.equal(w.sends.length, 1, "the message was sent once");
   w.finish(idOf(1), "The draft went to the whole team.");
   await h.follow(() => h.ended());
   await delay(50);
@@ -763,8 +784,11 @@ test("R2 control: a send that failed after Paperclip made its run finds that run
   assert.deepEqual(await aSendFailsAfterItsRunWasMade(t, "can be read"), THE_FIRST_RUN_ANSWERS);
 });
 
-test("R2: the same when the list cannot be read: the message is sent again into its own run, which is the turn's, and its reply is posted", async (t) => {
-  assert.deepEqual(await aSendFailsAfterItsRunWasMade(t, "cannot be read"), THE_FIRST_RUN_ANSWERS);
+test("R2: the same when the list cannot be read at first: the message is not sent again, and once the list can be read the first run is found and followed, and its reply is posted once", async (t) => {
+  assert.deepEqual(
+    await aSendFailsAfterItsRunWasMade(t, "cannot be read at first"),
+    THE_FIRST_RUN_ANSWERS,
+  );
 });
 
 // ── F1. A message that waits behind a run fetches its attachments again at every look ─────────

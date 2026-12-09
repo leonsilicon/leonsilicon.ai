@@ -708,7 +708,12 @@ test("of two files with the same name, the one whose download fails is named and
   assert.equal(lines.length, 1);
   assert.match(lines[0] ?? "", /\/file-2-report\.pdf$/);
   assert.deepEqual(h.seen[0], [{ path: lines[0] ?? "", bytes: PDF }]);
-  assert.equal((await filesUnder(path.join(h.dataDir, "slack-images"))).length, 1);
+  assert.deepEqual(
+    (await filesUnder(path.join(h.dataDir, "slack-images")))
+      .map((file) => path.basename(file))
+      .sort(),
+    ["file-2-report.pdf", "kept.json"],
+  );
   const missed = block(prompt, NOT_LOADED)?.slice(1) ?? [];
   assert.equal(missed.length, 1);
   assert.match(missed[0] ?? "", /^report\.pdf: /);
@@ -744,7 +749,10 @@ test("a file with a hostile name stays inside the store, at the path in the prom
     (entry) => !/^slack-(gateway|auto-join|images)/.test(entry),
   );
   assert.deepEqual(beside, [], "nothing was written outside the store");
-  assert.equal((await filesUnder(store)).length, 1);
+  assert.deepEqual((await filesUnder(store)).map((file) => path.basename(file)).sort(), [
+    "file-1-x",
+    "kept.json",
+  ]);
 });
 
 test("a new worker on the same data directory still gives the conversation its earlier file", async (t) => {
