@@ -1367,10 +1367,11 @@ test("13: a reply that never reached Slack before its worker ended is posted by 
 });
 
 // ── 14. A run the last worker was stopping that does not stop ─────────────────────────────────
-// What waits for a run to stop does not wait for good. The run of a turn that is stopped ends
-// within seconds. After two minutes it is taken for one that will not stop, and the newer message
-// starts without the stopped turn's. Should the run end cancelled after all, its message is
-// answered then.
+// What waits for a run to stop does not wait unseen for good. The run of a turn that is stopped
+// ends within seconds. After two minutes it is taken for one that will not stop, and the newer
+// message gets a turn of its own, held behind the run, so the owner is told what it waits for.
+// Should the run end cancelled after all, that turn has not been sent: it goes back among the
+// waiting with the stopped turn's message, and one turn answers both, the older first.
 
 test("14: after two minutes a message that waited for a run the last worker was stopping is queued behind the run, and is sent and answered once when the run has ended", async (t) => {
   const w = world(t);
@@ -1442,7 +1443,8 @@ test("14: after two minutes a message that waited for a run the last worker was 
     [{ status: "queued", failure_kind: "run_ahead" }],
   );
 
-  // The run ends cancelled after all: its message is answered now, not lost.
+  // The run ends cancelled after all: its message is answered now, not lost, and not after the
+  // newer one.
   w.runs.set(RUN.one, {
     ...w.runs.get(RUN.one),
     id: RUN.one,
@@ -1461,7 +1463,11 @@ test("14: after two minutes a message that waited for a run the last worker was 
     "every message got its turn, and every turn ended",
   );
   await after.gateway.settled();
-  assert.deepEqual(given(after.sent), ["newer", "older"]);
+  assert.deepEqual(given(after.sent), ["older+newer"]);
+  assert.deepEqual(
+    after.turns().map((turn) => turn.status),
+    ["redirected", "redirected", "done"],
+  );
 });
 
 // ── 15. Two messages of a channel, the first slower to take in ────────────────────────────────

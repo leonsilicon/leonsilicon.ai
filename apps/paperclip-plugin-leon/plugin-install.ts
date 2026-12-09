@@ -307,6 +307,18 @@ export async function installPlugin(opts: InstallOptions): Promise<InstallResult
       log(`waiting for ${res.body.length} running agent(s) to finish`);
       await sleep(pollMs);
     }
+    if (opts.rollback) {
+      // The earlier build reads the gateway's record as it knew it. A turn this build holds
+      // behind a run, or follows, may mean something else to it: it could send a message into a
+      // run that is going. A plugin that does not serve says nothing, and is rolled back.
+      const gateway = await gatewayStatus();
+      const open = Number(gateway?.queuedTurns ?? 0) + Number(gateway?.followedTurns ?? 0);
+      if (open > 0) {
+        return fail(
+          `${open} Slack turn(s) wait or are followed on the gateway's record, which the earlier build may read differently; roll back when they have ended, or force it`,
+        );
+      }
+    }
   }
 
   // Two installs in the same second must not share a directory: the second would overwrite the

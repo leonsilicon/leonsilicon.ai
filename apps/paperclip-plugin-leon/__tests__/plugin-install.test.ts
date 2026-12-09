@@ -21,6 +21,9 @@ interface Host {
   liveRuns: unknown[];
   /** Slack turns the gateway says it has in hand. */
   activeTurns: number;
+  /** Slack turns the gateway has on record as waiting to be sent, or as followed. */
+  queuedTurns: number;
+  followedTurns: number;
   /** The bundles whose gateway never becomes healthy. */
   broken: Set<string>;
   pluginStatus: string;
@@ -68,6 +71,8 @@ async function host(t: TestContext): Promise<Host> {
     incoming,
     liveRuns: [],
     activeTurns: 0,
+    queuedTurns: 0,
+    followedTurns: 0,
     broken: new Set(),
     pluginStatus: "ready",
   };
@@ -108,6 +113,8 @@ async function host(t: TestContext): Promise<Host> {
           socketConnected: true,
           startedAt,
           activeTurns: state.activeTurns,
+          queuedTurns: state.queuedTurns,
+          followedTurns: state.followedTurns,
         },
       });
     }
@@ -221,6 +228,39 @@ test("a rollback restores the bundle that ran before the last install", async (t
   assert.equal(result.ok, true, h.lines.join("\n"));
   assert.equal(onDisk(h), "// old");
   assert.deepEqual(h.calls.slice(2), ["disable:new", "enable:old"]);
+});
+
+test("a rollback is refused while the gateway has turns on record that wait or are followed, unless forced", async (t) => {
+  const h = await host(t);
+  assert.equal((await installPlugin(h.options())).ok, true);
+  const rollback = { incomingDir: undefined, rollback: true };
+
+  for (const open of [{ queuedTurns: 1 }, { followedTurns: 2 }]) {
+    Object.assign(h, { queuedTurns: 0, followedTurns: 0 }, open);
+    const refused = await installPlugin(h.options(rollback));
+    assert.equal(refused.ok, false);
+    assert.match(refused.message, /Slack turn\(s\) wait or are followed/);
+    assert.equal(onDisk(h), "// new", "nothing was touched");
+    assert.deepEqual(h.calls.slice(2), []);
+  }
+
+  // An install of a new bundle is not held up by them: the new build reads its own record.
+  assert.equal((await installPlugin(h.options())).ok, true, h.lines.join("\n"));
+  const calls = h.calls.length;
+
+  const forced = await installPlugin(h.options({ ...rollback, force: true }));
+  assert.equal(forced.ok, true, h.lines.join("\n"));
+  assert.deepEqual(h.calls.slice(calls), ["disable:new", "enable:new"]);
+});
+
+test("a plugin that does not serve is rolled back without asking its gateway", async (t) => {
+  const h = await host(t);
+  assert.equal((await installPlugin(h.options())).ok, true);
+  h.pluginStatus = "error";
+  h.followedTurns = 3;
+  const result = await installPlugin(h.options({ incomingDir: undefined, rollback: true }));
+  assert.equal(result.ok, true, h.lines.join("\n"));
+  assert.equal(onDisk(h), "// old");
 });
 
 test("a stopped plugin is installed and started without a disable", async (t) => {
