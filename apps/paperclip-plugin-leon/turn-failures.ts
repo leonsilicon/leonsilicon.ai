@@ -12,6 +12,7 @@
 
 export type TurnFailureKind =
   | "host_unavailable"
+  | "host_timeout"
   | "wakeup_skipped"
   | "provider_limit"
   | "outcome_unknown"
@@ -49,6 +50,8 @@ export const HOST_DISPOSED_MESSAGE = "Host services have been disposed";
 const PROVIDER_LIMIT_CODES = new Set(["provider_quota", "provider_limit_wait"]);
 const PROVIDER_LIMIT_TEXT = /usage limit|rate limit reached|quota (?:exceeded|exhausted)/i;
 const OUTCOME_UNKNOWN = /Run event delivery unavailable|turn timed out|^Run interrupted/i;
+/** The plugin SDK stopped waiting, after 30 s, for Paperclip to say which run it had started. */
+const START_UNANSWERED = /Worker→host call "agents\.sessions\.sendMessage" timed out/;
 
 function oneLine(text: string, max = 280): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -107,6 +110,15 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       kind: "host_unavailable",
       resend: true,
       detail: "Paperclip's plugin host was restarting",
+    };
+  }
+  if (START_UNANSWERED.test(message)) {
+    // Paperclip may have started the run all the same, so the gateway looks for it. It does not
+    // send the message again by itself: a run that shows up late would do the work twice.
+    return {
+      kind: "host_timeout",
+      resend: false,
+      detail: "Paperclip did not say in time whether it had started the agent",
     };
   }
   if (/wakeup was skipped/i.test(message)) {

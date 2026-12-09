@@ -63,6 +63,20 @@ export function splitSlackMrkdwn(text: string, maxChars = 3500): string[] {
   return chunks;
 }
 
+/** A message's text as it compares with the same text read back from Slack. */
+export function comparableText(text: string): string {
+  return (
+    text
+      // Slack puts a link it finds in plain text between angle brackets.
+      .replace(/<((?:https?:\/\/|mailto:)[^<>\s|]+)>/g, "$1")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&amp;", "&")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
+}
+
 export interface SlackApiResponse {
   ok: boolean;
   error?: string;
@@ -260,6 +274,42 @@ export class SlackWebClient {
     }
     if (!completed.ok) throw fileUploadError("file sharing", completed);
     return { file_id: fileId, filename, channel, thread_ts: threadTs };
+  }
+
+  /**
+   * The `ts` of a text this bot posted in a channel, or in one of its threads, since `since`
+   * (seconds), as Slack holds it now. Undefined when it is not there, and when Slack cannot say.
+   */
+  async findOwnPost(where: {
+    channel: string;
+    thread?: string;
+    since: number;
+    text: string;
+  }): Promise<string | undefined> {
+    try {
+      const identity = await this.authTest();
+      const res = await this.call(
+        where.thread ? "conversations.replies" : "conversations.history",
+        {
+          channel: where.channel,
+          ...(where.thread && { ts: where.thread }),
+          oldest: String(where.since),
+          limit: 200,
+        },
+      );
+      if (!res.ok || !Array.isArray(res.messages)) return undefined;
+      const wanted = comparableText(where.text);
+      const found = (res.messages as (Record<string, unknown> | null)[]).find(
+        (message) =>
+          message &&
+          (message.user === identity.userId ||
+            (Boolean(identity.botId) && message.bot_id === identity.botId)) &&
+          comparableText(typeof message.text === "string" ? message.text : "") === wanted,
+      );
+      return typeof found?.ts === "string" ? found.ts : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async authTest(): Promise<SlackIdentity> {

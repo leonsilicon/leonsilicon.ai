@@ -98,8 +98,8 @@ async function startRuntime(
       onPeerReportEdit: (channel, event) =>
         museRef?.onPeerReportEdit(channel, event) ?? Promise.resolve(),
       onStartTaskThread: (turn) => museRef?.onStartTaskThread(turn) ?? Promise.resolve({}),
-      onTaskTurnFinished: (turn, finalText) =>
-        museRef?.onTaskTurnFinished(turn, finalText) ?? Promise.resolve({ handled: false }),
+      onTaskTurnFinished: (turn, finalText, opts) =>
+        museRef?.onTaskTurnFinished(turn, finalText, opts) ?? Promise.resolve({ handled: false }),
       onTaskTurnNotice: (turn, notice) =>
         museRef?.onTaskTurnNotice(turn, notice) ?? Promise.resolve(false),
     },

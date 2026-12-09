@@ -1218,11 +1218,14 @@ test("Task Progress formats stored answers and posts an owner mention as a new m
     is_agent_report: false,
   };
   await muse.onStartTaskThread(turn);
+  // What it changed in Slack. Before it opens a card it asks Slack whether one is there already.
+  const wrote = () =>
+    call.mock.calls.filter((made) => String(made.arguments[0]).startsWith("chat."));
 
   const answer = "**Friday:** [Tutorial Set 6](https://example.test/assignment)";
   const formatted = "*Friday:* <https://example.test/assignment|Tutorial Set 6>";
   await muse.onTaskTurnFinished(turn, answer);
-  const [update, card] = call.mock.calls[1]!.arguments;
+  const [update, card] = wrote()[1]!.arguments;
   assert.equal(update, "chat.update");
   assert.ok(card);
   assert.equal(card.ts, progressTs);
@@ -1237,13 +1240,13 @@ test("Task Progress formats stored answers and posts an owner mention as a new m
 
   const result = await muse.onTaskTurnFinished(turn, `<@UOWNER1> ${answer}`);
   assert.deepEqual(result, { handled: true, postedTs });
-  const [post, message] = call.mock.calls[2]!.arguments;
+  const [post, message] = wrote()[2]!.arguments;
   assert.equal(post, "chat.postMessage");
   assert.ok(message);
   assert.equal(message.channel, channel);
   assert.equal(message.text, `<@UOWNER1> ${formatted}`);
   assert.equal(message.thread_ts, undefined);
-  const [, note] = call.mock.calls[3]!.arguments;
+  const [, note] = wrote()[3]!.arguments;
   assert.ok(note);
   assert.match(String(note.text), /\|a new message>/);
 });

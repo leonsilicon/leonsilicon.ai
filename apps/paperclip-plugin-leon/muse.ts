@@ -412,7 +412,8 @@ export class MuseService {
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.scheduleTimer) clearInterval(this.scheduleTimer);
     if (this.routineSyncTimer) clearInterval(this.routineSyncTimer);
-    this.db.close();
+    // Stopped twice is no error.
+    if (this.db.isOpen) this.db.close();
   }
 
   private hasMuseApp(): boolean {
@@ -521,19 +522,32 @@ elif action == "file":
         text: string;
         blocks: unknown[];
       };
-      const res = await this.slack.postMessage({
-        channel: turn.chat_id,
-        text: rendered.text,
-        blocks: rendered.blocks,
-      });
-      if (res.ok && typeof res.ts === "string") {
+      // A card Slack took and nobody recorded, because its answer was lost or the worker ended
+      // just then, is taken up again. Opening a second one would leave the first saying
+      // "Thinking…" for good.
+      const since = Math.floor(Number(turn.message_id));
+      const unrecorded = (): Promise<string | undefined> =>
+        Number.isFinite(since)
+          ? this.slack.findOwnPost({ channel: turn.chat_id, since, text: rendered.text })
+          : Promise.resolve(undefined);
+      let cardTs = await unrecorded();
+      if (!cardTs) {
+        const res = await this.slack.postMessage({
+          channel: turn.chat_id,
+          text: rendered.text,
+          blocks: rendered.blocks,
+        });
+        if (res.ok && typeof res.ts === "string") cardTs = res.ts;
+        else if (res.requestFailed) cardTs = await unrecorded();
+      }
+      if (cardTs) {
         this.db
           .prepare(
             "INSERT OR REPLACE INTO task_progress(channel, root_ts, request_ts, quick_answer, summary, reports_json, answer, revision) VALUES (?, ?, ?, '', '', '[]', '', 1)",
           )
-          .run(turn.chat_id, res.ts, turn.message_id);
+          .run(turn.chat_id, cardTs, turn.message_id);
         return {
-          progressTs: res.ts,
+          progressTs: cardTs,
           needsPlan: true,
           taskThread: true,
           existingHandoff,
@@ -612,11 +626,13 @@ elif action == "file":
   /**
    * Show a turn's answer on the task's card, or as a channel message when it pings the owner.
    * `failed` says why Slack did not take it. The caller then calls again later, which is safe:
-   * nothing is recorded as shown until Slack took it.
+   * nothing is recorded as shown until Slack took it. With `since` (seconds), a worker that ended
+   * may have posted the message from then on, and Slack is asked before it is posted.
    */
   async onTaskTurnFinished(
     turn: SlackTurnContext,
     finalText: string,
+    opts: { since?: number } = {},
   ): Promise<{ handled: boolean; postedTs?: string; failed?: string }> {
     if (!paperclip22muse.publishTaskAnswer(finalText)) return { handled: false };
     const card = this.db
@@ -629,13 +645,17 @@ elif action == "file":
 
     // Answers mentioning Leon MUST go out as a new channel message so Slack notifies him (2026-11-27)
     if (paperclip22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
-      const res = await this.slack.postMessage({
-        channel: turn.chat_id,
-        text: markdownToSlack(finalText),
-      });
-      // Not taken: the gateway posts the answer itself, later when Slack was only busy.
-      if (!res.ok) return { handled: false, ...(passing(res) && { failed: slackError(res) }) };
-      const postedTs = typeof res.ts === "string" ? res.ts : undefined;
+      const text = markdownToSlack(finalText);
+      let postedTs =
+        opts.since === undefined
+          ? undefined
+          : await this.slack.findOwnPost({ channel: turn.chat_id, since: opts.since, text });
+      if (!postedTs) {
+        const res = await this.slack.postMessage({ channel: turn.chat_id, text });
+        // Not taken: the gateway posts the answer itself, later when Slack was only busy.
+        if (!res.ok) return { handled: false, ...(passing(res) && { failed: slackError(res) }) };
+        postedTs = typeof res.ts === "string" ? res.ts : undefined;
+      }
       const note = paperclip22muse.pingedOwnerNote(turn.chat_id, postedTs);
       this.db
         .prepare(

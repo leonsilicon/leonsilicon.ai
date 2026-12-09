@@ -31,6 +31,7 @@ import {
   SlackSocketModeClient,
   SlackWebClient,
   splitSlackMrkdwn,
+  type SlackApiResponse,
   type SlackFileShare,
   type SocketEnvelope,
 } from "#slack-client";
@@ -109,11 +110,13 @@ export interface SlackGatewayHooks {
   /**
    * Show a turn's answer where the task shows it, e.g. on its Task Progress card. `handled` when
    * the answer needs no message of its own. `failed` says why Slack did not take it, and the
-   * gateway then calls again later.
+   * gateway then calls again later. `since` (seconds) comes with a delivery another worker began:
+   * a message that worker may have posted from then on is not posted again.
    */
   onTaskTurnFinished?: (
     turn: SlackTurnContext,
     finalText: string,
+    opts: { since?: number },
   ) => Promise<{ handled: boolean; postedTs?: string; failed?: string }>;
   /**
    * Show a notice on the Task Progress card while it has no answer, or clear it with null.
@@ -144,6 +147,13 @@ export interface SlackGatewayTiming {
   waitingNoticeGapMs: number;
   /** How often a run being stopped for a redirect is checked until it has stopped. */
   redirectCheckMs: number;
+  /**
+   * How long after a held message's handling failed it is handled again, the first times. After
+   * these it waits for the half-hourly read.
+   */
+  recallAfterMs: number[];
+  /** The time by which a held message's age is told. Tests set it. */
+  clock: () => number;
 }
 
 const DEFAULT_TIMING: SlackGatewayTiming = {
@@ -160,6 +170,8 @@ const DEFAULT_TIMING: SlackGatewayTiming = {
   startupProbesMs: [3_000, 15_000],
   waitingNoticeGapMs: 30 * 60_000,
   redirectCheckMs: 1_000,
+  recallAfterMs: [60_000, 5 * 60_000],
+  clock: () => Date.now(),
 };
 
 /** Everything a Slack turn needs to run, and to deliver its reply after a restart. */
@@ -284,6 +296,26 @@ const DELIVERY_TRIES = 80;
  */
 const RUN_LOOKS = 3;
 
+/**
+ * The waits, in seconds, between the looks for the run of a turn whose start Paperclip did not
+ * answer in time: at 10 s, 30 s, 70 s and 150 s after the request ended. Paperclip starts the run
+ * whenever it gets to the request, which nothing takes back, so the turn is called failed only
+ * after the last look, and its message is never sent again without the owner asking.
+ */
+const START_LOOK_SECONDS = [10, 20, 40, 80];
+
+/**
+ * How long past its own limit a turn or a held message may stay before it counts as outlived.
+ * Every wait of the gateway has an end, so nothing should get here: this is the net under them.
+ */
+const OUTLIVED_GRACE_SECONDS = 15 * 60;
+
+/** For this long, what outlived its limit is something loading the plugin again should take up. */
+const OUTLIVED_RELOAD_SECONDS = 3_600;
+
+/** A held message may wait this long for the turns ahead of it in a busy conversation. */
+const HELD_IN_HAND_SECONDS = 6 * 3_600;
+
 /** Seconds before a reply Slack refused is posted again: 15 s, doubling to five minutes. */
 const deliveryDelaySeconds = (tries: number): number => Math.min(300, 15 * 2 ** Math.min(tries, 6));
 
@@ -358,16 +390,6 @@ function runReason(turn: SlackTurnContext, turnId: string): string {
 /** The task key of a conversation's Paperclip session, which Paperclip keeps with each of its runs. */
 function sessionTaskKey(convKey: string): string {
   return `plugin:${PLUGIN_ID}:session:slack:${convKey}`;
-}
-
-/** A message's text as it compares with the same text read back from Slack. */
-function comparableText(text: string): string {
-  return text
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 /** The event kept with a held message, when it names the message it is. */
@@ -508,13 +530,24 @@ export class SlackGateway {
   private readonly finishing = new Set<Promise<unknown>>();
   /** The turns whose reply this worker is posting now. */
   private readonly deliveringTurns = new Set<string>();
-  /** The turns whose delivery this worker began itself. Another worker's is checked against Slack. */
-  private readonly deliveriesBegun = new Set<string>();
+  /**
+   * The turns whose delivery this worker began itself, with when (seconds). A delivery taken up
+   * again asks Slack for what may have been posted since: another worker's since its last record.
+   */
+  private readonly deliveriesBegun = new Map<string, number>();
+  /** The turns whose notice this worker is posting now. */
+  private readonly noticingTurns = new Set<string>();
+  /** The turns whose owed notice this worker has tried to post itself. */
+  private readonly noticesBegun = new Set<string>();
+  /** Whether this worker has put back what the last one held. */
+  private recalledOnce = false;
   /** The held messages this worker has in hand: with its handler, or waiting for a turn. */
   private readonly inHand = new Set<string>();
   /** How often Paperclip could not say whether it had started a run for a turn. */
   private readonly runLooks = new Map<string, number>();
   private recallBusy = false;
+  /** How often a held message's handling failed in this worker. */
+  private readonly recallTries = new Map<string, number>();
   /** Whether Paperclip accepts messages from this worker. A bounced worker can be left unable to. */
   private hostState: "unknown" | "ok" | "disposed" = "unknown";
   private hostCheckedAt = 0;
@@ -528,6 +561,8 @@ export class SlackGateway {
   /** The missed messages being handled, each until its turn ends. */
   private readonly catchUpHandling = new Set<Promise<void>>();
   private lastCatchUp: Record<string, unknown> | null = null;
+  /** When a read of Slack's history last ran to its end. */
+  private lastCatchUpReadAt = 0;
 
   constructor(opts: {
     ctx: PluginContext;
@@ -687,6 +722,10 @@ export class SlackGateway {
         `Slack Socket Mode has been disconnected for ${Math.round(socketDownMs / 1000)}s`,
       );
     }
+    const outlived = this.outlived();
+    // A worker that starts takes up every turn and held message on record.
+    if (outlived.fresh) problems.push(`${outlived.fresh}; reload the plugin`);
+    const stuck = [outlived.old, this.historyUnread()].filter(Boolean).join("; ");
     return {
       healthy: problems.length === 0,
       problems,
@@ -707,6 +746,8 @@ export class SlackGateway {
       deliveringTurns: count("delivering"),
       // Not among `problems`: loading the plugin again does not make Slack take a reply.
       repliesNotPosted: this.repliesNotPosted(),
+      // Not among `problems` either: what loading the plugin again did not take up, or would not.
+      stuck: stuck || null,
       lastTurn: this.lastTurn && { ...this.lastTurn, at: iso(this.lastTurn.at) },
       lastCatchUp: this.lastCatchUp,
       consecutiveFailures: this.consecutiveFailures,
@@ -999,10 +1040,18 @@ export class SlackGateway {
         this.setTurn(row.turn_id, {
           status: "queued",
           next_check_at: now,
-          failure_kind: "host_unavailable",
-          last_error: "the gateway restarted before the agent was started",
+          // One Paperclip was asked to start, without an answer in time, is still only looked for.
+          ...(row.failure_kind !== "host_timeout" && {
+            failure_kind: "host_unavailable",
+            last_error: "the gateway restarted before the agent was started",
+          }),
         });
-        this.log("info", `slack-lost-turns: sending Slack turn ${where} again`);
+        this.log(
+          "info",
+          row.failure_kind === "host_timeout"
+            ? `slack-lost-turns: looking for the run of Slack turn ${where} again`
+            : `slack-lost-turns: sending Slack turn ${where} again`,
+        );
         continue;
       }
       this.db
@@ -1072,7 +1121,26 @@ export class SlackGateway {
     for (const key of messageKeys) {
       this.db.prepare("DELETE FROM unsettled_messages WHERE message_key = ?").run(key);
       this.inHand.delete(key);
+      this.recallTries.delete(key);
     }
+  }
+
+  /**
+   * Held messages whose handling just failed are handled again soon, and not only by the
+   * half-hourly read: what failed it, a request that got no answer for one, has often passed by
+   * then. Each message gets a few such tries.
+   */
+  private recallSoon(messageKeys: string[]): void {
+    if (this.stopped || !messageKeys.length || this.isDisabled("slack_lost_turns")) return;
+    const tries = Math.max(...messageKeys.map((key) => this.recallTries.get(key) ?? 0));
+    const delayMs = this.timing.recallAfterMs[tries];
+    if (delayMs === undefined) return;
+    for (const key of messageKeys) this.recallTries.set(key, tries + 1);
+    this.later(delayMs, () => {
+      void this.recallHeld(this.timing.clock()).catch((err: unknown) => {
+        this.log("warn", `slack-gateway: could not recall the held messages: ${errorText(err)}`);
+      });
+    });
   }
 
   /**
@@ -1114,6 +1182,8 @@ export class SlackGateway {
   private async recallHeld(now: number): Promise<void> {
     if (this.stopped || this.recallBusy) return;
     this.recallBusy = true;
+    // Everything up to the notice at the end happens at once, before anything else can run.
+    this.recalledOnce = true;
     try {
       const waiting = new Set(
         [...this.waitingTurns.values()].flatMap((requests) =>
@@ -1275,6 +1345,7 @@ export class SlackGateway {
       // The turn never got on record, so its messages are still held, and nobody has them now:
       // the next recall puts them back.
       for (const key of keys) this.inHand.delete(key);
+      this.recallSoon(keys);
       throw err;
     }
   }
@@ -1289,7 +1360,7 @@ export class SlackGateway {
     opts: { urgent?: boolean; now?: number; pause?: (ms: number) => Promise<void> } = {},
   ): Promise<void> {
     if (this.stopped || !this.config.slackBotToken) return;
-    const now = opts.now ?? Date.now();
+    const now = opts.now ?? this.timing.clock();
     // slack_lost_turns: first what was received and never given a turn, which needs no read.
     if (!this.isDisabled("slack_lost_turns")) {
       await this.recallHeld(now).catch((err: unknown) => {
@@ -1301,6 +1372,7 @@ export class SlackGateway {
     if (!through) {
       // Nothing is known about the time before the first run, so it starts from now.
       this.setState("catch_up", { through: now });
+      this.lastCatchUpReadAt = Date.now();
       return;
     }
     this.catchUpBusy = true;
@@ -1380,6 +1452,7 @@ export class SlackGateway {
         deferred,
         incomplete: missed.incomplete.slice(0, 5),
       };
+      this.lastCatchUpReadAt = Date.now();
       if (fromPeople + fromBots + old.length + deferred + failed.length) {
         this.log(
           "info",
@@ -1701,6 +1774,7 @@ export class SlackGateway {
     } catch (err) {
       // It stays held, and nobody has it in hand now: the next recall handles it again.
       for (const key of held) this.inHand.delete(key);
+      this.recallSoon(held);
       throw err;
     }
     // The handler let the message go without a turn. One that waits for a turn is not in `held`
@@ -2283,7 +2357,9 @@ export class SlackGateway {
         turnContext.earlier_message_ids = request.earlier.map((message) => message.ts);
       }
       if (this.hooks.onStartTaskThread) {
-        taskProgressInfo = await this.hooks.onStartTaskThread(turnContext);
+        // A gateway stopped now waits for the card it opens to be on record: a card Slack took
+        // and nobody recorded is opened a second time, and the first says "Thinking…" for good.
+        taskProgressInfo = await this.track(this.hooks.onStartTaskThread(turnContext));
         turnContext.task_progress_ts = taskProgressInfo.progressTs;
         turnContext.is_top_level_follow_up = taskProgressInfo.followUp;
       }
@@ -2447,8 +2523,11 @@ export class SlackGateway {
         this.log("error", `slack-gateway: turn failed in ${channel}/${ts}: ${errorText(err)}`);
         if (failure.kind === "host_unavailable") this.noteHostDisposed();
         try {
-          if (failure.resend && !runId) await this.queueTurn(turnId, request, failure, attempt);
-          else await this.failTurn(turnId, request, failure);
+          if (failure.kind === "host_timeout" && !runId && this.api.available()) {
+            await this.lookForRun(turnId, request, failure);
+          } else if (failure.resend && !runId) {
+            await this.queueTurn(turnId, request, failure, attempt);
+          } else await this.failTurn(turnId, request, failure);
         } catch (settleErr) {
           this.log(
             "error",
@@ -2624,12 +2703,19 @@ export class SlackGateway {
             runId,
             request: opts.request,
             redirect: () =>
-              (redirecting ??= this.stopForRedirect(runId, poll, (asked) => {
-                redirectAsked = asked;
-                opts.onRedirectAsked(asked);
-                // Refused: the run goes on, and a later message may ask again.
-                if (!asked) redirecting = undefined;
-              })),
+              (redirecting ??= this.stopForRedirect(
+                runId,
+                poll,
+                (asked) => {
+                  redirectAsked = asked;
+                  opts.onRedirectAsked(asked);
+                  // Refused: the run goes on, and a later message may ask again.
+                  if (!asked) redirecting = undefined;
+                },
+                () => {
+                  redirecting = undefined;
+                },
+              )),
           });
           for (const ev of early.splice(0)) onRunEvent(ev);
         })
@@ -2644,26 +2730,36 @@ export class SlackGateway {
    * turn's message is not taken into a run that is still ending. A run that finished first keeps
    * its reply. True when the run ended cancelled; false when Paperclip refused, the run finished
    * first, or it had not stopped after a minute (its turn then ends however the run does).
+   * `askAgain` lets a later message ask once more, while the run still counts as asked to stop.
    */
   private async stopForRedirect(
     runId: string,
     check: () => Promise<void>,
     asked: (asked: boolean) => void,
+    askAgain: () => void,
   ): Promise<boolean> {
     // Marked first: the run's final event can arrive before Paperclip answers the request.
     asked(true);
-    let run = await this.api.cancelRun(runId);
-    if (!run) {
+    const answer = await this.api.cancelRun(runId);
+    if (answer === null) {
       asked(false);
       return false;
     }
+    // No answer is not a refusal: Paperclip may have taken the request, so the run is watched
+    // as if it had.
+    let run: RunInfo | null = answer ?? null;
     for (let step = 0; step < 60 && !run?.terminal && !this.stopped; step++) {
       await new Promise((resolve) => setTimeout(resolve, this.timing.redirectCheckMs));
       run = await this.api.getRun(runId);
     }
+    const stopped = run?.status === "cancelled";
+    // A request that got no answer and has stopped nothing yet may not have arrived: a later
+    // message asks again. The run stays marked, so that ending cancelled after all still hands
+    // its messages to the newer one's turn and is not reported as a failure.
+    if (answer === undefined && !run?.terminal) askAgain();
     // The turn ends through its own check, which also waits for the run's final event.
     await check();
-    return run?.status === "cancelled";
+    return stopped;
   }
 
   /** Post in Slack, trying again for a short while. Null when posted, else what Slack said. */
@@ -2672,14 +2768,26 @@ export class SlackGateway {
     text: string;
     thread_ts?: string;
   }): Promise<string | null> {
+    const since = nowSeconds() - 5;
+    // A request that got no answer may have been taken all the same: Slack is asked before the
+    // text is posted again, and before the post is called failed.
+    const taken = async (res: SlackApiResponse): Promise<boolean> =>
+      res.requestFailed === true &&
+      (await this.slack.findOwnPost({
+        channel: params.channel,
+        ...(params.thread_ts && { thread: params.thread_ts }),
+        since,
+        text: params.text,
+      })) !== undefined;
     let res = await this.slack.postMessage(params);
     for (let retry = 0; retry < 3 && !res.ok && !this.stopped; retry++) {
       if (res.error !== "ratelimited" && !res.requestFailed) break;
       const waitMs = Math.min(30_000, (Number(res.retryAfter) || 2 ** retry) * 1000);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (await taken(res)) return null;
       res = await this.slack.postMessage(params);
     }
-    if (res.ok) return null;
+    if (res.ok || (await taken(res))) return null;
     const error = res.error ?? (res.requestFailed ? "request_failed" : "unknown_error");
     this.log("warn", `slack-gateway: could not post in ${params.channel} (${error})`);
     return error;
@@ -2710,7 +2818,7 @@ export class SlackGateway {
       attempts: 0,
       next_check_at: null,
     });
-    this.deliveriesBegun.add(turnId);
+    this.deliveriesBegun.set(turnId, nowSeconds());
     await this.postRecordedReply(turnId, request, runId, finalText, { from: 0, tries: 0 });
   }
 
@@ -2754,7 +2862,10 @@ export class SlackGateway {
     if (this.stopped) return "stopped";
     if (this.hooks.onTaskTurnFinished && at.from === 0) {
       try {
-        const outcome = await this.hooks.onTaskTurnFinished(request.turnContext, trimmed);
+        // `since`: the worker that began this delivery may have ended with the hook's post under way.
+        const outcome = await this.hooks.onTaskTurnFinished(request.turnContext, trimmed, {
+          ...(at.since !== undefined && { since: at.since }),
+        });
         if (outcome.failed) return { error: outcome.failed };
         if (outcome.handled) return "posted";
       } catch (err) {
@@ -2793,30 +2904,14 @@ export class SlackGateway {
     text: string,
     since: number,
   ): Promise<boolean> {
-    try {
-      const identity = await this.slack.authTest();
-      const thread = this.replyThread(request);
-      const res = await this.slack.call(
-        thread ? "conversations.replies" : "conversations.history",
-        {
-          channel: request.turnContext.chat_id,
-          ...(thread && { ts: thread }),
-          oldest: String(since),
-          limit: 50,
-        },
-      );
-      if (!res.ok || !Array.isArray(res.messages)) return false;
-      const wanted = comparableText(text);
-      return (res.messages as (Record<string, unknown> | null)[]).some(
-        (message) =>
-          message &&
-          (message.user === identity.userId ||
-            (Boolean(identity.botId) && message.bot_id === identity.botId)) &&
-          comparableText(typeof message.text === "string" ? message.text : "") === wanted,
-      );
-    } catch {
-      return false;
-    }
+    const thread = this.replyThread(request);
+    const ts = await this.slack.findOwnPost({
+      channel: request.turnContext.chat_id,
+      ...(thread && { thread }),
+      since,
+      text,
+    });
+    return ts !== undefined;
   }
 
   /**
@@ -2878,6 +2973,93 @@ export class SlackGateway {
     return true;
   }
 
+  /**
+   * The turns and held messages that have outlived every limit the gateway sets for them, in
+   * words: `fresh` for those past their limit for less than an hour, which a worker that starts
+   * takes up, and `old` for the rest, which it evidently did not.
+   */
+  private outlived(): { fresh: string | null; old: string | null } {
+    const none = { fresh: null, old: null };
+    if (this.stopped || this.dbClosed) return none;
+    try {
+      const now = nowSeconds();
+      // How long past its limit each one is.
+      const turns: number[] = [];
+      const held: number[] = [];
+      const open = this.db
+        .prepare(
+          "SELECT status, started_at, updated_at, next_check_at FROM active_turns WHERE status IN ('running', 'queued', 'following', 'delivering') OR (status IN ('failed', 'interrupted') AND reply IS NOT NULL AND failure_kind IS NOT 'undeliverable' AND next_check_at IS NOT NULL)",
+        )
+        .all() as {
+        status: string;
+        started_at: number;
+        updated_at: number | null;
+        next_check_at: number | null;
+      }[];
+      // A turn holds its conversation for `inTurnCapMs`, and once more for as long as Paperclip
+      // cannot be asked about its run. Without Paperclip's API a run has no such limit.
+      const runningSeconds = Math.ceil((this.timing.inTurnCapMs + this.timing.silentRunMs) / 1000);
+      for (const row of open) {
+        const touched = row.updated_at ?? row.started_at;
+        if (row.status === "running") {
+          if (this.api.available()) turns.push(now - (touched + runningSeconds));
+        } else {
+          // Every other one is looked at when its time comes, by a timer that runs every 10 s.
+          turns.push(now - (row.next_check_at ?? touched));
+        }
+      }
+      const waiting = new Set(
+        [...this.waitingTurns.values()].flatMap((requests) =>
+          requests.flatMap((request) => request.unsettled ?? []),
+        ),
+      );
+      // A held message nobody has in hand is handled again by each read of the history, and
+      // listed for the owner once it is two hours old.
+      const recalledWithin = Math.ceil((CATCH_UP.actWithinMs + CATCH_UP.everyMs) / 1000);
+      const rows = this.db.prepare("SELECT message_key, seen_at FROM unsettled_messages").all() as {
+        message_key: string;
+        seen_at: number;
+      }[];
+      for (const row of rows) {
+        const inHand = this.inHand.has(row.message_key) || waiting.has(row.message_key);
+        held.push(now - (row.seen_at + (inHand ? HELD_IN_HAND_SECONDS : recalledWithin)));
+      }
+      const say = (from: number, to: number): string | null => {
+        const within = (past: number) => past > from && past <= to;
+        const t = turns.filter(within).length;
+        const h = held.filter(within).length;
+        if (!t && !h) return null;
+        const parts = [
+          ...(t ? [`${t} turn${t === 1 ? "" : "s"}`] : []),
+          ...(h ? [`${h} held message${h === 1 ? "" : "s"}`] : []),
+        ];
+        return `${parts.join(" and ")} ${t + h === 1 ? "has" : "have"} outlived the gateway's own time limits`;
+      };
+      const reloadUntil = OUTLIVED_GRACE_SECONDS + OUTLIVED_RELOAD_SECONDS;
+      const old = say(reloadUntil, Number.POSITIVE_INFINITY);
+      return {
+        fresh: say(OUTLIVED_GRACE_SECONDS, reloadUntil),
+        old: old && `${old} for more than an hour`,
+      };
+    } catch (err) {
+      this.log("warn", `slack-gateway: could not check for outlived turns: ${errorText(err)}`);
+      return none;
+    }
+  }
+
+  /**
+   * What the status says when Slack's history has not been read to its end for more than two of
+   * its half hours. While the socket is down that is said by the socket's own problem.
+   */
+  private historyUnread(): string | null {
+    if (this.stopped || !this.catchUpTimer || !this.socket?.connected) return null;
+    if (this.isDisabled("slack_catch_up") || !this.config.slackBotToken) return null;
+    const since = this.lastCatchUpReadAt || this.startedAt;
+    if (Date.now() - since <= 2 * CATCH_UP.everyMs + OUTLIVED_GRACE_SECONDS * 1000) return null;
+    const error = this.lastCatchUp?.error;
+    return `Slack's history has not been read for missed messages since ${new Date(since).toISOString()}${typeof error === "string" ? ` (${error})` : ""}`;
+  }
+
   /** What the gateway's status says while replies wait on Slack or could be given to nobody. */
   private repliesNotPosted(): string | null {
     if (this.dbClosed) return null;
@@ -2933,23 +3115,45 @@ export class SlackGateway {
    * Tell the owner that a turn is waiting or has failed. A waiting notice goes on the Task
    * Progress card when it can, and at most once per conversation in a while. A final failure is
    * always a message, so Slack notifies. Turns from anyone else get the reaction only.
+   *
+   * A gateway stopped meanwhile keeps its database open until what was shown is on record, and
+   * each thing is on record before it is shown: the next worker then takes the hourglass off
+   * again, and posts a failure notice Slack did not take, once.
    */
   private async noticeTurn(
     turnId: string,
     request: SlackTurnRequest,
     text: string,
     final: boolean,
+    opts: { reactionOnly?: boolean } = {},
+  ): Promise<void> {
+    this.noticingTurns.add(turnId);
+    try {
+      await this.track(this.showNotice(turnId, request, text, final, opts));
+    } finally {
+      this.noticingTurns.delete(turnId);
+    }
+  }
+
+  private async showNotice(
+    turnId: string,
+    request: SlackTurnRequest,
+    text: string,
+    final: boolean,
+    opts: { reactionOnly?: boolean },
   ): Promise<void> {
     let noticed = this.getTurn(turnId)?.noticed ?? 0;
-    let owed: string | undefined;
     try {
       if (!final && !(noticed & NOTICED_REACTION)) {
-        await this.setReaction(request, "waiting");
         noticed |= NOTICED_REACTION;
+        this.setTurn(turnId, { noticed });
+        await this.setReaction(request, "waiting");
       }
       const turn = request.turnContext;
       const owner = this.config.slackOwnerUserId;
-      if (!owner || turn.user_id !== owner || turn.is_agent_report) return;
+      if (opts.reactionOnly || !owner || turn.user_id !== owner || turn.is_agent_report) return;
+      // A worker being stopped says no more about a wait: the next one takes the turn up at once.
+      if (!final && this.stopped) return;
 
       let onCard = false;
       if (this.hooks.onTaskTurnNotice) {
@@ -2960,24 +3164,44 @@ export class SlackGateway {
       const recentlyTold = Date.now() - lastWaiting < this.timing.waitingNoticeGapMs;
       if (final || (!onCard && !recentlyTold)) {
         const post = { channel: turn.chat_id, thread_ts: this.replyThread(request), text };
+        if (final) {
+          // The owner must learn that a turn failed. The notice is owed from before it is posted,
+          // and until Slack has taken it.
+          this.noticesBegun.add(turnId);
+          this.setTurn(turnId, {
+            noticed,
+            reply: JSON.stringify(post),
+            attempts: 0,
+            next_check_at: nowSeconds() + 15,
+          });
+        }
         const error = await this.postReliably(post);
-        if (!error) noticed |= NOTICED_MESSAGE;
-        else if (final) owed = JSON.stringify(post);
+        if (!error) {
+          noticed |= NOTICED_MESSAGE;
+          if (final) this.setTurn(turnId, { noticed, reply: null, next_check_at: null });
+        }
       }
       if (!final) this.lastWaitingNoticeAt.set(request.convKey, Date.now());
     } catch (err) {
       this.log("warn", `slack-gateway: could not post a notice for ${turnId}: ${errorText(err)}`);
     } finally {
-      // The owner must learn that a turn failed. A notice Slack did not take is posted later.
-      this.setTurn(turnId, {
-        noticed,
-        ...(owed && { reply: owed, attempts: 0, next_check_at: nowSeconds() + 15 }),
-      });
+      this.setTurn(turnId, { noticed });
     }
   }
 
   /** Post the failure notice a turn still owes, which Slack did not take when the turn failed. */
   private async postOwedNotice(row: TurnRow): Promise<void> {
+    // Its post is under way in this worker.
+    if (this.noticingTurns.has(row.turn_id)) return;
+    this.noticingTurns.add(row.turn_id);
+    try {
+      await this.track(this.postOwed(row));
+    } finally {
+      this.noticingTurns.delete(row.turn_id);
+    }
+  }
+
+  private async postOwed(row: TurnRow): Promise<void> {
     const post = ((): { channel: string; thread_ts?: string; text: string } | null => {
       try {
         return JSON.parse(row.reply ?? "") as { channel: string; thread_ts?: string; text: string };
@@ -2989,8 +3213,20 @@ export class SlackGateway {
       this.setTurn(row.turn_id, { reply: null, next_check_at: null });
       return;
     }
-    const error = await this.postReliably(post);
+    // The worker that owed it may have ended with its post under way: Slack is asked first.
+    const inherited = !this.noticesBegun.has(row.turn_id);
+    this.noticesBegun.add(row.turn_id);
+    const landed =
+      inherited &&
+      (await this.slack.findOwnPost({
+        channel: post.channel,
+        ...(post.thread_ts && { thread: post.thread_ts }),
+        since: (row.updated_at ?? row.started_at) - 5,
+        text: post.text,
+      })) !== undefined;
+    const error = landed ? null : await this.postReliably(post);
     if (!error) {
+      this.noticesBegun.delete(row.turn_id);
       this.setTurn(row.turn_id, {
         reply: null,
         next_check_at: null,
@@ -3010,6 +3246,7 @@ export class SlackGateway {
       `:warning: I couldn't post this in ${where}: Slack said \`${error}\`.`,
       post.text,
     ]);
+    this.noticesBegun.delete(row.turn_id);
     this.setTurn(row.turn_id, { reply: null, next_check_at: null });
   }
 
@@ -3074,6 +3311,30 @@ export class SlackGateway {
     await this.setReaction(request, "failed", this.getTurn(turnId)?.noticed ?? 0);
   }
 
+  /**
+   * Paperclip did not say in time whether it had started the agent. It may have, or may yet: the
+   * turn waits, shown by the hourglass alone, while its run is looked for among Paperclip's.
+   * Nothing is called failed, and nothing is sent again, before that.
+   */
+  private async lookForRun(
+    turnId: string,
+    request: SlackTurnRequest,
+    failure: TurnFailure,
+  ): Promise<void> {
+    this.runLooks.delete(turnId);
+    this.setTurn(turnId, {
+      status: "queued",
+      next_check_at: nowSeconds() + (START_LOOK_SECONDS[0] ?? 10),
+      failure_kind: failure.kind,
+      last_error: failure.detail,
+    });
+    this.log(
+      "warn",
+      `slack-gateway: Paperclip did not answer the start of Slack turn ${turnId} in time; looking for its run`,
+    );
+    await this.noticeTurn(turnId, request, "", false, { reactionOnly: true });
+  }
+
   /** Keep a message Paperclip refused before any run existed, to send it again shortly. */
   private async queueTurn(
     turnId: string,
@@ -3101,6 +3362,27 @@ export class SlackGateway {
   }
 
   /**
+   * The turns the follower has something to do for: a queued message to send, a run to check, a
+   * reply or a failure notice Slack has not taken yet. `all` leaves out the wait each one set.
+   * With `turnId`, that turn alone, when it still is one of them.
+   */
+  private dueTurns(all: boolean, turnId?: string): TurnRow[] {
+    const now = nowSeconds();
+    return this.db
+      .prepare(
+        `SELECT ${TURN_COLUMNS} FROM active_turns WHERE ((status IN ('queued', 'following', 'delivering') AND (? = 1 OR next_check_at IS NULL OR next_check_at <= ?)) OR (status IN ('failed', 'interrupted') AND reply IS NOT NULL AND failure_kind IS NOT 'undeliverable' AND next_check_at IS NOT NULL AND (? = 1 OR next_check_at <= ?))) AND (? IS NULL OR turn_id = ?) ORDER BY started_at, turn_id`,
+      )
+      .all(
+        all ? 1 : 0,
+        now,
+        all ? 1 : 0,
+        now,
+        turnId ?? null,
+        turnId ?? null,
+      ) as unknown as TurnRow[];
+  }
+
+  /**
    * Send the queued messages that are due, and check the runs being followed. `all` treats
    * every one of them as due.
    */
@@ -3108,19 +3390,20 @@ export class SlackGateway {
     if (this.stopped || this.followBusy) return;
     this.followBusy = true;
     try {
-      // Also the replies Slack has not taken yet, and the failure notices it did not take.
-      const due = this.db
-        .prepare(
-          `SELECT ${TURN_COLUMNS} FROM active_turns WHERE (status IN ('queued', 'following', 'delivering') AND (? = 1 OR next_check_at IS NULL OR next_check_at <= ?)) OR (status IN ('failed', 'interrupted') AND reply IS NOT NULL AND failure_kind IS NOT 'undeliverable' AND next_check_at IS NOT NULL AND (? = 1 OR next_check_at <= ?)) ORDER BY started_at, turn_id`,
-        )
-        .all(
-          opts.all ? 1 : 0,
-          nowSeconds(),
-          opts.all ? 1 : 0,
-          nowSeconds(),
-        ) as unknown as TurnRow[];
-      for (const row of due) {
+      // What the last worker held goes back among the waiting before its turns are looked at. A
+      // run it was stopping for a newer message is then found with that message waiting, and one
+      // turn takes both: found first, the stopped message would be run again alone.
+      if (!this.recalledOnce && this.config.slackBotToken && !this.isDisabled("slack_lost_turns")) {
+        void this.recallHeld(this.timing.clock()).catch((err: unknown) => {
+          this.log("warn", `slack-gateway: could not recall the held messages: ${errorText(err)}`);
+        });
+      }
+      for (const read of this.dueTurns(opts.all === true)) {
         if (this.stopped) return;
+        // Read again: a turn takes as long as Slack and Paperclip take to answer, and the turns
+        // after it are meanwhile finished by their own handlers. One that is done is left alone.
+        const [row] = this.dueTurns(opts.all === true, read.turn_id);
+        if (!row) continue;
         try {
           if (row.status === "queued") await this.resendQueuedTurn(row);
           else if (row.status === "delivering") await this.resumeDelivery(row);
@@ -3173,6 +3456,24 @@ export class SlackGateway {
     const started = await this.findStartedRun(row, request);
     // Still on record as running without a run: the next worker looks again.
     if (this.stopped) return;
+    if (row.failure_kind === "host_timeout" && !started) {
+      // Paperclip was asked to start this one and did not answer in time. It may start the run
+      // yet, so the message is not sent again: a second run would do the work twice.
+      const looks = (this.runLooks.get(row.turn_id) ?? 0) + 1;
+      const waitSeconds = START_LOOK_SECONDS[looks];
+      if (waitSeconds !== undefined && this.api.available()) {
+        this.runLooks.set(row.turn_id, looks);
+        this.setTurn(row.turn_id, { status: "queued", next_check_at: nowSeconds() + waitSeconds });
+        return;
+      }
+      this.runLooks.delete(row.turn_id);
+      await this.failTurn(row.turn_id, request, {
+        kind: "host_timeout",
+        resend: false,
+        detail: row.last_error || "Paperclip did not say in time whether it had started the agent",
+      });
+      return;
+    }
     if (started === undefined) {
       const looks = (this.runLooks.get(row.turn_id) ?? 0) + 1;
       if (looks <= RUN_LOOKS) {
@@ -3231,13 +3532,17 @@ export class SlackGateway {
       });
       return;
     }
-    // A delivery another worker began may have had a post under way when that worker ended.
-    const inherited = !this.deliveriesBegun.has(row.turn_id);
-    this.deliveriesBegun.add(row.turn_id);
+    // The post of the next part may have been under way when the last try ended: in another
+    // worker, which ended with it, or in this one, when Slack could not say whether it had it.
+    let since = this.deliveriesBegun.get(row.turn_id);
+    if (since === undefined) {
+      since = row.updated_at ?? row.started_at;
+      this.deliveriesBegun.set(row.turn_id, nowSeconds());
+    }
     await this.postRecordedReply(row.turn_id, request, row.run_id ?? "", row.reply, {
       from: row.delivered,
       tries: row.attempts,
-      ...(inherited && { since: (row.updated_at ?? row.started_at) - 5 }),
+      since: since - 5,
     });
   }
 

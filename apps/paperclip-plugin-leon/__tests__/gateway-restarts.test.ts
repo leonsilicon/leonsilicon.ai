@@ -20,6 +20,7 @@ import type { LeonPluginConfig } from "#config";
 import { API, config, OWNER } from "#fixtures";
 import { MuseService } from "#muse";
 import { MISSED_NOTICE_OPENING } from "#slack-catch-up";
+import { comparableText } from "#slack-client";
 import { SlackGateway, type SlackGatewayHooks, type SlackGatewayTiming } from "#slack-gateway";
 
 const MINUTE = 60_000;
@@ -212,6 +213,8 @@ function worker(
     overrides?: Partial<LeonPluginConfig>;
     hooks?: (gateway: () => SlackGateway) => SlackGatewayHooks;
     timing?: Partial<SlackGatewayTiming>;
+    /** The time the gateway goes by. The tests' fixed time, unless a test runs in real time. */
+    now?: () => number;
   },
 ) {
   const sent: string[] = [];
@@ -278,6 +281,7 @@ function worker(
       startupProbesMs: [],
       hostProbeMs: 3_600_000,
       redirectCheckMs: 5,
+      clock: opts.now ?? (() => NOW),
       ...opts.timing,
     },
   });
@@ -902,7 +906,11 @@ test("a reply Slack does not take is posted later, once", async (t) => {
   assert.deepEqual(w.taken, [["CISSUE", "It is due Sunday."]]);
 });
 
-async function endedWhilePosting(t: TestContext, slackHasIt: boolean) {
+async function endedWhilePosting(
+  t: TestContext,
+  slackHasIt: boolean,
+  said = { reply: "It is due Sunday.", held: "It is due Sunday." },
+) {
   const w = world(t);
   const dataDir = sharedDir(t);
   const sentAt = ts(NOW - 10 * MINUTE);
@@ -910,7 +918,7 @@ async function endedWhilePosting(t: TestContext, slackHasIt: boolean) {
   const before = worker(t, {
     dataDir,
     apiKey: "board-key",
-    send: answers(w.runs, RUN.one, "It is due Sunday."),
+    send: answers(w.runs, RUN.one, said.reply),
   });
   w.hangOn("chat.postMessage");
   const handling = before.gateway
@@ -924,7 +932,7 @@ async function endedWhilePosting(t: TestContext, slackHasIt: boolean) {
   if (slackHasIt) {
     // Slack had taken the post all the same.
     w.add("CISSUE", { name: "leon-702" }, [
-      { ts: String(Date.now() / 1000 + 5), user: "UBOT", text: "It is due Sunday." },
+      { ts: String(Date.now() / 1000 + 5), user: "UBOT", text: said.held },
     ]);
   }
 
@@ -952,6 +960,33 @@ test("a reply whose post was under way when the worker ended is not posted again
 test("a reply whose post was under way when the worker ended is posted when Slack does not have it", async (t) => {
   const { postedByTheNextWorker } = await endedWhilePosting(t, false);
   assert.equal(postedByTheNextWorker, 1);
+});
+
+test("a reply with a link, which Slack keeps in brackets, is known again and not posted twice", async (t) => {
+  const { postedByTheNextWorker } = await endedWhilePosting(t, true, {
+    reply: "Read https://example.com/due?a=1&b=2 first.",
+    held: "Read <https://example.com/due?a=1&amp;b=2> first.",
+  });
+  assert.equal(postedByTheNextWorker, 0);
+});
+
+test("a text reads the same once Slack has put its links in brackets and escaped its signs", () => {
+  assert.equal(
+    comparableText(
+      "See <https://example.com/a?b=1&amp;c=2> and <https://example.com/doc|the doc>:\n2 &lt; 3",
+    ),
+    comparableText(
+      "See https://example.com/a?b=1&c=2 and <https://example.com/doc|the doc>: 2 < 3",
+    ),
+  );
+  assert.notEqual(
+    comparableText("See <https://example.com/doc|the doc>"),
+    comparableText("See https://example.com/doc"),
+  );
+  assert.notEqual(
+    comparableText("See <https://example.com/a>"),
+    comparableText("See https://example.com/b"),
+  );
 });
 
 test("a reply of several parts that a stop interrupts is finished by the next worker, each part once", async (t) => {
@@ -1578,6 +1613,421 @@ test("a database an older build made is taken over, with the message that build 
     ["Two meetings."],
   );
   assert.equal(next.gateway.status().unsettledMessagesAtBoot, 1);
+});
+
+// ── A failed handling is tried again soon ─────────────────────────────────────────────────────
+// A held message whose handling failed waited for the next read of Slack's history, up to half an
+// hour. It is handled again after a minute and once more after five, and then waits for that read.
+
+/** Fails the step that keeps a waiting turn's request, the first `times` times it is taken. */
+function failingKeep(gateway: SlackGateway, times: number): { failed: () => number } {
+  const internals = gateway as unknown as { keepRequest(request: unknown): void };
+  const keep = internals.keepRequest.bind(gateway);
+  let failed = 0;
+  internals.keepRequest = (request) => {
+    if (failed >= times) return keep(request);
+    failed++;
+    throw new Error("database is locked");
+  };
+  return { failed: () => failed };
+}
+
+test("a message whose handling failed is handled again soon, without a read of the history", async (t) => {
+  const w = world(t);
+  const sentAt = ts(Date.now() - MINUTE);
+  w.add("CISSUE", { name: "leon-702" });
+  const only = worker(t, {
+    now: Date.now,
+    dataDir: sharedDir(t),
+    send: answers(w.runs, RUN.one, "Two meetings."),
+    timing: { recallAfterMs: [20, 40] },
+  });
+  failingKeep(only.gateway, 1);
+  await assert.rejects(
+    only.gateway.handleSlackMessage(inIssue(sentAt, "what is on today?"), "TTEST"),
+    /database is locked/,
+  );
+  assert.deepEqual(only.sent, []);
+  assert.deepEqual(only.unsettled(), [`CISSUE:${sentAt}`]);
+
+  await until(() => only.turns()[0]?.status === "done", "the message was handled again");
+  assert.equal(mentioning(only.sent, "what is on today?"), 1);
+  assert.deepEqual(only.unsettled(), []);
+  assert.deepEqual(w.taken, [["CISSUE", "Two meetings."]]);
+});
+
+test("a message whose handling keeps failing is tried twice more, then left to the read of the history", async (t) => {
+  const w = world(t);
+  const sentAt = ts(Date.now() - MINUTE);
+  w.add("CISSUE", { name: "leon-702" });
+  const only = worker(t, {
+    now: Date.now,
+    dataDir: sharedDir(t),
+    send: answers(w.runs, RUN.one, "Two meetings."),
+    timing: { recallAfterMs: [10, 10] },
+  });
+  const keep = failingKeep(only.gateway, 3);
+  await assert.rejects(
+    only.gateway.handleSlackMessage(inIssue(sentAt, "what is on today?"), "TTEST"),
+    /database is locked/,
+  );
+  await until(() => keep.failed() === 3, "it was handled twice more");
+  await delay(80);
+  assert.equal(keep.failed(), 3);
+  assert.deepEqual(only.sent, []);
+  assert.deepEqual(only.unsettled(), [`CISSUE:${sentAt}`]);
+
+  // The half-hourly read takes it up, as it did before.
+  await only.catchUp(Date.now());
+  await only.gateway.settled();
+  assert.equal(mentioning(only.sent, "what is on today?"), 1);
+  assert.deepEqual(only.unsettled(), []);
+});
+
+test("a waiting message whose turn failed to start is started again soon", async (t) => {
+  const w = world(t);
+  const [first, second] = [3, 2].map((minutes) => ts(Date.now() - minutes * MINUTE));
+  assert.ok(first && second);
+  w.add("CISSUE", { name: "leon-702" });
+  let endFirst = () => {};
+  const only = worker(t, {
+    now: Date.now,
+    dataDir: sharedDir(t),
+    send: async ({ emit }) => {
+      if (only.sent.length === 1) {
+        endFirst = () => emit({ runId: RUN.one, eventType: "done", message: "Started." });
+        return { runId: RUN.one };
+      }
+      setImmediate(() => emit({ runId: RUN.two, eventType: "done", message: "Not yet." }));
+      return { runId: RUN.two };
+    },
+    timing: { recallAfterMs: [20, 40] },
+  });
+  const firstTurn = only.gateway.handleSlackMessage(inIssue(first, "start the report"), "TTEST");
+  await until(() => only.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void only.gateway
+    .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
+    .catch(() => {});
+  await until(() => only.unsettled().length === 1, "the second message waits");
+  const internals = only.gateway as unknown as {
+    executePaperclipTurn(...args: unknown[]): Promise<void>;
+  };
+  const execute = internals.executePaperclipTurn.bind(only.gateway);
+  let failed = 0;
+  internals.executePaperclipTurn = async () => {
+    internals.executePaperclipTurn = execute;
+    failed++;
+    throw new Error("database is locked");
+  };
+  endFirst();
+  await firstTurn;
+
+  await until(
+    () => mentioning(only.sent, "is it ready?") === 1,
+    "the waiting message got its turn",
+  );
+  await until(() => only.turns().length === 2 && only.turns()[1]?.status === "done", "it ended");
+  assert.equal(failed, 1);
+  assert.deepEqual(only.unsettled(), []);
+});
+
+// ── What outlived the gateway's own limits ────────────────────────────────────────────────────
+// Every wait of the gateway has an end, so no turn and no held message should stay past its limit.
+// The status says when one does all the same: among `problems` for its first hour, so that the
+// watchdog loads the plugin again, which takes up everything on record, and as `stuck` after
+// that, which the watchdog only tells.
+
+/** Change the gateway's database as if time had passed. */
+function rewrite(dataDir: string, sql: string, ...values: number[]): void {
+  const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+  try {
+    db.prepare(sql).run(...values);
+  } finally {
+    db.close();
+  }
+}
+const secondsAgo = (minutes: number): number => Math.floor(Date.now() / 1000) - minutes * 60;
+const OUTLIVED = "outlived the gateway's own time limits";
+
+test("a turn that outlived its limit is a problem, and a worker that starts takes it up", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  w.add("CISSUE", { name: "leon-702" });
+  const before = worker(t, {
+    now: Date.now,
+    dataDir,
+    apiKey: "board-key",
+    send: neverAnswers(w.runs, RUN.one),
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(ts(Date.now() - MINUTE), "when is it due?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the turn runs");
+  assert.deepEqual(before.gateway.status().problems, []);
+  assert.equal(before.gateway.status().stuck, null);
+
+  // A turn holds its conversation for 45 minutes, and 30 more while Paperclip cannot be asked.
+  rewrite(dataDir, "UPDATE active_turns SET updated_at = ?", secondsAgo(85));
+  assert.deepEqual(before.gateway.status().problems, []);
+  rewrite(dataDir, "UPDATE active_turns SET updated_at = ?", secondsAgo(95));
+  assert.deepEqual(before.gateway.status().problems, [`1 turn has ${OUTLIVED}; reload the plugin`]);
+  assert.equal(before.gateway.status().healthy, false);
+  assert.equal(before.gateway.status().stuck, null);
+  // Loading it again for an hour did not help: it is told, and the plugin is left alone.
+  rewrite(dataDir, "UPDATE active_turns SET updated_at = ?", secondsAgo(200));
+  assert.deepEqual(before.gateway.status().problems, []);
+  assert.equal(before.gateway.status().stuck, `1 turn has ${OUTLIVED} for more than an hour`);
+
+  rewrite(dataDir, "UPDATE active_turns SET updated_at = ?", secondsAgo(95));
+  before.kill();
+  w.runs.set(RUN.one, {
+    id: RUN.one,
+    status: "succeeded",
+    resultJson: { summary: "It is due Sunday." },
+  });
+  const after = worker(t, {
+    now: Date.now,
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      throw new Error("nothing should be sent again");
+    },
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker delivered its reply");
+  assert.deepEqual(w.taken, [["CISSUE", "It is due Sunday."]]);
+  assert.deepEqual(after.gateway.status().problems, []);
+  assert.equal(after.gateway.status().stuck, null);
+});
+
+test("a turn that was not looked at when its time came is a problem", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  w.add("CISSUE", { name: "leon-702" });
+  const only = worker(t, {
+    now: Date.now,
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  w.state.refuse = refusing("internal_error");
+  await only.gateway.handleSlackMessage(inIssue(ts(Date.now() - MINUTE), "when?"), "TTEST");
+  assert.deepEqual(
+    only.turns().map((turn) => turn.status),
+    ["delivering"],
+  );
+  // The reply is posted again when its time comes, which is no problem of the gateway's.
+  assert.deepEqual(only.gateway.status().problems, []);
+  // Nothing looked at it for 20 minutes after that time, which the timer that does so never allows.
+  rewrite(dataDir, "UPDATE active_turns SET next_check_at = ?", secondsAgo(20));
+  assert.deepEqual(only.gateway.status().problems, [`1 turn has ${OUTLIVED}; reload the plugin`]);
+  // Without Paperclip's API a running turn has no limit to outlive.
+  rewrite(dataDir, "UPDATE active_turns SET status = 'running', updated_at = ?", secondsAgo(300));
+  assert.equal(only.gateway.status().stuck, `1 turn has ${OUTLIVED} for more than an hour`);
+  const without = worker(t, { now: Date.now, dataDir, send: answers(w.runs, RUN.two, "unused") });
+  assert.equal(without.gateway.status().stuck, null);
+  assert.deepEqual(without.gateway.status().problems, []);
+});
+
+test("a held message that outlived its limit is a problem, and a worker that starts takes it up", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const [first, second] = [3, 2].map((minutes) => ts(Date.now() - minutes * MINUTE));
+  assert.ok(first && second);
+  w.add("CISSUE", { name: "leon-702" });
+  const before = worker(t, { now: Date.now, dataDir, send: neverAnswers(w.runs, RUN.one) });
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "start the report"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void before.gateway
+    .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 1, "the second message waits");
+
+  // A message that waits for the turns ahead of it may do so for six hours.
+  rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(6 * 60 + 5));
+  assert.deepEqual(before.gateway.status().problems, []);
+  rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(6 * 60 + 20));
+  assert.deepEqual(before.gateway.status().problems, [
+    `1 held message has ${OUTLIVED}; reload the plugin`,
+  ]);
+  before.kill();
+
+  // One nobody has in hand is handled again by each read of the history, and listed for the
+  // owner at two hours: past two and a half it has outlived that.
+  const after = worker(t, { now: Date.now, dataDir, send: answers(w.runs, RUN.two, "Not yet.") });
+  rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(160));
+  assert.deepEqual(after.gateway.status().problems, []);
+  rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(170));
+  assert.deepEqual(after.gateway.status().problems, [
+    `1 held message has ${OUTLIVED}; reload the plugin`,
+  ]);
+  rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(300));
+  assert.deepEqual(after.gateway.status().problems, []);
+  assert.equal(
+    after.gateway.status().stuck,
+    `1 held message has ${OUTLIVED} for more than an hour`,
+  );
+
+  after.gateway.start();
+  await after.catchUp(Date.now());
+  await until(
+    () => mentioning(after.sent, "is it ready?") === 1,
+    "the next worker gave the held message its turn",
+  );
+  await after.gateway.settled();
+  assert.deepEqual(after.unsettled(), []);
+  assert.deepEqual(after.gateway.status().problems, []);
+  assert.equal(after.gateway.status().stuck, null);
+});
+
+test("the status says when Slack's history has not been read for more than an hour", async (t) => {
+  const w = world(t);
+  const only = worker(t, {
+    now: Date.now,
+    dataDir: sharedDir(t),
+    send: answers(w.runs, RUN.one, "unused"),
+  });
+  const internals = only.gateway as unknown as {
+    catchUpTimer: ReturnType<typeof setInterval> | null;
+    socket: Record<string, unknown> | null;
+    startedAt: number;
+    lastCatchUpReadAt: number;
+  };
+  // As with Socket Mode on: the half-hourly read is under way and the socket is connected.
+  const socket = { connected: true, disconnectedSince: 0, start() {}, stop() {} };
+  internals.socket = socket;
+  internals.catchUpTimer = setInterval(() => {}, HOUR);
+  t.after(() => clearInterval(internals.catchUpTimer ?? undefined));
+  assert.equal(only.gateway.status().stuck, null);
+
+  // Two of its half hours and a quarter have passed since the worker started without one read.
+  internals.startedAt = Date.now() - 80 * MINUTE;
+  assert.match(
+    String(only.gateway.status().stuck),
+    /^Slack's history has not been read for missed messages since \d{4}-\d\d-\d\dT[\d:.]+Z$/,
+  );
+  // Loading the plugin again does not make Slack answer, so it is not among the problems.
+  assert.deepEqual(only.gateway.status().problems, []);
+
+  await only.catchUp(Date.now());
+  assert.equal(only.gateway.status().stuck, null);
+
+  // A read that keeps failing says why.
+  internals.lastCatchUpReadAt = Date.now() - 80 * MINUTE;
+  only.gateway.slack.authTest = async () => {
+    throw new Error("Slack auth.test failed: ratelimited");
+  };
+  await only.catchUp(Date.now());
+  assert.match(
+    String(only.gateway.status().stuck),
+    /^Slack's history has not been read for missed messages since .+Z \(Slack auth\.test failed: ratelimited\)$/,
+  );
+  // While the socket is down, that is the problem, and it is said once.
+  socket.connected = false;
+  assert.equal(only.gateway.status().stuck, null);
+});
+
+// ── An answer that pings the owner, posted as the worker ended ────────────────────────────────
+// An answer that mentions the owner goes out as a channel message from the Task Progress hook,
+// not from the gateway. A worker that ended with that post under way left the next one to post
+// it again, and the owner was pinged twice. The hook asks Slack first now, as the gateway does.
+
+async function endedWhilePinging(t: TestContext, slackHasIt: boolean) {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const answer = `<@${OWNER}> It is due Sunday.`;
+  w.add("CISSUE", { name: "leon-711-classes" });
+  const services: MuseService[] = [];
+  t.after(() => {
+    for (const service of services) service.stop();
+  });
+  // As worker.ts wires them.
+  const hooks = (gateway: () => SlackGateway): SlackGatewayHooks => {
+    let made: MuseService | undefined;
+    const muse = (): MuseService => {
+      if (!made) {
+        made = new MuseService({
+          config: config(dataDir),
+          slack: gateway().slack,
+          getActiveTurn: () => undefined,
+          log: () => undefined,
+        });
+        services.push(made);
+      }
+      return made;
+    };
+    return {
+      onStartTaskThread: (turn) => muse().onStartTaskThread(turn),
+      onTaskTurnFinished: (turn, finalText, opts) =>
+        muse().onTaskTurnFinished(turn, finalText, opts),
+      onTaskTurnNotice: (turn, notice) => muse().onTaskTurnNotice(turn, notice),
+    };
+  };
+  let finish = () => {};
+  const before = worker(t, {
+    now: Date.now,
+    dataDir,
+    apiKey: "board-key",
+    send: async ({ emit }) => {
+      finish = () => {
+        w.runs.set(RUN.one, { id: RUN.one, status: "succeeded", resultJson: { summary: answer } });
+        emit({ runId: RUN.one, eventType: "done", message: answer });
+      };
+      w.runs.set(RUN.one, { id: RUN.one, status: "running" });
+      return { runId: RUN.one };
+    },
+    hooks,
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(ts(Date.now() - MINUTE), "when is it due?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the turn runs");
+  // The card is open. The answer's own post gets no word back from Slack.
+  w.hangOn("chat.postMessage");
+  finish();
+  await until(() => before.turns()[0]?.status === "delivering", "the reply is on record");
+  await until(() => w.posts().includes(answer), "its post is under way");
+  before.kill();
+  w.state.hanging = "";
+  if (slackHasIt) {
+    // Slack had taken the post all the same.
+    w.add("CISSUE", { name: "leon-711-classes" }, [
+      { ts: String(Date.now() / 1000 + 5), user: "UBOT", text: answer },
+    ]);
+  }
+
+  const after = worker(t, {
+    now: Date.now,
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      throw new Error("nothing should be sent again");
+    },
+    hooks,
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker settled the turn");
+  return {
+    postedByTheNextWorker: w.posts().filter((text) => text === answer).length - 1,
+    card: ((text: unknown) => (typeof text === "string" ? text : ""))(
+      w.calls.findLast((call) => call.method === "chat.update")?.body.text,
+    ),
+  };
+}
+
+test("an answer that pings the owner, posted as the worker ended, is not posted again when Slack has it", async (t) => {
+  const { postedByTheNextWorker, card } = await endedWhilePinging(t, true);
+  assert.equal(postedByTheNextWorker, 0);
+  // The card points to the message Slack has.
+  assert.ok(card && !card.includes("Thinking…"), `the card says: ${card}`);
+});
+
+test("an answer that pings the owner, posted as the worker ended, is posted when Slack does not have it", async (t) => {
+  const { postedByTheNextWorker, card } = await endedWhilePinging(t, false);
+  assert.equal(postedByTheNextWorker, 1);
+  assert.ok(card && !card.includes("Thinking…"), `the card says: ${card}`);
 });
 
 // ── What held: random sequences ───────────────────────────────────────────────────────────────
