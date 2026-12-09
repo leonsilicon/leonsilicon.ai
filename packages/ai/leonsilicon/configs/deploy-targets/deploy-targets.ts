@@ -2,8 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * A deployable Cloudflare Worker: an app with a `deploy:<app>` task and a `cloudflare.config.ts` (cf), or
- * a `wrangler.jsonc` for the Workers still deployed with Wrangler.
+ * A deployable Cloudflare Worker: an app with a `deploy:<app>` task and a `cloudflare.config.ts` (cf).
  */
 export interface WorkerApp {
   app: string;
@@ -95,11 +94,7 @@ export function readWorkspace(root: string): Workspace {
     }
   }
   const workers = [...appDeps.keys()]
-    .filter((dir) =>
-      ["cloudflare.config.ts", "wrangler.jsonc"].some((config) =>
-        existsSync(join(root, dir, config)),
-      ),
-    )
+    .filter((dir) => existsSync(join(root, dir, "cloudflare.config.ts")))
     .map((dir) => ({ app: dir.slice("apps/".length), dir }))
     .sort((a, b) => a.app.localeCompare(b.app));
   return { workers, dirs, deps, appDeps, siteDeps };

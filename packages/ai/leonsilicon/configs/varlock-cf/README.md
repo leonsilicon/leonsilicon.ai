@@ -7,6 +7,7 @@ Run it from the Worker's directory, whose `package.json` sets the varlock filter
 ```sh
 _varlock-cf deploy            # what each deploy:<app> task in the root vite.config.ts runs
 _varlock-cf deploy --dry-run  # builds and checks every binding, secrets included, without uploading
+_varlock-cf deploy --mode bootstrap  # passes cf's --mode, which cloudflare.config.ts and the build see
 ```
 
 1. `varlock load` resolves the app's items. As with `varlock-wrangler`, sensitive items become secrets and the rest vars.
@@ -15,4 +16,4 @@ _varlock-cf deploy --dry-run  # builds and checks every binding, secrets include
 
 Outside a `_varlock-cf` run (`cf build`, `cf dev`, `cf deploy --dry-run` in CI), `varlockBindings()` is empty, so those see only the Worker's own bindings. Unlike `varlock-wrangler`, it does not upload `__VARLOCK_ENV` (no Worker reads it), and a secret removed from `.env.schema` is not deleted from the Worker: delete it with `vpx cf workers secrets delete <NAME> --worker <worker>`.
 
-Public API: `varlockBindings(env?)`, `varlockItems(env?)`, `splitItems(config)`, `deploy({ cwd, dryRun })`, `VARLOCK_CF_ENV`.
+Public API: `varlockBindings(env?)`, `varlockItems(env?)`, `splitItems(config)`, `deploy({ cwd, dryRun, mode })`, `VARLOCK_CF_ENV`.

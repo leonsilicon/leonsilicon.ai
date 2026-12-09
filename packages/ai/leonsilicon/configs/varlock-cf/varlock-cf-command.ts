@@ -16,10 +16,18 @@ export const varlockCfCommand = defineCommand({
       },
       args: {
         "dry-run": { type: "boolean", description: "Build and check without uploading" },
+        mode: {
+          type: "string",
+          description: "The mode `cloudflare.config.ts` is evaluated in, such as bootstrap",
+        },
       },
       async run({ args }) {
         try {
-          const code = await deploy({ cwd: process.cwd(), dryRun: Boolean(args["dry-run"]) });
+          const code = await deploy({
+            cwd: process.cwd(),
+            dryRun: Boolean(args["dry-run"]),
+            mode: args.mode,
+          });
           if (code !== 0) process.exitCode = code;
         } catch (error) {
           if (!(error instanceof VarlockLoadError)) throw error;

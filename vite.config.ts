@@ -53,10 +53,6 @@ export default defineConfig({
       // its tests compare against them byte for byte.
       "apps/beeperd/**/testdata/**",
       "apps/beeperd/**/tools.json",
-      // What pywrangler puts beside a Python Worker: its packages, its environment and its lock.
-      "**/python_modules/**",
-      "**/.venv-workers/**",
-      "**/pylock.toml",
     ],
   },
   test: {
@@ -66,20 +62,22 @@ export default defineConfig({
   run: {
     tasks: {
       "build:beeper-sites": { command: "vp build --config beeper-sites.vite.config.mjs" },
+      // Like deploy:slack-as-leon: _varlock-cf uploads each app's items. The first upload of each
+      // Worker is `_varlock-cf deploy --mode bootstrap` from its directory, by hand: the script and
+      // its SQLite classes without the services the three Workers bind to each other.
       "deploy:beeper-inbox": {
         cache: false,
         command:
-          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/beeper-inbox && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:beeper-to-slack": {
         cache: false,
-        command:
-          "tsc --noEmit && cd apps/beeper-to-slack && varlock-wrangler deploy -c wrangler.jsonc",
+        command: "tsc --noEmit && cd apps/beeper-to-slack && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:slack22grokbot": {
         cache: false,
         command:
-          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp run -w build:beeper-sites && cd apps/slack22grokbot && node_modules/.bin/_varlock-cf deploy",
       },
       test: {
         cache: false,
@@ -217,9 +215,9 @@ export default defineConfig({
       },
       "deploy:slack22linear": {
         cache: false,
-        // Like deploy:slack-as-leon: varlock-wrangler uploads the #slack22linear items.
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #slack22linear items.
         command:
-          "tsc --noEmit && vp build && cd apps/slack22linear && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/slack22linear && node_modules/.bin/_varlock-cf deploy",
       },
     },
   },

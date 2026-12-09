@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import {
   createFakeUpstreams,
   createWorkerdHarness,
@@ -12,8 +11,7 @@ import {
 import type { LinearMetadataStatus } from "#publisher";
 import { fakeMatrix } from "./fake-matrix.ts";
 import { dataPath, goSnapshot } from "./fixture.ts";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 
 async function awaitStatus(
   instance: WorkerdInstance,
@@ -58,7 +56,7 @@ test(
       await harness.close();
       await server.close();
     });
-    const options = { configs: [config], vars: { FAKE_ORIGIN: server.origin } };
+    const options = { workers: [config], vars: { FAKE_ORIGIN: server.origin } };
 
     const first = await harness.start(options);
     assert.equal((await first.fetch(`${first.origin}/enable`, { method: "POST" })).status, 200);

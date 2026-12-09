@@ -178,7 +178,7 @@ export interface LocalHttpServer {
   close(): Promise<void>;
 }
 
-/** Turns in-process fakes into real loopback endpoints for Wrangler. */
+/** Turns in-process fakes into real loopback endpoints for the Workers under test. */
 export async function listenLocal(handler: FakeHandler): Promise<LocalHttpServer> {
   let origin = "";
   const server = createServer((req, res) => {

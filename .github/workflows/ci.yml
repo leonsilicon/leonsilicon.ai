@@ -40,23 +40,22 @@ jobs:
             --rootdir=. --import-mode=importlib apps/paperclip-plugin-leon/__tests__/test_museweb.py
       - run: vp build
       - run: vpr -w build:beeper-sites
-      # The Workers held for the Beeper rollout are still deployed with Wrangler.
-      - name: Bundle the Beeper bootstrap and connected Worker configs offline
-        run: |
-          for app in beeper-inbox beeper-to-slack slack22grokbot; do
-            node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.bootstrap.jsonc" || exit
-          done
-          for app in beeper-inbox beeper-to-slack slack22grokbot slack22linear; do
-            node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.jsonc" || exit
-          done
-      # Every other Worker: cf builds it through Vite+ and checks its bindings, without credentials.
-      # Its vars and secrets come from Infisical only at deploy time, so they aren't checked here.
-      - name: Build and check the cf Workers offline
+      # Every Worker: cf builds it through Vite+ and checks its bindings, without credentials. Its
+      # vars and secrets come from Infisical only at deploy time, so they aren't checked here.
+      - name: Build and check the Workers offline
         env:
           CF_SEND_TELEMETRY: "false"
         run: |
           for config in apps/*/cloudflare.config.ts; do
             (cd "$(dirname "$config")" && node_modules/.bin/cf deploy --dry-run) || exit
+          done
+      # The first upload of each Beeper Worker, without the services they bind to each other.
+      - name: Build and check the Beeper bootstrap uploads offline
+        env:
+          CF_SEND_TELEMETRY: "false"
+        run: |
+          for app in beeper-inbox beeper-to-slack slack22grokbot; do
+            (cd "apps/$app" && node_modules/.bin/cf deploy --dry-run --mode bootstrap) || exit
           done
 
   # Pushes to main deploy the Cloudflare Workers they changed, once the checks above pass.

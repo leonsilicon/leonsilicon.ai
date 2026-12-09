@@ -90,19 +90,14 @@ test("one host can't reach another host's pages", async () => {
 });
 
 test("every Worker Custom Domain has a page in www/", () => {
-  // `worker.domains` in a cf config; `custom_domain` routes in the Wrangler configs still in use.
-  const configs = globSync("apps/*/{cloudflare.config.ts,wrangler.jsonc}", { cwd: root });
+  // `worker.domains` in each app's cf config.
+  const configs = globSync("apps/*/cloudflare.config.ts", { cwd: root });
   assert.ok(configs.length > 0);
-  const hosts = configs.flatMap((config) => {
-    const source = readFileSync(`${root}/${config}`, "utf8");
-    if (config.endsWith(".ts"))
-      return [...source.matchAll(/\bdomains:\s*\[([^\]]*)\]/g)].flatMap((list) =>
-        [...list[1]!.matchAll(/"([^"]+)"/g)].map((match) => match[1]!),
-      );
-    return [...source.matchAll(/"pattern":\s*"([^"]+)",\s*"custom_domain":\s*true/g)].map(
-      (match) => match[1]!,
-    );
-  });
+  const hosts = configs.flatMap((config) =>
+    [...readFileSync(`${root}/${config}`, "utf8").matchAll(/\bdomains:\s*\[([^\]]*)\]/g)].flatMap(
+      (list) => [...list[1]!.matchAll(/"([^"]+)"/g)].map((match) => match[1]!),
+    ),
+  );
   assert.ok(hosts.length > 0);
   for (const host of hosts) {
     const file = `www${sitePath(host)}index.html`;

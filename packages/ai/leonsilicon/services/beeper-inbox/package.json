@@ -29,6 +29,7 @@
   "devDependencies": {
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
     "@-/ai.leonsilicon.testing.matrix-homeserver": "workspace:*",
-    "@cloudflare/workers-types": "catalog:"
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:"
   }
 }

@@ -62,6 +62,8 @@ export interface DeployOptions {
   cwd: string;
   /** Build and check everything, secrets included, without uploading. */
   dryRun: boolean;
+  /** cf's `--mode`, which `cloudflare.config.ts` and the Vite build see. cf's default if omitted. */
+  mode?: string;
 }
 
 /**
@@ -70,7 +72,7 @@ export interface DeployOptions {
  * `--secrets-file`, a file only this user can read that is removed when cf exits. Returns cf's exit
  * code.
  */
-export async function deploy({ cwd, dryRun }: DeployOptions): Promise<number> {
+export async function deploy({ cwd, dryRun, mode }: DeployOptions): Promise<number> {
   const cf = join(cwd, "node_modules", ".bin", "cf");
   if (!existsSync(cf)) throw new Error(`${cwd} has no cf: add it to the Worker's devDependencies`);
   const { vars, secrets } = loadItems(cwd);
@@ -82,7 +84,13 @@ export async function deploy({ cwd, dryRun }: DeployOptions): Promise<number> {
   try {
     const secretsFile = join(dir, "secrets.json");
     await writeFile(secretsFile, JSON.stringify(secrets), { mode: 0o600 });
-    const args = ["deploy", "--secrets-file", secretsFile, ...(dryRun ? ["--dry-run"] : [])];
+    const args = [
+      "deploy",
+      "--secrets-file",
+      secretsFile,
+      ...(mode ? ["--mode", mode] : []),
+      ...(dryRun ? ["--dry-run"] : []),
+    ];
     return await new Promise<number>((resolve, reject) => {
       const child = spawn(cf, args, {
         cwd,

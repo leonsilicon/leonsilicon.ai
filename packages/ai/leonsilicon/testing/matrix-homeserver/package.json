@@ -20,6 +20,7 @@
     "@-/ai.leonsilicon.services.beeper-matrix": "workspace:*"
   },
   "devDependencies": {
-    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*"
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "cf": "catalog:"
   }
 }

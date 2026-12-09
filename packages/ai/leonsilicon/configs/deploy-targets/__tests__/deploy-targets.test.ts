@@ -3,13 +3,13 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parseEnv } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { affectedWorkers, connectedBeeperApps, readWorkspace } from "#deploy-targets";
 
 const root = fileURLToPath(new URL("../../../../../../", import.meta.url));
 const workspace = readWorkspace(root);
 
-test("the Workers are the apps with a cf or Wrangler config, each with a deploy task", () => {
+test("the Workers are the apps with a cf config, each with a deploy task", () => {
   const apps = workspace.workers.map((worker) => worker.app);
   assert.deepEqual(apps, [
     "autolinear",
@@ -198,30 +198,37 @@ test("CI holds connected Workers until bootstrap and the Slack receiver through 
   assert.deepEqual(JSON.parse(plan(["--all"], "enabled", "enabled").stdout), all);
 });
 
-interface WranglerProfile {
+interface Binding {
+  type: string;
+  worker?: string;
+  exportName?: string;
+}
+
+/** The parts of a Worker in `cloudflare.config.ts` the first uploads depend on. */
+interface Profile {
   name: string;
-  main: string;
-  workers_dev: boolean;
-  preview_urls: boolean;
+  entrypoint: string;
+  workersDev?: boolean;
+  previewUrls?: boolean;
+  domains?: unknown;
   routes?: unknown;
   triggers?: unknown;
   assets?: unknown;
-  services?: { service: string; entrypoint?: string }[];
-  queues?: unknown;
-  vars?: unknown;
-  secrets?: unknown;
-  durable_objects: unknown;
-  migrations: unknown;
+  exports?: unknown;
+  env?: Record<string, Binding>;
 }
 
-const profile = (app: string, bootstrap = false): WranglerProfile =>
-  JSON.parse(
-    readFileSync(`${root}apps/${app}/wrangler${bootstrap ? ".bootstrap" : ""}.jsonc`, "utf8")
-      .replace(/^\s*\/\/[^\n]*/gm, "")
-      .replace(/,\s*([}\]])/g, "$1"),
-  ) as WranglerProfile;
+/** The app's Worker as `cf deploy --mode <mode>` sees it. */
+async function profile(app: string, mode = "production"): Promise<Profile> {
+  const context = { mode, isPreview: false };
+  const { default: config } = await import(
+    new URL(`apps/${app}/cloudflare.config.ts`, pathToFileURL(root)).href
+  );
+  const project = await (typeof config === "function" ? config(context) : config);
+  return typeof project.worker === "function" ? project.worker(context) : project.worker;
+}
 
-test("first uploads register real entrypoints and migrations without external dependencies", () => {
+test("first uploads register real entrypoints and SQLite classes without external dependencies", async () => {
   const available = new Map([
     ["slack-as-leon", "slack-as-leon"],
     ["grok-bot-roster", "grok-bot-roster"],
@@ -229,30 +236,43 @@ test("first uploads register real entrypoints and migrations without external de
   ]);
   const bootstrap = ["beeper-inbox", "beeper-to-slack", "slack22grokbot"];
   for (const app of bootstrap) {
-    const inert = profile(app, true);
-    const connected = profile(app);
-    for (const key of ["name", "main", "durable_objects", "migrations"] as const)
+    const inert = await profile(app, "bootstrap");
+    const connected = await profile(app);
+    for (const key of ["name", "entrypoint", "exports"] as const)
       assert.deepEqual(inert[key], connected[key], `${app} ${key}`);
-    assert.equal(inert.workers_dev, false);
-    assert.equal(inert.preview_urls, false);
-    assert.deepEqual(inert.triggers, { crons: [] }, app);
-    for (const key of ["routes", "assets", "services", "queues", "vars", "secrets"] as const)
+    assert.equal(inert.workersDev, false);
+    assert.equal(inert.previewUrls, false);
+    assert.deepEqual(inert.triggers, [], app);
+    for (const key of ["domains", "routes", "assets"] as const)
       assert.equal(inert[key], undefined, `${app} ${key}`);
+    // Only the Worker's own Durable Objects, bound as the connected upload binds them.
+    for (const [name, binding] of Object.entries(inert.env ?? {})) {
+      assert.deepEqual(
+        binding,
+        { type: "durable-object", worker: inert.name, exportName: binding.exportName },
+        `${app} ${name}`,
+      );
+      assert.deepEqual(connected.env?.[name], binding, `${app} ${name}`);
+    }
     available.set(inert.name, app);
   }
   for (const app of connectedBeeperApps)
-    for (const service of profile(app).services ?? []) {
-      const target = available.get(service.service);
-      assert.ok(target, `${app} binds unavailable ${service.service}`);
-      if (service.entrypoint) {
-        const { main } = profile(target, bootstrap.includes(target));
-        const source = readFileSync(`${root}apps/${target}/${main}`, "utf8");
+    for (const binding of Object.values((await profile(app)).env ?? {})) {
+      if (binding.type !== "worker" || !binding.worker) continue;
+      const target = available.get(binding.worker);
+      assert.ok(target, `${app} binds unavailable ${binding.worker}`);
+      if (binding.exportName) {
+        const { entrypoint } = await profile(
+          target,
+          bootstrap.includes(target) ? "bootstrap" : undefined,
+        );
+        const source = readFileSync(`${root}apps/${target}/${entrypoint}`, "utf8");
         assert.match(
           source,
           new RegExp(
-            `export\\s+(?:class\\s+${service.entrypoint}\\b|\\{[^}]*\\b${service.entrypoint}\\b)`,
+            `export\\s+(?:class\\s+${binding.exportName}\\b|\\{[^}]*\\b${binding.exportName}\\b)`,
           ),
-          `${app} binds unregistered ${service.service}.${service.entrypoint}`,
+          `${app} binds unregistered ${binding.worker}.${binding.exportName}`,
         );
       }
     }

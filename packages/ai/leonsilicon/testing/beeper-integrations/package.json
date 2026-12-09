@@ -7,15 +7,17 @@
     "#fake-http": "./fake-http.ts",
     "#fixtures": "./fixtures.ts",
     "#upstreams": "./upstreams.ts",
-    "#workerd": "./workerd.ts"
+    "#workerd": "./workerd.ts",
+    "#workerd-server": "./workerd-server.ts"
   },
   "exports": {
     ".": "./+.ts"
   },
   "dependencies": {
-    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*"
-  },
-  "devDependencies": {
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@cloudflare/vite-plugin": "catalog:",
+    "cf": "catalog:",
+    "vite": "catalog:",
     "vite-plus": "catalog:"
   }
 }

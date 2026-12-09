@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout } from "node:timers/promises";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { JournalEntry } from "@-/ai.leonsilicon.services.beeper-contracts";
 import {
   createFakeUpstreams,
@@ -20,8 +19,7 @@ import {
   type SlackCall,
   // oxlint-disable-next-line flatcap/no-workspace-import-bypass -- Use the real Slack Puppet public entrypoint in this cross-Worker fixture without introducing a production dependency.
 } from "../../../packages/ai/leonsilicon/services/slack-as-leon/+server.ts";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 const room = "!parent:matrix.test";
 const taskRoom = "!task:matrix.test";
 
@@ -203,7 +201,7 @@ test(
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
     const options = {
-      configs: [config],
+      workers: [config],
       vars: { FAKE_ORIGIN: listener.origin },
       readyTimeoutMs: 40_000,
     };

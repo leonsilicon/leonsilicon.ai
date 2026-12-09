@@ -23,9 +23,14 @@
     "@-/ai.leonsilicon.services.x2slack": "workspace:*"
   },
   "devDependencies": {
+    "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
     "@-/ai.leonsilicon.services.waker": "workspace:*",
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
-    "@cloudflare/workers-types": "catalog:"
+    "@cloudflare/vite-plugin": "catalog:",
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
   "varlock": {
     "loadPath": "../../",

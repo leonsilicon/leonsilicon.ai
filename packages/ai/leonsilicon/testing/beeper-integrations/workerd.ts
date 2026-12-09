@@ -1,18 +1,28 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout } from "node:timers/promises";
+import type { CloudflareConfig, ConfigContext, WorkerConfig } from "cf/config";
 import { listenLocal, offlineFetch } from "#fake-http";
+import { WORKERD_SERVER_OPTIONS, type WorkerdServerOptions } from "#workerd-server";
 
 const workspace = fileURLToPath(new URL("../../../../../", import.meta.url));
-const testState = resolve(workspace, ".wrangler", "beeper-tests");
+const testState = resolve(workspace, ".cloudflare", "beeper-tests");
+const serverScript = fileURLToPath(new URL("workerd-server.ts", import.meta.url));
 
 export interface WorkerdOptions {
-  configs: readonly string[];
+  /**
+   * cf Worker configs (`defineWorker` from `cf/config`) with absolute entrypoints. The first serves
+   * `origin`; the others run beside it, reachable through service and Durable Object bindings by name.
+   */
+  workers: readonly WorkerConfig[];
+  /** Text bindings added to the first Worker, over any of its own. */
   vars?: Readonly<Record<string, string>>;
   healthPath?: string;
   readyTimeoutMs?: number;
+  /** A fixed DevTools inspector port, for heap sampling. None by default. */
+  inspectorPort?: number;
 }
 
 export interface WorkerdInstance {
@@ -28,6 +38,49 @@ export interface WorkerdHarness {
   close(): Promise<void>;
 }
 
+/**
+ * The Worker an app's `cloudflare.config.ts` declares in `mode`, as `cf build --mode` would see it,
+ * with its entrypoint made absolute for the harness. `config` is relative to the workspace.
+ */
+export async function loadWorker(config: string, mode: string): Promise<WorkerConfig> {
+  const path = resolve(workspace, config);
+  const module = (await import(pathToFileURL(path).href)) as {
+    default:
+      | CloudflareConfig
+      | Promise<CloudflareConfig>
+      | ((context: ConfigContext) => CloudflareConfig | Promise<CloudflareConfig>);
+  };
+  const context: ConfigContext = { mode, isPreview: false };
+  const loaded = module.default;
+  const project = await (typeof loaded === "function" ? loaded(context) : loaded);
+  // `worker` may itself be a function of the context, or a promise.
+  const input = project.worker as
+    | WorkerConfig
+    | Promise<WorkerConfig>
+    | ((context: ConfigContext) => WorkerConfig | Promise<WorkerConfig>)
+    | undefined;
+  const worker = await (typeof input === "function" ? input(context) : input);
+  if (!worker) throw new Error(`${config} declares no Worker`);
+  if (typeof worker.entrypoint !== "string") throw new Error(`${config} has no entrypoint file`);
+  return { ...worker, entrypoint: resolve(dirname(path), worker.entrypoint) };
+}
+
+/**
+ * A free loopback port for `inspectorPort`, and the DevTools address of `worker`'s isolate on it,
+ * for heap sampling over the Chrome DevTools Protocol.
+ */
+export async function reserveInspector(worker: Pick<WorkerConfig, "name">) {
+  const probe = await listenLocal(() => new Response(null, { status: 204 }));
+  const { port } = new URL(probe.origin);
+  await probe.close();
+  return { port: Number(port), url: new URL(`/${worker.name}`, probe.origin) };
+}
+
+/**
+ * Runs Workers locally in workerd through the Cloudflare Vite plugin, as `cf dev` does, with no live
+ * credentials. Each start is a process of its own (`workerd-server.ts`) with a private home and dev
+ * registry, so two harnesses running Workers of the same name never reach each other.
+ */
 export async function createWorkerdHarness(): Promise<WorkerdHarness> {
   await mkdir(testState, { recursive: true });
   const state = await mkdtemp(resolve(testState, "workerd-"));
@@ -36,8 +89,14 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
   let starting = false;
 
   return {
-    async start({ configs, vars = {}, healthPath = "/healthz", readyTimeoutMs = 20_000 }) {
-      if (closed || running || starting || !configs.length)
+    async start({
+      workers,
+      vars = {},
+      healthPath = "/healthz",
+      readyTimeoutMs = 20_000,
+      inspectorPort,
+    }) {
+      if (closed || running || starting || !workers.length)
         throw new Error("workerd harness is busy or closed");
       starting = true;
       try {
@@ -45,36 +104,24 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
         const origin = probe.origin;
         const { port } = new URL(origin);
         await probe.close();
-        const profiles = await Promise.all(
-          configs.map((config) => readFile(resolve(workspace, config), "utf8")),
-        );
-        const inspector = profiles.some((config) => /["']inspector_port["']\s*:/.test(config))
-          ? []
-          : ["--inspector-port", "0"];
-        const args = [
-          "dev",
-          "--local",
-          "--ip",
-          "127.0.0.1",
-          "--port",
-          port,
-          ...inspector,
-          "--persist-to",
+        const options: WorkerdServerOptions = {
+          workers: [...workers],
+          vars: { ...vars },
+          port: Number(port),
           state,
-          "--show-interactive-dev-session",
-          "false",
-          ...configs.flatMap((config) => ["-c", resolve(workspace, config)]),
-          ...Object.entries(vars).flatMap(([key, value]) => ["--var", `${key}:${value}`]),
-        ];
-        const child = spawn(resolve(workspace, "node_modules/.bin/wrangler"), args, {
-          cwd: workspace,
+          inspectorPort,
+        };
+        const child = spawn(process.execPath, [serverScript], {
+          cwd: state,
           env: {
             PATH: process.env.PATH,
             HOME: state,
             XDG_CONFIG_HOME: state,
             XDG_CACHE_HOME: state,
-            WRANGLER_SEND_METRICS: "false",
+            CLOUDFLARE_DEV_REGISTRY_PATH: resolve(state, "registry"),
+            CF_SEND_TELEMETRY: "false",
             CI: "true",
+            [WORKERD_SERVER_OPTIONS]: JSON.stringify(options),
           },
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -87,7 +134,7 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
         const exited = new Promise<Error>((done) => {
           child.once("error", done);
           child.once("close", (code) =>
-            done(new Error(`local Wrangler exited (${code ?? "signal"})`)),
+            done(new Error(`local workerd server exited (${code ?? "signal"})`)),
           );
         });
         const guardedFetch = offlineFetch(new Map(), { loopbackOrigins: [origin] });
@@ -96,8 +143,9 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
           fetch: guardedFetch,
           diagnostics: () => output,
           async stop() {
+            // The server closes Vite and workerd on SIGTERM; SIGKILL only if that hangs.
             child.kill("SIGTERM");
-            const graceful = await Promise.race([exited, setTimeout(1_000, null, { ref: false })]);
+            const graceful = await Promise.race([exited, setTimeout(5_000, null, { ref: false })]);
             if (graceful === null) child.kill("SIGKILL");
             await exited;
             running = null;
@@ -109,9 +157,9 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
           while (Date.now() < deadline) {
             const health = await Promise.race([
               exited,
-              guardedFetch(new URL(healthPath, origin), { signal: AbortSignal.timeout(250) }).catch(
-                () => null,
-              ),
+              guardedFetch(new URL(healthPath, origin), {
+                signal: AbortSignal.timeout(1_000),
+              }).catch(() => null),
             ]);
             if (health instanceof Error) throw health;
             if (health) {
@@ -120,7 +168,7 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
             }
             await setTimeout(50);
           }
-          throw new Error("local Wrangler readiness deadline exceeded");
+          throw new Error("local workerd readiness deadline exceeded");
         } catch (error) {
           await instance.stop();
           throw new Error(`workerd failed to start\n${output}`, { cause: error });

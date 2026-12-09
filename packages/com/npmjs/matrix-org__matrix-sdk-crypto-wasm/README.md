@@ -1,6 +1,6 @@
 # @-/com.npmjs.matrix-org__matrix-sdk-crypto-wasm
 
-Initializes Matrix crypto-wasm 19.1.0 on demand in Workers. Wrangler imports the
+Initializes Matrix crypto-wasm 19.1.0 on demand in Workers. The Cloudflare Vite plugin imports the
 upstream `.wasm` file as a compiled module. The wrapper uses the generated bindings directly
 because the upstream entry points expect to fetch or read the binary, or import its exports
 through the WebAssembly ESM integration proposal.

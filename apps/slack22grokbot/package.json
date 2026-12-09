@@ -3,8 +3,7 @@
   "private": true,
   "type": "module",
   "imports": {
-    "#worker": "./worker.ts",
-    "#bindings": "./worker-configuration.d.ts"
+    "#worker": "./worker.ts"
   },
   "exports": {
     ".": "./+.ts"
@@ -17,8 +16,13 @@
     "@-/ai.leonsilicon.services.slack22grokbot": "workspace:*"
   },
   "devDependencies": {
+    "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
     "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
-    "@cloudflare/workers-types": "catalog:"
+    "@cloudflare/vite-plugin": "catalog:",
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
   "varlock": {
     "loadPath": "../../",

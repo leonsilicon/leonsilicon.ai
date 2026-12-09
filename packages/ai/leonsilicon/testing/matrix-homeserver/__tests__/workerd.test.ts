@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { matrixLimits } from "@-/ai.leonsilicon.services.beeper-matrix";
 import { createWorkerdHarness, listenLocal } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { createFakeHomeserver, type FakeHomeserver } from "#homeserver";
-
-const config = fileURLToPath(new URL("workerd.jsonc", import.meta.url));
+import config from "./workerd.config.ts";
 
 test(
   "local workerd captures a large split sync and streams a 50 MiB fixed-length media round trip",
@@ -44,7 +42,7 @@ test(
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
     const worker = await harness.start({
-      configs: [config],
+      workers: [config],
       vars: { MATRIX_TEST_ORIGIN: local.origin },
     });
     const sync = () => worker.fetch(worker.origin + "/sync");

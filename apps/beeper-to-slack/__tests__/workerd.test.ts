@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import {
   createFakeUpstreams,
   createWorkerdHarness,
@@ -11,10 +10,9 @@ import {
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { room, TestInbox } from "#test-feed-harness";
+import inboxWorker from "./workerd-inbox.config.ts";
+import feedsWorker from "./workerd.config.ts";
 
-const configs = ["workerd.jsonc", "workerd-inbox.jsonc"].map((name) =>
-  fileURLToPath(new URL(name, import.meta.url)),
-);
 const post = (request: Request) => new URL(request.url).pathname === "/api/chat.postMessage";
 
 async function until<T>(read: () => Promise<T>, check: (value: T) => boolean): Promise<T> {
@@ -86,7 +84,7 @@ test(
     });
     const start = () =>
       harness.start({
-        configs,
+        workers: [feedsWorker, inboxWorker],
         vars: { FIXTURE_ORIGIN: server.origin, SLACK_BOT_TOKEN: "fake", OPENAI_API_KEY: "fake" },
       });
     let instance = await start();

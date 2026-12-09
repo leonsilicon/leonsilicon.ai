@@ -17,7 +17,7 @@ node --test --test-name-pattern='profiles real account directory' packages/ai/le
 node --test apps/beeper-to-slack/__tests__/workerd.test.ts apps/slack22grokbot/__tests__/workerd.test.ts
 ```
 
-The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and temporary SQLite, Queue and R2 stores. Rehearse the clean-account bootstrap graph, signed events, deadlines, promotion and reverse comparison before the release. Check [the plan's live-only list](SERVERLESS.md#live-only-observations-ordered-by-risk) for operations requiring authorization and account-side readback.
+The fixtures run the Workers locally through the Cloudflare Vite plugin, with fake Matrix, Slack, Grok and Linear, and temporary SQLite, Queue and R2 stores. Rehearse the clean-account bootstrap graph, signed events, deadlines, promotion and reverse comparison before the release. Check [the plan's live-only list](SERVERLESS.md#live-only-observations-ordered-by-risk) for operations requiring authorization and account-side readback.
 
 ## Stage 2 merge and connect
 
@@ -26,23 +26,37 @@ The fixtures use local Wrangler, fake Matrix, Slack, Grok and Linear, and tempor
 3. Verify production's deploy token and the operator provisioning token have the required account grants. Provision the private attachments bucket, both queues and lifecycle rules. Verify the actual queue names, empty consumer inventories, and private bucket policy by account-side readback.
 
    ```sh
-   wrangler=node_modules/.bin/wrangler
-   "$wrangler" r2 bucket create beeper-attachments
-   "$wrangler" queues create beeper-journal-wake
-   "$wrangler" queues create beeper-journal-wake-dlq
-   "$wrangler" r2 bucket lifecycle add beeper-attachments staged inbox/staged/ --expire-days 1
-   "$wrangler" r2 bucket lifecycle add beeper-attachments verified inbox/verified/ --expire-days 7
-   "$wrangler" r2 bucket lifecycle add beeper-attachments abandon-multipart inbox/ --abort-multipart-days 1
-   "$wrangler" r2 bucket lifecycle list beeper-attachments
-   "$wrangler" queues list
+   # Set CLOUDFLARE_ACCOUNT_ID to the leonsilicon.ai account first when the cf login has several.
+   cf=node_modules/.bin/cf
+   "$cf" r2 buckets create --name beeper-attachments
+   "$cf" queues create --queue-name beeper-journal-wake
+   "$cf" queues create --queue-name beeper-journal-wake-dlq
+   # Replaces the bucket's whole rule set: expire staged after 1 day and verified after 7, and abort
+   # multipart uploads under inbox/ after 1.
+   "$cf" r2 buckets lifecycle replace beeper-attachments -f --rules '[
+     {"id": "staged", "enabled": true, "conditions": {"prefix": "inbox/staged/"},
+      "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}}},
+     {"id": "verified", "enabled": true, "conditions": {"prefix": "inbox/verified/"},
+      "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 604800}}},
+     {"id": "abandon-multipart", "enabled": true, "conditions": {"prefix": "inbox/"},
+      "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}
+   ]'
+   "$cf" r2 buckets lifecycle get beeper-attachments
+   "$cf" queues list
    ```
 
 4. Verify the three scripts registered by Stage 1 and the exact SQLite migrations. Record the working versions, routes, triggers and settings for `linear-slack-sync`, `slack-as-leon` and `grok-bot-roster`. Review the new scoped capabilities of Slack Puppet and the roster before adding new credentials. Leave `SLACK_RELAY_TEAM_ID` unset on `linear-slack-sync`. Keep `BEEPER_SLACK_INGRESS_RELEASE` absent. Set `BEEPER_CONNECTED_RELEASE=enabled` only for the authorized release and dispatch Deploy on `main` with `beeper-inbox,beeper-to-slack,slack22grokbot`. Review Varlock's credential mapping privately before uploading. Preserve the current inbox wrap key and pusher keys exactly, and verify the existing shadow device, generation and local receive cursor after the upload. Keep the shared read-only `LINEAR_ISSUE_METADATA_TOKEN` idle until the corresponding trial. Defer externally usable Slack, Decisions, Grok, box and agent output credentials to the corresponding authorized trials. Verify the three new version IDs, the inbox watchdog and pusher, and the original Slack-to-Linear version.
 5. If the connected release fails, clear `BEEPER_CONNECTED_RELEASE`. Cancel queued/running jobs for the new Workers, wait for terminal status and verify no upload is in progress. Restore the recorded Stage 1 shadow inbox profile and its identical credentials while the device still exists. Restore the inert feed and Grok profiles from Stage 1 and restore the prior Slack Puppet or roster version if needed. Confirm the recorded Slack-to-Linear version is active. Detach only the new Grok Custom Domain if attached. Inspect both queues and remove only the exact new inbox consumer if present.
 
    ```bash
-   "$wrangler" queues consumer remove beeper-journal-wake beeper-inbox
-   "$wrangler" queues consumer remove beeper-journal-wake-dlq beeper-inbox
+   # Deletes the queue's consumers that belong to the given script, by ID.
+   remove_consumer() {
+     "$cf" queues list | jq -r --arg queue "$1" --arg script "$2" '.[] | select(.queue_name == $queue)
+       | .queue_id as $id | .consumers[] | select(.script == $script) | "\(.consumer_id) \($id)"' |
+       while read -r consumer queue; do "$cf" queues consumers delete "$consumer" --queue-id "$queue" -f; done
+   }
+   remove_consumer beeper-journal-wake beeper-inbox
+   remove_consumer beeper-journal-wake-dlq beeper-inbox
    ```
 
    Verify the retained inbox domain, retention cron, account device, and mode, and read back the queue consumers and both inert scripts. Use [the shadow-only abort](#abort-a-shadow-only-attempt) if retiring the device. Keep retention running until its active store is verified empty.

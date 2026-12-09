@@ -23,6 +23,7 @@ import {
   listenLocal,
   type WorkerdInstance,
 } from "@-/ai.leonsilicon.testing.beeper-integrations";
+import { bindings, defineWorker, exports, triggers, type WorkerConfig } from "cf/config";
 import {
   createFakeHomeserver,
   type FakeHomeserver,
@@ -216,7 +217,7 @@ void test(
     const dir = await mkdtemp(join(tmpdir(), "beeper-grok-codex-"));
     try {
       const options = {
-        configs: await configs(local.origin, dir, {
+        workers: configs(local.origin, {
           [parent]: fakeBridgePin(matrix.session.userId, bridge, "grok"),
           [task]: fakeBridgePin(bridge, bridge, "grok"),
           [dot]: fakeBridgePin(matrix.session.userId, dotBridge, "chatgpt"),
@@ -478,11 +479,11 @@ void test(
     }
   },
 );
-const worker = (name: string, main: string) => ({
+const worker = (name: string, entrypoint: string) => ({
   name,
-  main,
-  compatibility_date: "2026-11-11",
-  compatibility_flags: ["nodejs_compat"],
+  entrypoint,
+  compatibilityDate: "2026-11-11",
+  compatibilityFlags: ["nodejs_compat"],
 });
 
 function migrationAdmin(
@@ -542,7 +543,7 @@ void test(
     const oldDevice = "OLD-FIXTURE-DEVICE";
     try {
       const options = {
-        configs: await configs(local.origin, dir, {}, true),
+        workers: configs(local.origin, {}, true),
         readyTimeoutMs: 50_000,
       };
       let runtime = await harness.start(options);
@@ -731,7 +732,7 @@ void test(
         { name: "instagram2slack", phase: "started" },
       ]);
       await runtime.stop();
-      options.configs = await configs(local.origin, dir, {}, "activation");
+      options.workers = configs(local.origin, {}, "activation");
       runtime = await harness.start(options);
       const abort = () =>
         json(runtime, `/admin/import/${dataset}/abort`, "POST", { expectedGeneration: generation });
@@ -754,7 +755,7 @@ void test(
         });
       await assert.rejects(activate(afterPromote.generation));
       await runtime.stop();
-      options.configs = await configs(local.origin, dir);
+      options.workers = configs(local.origin);
       const feedOnly = { ...options, vars: { BEEPER_INBOX_AGENT_WRITES: "0" } };
       runtime = await harness.start(feedOnly);
       const interruptedMode = await state();
@@ -947,16 +948,20 @@ void test(
     }
   },
 );
-const service = (binding: string, service: string, entrypoint?: string) => ({
-  binding,
-  service,
-  entrypoint,
-});
-const objects = (classes: Record<string, string>) => ({
-  durable_objects: {
-    bindings: Object.entries(classes).map(([name, class_name]) => ({ name, class_name })),
-  },
-  migrations: [{ tag: "v1", new_sqlite_classes: Object.values(classes) }],
+const service = (worker: string, exportName?: string) => bindings.worker({ worker, exportName });
+const text = (vars: Record<string, string>) =>
+  Object.fromEntries(Object.entries(vars).map(([key, value]) => [key, bindings.text(value)]));
+/** The Worker's SQLite Durable Object classes, by binding: their bindings and their exports. */
+const objects = (worker: string, classes: Record<string, string>) => ({
+  env: Object.fromEntries(
+    Object.entries(classes).map(([name, exportName]) => [
+      name,
+      bindings.durableObject({ worker, exportName }),
+    ]),
+  ),
+  exports: Object.fromEntries(
+    Object.values(classes).map((name) => [name, exports.durableObject({ storage: "sqlite" })]),
+  ),
 });
 
 const fakeBridgePin = (owner: string, bridge: string, network: string) => ({
@@ -1010,108 +1015,109 @@ async function completeTransfer(
   return generation + 1;
 }
 
-async function configs(
+function configs(
   origin: string,
-  dir: string,
   pins: JsonObject = {},
   fault: boolean | "activation" = false,
-) {
-  const inbox = {
+): WorkerConfig[] {
+  const inboxObjects = objects("beeper-inbox", {
+    ACCOUNT: "BeeperAccount",
+    CODEX: "CodexRelay",
+    LINEAR: "LinearMetadata",
+  });
+  const inbox = defineWorker({
     ...worker("beeper-inbox", app("./entry.ts")),
-    ...objects({ ACCOUNT: "BeeperAccount", CODEX: "CodexRelay", LINEAR: "LinearMetadata" }),
-    vars: {
-      BEEPER_MATRIX_ORIGIN: origin,
-      BEEPER_INBOX_BRIDGE_ROOMS: JSON.stringify(pins),
-      BEEPER_GROK_RESERVATIONS_PER_HOUR: "30",
-      BEEPER_INBOX_PUBLIC_ORIGIN: accountOrigin,
-      BEEPER_INBOX_ADMIN_TOKEN: adminToken,
-      BEEPER_INBOX_MCP_TOKEN: agentToken,
-      BEEPER_INBOX_AGENT_WRITES: "1",
-      BEEPER_CODEX_ROUTE_TOKEN: routeToken,
-      BEEPER_SLACK_TEAM_ID: ws,
-      SLACK_PUPPET_CODEX_READ_TOKEN: "offline-codex",
-      BEEPER_INBOX_PUSH_KEY: "offline-pusher",
-      BEEPER_INBOX_SESSION_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
-      BEEPER_SWEEP_MS: "1200",
-      LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
-      SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+    triggers: [triggers.queue({ name: "assembly-wakes", maxBatchTimeout: 1 })],
+    env: {
+      ...inboxObjects.env,
+      ...text({
+        BEEPER_MATRIX_ORIGIN: origin,
+        BEEPER_INBOX_BRIDGE_ROOMS: JSON.stringify(pins),
+        BEEPER_GROK_RESERVATIONS_PER_HOUR: "30",
+        BEEPER_INBOX_PUBLIC_ORIGIN: accountOrigin,
+        BEEPER_INBOX_ADMIN_TOKEN: adminToken,
+        BEEPER_INBOX_MCP_TOKEN: agentToken,
+        BEEPER_INBOX_AGENT_WRITES: "1",
+        BEEPER_CODEX_ROUTE_TOKEN: routeToken,
+        BEEPER_SLACK_TEAM_ID: ws,
+        SLACK_PUPPET_CODEX_READ_TOKEN: "offline-codex",
+        BEEPER_INBOX_PUSH_KEY: "offline-pusher",
+        BEEPER_INBOX_SESSION_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
+        BEEPER_SWEEP_MS: "1200",
+        LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
+        SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+      }),
+      BEEPER_ATTACHMENTS: bindings.r2({ name: "assembly-attachments" }),
+      BEEPER_JOURNAL_WAKE: bindings.queue({ name: "assembly-wakes" }),
+      BEEPER_TO_SLACK: service("beeper-to-slack", "FeedWakes"),
+      FEED_CONTROLS: service("beeper-to-slack", "FeedControls"),
+      SLACK22GROKBOT: service("slack22grokbot", "GrokJournalWakes"),
+      GROK_CONTROLS: service("slack22grokbot", "GrokControls"),
+      LINEAR_SNAPSHOT: service("assembly-fakes"),
+      SLACK_PUPPET: service("assembly-fakes"),
+      FIXTURE_PEERS: service("assembly-fakes", "FixturePeers"),
+      FIXTURE_GROK: service("slack22grokbot"),
+      FIXTURE_SLACK_WAKE: service("beeper-inbox", "BeeperSlackEvents"),
+      FIXTURE_FEED_READ: service("beeper-inbox", "BeeperFeedReader"),
+      FIXTURE_GROK_READ: service("beeper-inbox", "GrokInbox"),
     },
-    r2_buckets: [{ binding: "BEEPER_ATTACHMENTS", bucket_name: "assembly-attachments" }],
-    queues: {
-      producers: [{ binding: "BEEPER_JOURNAL_WAKE", queue: "assembly-wakes" }],
-      consumers: [{ queue: "assembly-wakes", max_batch_timeout: 1 }],
-    },
-    services: [
-      service("BEEPER_TO_SLACK", "beeper-to-slack", "FeedWakes"),
-      service("FEED_CONTROLS", "beeper-to-slack", "FeedControls"),
-      service("SLACK22GROKBOT", "slack22grokbot", "GrokJournalWakes"),
-      service("GROK_CONTROLS", "slack22grokbot", "GrokControls"),
-      service("LINEAR_SNAPSHOT", "assembly-fakes"),
-      service("SLACK_PUPPET", "assembly-fakes"),
-      service("FIXTURE_PEERS", "assembly-fakes", "FixturePeers"),
-      service("FIXTURE_GROK", "slack22grokbot"),
-      service("FIXTURE_SLACK_WAKE", "beeper-inbox", "BeeperSlackEvents"),
-      service("FIXTURE_FEED_READ", "beeper-inbox", "BeeperFeedReader"),
-      service("FIXTURE_GROK_READ", "beeper-inbox", "GrokInbox"),
-    ],
-  };
-  const feeds = {
+    exports: inboxObjects.exports,
+  });
+  const feedObjects = objects("beeper-to-slack", { SLACK_FEEDS: "SlackFeed" });
+  const feeds = defineWorker({
     ...worker("beeper-to-slack", app(fault ? "./feed-peer.ts" : "../../beeper-to-slack/worker.ts")),
-    ...objects({ SLACK_FEEDS: "SlackFeed" }),
-    vars: {
-      SLACK_BOT_TOKEN: "offline-slack",
-      OPENAI_API_KEY: "offline-decisions",
-      ...(fault === true ? { FIXTURE_FAIL_IMPORT: "1" } : {}),
-      ...(fault === "activation" ? { FIXTURE_DROP_ACTIVATION: "1" } : {}),
+    env: {
+      ...feedObjects.env,
+      ...text({
+        SLACK_BOT_TOKEN: "offline-slack",
+        OPENAI_API_KEY: "offline-decisions",
+        ...(fault === true ? { FIXTURE_FAIL_IMPORT: "1" } : {}),
+        ...(fault === "activation" ? { FIXTURE_DROP_ACTIVATION: "1" } : {}),
+      }),
+      BEEPER_INBOX: service("beeper-inbox", "BeeperFeedReader"),
+      FEED_UPSTREAM: service("assembly-fakes"),
     },
-    services: [
-      service("BEEPER_INBOX", "beeper-inbox", "BeeperFeedReader"),
-      service("FEED_UPSTREAM", "assembly-fakes"),
-    ],
-  };
-  const grok = {
+    exports: feedObjects.exports,
+  });
+  const grokObjects = objects("slack22grokbot", {
+    GROK_RELAY: "GrokRelay",
+    APPROVAL_STATE: "GrokApprovalStateObject",
+    GROK_BOX_STATE: "GrokBoxRepair",
+  });
+  const grok = defineWorker({
     ...worker("slack22grokbot", app("../../slack22grokbot/worker.ts")),
-    ...objects({
-      GROK_RELAY: "GrokRelay",
-      APPROVAL_STATE: "GrokApprovalStateObject",
-      GROK_BOX_STATE: "GrokBoxRepair",
-    }),
-    vars: {
-      SLACK22GROKBOT_TEAM_ID: ws,
-      SLACK_PUPPET_GROK_RELAY_TOKEN: "offline-slack",
-      GROK_ROSTER_RELAY_TOKEN: "offline-grok",
-      SLACK_AS_LEON_PUBLIC_ORIGIN: "https://slack.invalid",
-      GROK_BOT_ROSTER_PUBLIC_ORIGIN: "https://grok.invalid",
-      SLACK22GROKBOT_MCP_TOKEN: agentToken,
-      SLACK22GROKBOT_APP_ID: grokApp,
-      SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
-      SLACK22GROKBOT_WORKER_BOT_TOKEN: "offline-approvals",
-      SLACK_LEON_USER_ID: slackOwner,
-      LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
-      SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+    env: {
+      ...grokObjects.env,
+      ...text({
+        SLACK22GROKBOT_TEAM_ID: ws,
+        SLACK_PUPPET_GROK_RELAY_TOKEN: "offline-slack",
+        GROK_ROSTER_RELAY_TOKEN: "offline-grok",
+        SLACK_AS_LEON_PUBLIC_ORIGIN: "https://slack.invalid",
+        GROK_BOT_ROSTER_PUBLIC_ORIGIN: "https://grok.invalid",
+        SLACK22GROKBOT_MCP_TOKEN: agentToken,
+        SLACK22GROKBOT_APP_ID: grokApp,
+        SLACK22GROKBOT_SLACK_SIGNING_SECRET: signingSecret,
+        SLACK22GROKBOT_WORKER_BOT_TOKEN: "offline-approvals",
+        SLACK_LEON_USER_ID: slackOwner,
+        LINEAR_ISSUE_METADATA_TOKEN: "offline-linear",
+        SLACK22LINEAR_PUBLIC_ORIGIN: "https://linear.invalid",
+      }),
+      BEEPER_INBOX: service("beeper-inbox", "GrokInbox"),
+      BEEPER_GROK_SENDER: service("beeper-inbox", "GrokSender"),
+      BEEPER_GROK_RESERVATIONS: service("beeper-inbox", "GrokSendReservations"),
+      SLACK_PUPPET: service("assembly-fakes"),
+      GROK_ROSTER: service("assembly-fakes"),
+      LINEAR_METADATA: service("assembly-fakes"),
+      GROK_APPROVALS: service("slack22grokbot", "GrokApprovals"),
+      APPROVAL_SLACK: service("assembly-fakes"),
     },
-    services: [
-      service("BEEPER_INBOX", "beeper-inbox", "GrokInbox"),
-      service("BEEPER_GROK_SENDER", "beeper-inbox", "GrokSender"),
-      service("BEEPER_GROK_RESERVATIONS", "beeper-inbox", "GrokSendReservations"),
-      service("SLACK_PUPPET", "assembly-fakes"),
-      service("GROK_ROSTER", "assembly-fakes"),
-      service("LINEAR_METADATA", "assembly-fakes"),
-      service("GROK_APPROVALS", "slack22grokbot", "GrokApprovals"),
-      service("APPROVAL_SLACK", "assembly-fakes"),
-    ],
-  };
-  const fake = {
+    exports: grokObjects.exports,
+  });
+  const fake = defineWorker({
     ...worker("assembly-fakes", app("./peers.ts")),
-    vars: { FIXTURE_ORIGIN: origin },
-  };
-  return Promise.all(
-    [inbox, feeds, grok, fake].map(async (item) => {
-      const config = join(dir, item.name + ".json");
-      await writeFile(config, JSON.stringify(item));
-      return config;
-    }),
-  );
+    env: text({ FIXTURE_ORIGIN: origin }),
+  });
+  return [inbox, feeds, grok, fake];
 }
 
 async function http(
@@ -1316,7 +1322,7 @@ void test(
     const dir = await mkdtemp(join(tmpdir(), "beeper-assembled-crypto-"));
     try {
       const options = {
-        configs: await configs(local.origin, dir, {
+        workers: configs(local.origin, {
           [room]: fakeBridgePin(matrix.session.userId, bridgeUser, "whatsapp"),
         }),
         readyTimeoutMs: 50_000,
@@ -1558,7 +1564,7 @@ void test(
     });
     try {
       const options = {
-        configs: await configs(local.origin, dir),
+        workers: configs(local.origin),
         vars: { BEEPER_SWEEP_MS: "8000" },
         readyTimeoutMs: 50_000,
       };
@@ -1827,7 +1833,7 @@ void test(
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-retire-"));
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = { workers: configs(local.origin), readyTimeoutMs: 50_000 };
       let runtime = await harness.start(options);
       const status = () => json<InboxAdminStatus>(runtime, "/admin/status");
       const mode = (mode: "shadow" | "off", expectedGeneration: number) =>
@@ -2004,7 +2010,7 @@ void test(
     const harness = await createWorkerdHarness();
     const dir = await mkdtemp(join(tmpdir(), "beeper-codex-expiry-"));
     try {
-      const options = { configs: await configs(local.origin, dir), readyTimeoutMs: 50_000 };
+      const options = { workers: configs(local.origin), readyTimeoutMs: 50_000 };
       let runtime = await harness.start(options);
       await verify(runtime, matrix);
       const shadow = await json<InboxAdminStatus>(runtime, "/admin/mode", "PUT", {
@@ -2081,7 +2087,7 @@ void test(
       );
       db.prepare("INSERT INTO journal_meta VALUES ('head',?)").run(retained);
       const options = {
-        configs: await configs(local.origin, dir),
+        workers: configs(local.origin),
         readyTimeoutMs: 50_000,
       };
       let runtime = await harness.start(options);
