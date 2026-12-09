@@ -601,7 +601,13 @@ test("every browser action names the task's last answered ones, for a box that c
     action: { action: string };
     epoch?: string;
     from?: string;
-    after?: { id: string; action: { action: string }; from?: string; sum?: string }[];
+    after?: {
+      id: string;
+      action: { action: string };
+      from?: string;
+      sum?: string;
+      sent?: string[];
+    }[];
   };
   const sent: Sent[] = [];
   let epoch = "0123456789ab";
@@ -617,7 +623,9 @@ test("every browser action names the task's last answered ones, for a box that c
           ? { ok: false, error: "The element is no longer on the page." }
           : kind === "snapshot"
             ? { ok: true, snapshot: shown, next_offset: null, sum: "0123456789abcdef" }
-            : { ok: true },
+            : kind === "click"
+              ? { ok: true, sent: ["POST example.com"] }
+              : { ok: true },
       epoch,
     });
   });
@@ -633,7 +641,8 @@ test("every browser action names the task's last answered ones, for a box that c
   await box.act(navigate, scope);
   const seen = await box.act({ action: "snapshot" }, scope);
   await box.act({ action: "type", tab_id: "t", selector: "#q", text: "x" }, scope);
-  await box.act(click, scope);
+  // What a click made the page send is for the box as well, should it lose the click.
+  assert.deepEqual(await box.act(click, scope), { ok: true, task: "leon-812" });
   await box.act({ action: "tabs" }, { task: "leon-813" });
   await box.act({ action: "click", tab_id: "t", ref: 8 }, scope);
   // The sum of a snapshot is for the box, not for the agent.
@@ -655,7 +664,7 @@ test("every browser action names the task's last answered ones, for a box that c
   assert.deepEqual(sent[5]!.after, [
     first,
     look,
-    { id: sent[3]!.id, action: click, from: sent[1]!.id },
+    { id: sent[3]!.id, action: click, from: sent[1]!.id, sent: ["POST example.com"] },
   ]);
   // No snapshot of the task gave this ref: nothing is said about where it is from.
   assert.equal(sent[5]!.from, undefined);
@@ -695,7 +704,9 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
   const cfg = baseConfig(dataDir);
   cfg.grokBoxToken = "broker-token";
   cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
-  const box = new GrokBoxBrowserService({ config: cfg, log() {}, confirmAfterMs: 60 });
+  // Long enough that the second action is answered before the first one's question is due,
+  // however busy this machine is.
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, confirmAfterMs: 500 });
   t.after(() => box.stop());
   const scope = { task: "leon-813" };
 
@@ -703,7 +714,7 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
   await box.act({ action: "navigate", url: "https://example.com" }, scope);
   await box.act({ action: "click", tab_id: "t", selector: "#send" }, scope);
   assert.equal(sent.length, 2);
-  // The question comes by itself, a moment later (however busy this machine is).
+  // The question comes by itself, half a second later.
   for (let waited = 0; waited < 100 && sent.length < 3; waited++) await delay(50);
   await delay(100);
   assert.equal(sent.length, 3);
@@ -718,7 +729,7 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
   assert.equal(next.notice, wentBack);
   assert.equal((await box.act({ action: "snapshot" }, scope)).notice, undefined);
   // What only reads the page is followed by no question.
-  await delay(250);
+  await delay(800);
   assert.equal(sent.length, 5);
 });
 

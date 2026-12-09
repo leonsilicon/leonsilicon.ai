@@ -53,7 +53,9 @@ interface Job {
 // back has not handed them out (measured 2026-12-09: the first click after a page's first snapshot
 // could not be carried out again). Each is named with what it showed (`sum`), and every action
 // with a ref names the snapshot the ref is from (`from`), so the box uses a ref only when that
-// snapshot is one it knows, or one that shows the same when taken again.
+// snapshot is one it knows, or one that shows the same when taken again. A click or a key that
+// made the page send something other than a read (a form, a save) is answered with `sent`, and is
+// named with it: the box does not carry it out a second time, and tells the agent to check.
 const CHANGING_ACTIONS = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
 /** How many of a task's last answered actions are named, and how many snapshots' refs are kept. */
 const ANSWERED_MAX = 16;
@@ -77,7 +79,14 @@ const CONFIRM_FOR_MS = 150_000;
  */
 interface Answered {
   epoch: string;
-  actions: { id: string; action: BrowserAction; at: number; from?: string; sum?: string }[];
+  actions: {
+    id: string;
+    action: BrowserAction;
+    at: number;
+    from?: string;
+    sum?: string;
+    sent?: string[];
+  }[];
   snapshots: { id: string; at: number; refs: Set<number> }[];
 }
 
@@ -503,7 +512,7 @@ export class GrokBoxBrowserService {
     input?: BrowserAction,
   ): {
     epoch?: string;
-    after?: { id: string; action: BrowserAction; from?: string; sum?: string }[];
+    after?: { id: string; action: BrowserAction; from?: string; sum?: string; sent?: string[] }[];
     from?: string;
   } {
     const known = this.answered.get(task);
@@ -518,7 +527,7 @@ export class GrokBoxBrowserService {
       epoch: known.epoch,
       after: known.actions
         .filter((earlier) => last.at - earlier.at <= UNDONE_WINDOW_MS)
-        .map(({ id, action, from, sum }) => ({ id, action, from, sum })),
+        .map(({ id, action, from, sum, sent }) => ({ id, action, from, sum, sent })),
       ...(from ? { from } : {}),
     };
   }
@@ -556,7 +565,18 @@ export class GrokBoxBrowserService {
         if (typeof node?.ref === "number") refs.add(node.ref);
       snapshots.push({ id: job.id, at, refs });
       actions.push({ id: job.id, action, at, sum: outcome.sum });
-    } else actions.push({ id: job.id, action, at, from: this.snapshotOf(task, action) });
+    } else {
+      const sent = Array.isArray(outcome.sent)
+        ? outcome.sent.filter((line): line is string => typeof line === "string").slice(0, 4)
+        : [];
+      actions.push({
+        id: job.id,
+        action,
+        at,
+        from: this.snapshotOf(task, action),
+        ...(sent.length ? { sent } : {}),
+      });
+    }
     this.answered.set(task, {
       epoch,
       actions: actions.slice(-ANSWERED_MAX),
@@ -687,8 +707,9 @@ export class GrokBoxBrowserService {
         if (res.ok && body?.state === "done" && body.outcome) {
           this.forget(task, job);
           this.activeTasks.add(task);
-          // The sum is for this plugin: it says what a snapshot showed, to a box that lost it.
-          const { ok, sum: _sum, ...rest } = body.outcome;
+          // These are for this plugin, to say to a box that lost the action: what a snapshot
+          // showed, and what a click made the page send.
+          const { ok, sum: _sum, sent: _sent, ...rest } = body.outcome;
           if (ok === true) this.remember(task, job, input, body.epoch, body.outcome);
           const said = this.notices.get(task);
           if (said) {
