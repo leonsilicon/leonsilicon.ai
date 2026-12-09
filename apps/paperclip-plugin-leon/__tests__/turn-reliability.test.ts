@@ -1097,3 +1097,98 @@ test("Socket Mode opens the replacement connection before the old one closes", a
   sockets[2]?.open();
   assert.equal(client.connected, true);
 });
+
+test("a stopped turn's messages stay held while another turn of the conversation runs before the one that takes them", async (t) => {
+  // A message queued earlier in the conversation is sent again between the stopped turn and the
+  // turn that takes its messages over. For that whole turn the stopped messages are in memory
+  // only, so they stay on record as received and not started.
+  let emitSecond: Parameters<Send>[0]["emit"] = () => {};
+  let emitQueued: Parameters<Send>[0]["emit"] = () => {};
+  let hostDisposed = true;
+  const h = harness(t, {
+    overrides: { paperclipApiKey: "board-key" },
+    send: async ({ emit }) => {
+      if (hostDisposed) throw new Error(HOST_DISPOSED_MESSAGE);
+      if (h.sent.length === 2) {
+        emitSecond = emit;
+        h.runs.set(RUN.one, { id: RUN.one, status: "running" });
+        return { runId: RUN.one };
+      }
+      if (h.sent.length === 3) {
+        emitQueued = emit;
+        h.runs.set(RUN.two, { id: RUN.two, status: "running" });
+        return { runId: RUN.two };
+      }
+      h.runs.set(RUN.later, { id: RUN.later, status: "running" });
+      return { runId: RUN.later };
+    },
+    cancel: (runId) => {
+      setTimeout(() => {
+        h.runs.set(runId, {
+          id: runId,
+          status: "cancelled",
+          error: "Cancelled by a board operator",
+        });
+        emitSecond({
+          runId,
+          eventType: "error",
+          message: "Cancelled by a board operator",
+          payload: { status: "cancelled", error: "Cancelled by a board operator" },
+        });
+      }, 20);
+      return { id: runId, status: "running" };
+    },
+  });
+  const say = sayIn(h);
+  const unsettled = (): string[] => {
+    const db = new DatabaseSync(path.join(h.dataDir, "slack-gateway.db"), { readOnly: true });
+    try {
+      return (
+        db.prepare("SELECT message_key FROM unsettled_messages ORDER BY message_key").all() as {
+          message_key: string;
+        }[]
+      ).map((row) => row.message_key);
+    } finally {
+      db.close();
+    }
+  };
+
+  await say("100.000001", "can i submit late?");
+  assert.deepEqual(
+    h.turns().map((turn) => turn.status),
+    ["queued"],
+  );
+  hostDisposed = false;
+
+  void say("100.000002", "add my classes to todoist").catch(() => {});
+  for (let step = 0; step < 100 && h.turns()[1]?.run_id !== RUN.one; step++) await delay(5);
+  // The queued message is due and takes its place behind the running turn.
+  await h.gateway.followDueTurns({ all: true });
+  void say("100.000003", "actually only the monday ones").catch(() => {});
+  for (let step = 0; step < 200 && h.sent.length < 3; step++) await delay(5);
+
+  assert.deepEqual(h.cancels, [RUN.one]);
+  assert.equal(h.sent.length, 3, "the queued message runs before the turn that takes over");
+  assert.match(h.sent[2]?.prompt ?? "", /can i submit late\?/);
+  await delay(20);
+  assert.deepEqual(unsettled(), ["CISSUE:100.000002", "CISSUE:100.000003"]);
+
+  // The queued message is answered, and the turn that takes both over goes on record.
+  emitQueued({ runId: RUN.two, eventType: "done", message: "Yes, until Sunday." });
+  for (let step = 0; step < 200 && h.sent.length < 4; step++) await delay(5);
+  assert.match(
+    h.sent[3]?.prompt ?? "",
+    /add my classes to todoist[\s\S]*actually only the monday ones/,
+  );
+  assert.deepEqual(unsettled(), []);
+});
+
+test("a message that cannot be answered because the plugin is not configured is not kept for the next worker", async (t) => {
+  const h = harness(t, { overrides: { agentId: "" }, send: async () => ({ runId: RUN.one }) });
+  await sayIn(h)("100.000001", "are you there?");
+  assert.equal(h.sent.length, 0);
+  const db = new DatabaseSync(path.join(h.dataDir, "slack-gateway.db"), { readOnly: true });
+  t.after(() => db.close());
+  assert.deepEqual(db.prepare("SELECT message_key FROM unsettled_messages").all(), []);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM seen_messages").get() as { n: number }).n, 1);
+});

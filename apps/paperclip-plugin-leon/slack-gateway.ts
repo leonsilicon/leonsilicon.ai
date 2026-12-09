@@ -1290,9 +1290,10 @@ export class SlackGateway {
   async handleSlackMessage(rawEvent: Record<string, unknown>, teamId: string): Promise<void> {
     const held: string[] = [];
     await this.handleSlackEvent(rawEvent, teamId, held);
-    // The handler is done with it: it was let go, or its turn has ended. A message whose handling
-    // failed before its turn was on record stays held, and so does what a stopping worker had
-    // not started: the next worker reads both again.
+    // The handler let the message go without a turn. One that waits for a turn is not in `held`
+    // any more: its request carries the key, and the record of the turn that takes it settles it.
+    // A message whose handling failed stays held, and so does one a stopping worker was still
+    // working out: the next worker reads both again.
     if (!this.stopped) this.settle(held);
   }
 
@@ -1593,6 +1594,9 @@ export class SlackGateway {
     const waiting = this.waitingTurns.get(convKey) ?? [];
     waiting.push(request);
     this.waitingTurns.set(convKey, waiting);
+    // The request speaks for the message from here, however long it waits and whichever turn
+    // takes it, also after a redirect put it back among the waiting.
+    held.length = 0;
     this.redirectRunningTurn(convKey, request);
     await this.enqueueTurn(convKey, async () => {
       // A worker that is stopping starts no turn. What waits stays unsettled, and the next
@@ -1793,6 +1797,8 @@ export class SlackGateway {
       if (resume) {
         this.setTurn(turnId, { status: "failed", payload: null, last_error: "not configured" });
       }
+      // Nothing answers it, here or after a restart.
+      this.settle(request.unsettled ?? []);
       await this.setReaction(request, "failed");
       return;
     }

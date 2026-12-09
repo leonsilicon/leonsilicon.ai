@@ -901,3 +901,49 @@ test("a message that arrives as the worker stops is left for the next worker to 
   await after.gateway.settled();
   assert.equal(mentioning(after.prompts, "draft the reply"), 1);
 });
+
+test("a message let go after the worker stopped stays held, and nothing fails on the closed database", async (t) => {
+  const slack = slackWorkspace(t);
+  const dataDir = sharedDir(t);
+  const sent = ts(NOW - 10 * MINUTE);
+  slack.add("DOWNER", { is_im: true }, [{ ts: sent, user: OWNER, text: "!orca status" }]);
+  let answer = () => {};
+  const before = gatewayFor(t, {
+    dataDir,
+    hooks: {
+      // The command is still running when the worker stops, and says nothing in the end.
+      onOrcaCommand: () =>
+        new Promise<null>((resolve) => {
+          answer = () => resolve(null);
+        }),
+    },
+  });
+  await before.catchUp(NOW - HOUR);
+  let failure: unknown;
+  const handling = before.gateway
+    .handleSlackMessage(dm(sent, "!orca status"), "TTEST")
+    .catch((err: unknown) => {
+      failure = err;
+    });
+  await until(() => before.unsettled().length === 1, "the command was received");
+  before.gateway.stop();
+  answer();
+  await handling;
+  assert.equal(failure, undefined);
+
+  const asked: string[] = [];
+  const after = gatewayFor(t, {
+    dataDir,
+    hooks: {
+      onOrcaCommand: async ({ rawArgs }) => {
+        asked.push(rawArgs);
+        return "all quiet";
+      },
+    },
+  });
+  assert.deepEqual(after.unsettled(), [`DOWNER:${sent}`]);
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.deepEqual(asked, ["status"]);
+});
