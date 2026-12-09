@@ -1071,3 +1071,117 @@ test("someone else's message whose run failed gets no notice of that wait, and s
     toldItFailed: false,
   });
 });
+
+// ── A message sent without Paperclip's list of runs ───────────────────────────────────────────
+// After its day a turn is given up, also while the list cannot be read, and its conversation
+// takes messages again. A retry Paperclip still has working is then on no turn's record and the
+// list does not show it, so the next message is sent, and Paperclip folds it into that retry.
+// What Paperclip answers with is looked at instead: a run that was working before the message's
+// turn began is not this turn's. It is asked to stop, since nobody follows it, and the message
+// is sent again when it has ended. A run that still waited takes the message for its own, and is
+// this turn's from there.
+
+const LOST_TRACK =
+  ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+
+async function aMessageIsSentWithoutTheList(
+  t: TestContext,
+  retry: "none" | "working" | "working, and Paperclip will not stop it" | "waiting",
+) {
+  const w = world(t);
+  if (retry === "working, and Paperclip will not stop it") {
+    w.state.cancel = () => Response.json({ error: "forbidden" }, { status: 403 });
+  }
+  const h = worker(t, w, { timing: { inTurnCapMs: 40 } });
+  await h.say(at(1), OLDER);
+  assert.deepEqual(statuses(h), ["following"]);
+  await h.gateway.settled();
+  // The look the turn's own handler asked for, as it handed the run on, is over.
+  await delay(30);
+
+  listOfRunsFails(w);
+  if (retry === "none") {
+    w.fail(idOf(1), "the adapter process was lost", "process_lost");
+  } else {
+    const made = retried(w, idOf(1), RETRY);
+    // Paperclip made it hours ago.
+    made.createdAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    if (retry === "waiting") made.status = "scheduled_retry";
+  }
+  await h.tick(2);
+  // A day and an hour on, and the list still cannot be read: the turn is given up.
+  h.rewrite("UPDATE active_turns SET started_at = started_at - 90000");
+  await h.tick(4);
+  const firstTurn = statuses(h)[0];
+
+  // The owner writes again, and the message is sent without the list.
+  w.state.answer = (n) => (n >= 2 ? "I have not sent it." : undefined);
+  h.say(at(2), NEWER).catch(() => {});
+  await delay(80);
+  const tookTheRetryForItsOwn = h.turns()[1]?.run_id === RETRY;
+  // The message is looked at again while the retry is as it was, more often than the four times
+  // a turn without a run is looked at before it is sent again: nothing more is sent into it.
+  await h.tick(8);
+  await delay(30);
+  const how = w.runs.get(RETRY)?.status;
+  // The retry that works finishes the older message. The one that waited runs the newer one.
+  if (how === "running") w.finish(RETRY, "The draft went to the whole team.");
+  if (how === "scheduled_retry") w.finish(RETRY, "I have not sent it.");
+  await h.follow(() => h.ended());
+  await delay(50);
+  return {
+    firstTurn,
+    tookTheRetryForItsOwn,
+    askedToStop: w.cancels,
+    sentIntoTheRetry: w.sends.filter((sent) => sent.merged).length,
+    given: given(w),
+    replies: w.replies(),
+  };
+}
+
+test("sent without the list, control: with no retry going, the message starts a run of its own and is answered", async (t) => {
+  assert.deepEqual(await aMessageIsSentWithoutTheList(t, "none"), {
+    firstTurn: "failed",
+    tookTheRetryForItsOwn: false,
+    askedToStop: [],
+    sentIntoTheRetry: 0,
+    given: ["older", "newer"],
+    replies: [LOST_TRACK, "I have not sent it."],
+  });
+});
+
+test("sent without the list into a retry that works: the retry is not taken for the message's run, is asked to stop, and the message is sent again and gets its own answer", async (t) => {
+  assert.deepEqual(await aMessageIsSentWithoutTheList(t, "working"), {
+    firstTurn: "failed",
+    tookTheRetryForItsOwn: false,
+    askedToStop: [RETRY],
+    sentIntoTheRetry: 1,
+    given: ["older", "newer", "newer"],
+    replies: [LOST_TRACK, "I have not sent it."],
+  });
+});
+
+test("the same when Paperclip will not stop the retry: the message waits for it to end, and is not answered with its reply", async (t) => {
+  assert.deepEqual(
+    await aMessageIsSentWithoutTheList(t, "working, and Paperclip will not stop it"),
+    {
+      firstTurn: "failed",
+      tookTheRetryForItsOwn: false,
+      askedToStop: [RETRY],
+      sentIntoTheRetry: 1,
+      given: ["older", "newer", "newer"],
+      replies: [LOST_TRACK, "I have not sent it."],
+    },
+  );
+});
+
+test("sent without the list into a retry that still waits: the retry takes the message, is the message's run from there, and answers it once", async (t) => {
+  assert.deepEqual(await aMessageIsSentWithoutTheList(t, "waiting"), {
+    firstTurn: "failed",
+    tookTheRetryForItsOwn: true,
+    askedToStop: [],
+    sentIntoTheRetry: 1,
+    given: ["older", "newer"],
+    replies: [LOST_TRACK, "I have not sent it."],
+  });
+});

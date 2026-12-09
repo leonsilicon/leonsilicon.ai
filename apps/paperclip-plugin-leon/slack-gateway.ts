@@ -663,6 +663,11 @@ export class SlackGateway {
    */
   private readonly resendsInLine = new Map<string, number>();
   /**
+   * Per conversation, the run Paperclip took a message into that was working before the
+   * message's turn began, and when that was seen. Nothing more is sent there until it has ended.
+   */
+  private readonly runsFoldedInto = new Map<string, { runId: string; at: number }>();
+  /**
    * Since when a turn's failed run has had its retry looked for without Paperclip's list, and
    * whether this worker has said so.
    */
@@ -3225,12 +3230,15 @@ export class SlackGateway {
       // Stopped while the prompt was put together: nothing was sent, and the next worker sends it.
       if (this.stopped) throw new Error("Slack gateway stopped");
 
+      // Set below, when Paperclip has been asked which runs it has going.
+      let unlisted = false;
       const run = (forceNewSession: boolean): Promise<RunResult> =>
         this.sendAndAwaitRun({
           turnId,
           request,
           prompt,
           forceNewSession,
+          unlisted,
           // On record before Paperclip is asked, so a worker that ends while the run is being
           // stopped leaves the next one knowing why the run ended cancelled.
           onRedirectAsked: (asked) => {
@@ -3262,6 +3270,9 @@ export class SlackGateway {
       // answers with that run: nothing is sent while it has one.
       const ahead = await this.runAhead(convKey, turnId);
       if (this.stopped) throw new Error("Slack gateway stopped");
+      // Its list of runs could not be read, so the message is sent without it: what Paperclip
+      // answers with is looked at instead (`wentBefore`).
+      unlisted = ahead === undefined;
       if (ahead) {
         if (ahead.run && this.leftWaiting(ahead.run, convKey, turnId)) {
           // Nobody here waits for this run, and it is not working: its turn was given up while
@@ -3388,6 +3399,8 @@ export class SlackGateway {
     request: SlackTurnRequest;
     prompt: string;
     forceNewSession: boolean;
+    /** Paperclip's list of runs could not be read before this message was sent. */
+    unlisted: boolean;
     onRunStarted: (runId: string) => void;
     onRedirectAsked: (asked: boolean) => void;
   }): Promise<RunResult> {
@@ -3530,16 +3543,22 @@ export class SlackGateway {
       });
       // A stopping gateway keeps its database open until Paperclip has said which run it started.
       void this.track(sending)
-        .then((sent) => {
+        .then(async (sent) => {
           if (settled) return;
           // Paperclip folded this message into a run that was already going, and answers with
-          // that one. It is another turn's. This turn has no run, and its message is sent
-          // again when that run has ended.
-          if (this.runOfAnotherTurn(sent.runId, opts.turnId)) {
+          // that one. It is another turn's, or it was working before this turn began and no
+          // turn has it. This turn has no run, and its message is sent again when that run has
+          // ended.
+          if (
+            this.runOfAnotherTurn(sent.runId, opts.turnId) ||
+            (opts.unlisted && (await this.track(this.wentBefore(sent.runId, opts.turnId, convKey))))
+          ) {
+            if (settled) return;
             this.setTurn(opts.turnId, { start_asked_at: null });
             finish(() => reject(new RunAheadError(sent.runId)));
             return;
           }
+          if (settled) return;
           runId = sent.runId;
           opts.onRunStarted(runId);
           if (stopping) {
@@ -4675,12 +4694,13 @@ export class SlackGateway {
 
   /**
    * A run Paperclip still has going in this conversation, other than this turn's own. Null when
-   * it has none, and when its API cannot be asked.
+   * it has none, and when no API key is set. `undefined` when its list of runs could not be read,
+   * which is not the same as none.
    */
   private async runAhead(
     convKey: string,
     turnId: string,
-  ): Promise<{ id: string; run: RunInfo | null } | null> {
+  ): Promise<{ id: string; run: RunInfo | null } | null | undefined> {
     if (this.dbClosed) return null;
     // By the gateway's own record first, which needs no answer from Paperclip: another turn of
     // this conversation follows a run. Its run may be going, or have just failed with
@@ -4696,8 +4716,21 @@ export class SlackGateway {
       return { id: followed.run_id, run: null };
     }
     if (!this.api.available()) return null;
+    // A run Paperclip took a message into while its list could not be read. It is asked about by
+    // itself, for the day a run is followed at most.
+    const folded = this.runsFoldedInto.get(convKey);
+    if (folded) {
+      const run = await this.api.getRun(folded.runId);
+      if (this.dbClosed) return null;
+      const kept = Date.now() - folded.at <= FOLLOW_WINDOW_SECONDS * 1000;
+      if (kept && !run?.terminal) return { id: folded.runId, run };
+      if (this.runsFoldedInto.get(convKey)?.runId === folded.runId) {
+        this.runsFoldedInto.delete(convKey);
+      }
+    }
     const recent = await this.api.listRuns(this.config.companyId, this.config.agentId);
-    if (!recent || this.dbClosed) return null;
+    if (this.dbClosed) return null;
+    if (!recent) return undefined;
     const taskKey = sessionTaskKey(convKey);
     const own = this.getTurn(turnId)?.run_id ?? "";
     const run = recent.find(
@@ -4716,11 +4749,54 @@ export class SlackGateway {
   private leftWaiting(run: RunInfo, convKey: string, turnId: string): boolean {
     if (run.status === "running" || this.dbClosed) return false;
     if (!run.createdAt || Date.now() - run.createdAt.getTime() < 60_000) return false;
-    return !this.db
-      .prepare(
-        "SELECT 1 FROM active_turns WHERE conv_key = ? AND turn_id != ? AND status IN ('running', 'queued', 'following', 'delivering') AND (run_id IS NOT NULL OR start_asked_at IS NOT NULL) LIMIT 1",
-      )
-      .get(convKey, turnId);
+    return !this.claimsRun(convKey, turnId);
+  }
+
+  /**
+   * Whether a turn of the conversation other than this one is open with a run, or with a start
+   * that got no answer and whose run is still looked for: a run of the conversation that is going
+   * can be that turn's.
+   */
+  private claimsRun(convKey: string, turnId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM active_turns WHERE conv_key = ? AND turn_id != ? AND status IN ('running', 'queued', 'following', 'delivering') AND (run_id IS NOT NULL OR start_asked_at IS NOT NULL) LIMIT 1",
+        )
+        .get(convKey, turnId),
+    );
+  }
+
+  /**
+   * Whether the run Paperclip answered a message with was working before the message's turn
+   * began. Paperclip then folded the message into it: a run that is working never reads the
+   * message, and its reply is the answer to another one. Asked only for a message that was sent
+   * without Paperclip's list of runs, which would have shown the run.
+   *
+   * Such a run is remembered, so nothing more is sent into its conversation until it has ended,
+   * and is asked to stop when no turn can have it: its reply would reach no one. A run that
+   * still waits is this turn's from here on: it takes this message for its own and runs it.
+   * False when Paperclip cannot say how the run stands.
+   */
+  private async wentBefore(runId: string, turnId: string, convKey: string): Promise<boolean> {
+    try {
+      const began = this.getTurn(turnId)?.started_at;
+      const run = await this.api.getRun(runId);
+      if (!began || !run?.createdAt || this.dbClosed) return false;
+      // Five seconds, as where a turn's run is looked for (`findStartedRun`).
+      if (run.createdAt.getTime() >= began * 1000 - 5_000) return false;
+      if (!run.terminal && run.status !== "running") return false;
+      this.runsFoldedInto.set(convKey, { runId, at: Date.now() });
+      const stop = !run.terminal && !this.claimsRun(convKey, turnId);
+      this.log(
+        "warn",
+        `slack-gateway: Paperclip took a message in ${convKey} into run ${runId}, which was ${run.status} before the message's turn began${stop ? " and which no turn follows; asking Paperclip to stop it" : ""}; the message is sent again when that run has ended`,
+      );
+      if (stop) void this.api.cancelRun(runId);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
