@@ -664,13 +664,83 @@ test("an action that had sent something to a site is not carried out again, nor 
     epoch,
   });
   assert.equal(again.outcome.ok, true);
-  // Said to a caller that asks by itself, for the agent's next action.
-  assert.equal(again.outcome.held, true);
   assert.match(
     again.outcome.notice,
     /^The cloud computer came back from a pause as it was a few seconds earlier\. Your press before the pause had sent data to a site \(POST a\.example\), so it was not carried out again: the page is as it was before that press, and the site may already have what it sent\. Take a snapshot and check whether it went through\. Repeat it only if it did not\.$/,
   );
   assert.deepEqual(ran.slice(3), ["snapshot"]);
+});
+
+test("a caller that only asks leaves what is not carried out again for the agent's next action", async () => {
+  const { ran, send } = await recording((input) =>
+    input.selector === "#gone" ? "The element cannot be clicked. Take a fresh snapshot." : null,
+  );
+  const fill = { action: "type", tab_id: "tab-1", selector: "#note", text: "x" };
+  const submit = { action: "click", tab_id: "tab-1", selector: "#send" };
+  const enter = { action: "press", key: "Enter" };
+  const { epoch } = await send({ id: "action-0001", action: { action: "tabs" } });
+  const after = [
+    { id: "action-0002", action: fill },
+    { id: "action-0003", action: submit, sent: ["POST a.example"] },
+    { id: "action-0004", action: enter },
+  ];
+  // The plugin asks by itself, some seconds after the agent's last action. What can be carried
+  // out again is, and the answer says so.
+  const question = { action: { action: "tabs" }, after, epoch, ask: true };
+  const asked = await send({ id: "action-0005", ...question });
+  assert.deepEqual(ran, ["tabs", "type#note", "tabs"]);
+  assert.equal(asked.outcome.ok, true);
+  assert.match(
+    asked.outcome.notice,
+    /before your last action \(type\)\. It has been carried out again\./,
+  );
+  // The click that had sent a form is still not known here, however often the plugin asks...
+  const twice = await send({ id: "action-0006", ...question });
+  assert.equal(twice.outcome.notice, undefined);
+  // ...so the agent's next action finds it, is kept back and is told, whenever it comes.
+  const next = await send({ id: "action-0007", action: enter, after, epoch });
+  assert.equal(next.outcome.ok, false);
+  assert.match(
+    next.outcome.error,
+    /^The cloud computer came back from a pause as it was a few seconds earlier\. Your click before the pause had sent data to a site \(POST a\.example\), so it was not carried out again, nor was what followed it \(press\): .* This action was not carried out\.$/,
+  );
+  assert.deepEqual(ran.slice(3), ["tabs"]);
+
+  // The same for an action that cannot be carried out again: the agent's action is the one told.
+  const gone = [
+    { id: "action-0008", action: { action: "click", tab_id: "tab-1", selector: "#gone" } },
+    { id: "action-0009", action: fill },
+  ];
+  const quiet = await send({
+    id: "action-0010",
+    action: { action: "tabs" },
+    after: gone,
+    epoch,
+    ask: true,
+  });
+  assert.deepEqual(quiet.outcome, { ok: true, tab_id: "tab-1" });
+  const told = await send({
+    id: "action-0011",
+    action: { action: "snapshot" },
+    after: gone,
+    epoch,
+  });
+  assert.match(
+    told.outcome.error,
+    /An earlier click could not be carried out again \(The element cannot be clicked\. Take a fresh snapshot\.\) Nor was what followed it \(type\)\. Take a snapshot to see where the page is\.$/,
+  );
+  assert.deepEqual(ran.slice(4), ["click#gone", "tabs", "click#gone"]);
+
+  // Only a question may leave something: an action that changes the page does not ask.
+  const acting = await send({
+    id: "action-0013",
+    action: enter,
+    after: [{ id: "action-0012", action: submit, sent: ["POST a.example"] }],
+    epoch,
+    ask: true,
+  });
+  assert.equal(acting.outcome.ok, false);
+  assert.equal((await send({ id: "action-0014", action: enter, after, epoch })).outcome.ok, true);
 });
 
 test("an action that cannot be carried out again is said, and the next one waits for the agent", async () => {

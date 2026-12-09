@@ -1327,7 +1327,8 @@ export async function runAction(wsUrl, input, WebSocketImpl, limitMs = actionLim
 /**
  * What an action request says came before it, checked: at most sixteen earlier actions, each with
  * the snapshot its ref is from (`from`), what it showed as a snapshot (`sum`) or what it sent to
- * a site (`sent`), and the snapshot the new action's own ref is from.
+ * a site (`sent`), the snapshot the new action's own ref is from, and whether the caller only
+ * asks (`ask`).
  */
 function followed(body) {
   if (typeof body.epoch !== "string" || !Array.isArray(body.after)) return null;
@@ -1351,7 +1352,7 @@ function followed(body) {
       },
     ];
   });
-  return { epoch: body.epoch, after, from: id(body.from) };
+  return { epoch: body.epoch, after, from: id(body.from), ask: body.ask === true };
 }
 
 function readState(file) {
@@ -1641,16 +1642,28 @@ export function createBroker(config, deps = {}) {
           (from === undefined
             ? undone.length === 0
             : known(from) && !misfit.has(`${task}/${from}`));
-        for (const earlier of undone) {
-          const again = { state: "done", outcome: null, finishedAt: now(), done: null };
-          jobs.set(`${task}/${earlier.id}`, again);
-          finished.set(`${task}/${earlier.id}`, now());
+        // A caller that asks by itself, with an action that changes nothing, whether the box
+        // still has the task's last actions (`ask`): what can be carried out again is. What
+        // cannot, or must not, stays unknown here with everything after it, so the agent's own
+        // next action finds it and is the one that is told and kept back.
+        const asked = follows?.ask === true && !CHANGES.has(input.action);
+        let left = 0;
+        for (const [index, earlier] of undone.entries()) {
           const kind = earlier.action.action;
+          const mark = `${task}/${earlier.id}`;
           // An action that sent something to a site is not carried out a second time. Nothing
           // after it can be, nor after one that could not be carried out again: the page it
           // acted on is not there. It is known from here on, so no later action brings it back.
           const stopped = held ?? failed;
-          if (stopped || (CHANGES.has(kind) && earlier.sent.length)) {
+          const holds = Boolean(stopped) || (CHANGES.has(kind) && earlier.sent.length > 0);
+          if (holds && asked) {
+            left = undone.length - index;
+            break;
+          }
+          const again = { state: "done", outcome: null, finishedAt: now(), done: null };
+          jobs.set(mark, again);
+          finished.set(mark, now());
+          if (holds) {
             again.outcome = {
               ok: false,
               error: "This action was undone by a pause of the cloud computer.",
@@ -1658,7 +1671,7 @@ export function createBroker(config, deps = {}) {
             if (!stopped) held = { action: kind, sent: earlier.sent, rest: [] };
             else if (CHANGES.has(kind)) stopped.rest.push(kind);
             // A snapshot of a page that is not there: its refs are not to be used.
-            else if (kind === "snapshot") misfit.set(`${task}/${earlier.id}`, now());
+            else if (kind === "snapshot") misfit.set(mark, now());
             continue;
           }
           if (!CHANGES.has(kind)) {
@@ -1668,7 +1681,7 @@ export function createBroker(config, deps = {}) {
             // again. Whether it did is in the sum: the caller has the first one's.
             const retaken = await act(chrome, earlier.action).catch(() => null);
             if (!earlier.sum || retaken?.sum !== earlier.sum) {
-              misfit.set(`${task}/${earlier.id}`, now());
+              misfit.set(mark, now());
               log("info", "the computer went back, and a snapshot taken again shows another page", {
                 task,
               });
@@ -1687,6 +1700,12 @@ export function createBroker(config, deps = {}) {
                 tab_id: redo.tab_id ?? earlier.action.tab_id,
               }).catch(() => {});
           } catch (error) {
+            if (asked) {
+              jobs.delete(mark);
+              finished.delete(mark);
+              left = undone.length - index;
+              break;
+            }
             again.outcome = { ok: false, error: String(error?.message ?? error) };
             failed = { action: kind, error: again.outcome.error, rest: [] };
           }
@@ -1712,6 +1731,7 @@ export function createBroker(config, deps = {}) {
             forgotten: undone.length,
             redone,
             ...(held ? { held: held.action, sent: held.sent, notRedone: held.rest } : {}),
+            ...(left ? { leftForTheAgent: left } : {}),
           });
         // What the agent does next was decided on a page that is not there: it looks first.
         if (held && CHANGES.has(input.action))
@@ -1735,7 +1755,7 @@ export function createBroker(config, deps = {}) {
           ...(lost
             ? { notice: LOST }
             : held
-              ? { notice: heldBack(redone, held), held: true }
+              ? { notice: heldBack(redone, held) }
               : redone.length
                 ? { notice: wentBack(redone) }
                 : {}),
