@@ -801,6 +801,26 @@ class Repairs(unittest.TestCase):
         for odd in ({}, {"repliesNotPosted": ""}, {"repliesNotPosted": 3}, {"repliesNotPosted": ["x"]}):
             self.assertNotIn("replies_unposted", find_problems(healthy(gateway={**gateway, **odd})))
 
+    def test_work_the_gateway_does_not_get_to_is_reported_and_nothing_is_reloaded(self):
+        gateway = healthy()["gateway"]
+        outlived = "1 turn has outlived the gateway's own time limits for more than an hour"
+        stuck = healthy(gateway={**gateway, "stuck": outlived})
+        self.assertEqual(list(find_problems(stuck)), ["gateway_stuck"])
+        # The plugin was loaded again for it while it was among the gateway's problems.
+        seen, state = checks([stuck] * 5)
+        self.assertTrue(all(not actions for actions, _ in seen))
+        self.assertEqual([len(alerts) for _, alerts in seen], [0, 0, 1, 0, 0])
+        self.assertIn("has work it does not get to: 1 turn has outlived", seen[2][1][0])
+        # A gateway that does not answer says nothing of it, so the problem is kept.
+        _, state = checks([healthy(gateway=None)], state=state)
+        self.assertIn("gateway_stuck", state["problems"])
+        seen, state = checks([healthy(gateway={**gateway, "stuck": None})], state=state)
+        self.assertIn("Recovered", "".join(seen[0][1]))
+        self.assertNotIn("gateway_stuck", state["problems"])
+        # An older gateway has no such field, and other shapes of it are no finding.
+        for odd in ({}, {"stuck": ""}, {"stuck": 3}, {"stuck": ["x"]}):
+            self.assertNotIn("gateway_stuck", find_problems(healthy(gateway={**gateway, **odd})))
+
     def test_a_warning_about_usage_is_not_over_because_the_reset_came_near(self):
         window = {"account": "A", "label": "Weekly limit", "usedPercent": 93.0, "resetsAt": 2.0e9}
         key = "usage_high:A/Weekly limit"

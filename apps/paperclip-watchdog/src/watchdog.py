@@ -186,6 +186,8 @@ RULES: dict[str, dict[str, int]] = {
     "turn_failures": {"alert": 1},
     # The gateway posts a reply again by itself for hours. Two checks are past its first tries.
     "replies_unposted": {"alert": 2},
+    # What a reload did not clear in an hour, more reloads will not: it needs a look.
+    "gateway_stuck": {"alert": 3},
     "api_key": {"alert": 3},
     "slack_auth": {"alert": 2},
     "outside_monitor": {"alert": 10},
@@ -449,6 +451,15 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
                     f"Slack is not taking the agent's replies: {unposted.strip()}. A reply that waits"
                     " is posted when Slack takes it. One that could be posted nowhere is kept in the"
                     " gateway's database (`active_turns.reply`)."
+                )
+            stuck = gateway.get("stuck")
+            if isinstance(stuck, str) and stuck.strip():
+                # For its first hour this is among the gateway's `problems`, and the plugin is
+                # loaded again for it. What is still there after that, a reload does not clear.
+                problems["gateway_stuck"] = (
+                    f"The Slack gateway has work it does not get to: {stuck.strip()}. Loading the"
+                    " plugin again did not clear it, so it needs a look: `active_turns` and"
+                    " `unsettled_messages` in the gateway's database say which."
                 )
 
     if obs.get("pluginFiles") is False:
@@ -1295,7 +1306,7 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
         gateway = obs.get("gateway")
         last = gateway.get("lastTurn") if isinstance(gateway, dict) else None
         return isinstance(last, dict) and last.get("ok") is True
-    if key == "replies_unposted":
+    if key in ("replies_unposted", "gateway_stuck"):
         return isinstance(obs.get("gateway"), dict)
     if key == "provider_limit":
         return isinstance(obs.get("runs"), list)

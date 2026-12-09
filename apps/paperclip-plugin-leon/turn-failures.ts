@@ -13,6 +13,7 @@
 export type TurnFailureKind =
   | "host_unavailable"
   | "host_timeout"
+  | "host_slow"
   | "wakeup_skipped"
   | "provider_limit"
   | "outcome_unknown"
@@ -52,6 +53,8 @@ const PROVIDER_LIMIT_TEXT = /usage limit|rate limit reached|quota (?:exceeded|ex
 const OUTCOME_UNKNOWN = /Run event delivery unavailable|turn timed out|^Run interrupted/i;
 /** The plugin SDK stopped waiting, after 30 s, for Paperclip to say which run it had started. */
 const START_UNANSWERED = /Worker→host call "agents\.sessions\.sendMessage" timed out/;
+/** The same for any other request to Paperclip, such as the one that opens a session. */
+const HOST_UNANSWERED = /Worker→host call "[^"]+" timed out/;
 
 function oneLine(text: string, max = 280): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -119,6 +122,14 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       kind: "host_timeout",
       resend: false,
       detail: "Paperclip did not say in time whether it had started the agent",
+    };
+  }
+  if (HOST_UNANSWERED.test(message)) {
+    // Not the request that starts a run, which is told apart above: nothing has acted.
+    return {
+      kind: "host_slow",
+      resend: true,
+      detail: "Paperclip did not answer in time",
     };
   }
   if (/wakeup was skipped/i.test(message)) {

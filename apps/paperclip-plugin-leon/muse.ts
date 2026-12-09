@@ -525,7 +525,10 @@ elif action == "file":
       // A card Slack took and nobody recorded, because its answer was lost or the worker ended
       // just then, is taken up again. Opening a second one would leave the first saying
       // "Thinking…" for good.
-      const since = Math.floor(Number(turn.message_id));
+      // Since the oldest message this turn answers: an earlier try at any of them may have opened it.
+      const since = Math.floor(
+        Math.min(...[turn.message_id, ...(turn.earlier_message_ids ?? [])].map(Number)),
+      );
       const unrecorded = (): Promise<string | undefined> =>
         Number.isFinite(since)
           ? this.slack.findOwnPost({ channel: turn.chat_id, since, text: rendered.text })
