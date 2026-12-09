@@ -1049,31 +1049,36 @@ test("a box in use is told when the plugin's next call is due, and when the use 
   const cfg = baseConfig(dataDir);
   cfg.grokBoxToken = "broker-token";
   cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
-  const box = new GrokBoxBrowserService({ config: cfg, log() {}, inUseMs: 400 });
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, inUseMs: 2_000 });
   t.after(() => box.stop());
+  // However busy this machine is: until the box has been told that many times.
+  const told = async (count: number) => {
+    for (let waited = 0; waited < 200 && holds.length < count; waited++) await delay(25);
+    await delay(250);
+  };
 
   // Nobody uses the browser: the box is told nothing, and waits for nobody.
   box.tend();
-  await delay(100);
+  await delay(150);
   assert.deepEqual(holds, []);
 
   assert.equal((await box.act({ action: "tabs" }, { task: "leon-701" })).ok, true);
   box.tend();
   box.tend();
-  await delay(100);
+  await told(2);
   assert.deepEqual(holds, [{ for_ms: 10_000 }, { for_ms: 10_000 }]);
 
   // The use ends. The box is told until it has answered, so it does not take the silence for a
   // tailscaled nobody reaches, and then no more.
-  await delay(400);
+  await delay(2_100);
   answers = false;
   box.tend();
-  await delay(100);
+  await told(3);
   answers = true;
   box.tend();
-  await delay(100);
+  await told(4);
   box.tend();
-  await delay(100);
+  await delay(250);
   assert.deepEqual(holds.slice(2), [{ for_ms: 0 }, { for_ms: 0 }]);
 });
 
