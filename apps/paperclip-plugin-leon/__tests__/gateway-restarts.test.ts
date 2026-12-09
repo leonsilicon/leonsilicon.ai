@@ -55,6 +55,8 @@ interface StoredRun {
   status: string;
   error?: string;
   createdAt?: string;
+  /** When Paperclip took the run up to work; absent while it waits. */
+  startedAt?: string;
   finishedAt?: string;
   resultJson?: { summary?: string };
   /** What Paperclip keeps of why the run was started. */
@@ -2355,6 +2357,7 @@ async function randomSequence(
       errorCode: "provider_quota",
       finishedAt: new Date().toISOString(),
       ...record,
+      ...(w.runs.get(runId)?.startedAt && { startedAt: w.runs.get(runId)?.startedAt }),
       ...(w.runs.get(runId)?.retryOfRunId && { retryOfRunId: w.runs.get(runId)?.retryOfRunId }),
     });
     if (!loseEvent) {
@@ -2398,7 +2401,7 @@ async function randomSequence(
     setTimeout(() => {
       const waiting = w.runs.get(retryId);
       if (waiting?.status !== "scheduled_retry") return;
-      w.runs.set(retryId, { ...waiting, status: "running" });
+      w.runs.set(retryId, { ...waiting, status: "running", startedAt: new Date().toISOString() });
       setTimeout(() => endRun(retryId, retryRecord, depth + 1, next() < 0.2), between(10, 60));
     }, wait);
   };
@@ -2426,7 +2429,12 @@ async function randomSequence(
     taskOf.set(runId, context.taskKey);
     const record = { createdAt: new Date().toISOString(), contextSnapshot: context };
     const appear = (): void => {
-      w.runs.set(runId, { id: runId, status: queuedFor ? "queued" : "running", ...record });
+      w.runs.set(runId, {
+        id: runId,
+        status: queuedFor ? "queued" : "running",
+        ...(queuedFor ? {} : { startedAt: record.createdAt }),
+        ...record,
+      });
     };
     const appearsIn = late ? between(0, 15) : 0;
     if (late) setTimeout(appear, appearsIn);
@@ -2434,7 +2442,9 @@ async function randomSequence(
     if (queuedFor) {
       setTimeout(() => {
         const run = w.runs.get(runId);
-        if (run?.status === "queued") w.runs.set(runId, { ...run, status: "running" });
+        if (run?.status === "queued") {
+          w.runs.set(runId, { ...run, status: "running", startedAt: new Date().toISOString() });
+        }
       }, appearsIn + queuedFor);
     }
     emitters.set(runId, emit);

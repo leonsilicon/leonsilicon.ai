@@ -49,8 +49,10 @@ import {
   RESEND_WINDOW_SECONDS,
   resendDelaySeconds,
   RunAheadError,
+  RunMissedError,
   TurnRunError,
   UNCLASSIFIED_RESENDS,
+  unreadRunNotice,
   unseenRetryNotice,
   waitingNotice,
   type TurnFailure,
@@ -285,6 +287,11 @@ interface TurnRow {
 const NOTICED_REACTION = 1;
 const NOTICED_MESSAGE = 2;
 const NOTICED_CARD = 4;
+/**
+ * Told that Paperclip is not saying how the turn's run stands. Kept apart from the turn's other
+ * notices, which are about something else: a turn that had one of those is told this too, once.
+ */
+const NOTICED_SILENCE = 8;
 
 /** A session ID no plugin session has. Sending to it tests the plugin host without waking an agent. */
 const HOST_PROBE_SESSION_ID = "00000000-0000-4000-8000-000000000000";
@@ -663,15 +670,13 @@ export class SlackGateway {
    */
   private readonly resendsInLine = new Map<string, number>();
   /**
-   * Per conversation, the run Paperclip took a message into that was working before the
-   * message's turn began, and when that was seen. Nothing more is sent there until it has ended.
+   * Since when Paperclip has not said how a followed turn's run stands (the run cannot be read,
+   * or it has failed and the list that would show a retry of it cannot), and whether this worker
+   * has logged it.
    */
-  private readonly runsFoldedInto = new Map<string, { runId: string; at: number }>();
-  /**
-   * Since when a turn's failed run has had its retry looked for without Paperclip's list, and
-   * whether this worker has said so.
-   */
-  private readonly retryUnseenSince = new Map<string, { since: number; said: boolean }>();
+  private readonly silentSince = new Map<string, { since: number; said: boolean }>();
+  /** When a run that carries no time of its end was first seen to have ended. */
+  private readonly endSeenAt = new Map<string, number>();
   /** Whether this worker has put back what the last one held. */
   private recalledOnce = false;
   /** The held messages this worker has in hand: with its handler, or waiting for a turn. */
@@ -3271,7 +3276,7 @@ export class SlackGateway {
       const ahead = await this.runAhead(convKey, turnId);
       if (this.stopped) throw new Error("Slack gateway stopped");
       // Its list of runs could not be read, so the message is sent without it: what Paperclip
-      // answers with is looked at instead (`wentBefore`).
+      // answers with is looked at instead (`missedBy`).
       unlisted = ahead === undefined;
       if (ahead) {
         if (ahead.run && this.leftWaiting(ahead.run, convKey, turnId)) {
@@ -3532,6 +3537,7 @@ export class SlackGateway {
       // too late that none came, leaves the next one knowing that a run may come of this request:
       // it is looked for before the message is sent again.
       this.setTurn(opts.turnId, { start_asked_at: nowSeconds() });
+      const askedAt = Date.now();
       const sending = this.ctx.agents.sessions.sendMessage(sessionId, this.config.companyId, {
         prompt: opts.prompt,
         // Tells this turn's run from every other run, also of the same message in a later turn.
@@ -3546,16 +3552,26 @@ export class SlackGateway {
         .then(async (sent) => {
           if (settled) return;
           // Paperclip folded this message into a run that was already going, and answers with
-          // that one. It is another turn's, or it was working before this turn began and no
-          // turn has it. This turn has no run, and its message is sent again when that run has
-          // ended.
-          if (
-            this.runOfAnotherTurn(sent.runId, opts.turnId) ||
-            (opts.unlisted && (await this.track(this.wentBefore(sent.runId, opts.turnId, convKey))))
-          ) {
-            if (settled) return;
+          // that one. It is another turn's: this turn has no run, and its message is sent again
+          // when that run has ended.
+          if (this.runOfAnotherTurn(sent.runId, opts.turnId)) {
             this.setTurn(opts.turnId, { start_asked_at: null });
             finish(() => reject(new RunAheadError(sent.runId)));
+            return;
+          }
+          // Or it is a run no turn has, which the list of runs would have shown, and it had
+          // begun its work before this message was sent. It never reads the message, but keeps
+          // it: Paperclip tries a run that fails again with the newest message folded into it.
+          // Whether the message is ever acted on cannot be told, so it is neither taken for
+          // answered by that run nor sent again. The owner is told, as for any run lost track of.
+          if (opts.unlisted && (await this.track(this.missedBy(sent.runId, askedAt)))) {
+            if (settled) return;
+            this.setTurn(opts.turnId, { start_asked_at: null });
+            this.log(
+              "warn",
+              `slack-gateway: Paperclip took a message in ${convKey} into run ${sent.runId}, which was at work before the message was sent and which no turn follows; the message's turn is given up`,
+            );
+            finish(() => reject(new RunMissedError(sent.runId)));
             return;
           }
           if (settled) return;
@@ -4242,7 +4258,7 @@ export class SlackGateway {
     request: SlackTurnRequest,
     text: string,
     final: boolean,
-    opts: { reactionOnly?: boolean; always?: boolean } = {},
+    opts: { reactionOnly?: boolean; always?: boolean; mark?: number } = {},
   ): Promise<void> {
     this.noticingTurns.add(turnId);
     try {
@@ -4257,7 +4273,7 @@ export class SlackGateway {
     request: SlackTurnRequest,
     text: string,
     final: boolean,
-    opts: { reactionOnly?: boolean; always?: boolean },
+    opts: { reactionOnly?: boolean; always?: boolean; mark?: number },
   ): Promise<void> {
     let noticed = this.getTurn(turnId)?.noticed ?? 0;
     try {
@@ -4313,6 +4329,8 @@ export class SlackGateway {
       }
       // Only what was shown counts: a notice put off does not put off the next one.
       if (!final && shown) this.lastWaitingNoticeAt.set(request.convKey, Date.now());
+      // `mark`: a bit of the notice's own, on record only when the owner has been shown it.
+      if (shown && opts.mark) noticed |= opts.mark;
     } catch (err) {
       this.log("warn", `slack-gateway: could not post a notice for ${turnId}: ${errorText(err)}`);
     } finally {
@@ -4669,13 +4687,16 @@ export class SlackGateway {
     // Newest first: the one still running, or the one whose result counts. A turn's ID names its
     // conversation, so the session's key only guards against a change to that. A run that was
     // going before this turn began, or that another turn has, carries this turn's reason only
-    // because Paperclip folded its message into it: that is no run of this turn's.
+    // because Paperclip folded its message into it: that is no run of this turn's. Nor is a
+    // retry the run a message starts. A retry of this turn's own run is found from that run,
+    // when it is followed.
     const since = row.started_at * 1000 - 5_000;
     return (
       recent.find(
         (run) =>
           run.wakeReason === reason &&
           run.taskKey === taskKey &&
+          !run.retryOfRunId &&
           (run.createdAt?.getTime() ?? since) >= since &&
           !this.runOfAnotherTurn(run.id, row.turn_id),
       ) ?? null
@@ -4716,18 +4737,6 @@ export class SlackGateway {
       return { id: followed.run_id, run: null };
     }
     if (!this.api.available()) return null;
-    // A run Paperclip took a message into while its list could not be read. It is asked about by
-    // itself, for the day a run is followed at most.
-    const folded = this.runsFoldedInto.get(convKey);
-    if (folded) {
-      const run = await this.api.getRun(folded.runId);
-      if (this.dbClosed) return null;
-      const kept = Date.now() - folded.at <= FOLLOW_WINDOW_SECONDS * 1000;
-      if (kept && !run?.terminal) return { id: folded.runId, run };
-      if (this.runsFoldedInto.get(convKey)?.runId === folded.runId) {
-        this.runsFoldedInto.delete(convKey);
-      }
-    }
     const recent = await this.api.listRuns(this.config.companyId, this.config.agentId);
     if (this.dbClosed) return null;
     if (!recent) return undefined;
@@ -4768,32 +4777,27 @@ export class SlackGateway {
   }
 
   /**
-   * Whether the run Paperclip answered a message with was working before the message's turn
-   * began. Paperclip then folded the message into it: a run that is working never reads the
-   * message, and its reply is the answer to another one. Asked only for a message that was sent
-   * without Paperclip's list of runs, which would have shown the run.
+   * Whether the run Paperclip answered a message with had begun its work before the message was
+   * sent. Paperclip folds a message into a run of its conversation that is going: one that still
+   * waits reads the message when it starts, and one at work never does. Asked only for a message
+   * that was sent without Paperclip's list of runs, which would have shown the run.
    *
-   * Such a run is remembered, so nothing more is sent into its conversation until it has ended,
-   * and is asked to stop when no turn can have it: its reply would reach no one. A run that
-   * still waits is this turn's from here on: it takes this message for its own and runs it.
-   * False when Paperclip cannot say how the run stands.
+   * False for the run made for this message, for one that waits, and for one Paperclip took up
+   * after the message was sent: each has the message, and is this turn's from here on. False also
+   * when Paperclip cannot say how the run stands, as for every message before this was asked.
    */
-  private async wentBefore(runId: string, turnId: string, convKey: string): Promise<boolean> {
+  private async missedBy(runId: string, askedAt: number): Promise<boolean> {
     try {
-      const began = this.getTurn(turnId)?.started_at;
       const run = await this.api.getRun(runId);
-      if (!began || !run?.createdAt || this.dbClosed) return false;
-      // Five seconds, as where a turn's run is looked for (`findStartedRun`).
-      if (run.createdAt.getTime() >= began * 1000 - 5_000) return false;
+      if (!run || this.dbClosed) return false;
+      // Made for this message. A retry never is: Paperclip makes it of a run that failed.
+      const made = run.createdAt?.getTime();
+      if (!run.retryOfRunId && made !== undefined && made >= askedAt - 1_000) return false;
       if (!run.terminal && run.status !== "running") return false;
-      this.runsFoldedInto.set(convKey, { runId, at: Date.now() });
-      const stop = !run.terminal && !this.claimsRun(convKey, turnId);
-      this.log(
-        "warn",
-        `slack-gateway: Paperclip took a message in ${convKey} into run ${runId}, which was ${run.status} before the message's turn began${stop ? " and which no turn follows; asking Paperclip to stop it" : ""}; the message is sent again when that run has ended`,
-      );
-      if (stop) void this.api.cancelRun(runId);
-      return true;
+      // Paperclip notes the start when it takes a run up, before the run reads what it is to do.
+      // A run at work or over with no start on record is taken to have begun before.
+      const began = run.startedAt?.getTime();
+      return began === undefined || began < askedAt;
     } catch {
       return false;
     }
@@ -5070,14 +5074,24 @@ export class SlackGateway {
     if (this.stopped) return;
     if (!run) {
       if (!this.api.available() || ageSeconds > FOLLOW_WINDOW_SECONDS) {
+        this.silentSince.delete(row.turn_id);
         await lose("I could not read the run's result from Paperclip");
       } else {
         this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
+        await this.tellOfSilence(
+          row,
+          request,
+          unreadRunNotice(),
+          (minutes) =>
+            `slack-gateway: run ${runId} could not be read from Paperclip for ${minutes} min; its turn waits for it`,
+        );
       }
       return;
     }
     this.trackFollowedRun(runId, request);
     const now = Date.now();
+    // Paperclip says how the run stands. A run that failed waits for the list of runs as well.
+    if (!run.terminal || run.succeeded) this.silentSince.delete(row.turn_id);
 
     if (!run.terminal) {
       if (ageSeconds > FOLLOW_WINDOW_SECONDS) {
@@ -5114,6 +5128,7 @@ export class SlackGateway {
       // as a redirected one does: no failure to report, and its messages go first in the turn
       // of the newer one, which starts when this returns.
       this.activeTurnsByRun.delete(runId);
+      this.silentSince.delete(row.turn_id);
       await this.redirectTurn(row.turn_id, request, row.noticed);
       this.log(
         "info",
@@ -5129,7 +5144,7 @@ export class SlackGateway {
     if (this.stopped) return;
     // How long the list has not been had counts from the first read that failed since it last
     // answered, for this run or an earlier one of the turn.
-    if (recent) this.retryUnseenSince.delete(row.turn_id);
+    if (recent) this.silentSince.delete(row.turn_id);
     if (failure.kind === "provider_limit") {
       // A run refused while the limit is known carries no provider message; the run that hit
       // the limit does.
@@ -5142,9 +5157,10 @@ export class SlackGateway {
     if (retry) {
       // The run was to stop for the owner's newer message and ended by itself first. What is
       // going now is Paperclip's retry of it, and that is the run to stop.
-      const stopping = this.redirectPending(row.conv_key)?.turn_id === row.turn_id;
+      const stopping = this.stoppingFor(row);
       if (stopping) void this.api.cancelRun(retry.id);
       this.activeTurnsByRun.delete(runId);
+      this.endSeenAt.delete(runId);
       this.trackFollowedRun(retry.id, request);
       this.setTurn(row.turn_id, {
         run_id: retry.id,
@@ -5167,7 +5183,9 @@ export class SlackGateway {
     }
 
     // Paperclip creates a retry within seconds of the run ending. Until then, none may yet exist.
-    const endedAt = run.finishedAt?.getTime() ?? now;
+    // A run with no time of its end on record counts from when it was first seen to have ended.
+    const endedAt = run.finishedAt?.getTime() ?? this.endSeenAt.get(runId) ?? now;
+    if (!run.finishedAt) this.endSeenAt.set(runId, endedAt);
     if (recent === null) {
       // Its runs could not be listed, so a retry cannot be looked for, and the failure cannot be
       // taken as final: Paperclip may be trying the run again, and the next message of the
@@ -5175,7 +5193,8 @@ export class SlackGateway {
       // wrong message. The turn stays followed, which keeps what comes after it waiting, for as
       // long as a run is followed, like a turn whose run cannot be read.
       if (ageSeconds > FOLLOW_WINDOW_SECONDS) {
-        this.retryUnseenSince.delete(row.turn_id);
+        this.silentSince.delete(row.turn_id);
+        this.endSeenAt.delete(runId);
         this.log(
           "warn",
           `slack-gateway: Paperclip's runs could not be listed for a day after run ${run.id} ended ${run.status}; giving its turn up`,
@@ -5183,26 +5202,14 @@ export class SlackGateway {
         await lose("the run failed, and Paperclip could not say whether it tried again");
         return;
       }
-      const unseen = this.retryUnseenSince.get(row.turn_id) ?? { since: now, said: false };
-      this.retryUnseenSince.set(row.turn_id, unseen);
       this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
-      // Said once, when the list has not been had for a while: the hourglass alone says nothing
-      // of a run that has failed. It is said also when the conversation had another notice a
-      // moment ago, which was about something else, and tried again while Slack does not take it.
-      if (now - unseen.since >= this.timing.retryListWaitMs) {
-        if (!unseen.said) {
-          unseen.said = true;
-          this.log(
-            "warn",
-            `slack-gateway: Paperclip's runs could not be listed for ${Math.round((now - unseen.since) / 60_000)} min after run ${run.id} ended ${run.status}; its turn waits for the list`,
-          );
-        }
-        if (!(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
-          await this.noticeTurn(row.turn_id, request, unseenRetryNotice(failure), false, {
-            always: true,
-          });
-        }
-      }
+      await this.tellOfSilence(
+        row,
+        request,
+        unseenRetryNotice(failure),
+        (minutes) =>
+          `slack-gateway: Paperclip's runs could not be listed for ${minutes} min after run ${run.id} ended ${run.status}; its turn waits for the list`,
+      );
       return;
     }
     if (now - endedAt < this.timing.retryAppearsWithinMs) {
@@ -5210,7 +5217,58 @@ export class SlackGateway {
       return;
     }
     this.activeTurnsByRun.delete(runId);
+    this.endSeenAt.delete(runId);
     await this.failTurn(row.turn_id, request, failure);
+  }
+
+  /**
+   * Paperclip is not saying how a followed turn's run stands: the run cannot be read, or it has
+   * failed and the list that would show a retry of it cannot. How long counts from the first
+   * read that failed since Paperclip last said. When that has been a while the owner is told,
+   * once: the hourglass alone says nothing of it. The notice is posted also when the
+   * conversation had another a moment ago, which was about something else, and is tried again
+   * while Slack does not take it. That it was shown is on the turn's record by a bit of its own,
+   * so a turn that was told something else before (when a retry is due, or that a run was ahead
+   * of it) is told this too, and a later worker does not say it again.
+   */
+  private async tellOfSilence(
+    row: TurnRow,
+    request: SlackTurnRequest,
+    text: string,
+    logLine: (minutes: number) => string,
+  ): Promise<void> {
+    const now = Date.now();
+    const silent = this.silentSince.get(row.turn_id) ?? { since: now, said: false };
+    this.silentSince.set(row.turn_id, silent);
+    if (now - silent.since < this.timing.retryListWaitMs) return;
+    if (!silent.said) {
+      silent.said = true;
+      this.log("warn", logLine(Math.round((now - silent.since) / 60_000)));
+    }
+    if (row.noticed & NOTICED_SILENCE) return;
+    await this.noticeTurn(row.turn_id, request, text, false, {
+      always: true,
+      mark: NOTICED_SILENCE,
+    });
+  }
+
+  /**
+   * Whether a followed turn's run is to stop for the owner's newer message: it was asked to, and
+   * the request can still be taken (`redirectPending`), or the owner's messages still wait
+   * behind the turn. A run that ended by itself first leaves Paperclip's retry of it to be
+   * stopped, however long ago the request was made: the list that shows the retry may not have
+   * been readable for longer than a request stays pending. As where a run is asked to stop
+   * (`redirectFollowedTurn`), all that waits must be the owner's own: anything else could not be
+   * taken into the next turn with the stopped messages.
+   */
+  private stoppingFor(row: TurnRow): boolean {
+    if (!row.redirect_asked) return false;
+    if (this.redirectPending(row.conv_key)?.turn_id === row.turn_id) return true;
+    const waiting = [
+      ...(this.waitingTurns.get(row.conv_key) ?? []),
+      ...this.heldBehind(row.conv_key, row.turn_id).map((held) => parseTurnRequest(held.payload)),
+    ];
+    return waiting.length > 0 && waiting.every((request) => request && this.isOwnersOwn(request));
   }
 
   /**

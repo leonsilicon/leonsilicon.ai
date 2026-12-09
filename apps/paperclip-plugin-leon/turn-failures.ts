@@ -47,6 +47,22 @@ export class RunAheadError extends Error {
   }
 }
 
+/**
+ * Paperclip folded a message into a run that had begun its work before the message was sent.
+ * That run never reads the message, and Paperclip tries a run that fails again with the newest
+ * message folded into it: whether this one is ever acted on cannot be told from outside. The
+ * message is not sent again, which could have the agent act on it twice.
+ */
+export class RunMissedError extends Error {
+  readonly runId: string;
+
+  constructor(runId: string) {
+    super(`run ${runId} of this conversation was at work before the message was sent into it`);
+    this.name = "RunMissedError";
+    this.runId = runId;
+  }
+}
+
 /** A run that ended without success, with what Paperclip recorded about it. */
 export class TurnRunError extends Error {
   readonly status: string;
@@ -121,6 +137,15 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       kind: "run_failed",
       resend: false,
       detail: `the run ${err.status === "timed_out" ? "timed out" : "failed"}${reason}`,
+    };
+  }
+
+  if (err instanceof RunMissedError) {
+    return {
+      kind: "outcome_unknown",
+      resend: false,
+      detail:
+        "Paperclip put this message into a run that was already going, and that run may not read it",
     };
   }
 
@@ -254,6 +279,11 @@ export function waitingNotice(failure: TurnFailure, retryAt: Date | null): strin
     return `:hourglass_flowing_sand: I can't answer yet: ${failure.detail}. Paperclip will try again${when}, and I'll post the answer here.${quoted(failure.providerHint)}`;
   }
   return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}. Paperclip will try again${when}, and I'll post the answer here.`;
+}
+
+/** What the owner reads when Paperclip has not said for a while how a run stands. */
+export function unreadRunNotice(): string {
+  return ":hourglass_flowing_sand: I hit a temporary problem: Paperclip isn't telling me how this run is going. I'm still watching, and I'll post the answer or the failure here.";
 }
 
 /**

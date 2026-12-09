@@ -21,7 +21,9 @@ import {
   NOTICE_OPENINGS,
   queuedNotice,
   resendDelaySeconds,
+  RunMissedError,
   TurnRunError,
+  unreadRunNotice,
   unseenRetryNotice,
   waitingNotice,
 } from "#turn-failures";
@@ -263,6 +265,19 @@ test("a usage limit and a refused message are told apart, with the provider's ow
   assert.deepEqual([0, 1, 2, 9].map(resendDelaySeconds), [15, 30, 60, 300]);
 });
 
+test("a message Paperclip folded into a run that was already going is classified as an unknown outcome, not sent again", () => {
+  assert.deepEqual(classifyTurnFailure(new RunMissedError("run-1")), {
+    kind: "outcome_unknown",
+    resend: false,
+    detail:
+      "Paperclip put this message into a run that was already going, and that run may not read it",
+  });
+  assert.equal(
+    failedNotice(classifyTurnFailure(new RunMissedError("run-1"))),
+    ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.",
+  );
+});
+
 test("every notice opens with a phrase the relays to Grok bots and Codex skip", () => {
   const failures = [
     new Error(HOST_DISPOSED_MESSAGE),
@@ -282,7 +297,9 @@ test("every notice opens with a phrase the relays to Grok bots and Codex skip", 
     failedNotice(failure),
     failedNotice(failure, { gaveUp: true }),
   ]);
-  assert.equal(notices.length, 48);
+  // The notice of a run that cannot be read is no failure's: it is one text.
+  notices.push(unreadRunNotice());
+  assert.equal(notices.length, 49);
   for (const notice of notices) {
     const opening = /^:[a-z_]+: ([^:.]+)[:.]/.exec(notice)?.[1] ?? "";
     assert.ok(

@@ -23,6 +23,8 @@ export interface RunInfo {
   retryOfRunId: string;
   scheduledRetryAt: Date | null;
   createdAt: Date | null;
+  /** When Paperclip took the run up to work on it: null while it waits to start, or to be tried again. */
+  startedAt: Date | null;
   finishedAt: Date | null;
   /** The task key of the session the run belongs to, and the reason it was woken with. */
   taskKey: string;
@@ -70,6 +72,7 @@ function toRunInfo(raw: unknown): RunInfo | null {
     retryOfRunId: text(run.retryOfRunId),
     scheduledRetryAt: date(run.scheduledRetryAt),
     createdAt: date(run.createdAt),
+    startedAt: date(run.startedAt),
     finishedAt: date(run.finishedAt),
     taskKey: text(context.taskKey),
     wakeReason: text(context.wakeReason),
