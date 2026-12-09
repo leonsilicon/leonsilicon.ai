@@ -88,13 +88,14 @@ CI deploys the Cloudflare Workers (see Deploying). Its credentials are in the Gi
 | Cronometer server (Paperclip) | By hand: `apps/cronometer/_deploy-cronometer-host.sh`; see [its README](apps/cronometer/README.md#deploy)                                                |
 | `kvm-pilot` Worker            | Automatic on push to `main`; by hand `vpr -w deploy:kvm-pilot`                                                                                           |
 | kvm-pilot server (Paperclip)  | By hand: `apps/kvm-pilot/_deploy-kvm-pilot-host.sh`; see [its README](apps/kvm-pilot/README.md#deploy)                                                   |
+| `orcarouter` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:orcarouter`. The setup page, and the router as one file to download                                  |
 | `grok-bot-roster` Worker      | Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster`. Its sign-in lives in KV; see [its README](apps/grok-bot-roster/README.md)          |
 | Beeper inbox (Paperclip)      | `vpr -w build:beeperd`, then upload and install; see [its README](apps/beeperd/README.md#build-and-deploy)                                               |
 | Beeper inbox extensions       | Part of the Beeper inbox release above                                                                                                                   |
 | Orca Device (Paperclip)       | `node apps/orca-device/_build-orca-device.ts`, then upload and install; see [its README](apps/orca-device/README.md#updating)                            |
 | Todoist Automations           | Automatic on every Deploy run; by hand `vpx _todoist-automations push --yes`                                                                             |
 
-The service Worker tasks build `www/` before deploying and need Infisical access for their configuration. The landing page deploy needs Cloudflare credentials. The retired Mac mini Orca bridge keeps its deploy script for reference.
+The service Worker tasks build `www/` before deploying and need Infisical access for their configuration. The landing page and `orcarouter` deploys need only Cloudflare credentials. The retired Mac mini Orca bridge keeps its deploy script for reference.
 
 ## Patching
 

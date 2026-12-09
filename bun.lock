@@ -228,8 +228,15 @@
         "_orcarouter": "./_orcarouter.ts",
       },
       "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
         "@-/ai.leonsilicon.services.orcarouter": "workspace:*",
         "@-/com.npmjs.citty-universal": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/vite-plugin": "catalog:",
+        "cf": "catalog:",
+        "vite": "catalog:",
+        "vite-plus": "catalog:",
       },
     },
     "apps/paperclip-plugin-leon": {
@@ -884,6 +891,12 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/orcarouter": {
+      "name": "@-apps/ai.leonsilicon.orcarouter",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
     "www/ai/leonsilicon/paperclip-watchdog": {
       "name": "@-apps/ai.leonsilicon.paperclip-watchdog",
       "dependencies": {
@@ -1078,6 +1091,8 @@
     "@-apps/ai.leonsilicon.kvm-pilot": ["@-apps/ai.leonsilicon.kvm-pilot@workspace:www/ai/leonsilicon/kvm-pilot"],
 
     "@-apps/ai.leonsilicon.linear-slack": ["@-apps/ai.leonsilicon.linear-slack@workspace:www/ai/leonsilicon/linear-slack"],
+
+    "@-apps/ai.leonsilicon.orcarouter": ["@-apps/ai.leonsilicon.orcarouter@workspace:www/ai/leonsilicon/orcarouter"],
 
     "@-apps/ai.leonsilicon.paperclip-watchdog": ["@-apps/ai.leonsilicon.paperclip-watchdog@workspace:www/ai/leonsilicon/paperclip-watchdog"],
 

@@ -100,6 +100,7 @@ export default defineConfig({
           "apps/gmail2slack/__tests__/*.test.ts",
           "apps/cronometer/__tests__/*.test.ts",
           "apps/kvm-pilot/__tests__/*.test.ts",
+          "apps/orcarouter/__tests__/*.test.ts",
           "apps/grok-box-browser/__tests__/*.test.mjs",
           "apps/beeper-inbox/__tests__/review-safety.mjs",
           ...serviceTests,
@@ -199,6 +200,14 @@ export default defineConfig({
         // Like deploy:slack-as-leon: _varlock-cf uploads the #grokbot22zami items.
         command:
           "tsc --noEmit && vp build && cd apps/grokbot22zami && node_modules/.bin/_varlock-cf deploy",
+      },
+      "deploy:orcarouter": {
+        cache: false,
+        // The setup page, and beside it the router as one file to download
+        // (apps/orcarouter/bundle.vite.config.ts), built after the site because that empties
+        // dist/www. No vars.
+        command:
+          "tsc --noEmit && vp build && vp build --config apps/orcarouter/bundle.vite.config.ts && cd apps/orcarouter && node_modules/.bin/cf deploy",
       },
       "deploy:landing": {
         cache: false,

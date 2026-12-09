@@ -11,6 +11,11 @@ export const orcarouterCommand = defineCommand({
   },
   args: {
     acp: { type: "boolean", description: "Serve Orca's chat over ACP" },
+    check: {
+      type: "boolean",
+      description:
+        "Check the agents, their plans and Copilot Fusion, and show the Command for Orca",
+    },
     dry: {
       type: "boolean",
       description: "Show where the task (the other words) would go, without starting it",
@@ -37,6 +42,7 @@ export const orcarouterCommand = defineCommand({
     if (args["fusion-hook"]) mode = "fusion-hook";
     else if (args["permission-hook"]) mode = "permission-hook";
     else if (args.acp) mode = "acp";
+    else if (args.check) mode = "check";
     else if (args.dry) mode = "dry";
     process.exitCode = await orcarouter({ mode, task: args._.join(" "), rawArgs, yolo: args.yolo });
   },

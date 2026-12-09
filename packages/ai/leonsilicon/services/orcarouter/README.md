@@ -1,13 +1,15 @@
 # @-/ai.leonsilicon.services.orcarouter
 
-Orca Router answers Orca's chat in GitHub Copilot's place and runs each task with whichever of Leon's subscriptions has room for it: Claude Max (Claude Code), ChatGPT (Codex), and Antigravity's two pools (Gemini, and Claude/GPT). The chosen agent works inside the router's chat as its subagent, not in a tab of its own. Copilot Fusion picks the model, but Copilot never does the work, so no Copilot credits are spent. The executable and its setup are in [`apps/orcarouter`](../../../../../apps/orcarouter/README.md). Status: live in Leon's Orca since 2026-12-09.
+Orca Router answers Orca's chat in GitHub Copilot's place and runs each task with whichever of Leon's subscriptions has room for it: Claude Max (Claude Code), ChatGPT (Codex), and Antigravity's two pools (Gemini, and Claude/GPT). The chosen agent works inside the router's chat as its subagent, not in a tab of its own. Copilot Fusion picks the model, but Copilot never does the work, so no Copilot credits are spent. Elsewhere it routes among whichever of those agents are installed (`pools.ts`), and anyone can set it up from [orcarouter.leonsilicon.ai](https://orcarouter.leonsilicon.ai). The executable, the site and the setup are in [`apps/orcarouter`](../../../../../apps/orcarouter/README.md). Status: live in Leon's Orca since 2026-12-09.
 
 ## What it does with a message
 
-1. It reads every plan's live limits at the same time, without a model call: `claude -p /usage` with Orca's active Claude account (from `orca account list`), `codex app-server` → `account/rateLimits/read`, and `agy usage --json`.
+1. It reads the live limits of every plan it can use at the same time, without a model call: `claude -p /usage` with Orca's active Claude account (from `orca account list`), `codex app-server` → `account/rateLimits/read`, and `agy usage --json`.
 2. It asks Copilot Fusion which model fits, at two tiers at once (see below): Max picks for quality alone (Astra or Opus for nearly everything), High also weighs cost (Sol or Luna for easy tasks). Fusion's scores (reasoning, code, debugging, tool use, 0–1) rate the task simple, standard or hard, and simple tasks take High's pick, the rest Max's. If Fusion can't be reached, Claude Haiku rates the task instead, or keyword rules if that fails too.
 3. It tries Fusion's model on each plan that has it (Opus and Sonnet: Claude Code, then Antigravity; GPT: Codex; Gemini: Antigravity), then Fusion's fallback model, then `ROUTES` for the rating, and picks the first whose plan is on pace. A plan is on pace while its weekly use is at most `PACE_MARGIN` (15) points ahead of the share of the week that has passed, and its five-hour limit is under 90%. Hard tasks skip only plans that are used up, but take the same model on a plan with room over one running ahead. Effort is Fusion's, capped at medium for simple tasks and high for standard ones, and never more than extra high: never max.
 4. It says where the task went and why, then runs that agent in the same chat (below). The chat's turn lasts as long as the agent's, so Orca shows the router's tab running exactly while the agent works.
+
+The plans it can use are those whose CLI is installed (`claude`; `codex`; `agy` for both Antigravity pools), narrowed by `pools` in the config file, `~/.config/orcarouter/config.json` (or `$XDG_CONFIG_HOME/orcarouter/config.json`, or `ORCAROUTER_CONFIG`), such as `{"pools": ["claude", "agy-gemini"]}`. With none, the chat says what to install and starts nothing; `--check` shows what it finds.
 
 In the chat: later messages go to the same agent, as follow-ups. `/new <task>` routes a task afresh (ending the current agent), as does `@claude`, `@codex`, `@gemini` or `@antigravity` before a task, which also picks the agent; the router still picks the model and checks the plan. `/limits` shows what's left on each plan; `/dry <task>` shows where a task would go without starting it. Stopping the chat's turn stops the agent's. Images and other attachments aren't passed on.
 
@@ -46,19 +48,20 @@ In [`config.ts`](config.ts):
 
 ## Environment
 
-| Variable                  | Effect                                                     |
-| ------------------------- | ---------------------------------------------------------- |
-| `ORCAROUTER_LOG`          | Log file (default `~/Library/Logs/orcarouter.log`)         |
-| `ORCAROUTER_DEBUG`        | `1` also logs the ACP traffic                              |
-| `ORCAROUTER_FUSION`       | `0` skips Copilot Fusion and rates tasks with Claude Haiku |
-| `ORCAROUTER_COPILOT_HOME` | Where the Fusion probes' Copilot homes live                |
-| `ORCAROUTER_REAL_COPILOT` | The real `copilot`, when it isn't on PATH                  |
+| Variable                  | Effect                                                       |
+| ------------------------- | ------------------------------------------------------------ |
+| `ORCAROUTER_LOG`          | Log file (default `~/Library/Logs/orcarouter.log`)           |
+| `ORCAROUTER_DEBUG`        | `1` also logs the ACP traffic                                |
+| `ORCAROUTER_FUSION`       | `0` skips Copilot Fusion and rates tasks with Claude Haiku   |
+| `ORCAROUTER_COPILOT_HOME` | Where the Fusion probes' Copilot homes live                  |
+| `ORCAROUTER_REAL_COPILOT` | The real `copilot`, when it isn't on PATH                    |
+| `ORCAROUTER_CONFIG`       | The config file (default `~/.config/orcarouter/config.json`) |
 
 ## Modules
 
 | File                    | What                                                                                 |
 | ----------------------- | ------------------------------------------------------------------------------------ |
-| `orcarouter-command.ts` | The citty command: `--acp`, `--dry`, the hooks, else the real copilot                |
+| `orcarouter-command.ts` | The citty command: `--acp`, `--check`, `--dry`, the hooks, else the real copilot     |
 | `orcarouter.ts`         | Routing a chat message and following up, the dry run, and passing through to copilot |
 | `acp.ts`                | The ACP server Orca's chat talks to                                                  |
 | `json-rpc.ts`           | JSON-RPC over lines, for ACP both ways                                               |
@@ -68,6 +71,8 @@ In [`config.ts`](config.ts):
 | `permission-hook.ts`    | Claude Code's permission requests, answered in Orca                                  |
 | `codex-exec.ts`         | Codex through `codex exec --json`                                                    |
 | `antigravity-acp.ts`    | Antigravity through `agy acp`                                                        |
+| `pools.ts`              | The plans this machine can use: CLIs installed, and the config file                  |
+| `check.ts`              | `--check`: the agents, plans, Fusion and Node, and the Command for Orca              |
 | `limits.ts`             | Reading each plan's limits                                                           |
 | `fusion.ts`             | The Fusion probe, its hook, and turning a plan into a rating and choices             |
 | `rating.ts`             | Fusion, then Claude Haiku, then keyword rules                                        |

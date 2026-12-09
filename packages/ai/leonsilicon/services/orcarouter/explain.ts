@@ -27,7 +27,7 @@ export function when(epochSeconds: number | undefined, now = new Date()): string
 
 export function limitsTable(limits: Limits): string {
   const rows = ["| Plan | Limit | Used | Resets |", "|---|---|---|---|"];
-  for (const pool of POOLS) {
+  for (const pool of POOLS.filter((name) => limits[name] !== undefined)) {
     const state = limits[pool] ?? {};
     const name = POOL_NAMES[pool];
     if (state.error) {

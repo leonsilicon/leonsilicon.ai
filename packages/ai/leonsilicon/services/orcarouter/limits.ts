@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { FIVE_HOURS, LIMIT_TIMEOUT_MS, type Pool, VERSION, WEEK } from "#config";
+import { FIVE_HOURS, LIMIT_TIMEOUT_MS, type Pool, POOLS, VERSION, WEEK } from "#config";
 import { childEnv, dig, number, parseJson, run, text, which } from "#processes";
 
 /** One usage limit of a plan. Times are in seconds since the epoch. */
@@ -131,7 +131,7 @@ export function parseClaudeReset(
 const USAGE_LINE =
   /^\s*Current (?<name>[^:]+):\s*(?<used>\d+(?:\.\d+)?)% used(?:\s*·\s*(?<reset>.*))?$/;
 
-/** Claude Max, from `claude -p /usage` with Orca's active Claude account: no model call. */
+/** Claude's plan, from `claude -p /usage` with Orca's active Claude account: no model call. */
 export function parseClaudeUsage(output: string, nowMs = Date.now()): LimitWindow[] {
   const windows: LimitWindow[] = [];
   for (const line of output.split("\n")) {
@@ -263,12 +263,20 @@ export async function antigravityLimits(): Promise<Limits> {
   return parseAntigravityUsage(stdout, stderr);
 }
 
-/** Every plan's limits, read at the same time. */
-export async function readLimits(): Promise<Limits> {
+/** The limits of `pools` (by default every plan), read at the same time. */
+export async function readLimits(pools: readonly Pool[] = POOLS): Promise<Limits> {
+  const has = (pool: Pool) => pools.includes(pool);
   const [claude, codex, antigravity] = await Promise.all([
-    claudeLimits(),
-    codexLimits(),
-    antigravityLimits(),
+    has("claude") ? claudeLimits() : undefined,
+    has("codex") ? codexLimits() : undefined,
+    has("agy-claude") || has("agy-gemini") ? antigravityLimits() : undefined,
   ]);
-  return { claude, codex, ...antigravity };
+  const limits: Limits = {};
+  if (claude) limits.claude = claude;
+  if (codex) limits.codex = codex;
+  for (const pool of ["agy-claude", "agy-gemini"] as const) {
+    const state = antigravity?.[pool];
+    if (has(pool) && state) limits[pool] = state;
+  }
+  return limits;
 }

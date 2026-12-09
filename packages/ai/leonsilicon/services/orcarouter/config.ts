@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 
 /** Points a weekly limit may run ahead of the share of the week that has passed. */
 export const PACE_MARGIN = 15;
@@ -80,12 +80,25 @@ export const AGENT_NAMES: Record<Pool, string> = {
   "agy-gemini": "Antigravity",
 };
 export const POOL_NAMES: Record<Pool, string> = {
-  claude: "Claude Max",
+  claude: "Claude",
   codex: "Codex",
   "agy-claude": "Antigravity · Claude/GPT",
   "agy-gemini": "Antigravity · Gemini",
 };
 export const POOLS: readonly Pool[] = ["claude", "codex", "agy-claude", "agy-gemini"];
+/** The agent each CLI runs. */
+export const CLI_AGENTS: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity",
+};
+/** The CLI each plan needs; a plan whose CLI isn't installed is never used. */
+export const POOL_CLIS: Record<Pool, string> = {
+  claude: "claude",
+  codex: "codex",
+  "agy-claude": "agy",
+  "agy-gemini": "agy",
+};
 
 /** Models each plan offers in Orca (`orca agent models --agent <id>`), newest of each family first. */
 export const POOL_MODELS: Record<Pool, readonly string[]> = {

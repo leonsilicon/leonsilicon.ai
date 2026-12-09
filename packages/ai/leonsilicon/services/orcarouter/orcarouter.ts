@@ -5,17 +5,25 @@ import type { Candidate, Rating } from "#candidates";
 import { type Checked, choose } from "#choosing";
 import { ClaudeTerminal } from "#claude-terminal";
 import { CodexExec } from "#codex-exec";
-import { FORCE_PREFIXES, type Pool } from "#config";
+import { CLI_AGENTS, FORCE_PREFIXES, type Pool, POOL_CLIS, VERSION } from "#config";
 import { decisionText, limitsTable } from "#explain";
 import { fusionHook } from "#fusion";
 import { readLimits } from "#limits";
 import { log } from "#log";
+import { check } from "#check";
 import { permissionHook } from "#permission-hook";
+import { availablePools, configFile, readConfig } from "#pools";
 import { realCopilot, text } from "#processes";
 import { rate } from "#rating";
 import type { Subagent, SubagentOptions } from "#subagent";
 
-export type OrcarouterMode = "acp" | "dry" | "fusion-hook" | "permission-hook" | "copilot";
+export type OrcarouterMode =
+  | "acp"
+  | "check"
+  | "dry"
+  | "fusion-hook"
+  | "permission-hook"
+  | "copilot";
 
 export interface OrcarouterOptions {
   mode: OrcarouterMode;
@@ -82,12 +90,32 @@ function logDecision(
 export interface Decision {
   choice: Candidate | undefined;
   explanation: string;
+  /** Why nothing could be considered at all: no agent installed, or not the one asked for. */
+  unavailable?: string;
 }
 
-/** Decides where a task goes: the choice, and why. */
+/** Why the plans asked for can't be used here. */
+export function unavailableText(forced?: readonly Pool[]): string {
+  const file = readConfig().pools ? configFile() : undefined;
+  const agent = (cli: string) => `${CLI_AGENTS[cli] ?? cli} (\`${cli}\`)`;
+  if (forced) {
+    const names = [...new Set(forced.map((pool) => POOL_CLIS[pool]))].map(agent).join(" or ");
+    const config = file ? `, or \`pools\` in ${file} leaves it out` : "";
+    return `**That agent isn't set up here:** ${names} isn't installed${config}. Nothing was started.`;
+  }
+  const config = file ? `, and check \`pools\` in ${file}` : "";
+  const all = Object.keys(CLI_AGENTS).map(agent).join(", ");
+  return `**No agent to route to.** Install and sign in to at least one of ${all}${config}. Nothing was started.`;
+}
+
+/** Decides where a task goes, among the plans set up here: the choice, and why. */
 export async function decide(task: string, forced?: readonly Pool[]): Promise<Decision> {
-  const [limits, rating] = await Promise.all([readLimits(), rate(task)]);
-  const { choice, checked } = choose(rating, limits, forced);
+  const pools = availablePools();
+  const allowed = forced ? forced.filter((pool) => pools.includes(pool)) : pools;
+  if (allowed.length === 0)
+    return { choice: undefined, explanation: "", unavailable: unavailableText(forced) };
+  const [limits, rating] = await Promise.all([readLimits(pools), rate(task)]);
+  const { choice, checked } = choose(rating, limits, allowed);
   logDecision(task, rating, choice, checked);
   return { choice, explanation: decisionText(rating, choice, checked, limits) };
 }
@@ -118,7 +146,7 @@ export interface RouterParts {
 export function createRouter(parts: Partial<RouterParts> = {}) {
   const decideTask = parts.decide ?? decide;
   const start = parts.start ?? startSubagent;
-  const limits = parts.limits ?? (async () => limitsTable(await readLimits()));
+  const limits = parts.limits ?? (async () => limitsTable(await readLimits(availablePools())));
   const subagents = new Map<string, Subagent>();
 
   async function respond(prompt: unknown, context: PromptContext): Promise<StopReason> {
@@ -160,8 +188,12 @@ export function createRouter(parts: Partial<RouterParts> = {}) {
     }
 
     context.say("Reading your plans and asking Copilot Fusion which model fits…\n\n");
-    const { choice, explanation } = await decideTask(task, forced);
+    const { choice, explanation, unavailable } = await decideTask(task, forced);
     if (context.cancelled()) return "cancelled";
+    if (unavailable) {
+      context.say(unavailable);
+      return "end_turn";
+    }
     if (!choice) {
       const what = forced ? "The agent you picked is" : "Every plan that fits this task is";
       context.say(`**${what} used up.** Nothing was started.\n\n${explanation}`);
@@ -193,13 +225,26 @@ export function createRouter(parts: Partial<RouterParts> = {}) {
 
 /** Runs the real Copilot with the same arguments: Orca's `--version` check, terminal mode, login. */
 function runCopilot(rawArgs: readonly string[]): Promise<number> {
+  // The router run again as "copilot": its launcher is on PATH under that name.
+  if (process.env.ORCAROUTER_PASSTHROUGH === "1") {
+    process.stderr.write("orcarouter: found itself as copilot; set ORCAROUTER_REAL_COPILOT\n");
+    return Promise.resolve(1);
+  }
   const copilot = realCopilot();
   if (!copilot) {
-    process.stderr.write("orcarouter: no real copilot found\n");
+    // Without Copilot, Orca's `--version` check still needs an answer to show the agent.
+    if (rawArgs.includes("--version")) {
+      process.stdout.write(`orcarouter ${VERSION}\n`);
+      return Promise.resolve(0);
+    }
+    process.stderr.write("orcarouter: the copilot CLI isn't installed\n");
     return Promise.resolve(127);
   }
   return new Promise((resolve) => {
-    const child = spawn(copilot, rawArgs, { stdio: "inherit" });
+    const child = spawn(copilot, rawArgs, {
+      stdio: "inherit",
+      env: { ...process.env, ORCAROUTER_PASSTHROUGH: "1" },
+    });
     const forward = (signal: NodeJS.Signals) => child.kill(signal);
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, forward);
     child.on("error", (error) => {
@@ -252,11 +297,18 @@ export async function orcarouter(options: OrcarouterOptions): Promise<number> {
     }
     case "acp":
       return serveOrca(options);
+    case "check": {
+      const report = await check();
+      process.stdout.write(`${report.text}\n`);
+      return report.ok ? 0 : 1;
+    }
     case "dry": {
-      const { choice, explanation } = await decide(options.task);
-      process.stdout.write(
-        `Would run: ${choice?.label ?? "nothing (all used up)"}\n${explanation}\n`,
-      );
+      const { choice, explanation, unavailable } = await decide(options.task);
+      if (unavailable) process.stdout.write(`${unavailable}\n`);
+      else
+        process.stdout.write(
+          `Would run: ${choice?.label ?? "nothing (all used up)"}\n${explanation}\n`,
+        );
       return 0;
     }
     case "copilot":
