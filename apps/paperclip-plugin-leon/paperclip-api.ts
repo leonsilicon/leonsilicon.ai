@@ -110,7 +110,9 @@ export class PaperclipApi {
    * Ask Paperclip to stop a run, as a board operator does, so its recovery does not wake the agent
    * again. Returns how the run stands right after the request, which may still be `running` while
    * the process stops. Null when Paperclip refused. `undefined` when the request got no answer,
-   * which is not a refusal: Paperclip may have taken it.
+   * which is not a refusal: Paperclip may have taken it. Also `undefined` when Paperclip answers
+   * that the stop is recorded and still pending (a session that is still opening, an adapter
+   * that is still settling): it answers that as a conflict, and the run stops all the same.
    */
   async cancelRun(runId: string): Promise<RunInfo | null | undefined> {
     if (!this.available() || !/^[0-9a-f-]{36}$/i.test(runId)) return null;
@@ -122,8 +124,9 @@ export class PaperclipApi {
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        return null;
+        const said = res.status === 409 ? await res.text().catch(() => "") : "";
+        if (res.status !== 409) await res.body?.cancel().catch(() => {});
+        return /"(?:native|adapter)_stop_pending"/.test(said) ? undefined : null;
       }
       return toRunInfo(await res.json());
     } catch {

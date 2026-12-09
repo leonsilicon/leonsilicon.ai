@@ -1372,7 +1372,7 @@ test("13: a reply that never reached Slack before its worker ended is posted by 
 // starts without the stopped turn's. Should the run end cancelled after all, its message is
 // answered then.
 
-test("14: a message that waits for a run the last worker was stopping starts without it after two minutes", async (t) => {
+test("14: after two minutes a message that waited for a run the last worker was stopping is queued behind the run, and is sent and answered once when the run has ended", async (t) => {
   const w = world(t);
   const dataDir = sharedDir(t);
   const first = ts(NOW - 10 * MINUTE);
@@ -1421,8 +1421,26 @@ test("14: a message that waits for a run the last worker was stopping starts wit
     "UPDATE active_turns SET redirect_asked = redirect_asked - 121 WHERE redirect_asked > 0",
   );
   await after.gateway.followDueTurns({ all: true });
-  await until(() => after.sent.length === 1, "the newer message started");
-  assert.deepEqual(given(after.sent), ["newer"]);
+  await until(
+    () =>
+      recorded<{ failure_kind: string | null }>(
+        dataDir,
+        "SELECT failure_kind FROM active_turns WHERE status = 'queued'",
+      ).length === 1,
+    "the newer message's turn started and waits",
+  );
+  for (let look = 0; look < 3; look++) {
+    await after.gateway.followDueTurns({ all: true });
+    await delay(20);
+  }
+  assert.equal(after.sent.length, 0, "nothing is sent while the old run is still going");
+  assert.deepEqual(
+    recorded<object>(
+      dataDir,
+      "SELECT status, failure_kind FROM active_turns WHERE status = 'queued'",
+    ).map((row) => ({ ...row })),
+    [{ status: "queued", failure_kind: "run_ahead" }],
+  );
 
   // The run ends cancelled after all: its message is answered now, not lost.
   w.runs.set(RUN.one, {

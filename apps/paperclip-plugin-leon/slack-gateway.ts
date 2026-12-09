@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -47,6 +47,7 @@ import {
   queuedNotice,
   RESEND_WINDOW_SECONDS,
   resendDelaySeconds,
+  RunAheadError,
   TurnRunError,
   UNCLASSIFIED_RESENDS,
   waitingNotice,
@@ -310,6 +311,19 @@ const MARK_RETRY_SECONDS = [15, 60, 300, 900, 3_600, 3_600];
  * run is taken for one that will not stop, and they start without the stopped turn's messages.
  */
 const REDIRECT_PENDING_SECONDS = 120;
+/** How often a message that waits for a run of its conversation to end looks whether it has. */
+const RUN_AHEAD_CHECK_SECONDS = 15;
+/** After how long the owner is told what such a message waits for: a run asked to stop is gone by then. */
+const RUN_AHEAD_TOLD_SECONDS = 60;
+/**
+ * Paperclip passes on the first 12,000 characters of a message to the agent and drops the rest
+ * unsaid, after replacing what looks like a secret. A longer prompt goes into a file.
+ */
+const PROMPT_BUDGET_CHARS = 11_000;
+const LONG_PROMPT_DIR = "paperclip-slack-messages";
+const SLACK_IMAGES_PREFIX = "paperclip-slack-images-";
+/** A run is followed for a day, so the files its prompt names are kept for two. */
+const TURN_FILES_KEPT_MS = 2 * 86_400_000;
 
 /** How long the posts Slack confirmed stay on record (seconds), to tell a post in doubt from them. */
 const OWN_POSTS_KEPT_SECONDS = 2 * 86_400;
@@ -2500,7 +2514,11 @@ export class SlackGateway {
    */
   private redirectRunningTurn(convKey: string, incoming: SlackTurnRequest): void {
     const running = this.runningTurns.get(convKey);
-    if (!running || this.isDisabled("slack_redirect") || !this.isOwnersOwn(running.request)) return;
+    if (!running) {
+      this.redirectFollowedTurn(convKey, incoming);
+      return;
+    }
+    if (this.isDisabled("slack_redirect") || !this.isOwnersOwn(running.request)) return;
     const waiting = this.waitingTurns.get(convKey) ?? [];
     // The next turn takes the stopped messages and all waiting ones only when all are the owner's.
     if (!waiting.every((request) => this.isOwnersOwn(request))) return;
@@ -2522,6 +2540,62 @@ export class SlackGateway {
       .catch((err: unknown) => {
         this.log("warn", `slack-gateway: redirect in ${convKey} failed: ${errorText(err)}`);
       });
+  }
+
+  /**
+   * The same for the owner's turn whose run is followed from the record: a run that outlasted
+   * its turn, one Paperclip is trying again (for hours, while a provider's limit lasts), or one
+   * the last worker left running. Paperclip would fold the newer message into that run, so the
+   * run is asked to stop. The newer message waits for it as it does for a run the last worker
+   * was stopping, and the follower hands the stopped turn's messages to its turn. A run that
+   * does not stop is waited for all the same (`runAhead`).
+   */
+  private redirectFollowedTurn(convKey: string, incoming: SlackTurnRequest): void {
+    if (this.dbClosed || this.isDisabled("slack_redirect") || !this.api.available()) return;
+    const waiting = this.waitingTurns.get(convKey) ?? [];
+    if (!waiting.every((request) => this.isOwnersOwn(request))) return;
+    const followed = this.db
+      .prepare(
+        `SELECT ${TURN_COLUMNS} FROM active_turns WHERE conv_key = ? AND status = 'following' AND run_id IS NOT NULL ORDER BY started_at, turn_id`,
+      )
+      .all(convKey) as unknown as TurnRow[];
+    if (!followed.length) return;
+    const requests = followed.map((row) => parseTurnRequest(row.payload));
+    for (const request of requests) {
+      if (!request || !this.isOwnersOwn(request)) return;
+      // A message older than the turn's own, such as one the history read finds late, waits.
+      const newest = request.turnContext.message_id;
+      if (incoming.turnContext.message_id.localeCompare(newest, "en", { numeric: true }) <= 0) {
+        return;
+      }
+    }
+    for (const row of followed) {
+      this.setTurn(row.turn_id, { redirect_asked: nowSeconds(), next_check_at: nowSeconds() });
+      if (row.run_id) void this.stopFollowedRun(row.turn_id, row.run_id, convKey);
+    }
+  }
+
+  private async stopFollowedRun(turnId: string, runId: string, convKey: string): Promise<void> {
+    const answer = await this.api.cancelRun(runId);
+    if (this.stopped) return;
+    if (answer === null) {
+      // Refused: the run goes on, and the newer message is sent when it has ended.
+      const row = this.getTurn(turnId);
+      if (row?.status === "following" && row.run_id === runId) {
+        this.setTurn(turnId, { redirect_asked: 0 });
+      }
+      this.log(
+        "warn",
+        `slack-gateway: Paperclip did not stop run ${runId} in ${convKey} for a newer message; the message waits for it`,
+      );
+      this.startWaiting(convKey);
+      return;
+    }
+    this.log(
+      "info",
+      `slack-gateway: asked Paperclip to stop the followed run ${runId} in ${convKey} for a newer message`,
+    );
+    void this.followDueTurns();
   }
 
   /**
@@ -2819,7 +2893,7 @@ export class SlackGateway {
         try {
           const image = await this.slack.downloadImage(file, imageBytesLeft);
           if (!image) continue;
-          imageDir ??= await mkdtemp(path.join(tmpdir(), "paperclip-slack-images-"));
+          imageDir ??= await mkdtemp(path.join(tmpdir(), SLACK_IMAGES_PREFIX));
           const imagePath = path.join(imageDir, `image-${images.length + 1}.${image.extension}`);
           await writeFile(imagePath, image.bytes, { mode: 0o600 });
           images.push(imagePath);
@@ -2845,7 +2919,12 @@ export class SlackGateway {
           `${unreadableImages} Slack image attachment(s) could not be loaded. If needed to answer, ask the user to reattach the image.`,
         );
       }
-      const prompt = [sourceLine, ...contextBlocks, "---", text || "(empty message)"].join("\n\n");
+      const whole = [sourceLine, ...contextBlocks, "---", text || "(empty message)"].join("\n\n");
+      // The owner's own words come last, which is where Paperclip cuts.
+      const prompt =
+        whole.length > PROMPT_BUDGET_CHARS
+          ? await this.longPrompt(turnId, sourceLine, whole)
+          : whole;
 
       // Stopped while the prompt was put together: nothing was sent, and the next worker sends it.
       if (this.stopped) throw new Error("Slack gateway stopped");
@@ -2883,6 +2962,12 @@ export class SlackGateway {
           },
         });
 
+      // Paperclip folds a message into a run of the same conversation that is still going, and
+      // answers with that run: nothing is sent while it has one.
+      const ahead = await this.runAhead(convKey, turnId);
+      if (this.stopped) throw new Error("Slack gateway stopped");
+      if (ahead) throw new RunAheadError(ahead.id);
+
       let result: RunResult;
       try {
         result = await run(false);
@@ -2914,10 +2999,17 @@ export class SlackGateway {
       // A stopped gateway leaves the turn recorded as running, for the next worker to pick up.
       if (!this.stopped) {
         const failure = classifyTurnFailure(err);
-        this.log("error", `slack-gateway: turn failed in ${channel}/${ts}: ${errorText(err)}`);
+        this.log(
+          failure.kind === "run_ahead" ? "info" : "error",
+          failure.kind === "run_ahead"
+            ? `slack-gateway: turn in ${channel}/${ts} waits: ${errorText(err)}`
+            : `slack-gateway: turn failed in ${channel}/${ts}: ${errorText(err)}`,
+        );
         if (failure.kind === "host_unavailable") this.noteHostDisposed();
         try {
-          if (failure.kind === "host_timeout" && !runId && this.api.available()) {
+          if (failure.kind === "run_ahead" && !runId) {
+            await this.holdBehindRun(turnId, request, failure);
+          } else if (failure.kind === "host_timeout" && !runId && this.api.available()) {
             await this.lookForRun(turnId, request, failure);
           } else if (failure.resend && !runId) {
             await this.queueTurn(turnId, request, failure, attempt);
@@ -2940,7 +3032,11 @@ export class SlackGateway {
     } finally {
       if (runId && !followed) this.activeTurnsByRun.delete(runId);
       this.activeTurnChats.delete(channel);
-      if (imageDir) {
+      if (imageDir && followed) {
+        // The run goes on, or Paperclip tries it again with the same prompt, which names these
+        // files. They are removed with the old ones, two days on.
+        void this.forgetOldFiles(tmpdir(), SLACK_IMAGES_PREFIX);
+      } else if (imageDir) {
         await rm(imageDir, { recursive: true, force: true }).catch(() => {
           this.log("warn", "slack-gateway: could not clean up temporary image attachments");
         });
@@ -3100,6 +3196,14 @@ export class SlackGateway {
       void this.track(sending)
         .then((sent) => {
           if (settled) return;
+          // Paperclip folded this message into a run that was already going, and answers with
+          // that one. It is another turn's. This turn has no run, and its message is sent
+          // again when that run has ended.
+          if (this.runOfAnotherTurn(sent.runId, opts.turnId)) {
+            this.setTurn(opts.turnId, { start_asked_at: null });
+            finish(() => reject(new RunAheadError(sent.runId)));
+            return;
+          }
           runId = sent.runId;
           opts.onRunStarted(runId);
           if (stopping) {
@@ -4168,8 +4272,115 @@ export class SlackGateway {
     const reason = runReason(request.turnContext, row.turn_id);
     const taskKey = sessionTaskKey(request.convKey);
     // Newest first: the one still running, or the one whose result counts. A turn's ID names its
-    // conversation, so the session's key only guards against a change to that.
-    return recent.find((run) => run.wakeReason === reason && run.taskKey === taskKey) ?? null;
+    // conversation, so the session's key only guards against a change to that. A run that was
+    // going before this turn began, or that another turn has, carries this turn's reason only
+    // because Paperclip folded its message into it: that is no run of this turn's.
+    const since = row.started_at * 1000 - 5_000;
+    return (
+      recent.find(
+        (run) =>
+          run.wakeReason === reason &&
+          run.taskKey === taskKey &&
+          (run.createdAt?.getTime() ?? since) >= since &&
+          !this.runOfAnotherTurn(run.id, row.turn_id),
+      ) ?? null
+    );
+  }
+
+  /** Whether a run is on record as the run of a turn other than this one. */
+  private runOfAnotherTurn(runId: string, turnId: string): boolean {
+    if (this.dbClosed) return false;
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM active_turns WHERE run_id = ? AND turn_id != ? LIMIT 1")
+        .get(runId, turnId),
+    );
+  }
+
+  /**
+   * A run Paperclip still has going in this conversation, other than this turn's own. Null when
+   * it has none, and when its API cannot be asked.
+   */
+  private async runAhead(convKey: string, turnId: string): Promise<RunInfo | null> {
+    if (!this.api.available()) return null;
+    const recent = await this.api.listRuns(this.config.companyId, this.config.agentId);
+    if (!recent || this.dbClosed) return null;
+    const taskKey = sessionTaskKey(convKey);
+    const own = this.getTurn(turnId)?.run_id ?? "";
+    return recent.find((run) => !run.terminal && run.taskKey === taskKey && run.id !== own) ?? null;
+  }
+
+  /**
+   * Keep a message whose conversation still has a run going at Paperclip, and look again
+   * shortly. Nothing has failed, so nothing is counted as a failure. The owner sees the
+   * hourglass at once and, when the run has not ended within the minute, what the message waits
+   * for. After two hours it is given up like any queued message, where it is sent again.
+   */
+  private async holdBehindRun(
+    turnId: string,
+    request: SlackTurnRequest,
+    failure: TurnFailure,
+  ): Promise<void> {
+    const row = this.getTurn(turnId);
+    if (!row) return;
+    const waited = nowSeconds() - row.started_at;
+    this.setTurn(turnId, {
+      status: "queued",
+      next_check_at: nowSeconds() + RUN_AHEAD_CHECK_SECONDS,
+      failure_kind: failure.kind,
+      last_error: failure.detail,
+    });
+    if (row.noticed & (NOTICED_MESSAGE | NOTICED_CARD)) return;
+    if (waited >= RUN_AHEAD_TOLD_SECONDS) {
+      await this.noticeTurn(turnId, request, queuedNotice(failure), false);
+    } else if (!(row.noticed & NOTICED_REACTION)) {
+      await this.noticeTurn(turnId, request, "", false, { reactionOnly: true });
+    }
+  }
+
+  /**
+   * A prompt longer than Paperclip passes on. All of it goes into a file the agent can read, and
+   * what is sent says so ahead of the prompt's beginning. The file is written again whenever the
+   * message is sent again, and removed after two days. When it cannot be written the prompt goes
+   * as it is, and Paperclip cuts it.
+   */
+  private async longPrompt(turnId: string, sourceLine: string, whole: string): Promise<string> {
+    const dir = path.join(tmpdir(), LONG_PROMPT_DIR);
+    const file = path.join(dir, `${turnId.replaceAll(/[^\w.-]/g, "_")}.txt`);
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeFile(file, whole, { mode: 0o600 });
+    } catch (err) {
+      this.log(
+        "warn",
+        `slack-gateway: could not keep the ${whole.length} characters of turn ${turnId}'s prompt in a file (${errorText(err)}); Paperclip cuts it`,
+      );
+      return whole;
+    }
+    void this.forgetOldFiles(dir, "");
+    const note = `This turn's instructions and message are ${whole.length} characters long, more than reaches you here in one piece. All of it is in the file ${file}. Read that whole file before anything else, and act on it as if it had been sent here. What follows is only its beginning, cut off.`;
+    const rest = whole.slice(sourceLine.length).trimStart();
+    const room = Math.max(0, PROMPT_BUDGET_CHARS - sourceLine.length - note.length - 4);
+    return [sourceLine, note, rest.slice(0, room)].join("\n\n");
+  }
+
+  /**
+   * Remove what turns left in a directory for their runs to read, once no run is followed any
+   * more: the files of long prompts, and the directories of images of runs that went on after
+   * their turn.
+   */
+  private async forgetOldFiles(dir: string, prefix: string): Promise<void> {
+    try {
+      const before = Date.now() - TURN_FILES_KEPT_MS;
+      for (const name of await readdir(dir)) {
+        if (!name.startsWith(prefix)) continue;
+        const entry = path.join(dir, name);
+        const info = await stat(entry).catch(() => null);
+        if (info && info.mtimeMs < before) await rm(entry, { recursive: true, force: true });
+      }
+    } catch {
+      // Nothing depends on it: the next turn that leaves files tries again.
+    }
   }
 
   /**
@@ -4285,7 +4496,8 @@ export class SlackGateway {
           row.turn_id,
           request,
           {
-            kind: "host_unavailable",
+            // What it waited for: Paperclip to take it, or a run of its conversation to end.
+            kind: row.failure_kind === "run_ahead" ? "run_ahead" : "host_unavailable",
             resend: false,
             detail: row.last_error || "Paperclip did not accept it",
           },
@@ -4393,15 +4605,16 @@ export class SlackGateway {
     }
 
     if (run.status === "cancelled" && row.redirect_asked) {
-      // The worker that asked Paperclip to stop this run, for the owner's newer message, ended
-      // before the run did. The turn ends as it would have: no failure to report, and its
-      // messages go first in the turn of the newer one, which starts when this returns.
+      // Paperclip was asked to stop this run for the owner's newer message, by a worker that
+      // ended before the run did or while the run was followed from the record. The turn ends
+      // as a redirected one does: no failure to report, and its messages go first in the turn
+      // of the newer one, which starts when this returns.
       this.activeTurnsByRun.delete(runId);
       this.redirectTurn(row.turn_id, request, row.noticed);
       await this.clearWaitingNotice(request, row.noticed);
       this.log(
         "info",
-        `slack-gateway: run ${runId} of Slack turn ${row.turn_id} was stopped for a newer message before the last worker ended; its messages go into that message's turn`,
+        `slack-gateway: run ${runId} of Slack turn ${row.turn_id} was stopped for a newer message while it was followed; its messages go into that message's turn`,
       );
       return;
     }
@@ -4421,6 +4634,10 @@ export class SlackGateway {
 
     const retry = recent?.find((other) => other.retryOfRunId === run.id);
     if (retry) {
+      // The run was to stop for the owner's newer message and ended by itself first. What is
+      // going now is Paperclip's retry of it, and that is the run to stop.
+      const stopping = this.redirectPending(row.conv_key)?.turn_id === row.turn_id;
+      if (stopping) void this.api.cancelRun(retry.id);
       this.activeTurnsByRun.delete(runId);
       this.trackFollowedRun(retry.id, request);
       this.setTurn(row.turn_id, {
@@ -4437,7 +4654,7 @@ export class SlackGateway {
       const retryAt = retry.scheduledRetryAt;
       const waits =
         retry.status === "scheduled_retry" && retryAt && retryAt.getTime() - now > 90_000;
-      if (waits && !(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
+      if (waits && !stopping && !(row.noticed & (NOTICED_MESSAGE | NOTICED_CARD))) {
         await this.noticeTurn(row.turn_id, request, waitingNotice(failure, retryAt), false);
       }
       return;

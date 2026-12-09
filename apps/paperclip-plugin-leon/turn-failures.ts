@@ -15,6 +15,7 @@ export type TurnFailureKind =
   | "host_timeout"
   | "host_slow"
   | "wakeup_skipped"
+  | "run_ahead"
   | "provider_limit"
   | "outcome_unknown"
   | "run_failed"
@@ -29,6 +30,21 @@ export interface TurnFailure {
   detail: string;
   /** What the model provider said about its limit, when it said anything. */
   providerHint?: string;
+}
+
+/**
+ * Paperclip still has a run going in the conversation. It folds a message sent meanwhile into
+ * that run and answers with that run's ID: a run that is already working never reads the newer
+ * message, and one that still waits loses its own. So nothing is sent before that run has ended.
+ */
+export class RunAheadError extends Error {
+  readonly runId: string;
+
+  constructor(runId: string) {
+    super(`run ${runId} of this conversation is still going`);
+    this.name = "RunAheadError";
+    this.runId = runId;
+  }
 }
 
 /** A run that ended without success, with what Paperclip recorded about it. */
@@ -105,6 +121,14 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       kind: "run_failed",
       resend: false,
       detail: `the run ${err.status === "timed_out" ? "timed out" : "failed"}${reason}`,
+    };
+  }
+
+  if (err instanceof RunAheadError) {
+    return {
+      kind: "run_ahead",
+      resend: true,
+      detail: "the run before it in this conversation is still going",
     };
   }
 
@@ -217,6 +241,9 @@ export const NOTICE_OPENINGS = [
 
 /** What the owner reads when the gateway will send the message again by itself. */
 export function queuedNotice(failure: TurnFailure): string {
+  if (failure.kind === "run_ahead") {
+    return `:hourglass_flowing_sand: I couldn't start on this yet: ${failure.detail}. Your message is queued and I'll run it as soon as that run has ended.`;
+  }
   return `:hourglass_flowing_sand: I couldn't start on this yet: ${failure.detail}. Your message is queued and I'll run it as soon as Paperclip recovers.`;
 }
 
