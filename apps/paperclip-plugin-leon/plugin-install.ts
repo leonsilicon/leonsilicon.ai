@@ -44,6 +44,8 @@ export interface InstallOptions {
   /** Recorded with the install, e.g. the commit the bundle was built from. */
   label?: string;
   waitIdleMs?: number;
+  /** How long to wait for Slack turns the gateway still has in hand once no agent runs. */
+  waitTurnsMs?: number;
   settleMs?: number;
   verifyMs?: number;
   pollMs?: number;
@@ -153,6 +155,7 @@ export async function installPlugin(opts: InstallOptions): Promise<InstallResult
   const settleMs = opts.settleMs ?? 3_000;
   const verifyMs = opts.verifyMs ?? 120_000;
   const waitIdleMs = opts.waitIdleMs ?? 15 * 60_000;
+  const waitTurnsMs = opts.waitTurnsMs ?? 60_000;
   const base = opts.apiUrl.replace(/\/+$/, "");
   const plugin = encodeURIComponent(opts.pluginKey);
   const company = encodeURIComponent(opts.companyId);
@@ -273,12 +276,29 @@ export async function installPlugin(opts: InstallOptions): Promise<InstallResult
 
   if (!opts.force) {
     const deadline = Date.now() + waitIdleMs;
+    let turnsDeadline = 0;
     for (;;) {
       const res = await api("GET", `/api/companies/${company}/live-runs`);
       if (!res.ok || !Array.isArray(res.body)) {
         return fail(`could not read the running agents: ${describe(res)}`);
       }
-      if (res.body.length === 0) break;
+      if (res.body.length === 0) {
+        // A run that has just ended leaves its reply to post. The gateway would finish that from
+        // its record after the swap, but a swap at a quiet moment asks nothing of that. Not
+        // waited for long: a turn can also stay in hand for a reason no wait cures.
+        const turns = Number((await gatewayStatus())?.activeTurns ?? 0);
+        if (!(turns > 0)) break;
+        turnsDeadline ||= Date.now() + waitTurnsMs;
+        if (Date.now() >= turnsDeadline) {
+          log(
+            `${turns} Slack turn(s) still in hand after ${Math.round(waitTurnsMs / 1000)}s; the gateway finishes them from its record`,
+          );
+          break;
+        }
+        log(`waiting for ${turns} Slack turn(s) to finish`);
+        await sleep(pollMs);
+        continue;
+      }
       if (Date.now() >= deadline) {
         return fail(
           `${res.body.length} agent run(s) still active after ${Math.round(waitIdleMs / 60_000)} min; try later, or force the install`,

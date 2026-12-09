@@ -19,6 +19,8 @@ interface Host {
   dataDir: string;
   incoming: string;
   liveRuns: unknown[];
+  /** Slack turns the gateway says it has in hand. */
+  activeTurns: number;
   /** The bundles whose gateway never becomes healthy. */
   broken: Set<string>;
   pluginStatus: string;
@@ -65,6 +67,7 @@ async function host(t: TestContext): Promise<Host> {
     dataDir,
     incoming,
     liveRuns: [],
+    activeTurns: 0,
     broken: new Set(),
     pluginStatus: "ready",
   };
@@ -104,6 +107,7 @@ async function host(t: TestContext): Promise<Host> {
           socketModeEnabled: true,
           socketConnected: true,
           startedAt,
+          activeTurns: state.activeTurns,
         },
       });
     }
@@ -173,6 +177,39 @@ test("an install waits for running agents, and refuses when they do not finish",
   const forced = await installPlugin(h.options({ force: true }));
   assert.equal(forced.ok, true, h.lines.join("\n"));
   assert.equal(onDisk(h), "// newer");
+});
+
+test("an install waits for a Slack turn the gateway still has in hand, but not for long", async (t) => {
+  const h = await host(t);
+  h.activeTurns = 1;
+  // The turn ends once the installer has said that it waits for it.
+  const log = (line: string): void => {
+    h.lines.push(line);
+    if (line.includes("waiting for 1 Slack turn(s)")) h.activeTurns = 0;
+  };
+  const waited = await installPlugin(h.options({ waitTurnsMs: 2_000, log }));
+  assert.equal(waited.ok, true, h.lines.join("\n"));
+  assert.ok(
+    h.lines.some((line) => line.includes("waiting for 1 Slack turn(s) to finish")),
+    h.lines.join("\n"),
+  );
+  assert.ok(!h.lines.some((line) => line.includes("still in hand")));
+  assert.equal(onDisk(h), "// new");
+
+  // One that stays in hand does not hold an install: the gateway has it on record.
+  h.activeTurns = 2;
+  writeBundle(h.incoming, "newer");
+  const went = await installPlugin(h.options({ waitTurnsMs: 30 }));
+  assert.equal(went.ok, true, h.lines.join("\n"));
+  assert.ok(h.lines.some((line) => line.includes("2 Slack turn(s) still in hand after")));
+  assert.equal(onDisk(h), "// newer");
+
+  // Nothing is asked of a forced install.
+  h.lines.length = 0;
+  writeBundle(h.incoming, "newest");
+  const forced = await installPlugin(h.options({ force: true, waitTurnsMs: 2_000 }));
+  assert.equal(forced.ok, true, h.lines.join("\n"));
+  assert.ok(!h.lines.some((line) => line.includes("Slack turn(s)")));
 });
 
 test("a rollback restores the bundle that ran before the last install", async (t) => {
