@@ -813,6 +813,42 @@ test("3c: a later message that is held is not taken up ahead of an earlier one t
   assert.deepEqual(given(only.sent), ["older", "newer"]);
 });
 
+// What a worker left held is handled again by the next one. The older message arrived after the
+// newer one here, so it is the later row on record: it is still the one the agent is given first.
+test("3d: held messages a worker left are handled oldest first, also when the earlier one arrived later", async (t) => {
+  const w = world(t);
+  w.add("CISSUE", { name: "leon-711" });
+  const dataDir = sharedDir(t);
+  const send = answering(w.runs, (n) => `Answer ${n}.`);
+  // Slack does not say who the bot is to the first worker, whose two messages stay held.
+  w.state.anonymous = () => true;
+  const before = worker(t, { dataDir, send, timing: { recallAfterMs: [], clock: () => NOW } });
+  before.gateway.start();
+  await before.gateway
+    .handleSlackMessage(inChannel("CISSUE", ts(NOW - MINUTE), NEWER), "TTEST")
+    .catch(() => {});
+  await before.gateway
+    .handleSlackMessage(inChannel("CISSUE", ts(NOW - 2 * MINUTE), OLDER), "TTEST")
+    .catch(() => {});
+  assert.deepEqual(before.unsettled().length, 2, "both messages are held");
+  before.kill();
+
+  w.state.anonymous = () => false;
+  const after = worker(t, { dataDir, send });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(
+    () =>
+      after.sent.some((prompt) => prompt.includes(OLDER)) &&
+      after.sent.some((prompt) => prompt.includes(NEWER)) &&
+      after.turns().every((turn) => turn.status === "done") &&
+      after.unsettled().length === 0,
+    "both messages were answered",
+  );
+  await after.gateway.settled();
+  assert.deepEqual(given(after.sent), ["older", "newer"]);
+});
+
 // ── 4. A reply that goes to the owner's DM, as the worker is killed ───────────────────────────
 // A reply Slack will never take in its channel goes to the owner's DM (`replyRefused`,
 // `tellOwner`). That post has no owner and is not on record as sent: `tellOwner` posts under a

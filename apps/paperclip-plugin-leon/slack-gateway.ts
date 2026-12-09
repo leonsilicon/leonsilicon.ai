@@ -504,6 +504,15 @@ function parseHeldEvent(stored: string | null): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Held events oldest first, by Slack's own time. They are on record in the order they arrived,
+ * and Slack can deliver an earlier message after a later one.
+ */
+function oldestFirst<Held extends { event: Record<string, unknown> }>(held: Held[]): Held[] {
+  const at = (one: Held): string => (typeof one.event.ts === "string" ? one.event.ts : "");
+  return held.toSorted((a, b) => compareTs(at(a), at(b)));
+}
+
 /** A Slack message's own text. */
 function messageText(event: Record<string, unknown>): string {
   return typeof event.text === "string" ? event.text.trim() : "";
@@ -1536,7 +1545,7 @@ export class SlackGateway {
       "info",
       `slack-gateway: taking in ${events.length + requests.size} held message(s) of ${channel} before a newer one`,
     );
-    for (const { key, event, team } of events) {
+    for (const { key, event, team } of oldestFirst(events)) {
       if (this.stopped) return;
       try {
         const convKey = await this.takeIn(event, team, key);
@@ -1609,7 +1618,7 @@ export class SlackGateway {
       for (const convKey of conversations) this.startPutBack(convKey);
 
       // Messages whose handler never finished are handled again, as when they arrived.
-      for (const { key, event, team } of events) {
+      for (const { key, event, team } of oldestFirst(events)) {
         if (tooOld(event.ts)) {
           const type = event.channel_type;
           const missed = missedMessage(
