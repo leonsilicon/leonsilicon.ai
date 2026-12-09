@@ -162,12 +162,18 @@ async function startRuntime(
   };
 }
 
-function stopRuntime(rt: Runtime | null): void {
+/**
+ * Stop a runtime. Resolves once its gateway has recorded what was in flight (a reply being
+ * posted, a run Paperclip was starting), which it waits a few seconds for at most: Paperclip gives
+ * a worker ten seconds to shut down, and a runtime started in its place must find those on record.
+ */
+async function stopRuntime(rt: Runtime | null): Promise<void> {
   if (!rt) return;
   rt.grokBox.stop();
   rt.slack22orca.stop();
+  // Muse's database stays open for the gateway's last writes to the task's card.
+  await rt.gateway.stop();
   rt.muse.stop();
-  rt.gateway.stop();
 }
 
 function registerTools(ctx: PluginContext): void {
@@ -410,7 +416,7 @@ const plugin = definePlugin({
     pluginCtx = ctx;
     registerTools(ctx);
     await enqueueLifecycle(async () => {
-      stopRuntime(runtime);
+      await stopRuntime(runtime);
       runtime = await startRuntime(ctx);
       runtimeFingerprint = configFingerprint(runtime.config);
     });
@@ -428,7 +434,7 @@ const plugin = definePlugin({
       if (runtime && fp === runtimeFingerprint) {
         return;
       }
-      stopRuntime(runtime);
+      await stopRuntime(runtime);
       runtime = await startRuntime(pluginCtx, override);
       runtimeFingerprint = fp;
     });
@@ -487,7 +493,7 @@ const plugin = definePlugin({
 
   async onShutdown() {
     await enqueueLifecycle(async () => {
-      stopRuntime(runtime);
+      await stopRuntime(runtime);
       runtime = null;
       runtimeFingerprint = "";
     });

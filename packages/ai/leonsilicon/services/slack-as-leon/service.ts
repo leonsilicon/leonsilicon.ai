@@ -173,7 +173,7 @@ function botMessage(text: string, marker: string, mention: string) {
  * agent stop and wait for Paperclip, and spend a run saying so (Leon, 2026-11-25: "don't do this").
  */
 const GATEWAY_NOTICE =
-  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:I couldn['’]t (?:start on this yet|answer this|complete this)|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run|Slack messages I missed)/u;
+  /^\s*(?::[a-z0-9_+-]+:|\p{Extended_Pictographic}\uFE0F?)\s*(?:I couldn['’]t (?:start on this yet|answer this|complete this|post (?:my reply|this))|I can['’]t answer yet|I hit a temporary problem|I gave up on this message|I lost track of this run|Slack messages I missed)/u;
 
 /** A bot's post that is one of Paperclip's gateway notices, never an answer. */
 export const isGatewayNotice = (raw: RawMessage): boolean =>

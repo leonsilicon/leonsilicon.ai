@@ -1,0 +1,1774 @@
+/**
+ * What the gateway does with waiting messages (joined turns), a redirect, held messages
+ * (`unsettled_messages`) and replies when its worker is stopped, ends without notice or cannot
+ * reach Slack. Each test states what should hold. The first seven are the sequences in which a
+ * review of 2026-12-08 found a message lost, answered twice or reported wrongly.
+ *
+ * Three more run random sequences and are skipped unless GATEWAY_SEQUENCES=<count> is set: one
+ * worker throughout, a worker stopped at a random moment, and a worker killed at one.
+ */
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
+import type { LeonPluginConfig } from "#config";
+import { API, config, OWNER } from "#fixtures";
+import { MuseService } from "#muse";
+import { MISSED_NOTICE_OPENING } from "#slack-catch-up";
+import { SlackGateway, type SlackGatewayHooks, type SlackGatewayTiming } from "#slack-gateway";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/** 2026-12-07 18:00 UTC. */
+const NOW = Date.UTC(2026, 11, 7, 18);
+const ts = (ms: number, n = 0): string => `${Math.floor(ms / 1000)}.${String(n).padStart(6, "0")}`;
+const RUN = {
+  one: "11111111-1111-4111-8111-000000000001",
+  two: "11111111-1111-4111-8111-000000000002",
+} as const;
+
+/**
+ * The worker a call comes from. One that was killed gets no answer to anything from then on, as a
+ * process that is gone runs nothing more.
+ */
+const caller = new AsyncLocalStorage<{ dead: boolean }>();
+const never = <T>(): Promise<T> => new Promise<T>(() => {});
+
+interface Posted {
+  ts: string;
+  user?: string;
+  text?: string;
+  thread_ts?: string;
+  latest_reply?: string;
+  client_msg_id?: string;
+}
+
+interface StoredRun {
+  id: string;
+  status: string;
+  error?: string;
+  createdAt?: string;
+  finishedAt?: string;
+  resultJson?: { summary?: string };
+  /** What Paperclip keeps of why the run was started. */
+  contextSnapshot?: { taskKey: string; wakeReason: string };
+}
+
+/** Slack and Paperclip's REST API as every worker of one test sees them. */
+function world(t: TestContext) {
+  const conversations = new Map<string, { info: Record<string, unknown>; messages: Posted[] }>();
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const runs = new Map<string, StoredRun>();
+  const cancels: string[] = [];
+  const state = {
+    /** Paperclip's answer to a request to stop a run; null refuses it. */
+    cancel: (_runId: string): StoredRun | null => null,
+    hanging: "",
+    /** AutoLinear's answer to an intake request, as the Worker gives it for 24 hours. */
+    intake: null as Record<string, unknown> | null,
+    /** Slack's answer to a call it does not take, e.g. `{ ok: false, error: "is_archived" }`. */
+    refuse: (_method: string, _body: Record<string, unknown>): Record<string, unknown> | null =>
+      null,
+    /** Slack shows what the bot posted in the conversation's history, at the time it took it. */
+    keepPosts: false,
+    /** How many reads of Paperclip's runs fail before one answers. */
+    runsUnreadable: 0,
+  };
+  /** The messages Slack took, as `[channel, text]`. */
+  const taken: [string, string][] = [];
+  const intakes: Record<string, unknown>[] = [];
+  const hung: (() => void)[] = [];
+
+  const answer = async (input: URL | string, init?: RequestInit): Promise<Response> => {
+    const url = new URL(input);
+    if (url.origin === API) {
+      const cancel = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/cancel$/);
+      if (cancel && init?.method === "POST") {
+        cancels.push(cancel[1] ?? "");
+        const run = state.cancel(cancel[1] ?? "");
+        return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
+      }
+      const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
+      if (one) {
+        const run = runs.get(one[1] ?? "");
+        return run ? Response.json(run) : Response.json({ error: "not found" }, { status: 404 });
+      }
+      if (url.pathname === "/api/companies/company-1/heartbeat-runs") {
+        if (state.runsUnreadable-- > 0) return Response.json({ error: "busy" }, { status: 503 });
+        return Response.json([...runs.values()].reverse());
+      }
+      return Response.json({ error: "unexpected" }, { status: 500 });
+    }
+    const body =
+      typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    if (url.hostname === "autolinear.leonsilicon.ai" && url.pathname === "/intake") {
+      intakes.push(body);
+      return Response.json(state.intake ?? { ok: false, skipped: "not_project_channel" });
+    }
+    assert.equal(url.hostname, "slack.com");
+    const method = url.pathname.replace("/api/", "");
+    const param = (name: string): string => url.searchParams.get(name) ?? String(body[name] ?? "");
+    if (method === "auth.test") {
+      return Response.json({ ok: true, user_id: "UBOT", bot_id: "BBOT", team_id: "TTEST" });
+    }
+    calls.push({ method, body });
+    if (method === state.hanging) await new Promise<void>((resolve) => hung.push(resolve));
+    if (method === "users.conversations") {
+      return Response.json({ ok: true, channels: [...conversations.values()].map((c) => c.info) });
+    }
+    if (method === "conversations.info") {
+      const found = conversations.get(param("channel"));
+      return Response.json({ ok: true, channel: found?.info ?? { id: param("channel") } });
+    }
+    if (method === "conversations.history") {
+      const found = conversations.get(param("channel"));
+      const oldest = Number(param("oldest"));
+      const messages = (found?.messages ?? [])
+        .filter((m) => Number(m.ts) > oldest && (!m.thread_ts || m.thread_ts === m.ts))
+        .sort((a, b) => Number(b.ts) - Number(a.ts));
+      return Response.json({ ok: true, messages, has_more: false });
+    }
+    if (method === "conversations.replies") {
+      const found = conversations.get(param("channel"));
+      const oldest = Number(param("oldest"));
+      const root = param("ts");
+      const messages = (found?.messages ?? []).filter(
+        (m) => m.ts === root || (m.thread_ts === root && Number(m.ts) > oldest),
+      );
+      return Response.json({ ok: true, messages });
+    }
+    if (method === "conversations.open") {
+      return Response.json({ ok: true, channel: { id: "DOWNER" } });
+    }
+    const refused = state.refuse(method, body);
+    if (refused) return Response.json(refused);
+    if (method === "chat.postMessage") {
+      taken.push([String(body.channel), String(body.text)]);
+      if (state.keepPosts) {
+        const at = (Date.now() / 1000).toFixed(6);
+        conversations.get(String(body.channel))?.messages.push({
+          ts: at,
+          user: "UBOT",
+          text: String(body.text),
+          ...(typeof body.thread_ts === "string" && { thread_ts: body.thread_ts }),
+        });
+        return Response.json({ ok: true, ts: at });
+      }
+    }
+    return Response.json({ ok: true, ts: ts(NOW, calls.length) });
+  };
+  t.mock.method(globalThis, "fetch", async (input: URL | string, init?: RequestInit) => {
+    const from = caller.getStore();
+    if (from?.dead) return never<Response>();
+    // What Slack or Paperclip did with the call stands, whether or not the worker lives to hear.
+    const response = await answer(input, init);
+    return from?.dead ? never<Response>() : response;
+  });
+
+  return {
+    add: (id: string, info: Record<string, unknown>, messages: Posted[] = []) =>
+      conversations.set(id, { info: { id, ...info }, messages }),
+    calls,
+    runs,
+    cancels,
+    intakes,
+    state,
+    /** What any worker asked Slack to post. */
+    posts: (): string[] =>
+      calls.filter((call) => call.method === "chat.postMessage").map((c) => String(c.body.text)),
+    /** What Slack took, as `[channel, text]`. */
+    taken,
+    /** Calls of this Slack method get no answer until `letGo`. */
+    hangOn: (method: string) => {
+      state.hanging = method;
+    },
+    letGo: () => {
+      state.hanging = "";
+      for (const answer of hung.splice(0)) answer();
+    },
+  };
+}
+
+type Send = (opts: {
+  prompt: string;
+  emit: (event: Partial<AgentSessionEvent> & { runId: string }) => void;
+  /** What Paperclip records with the run it starts. */
+  context: { taskKey: string; wakeReason: string };
+}) => Promise<{ runId: string }>;
+
+/** One worker: a gateway on `dataDir`, with a scripted Paperclip host. */
+function worker(
+  t: TestContext,
+  opts: {
+    dataDir: string;
+    send: Send;
+    /** With it the gateway reads and stops runs through Paperclip's REST API. */
+    apiKey?: string;
+    overrides?: Partial<LeonPluginConfig>;
+    hooks?: (gateway: () => SlackGateway) => SlackGatewayHooks;
+    timing?: Partial<SlackGatewayTiming>;
+  },
+) {
+  const sent: string[] = [];
+  const self = { dead: false };
+  // GATEWAY_SEQUENCE_LOG=1 prints what the gateway logs, to follow one sequence.
+  const say = process.env.GATEWAY_SEQUENCE_LOG
+    ? (message: string) => console.log(`    [${opts.dataDir.slice(-6)}] ${message}`)
+    : () => {};
+  const ctx = {
+    logger: { info: say, warn: say, error: say },
+    agents: {
+      sessions: {
+        async create(_agentId: string, _companyId: string, session: { taskKey: string }) {
+          if (self.dead) return never();
+          return { sessionId: `session of ${session.taskKey}` };
+        },
+        async sendMessage(
+          sessionId: string,
+          _companyId: string,
+          options: {
+            prompt: string;
+            reason: string;
+            onEvent?: (event: AgentSessionEvent) => void;
+          },
+        ) {
+          if (self.dead) return never();
+          sent.push(options.prompt);
+          const started = await opts.send({
+            prompt: options.prompt,
+            context: {
+              taskKey: sessionId.replace(/^session of /, ""),
+              wakeReason: options.reason,
+            },
+            emit: (event) => {
+              if (self.dead) return;
+              options.onEvent?.({
+                sessionId,
+                seq: 0,
+                eventType: "status",
+                stream: "system",
+                message: null,
+                payload: null,
+                ...event,
+              } as AgentSessionEvent);
+            },
+          });
+          // Paperclip has the run either way.
+          return self.dead ? never() : started;
+        },
+      },
+    },
+  } as unknown as PluginContext;
+  // The hooks reach the gateway they are given to.
+  const made: { gateway?: SlackGateway } = {};
+  const gateway = new SlackGateway({
+    ctx,
+    config: config(opts.dataDir, { paperclipApiKey: opts.apiKey ?? "", ...opts.overrides }),
+    hooks: opts.hooks?.(() => made.gateway as SlackGateway) ?? {},
+    timing: {
+      runPollMs: 15,
+      runEventGraceMs: 5,
+      followTickMs: 15,
+      retryAppearsWithinMs: 0,
+      startupProbesMs: [],
+      hostProbeMs: 3_600_000,
+      redirectCheckMs: 5,
+      ...opts.timing,
+    },
+  });
+  made.gateway = gateway;
+  // Everything the gateway does, timers included, is known as this worker's.
+  const entries = gateway as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of ["start", "stop", "handleSlackMessage", "followDueTurns", "catchUp"]) {
+    const original = entries[name] as (...args: unknown[]) => unknown;
+    entries[name] = (...args: unknown[]) => caller.run(self, () => original.apply(gateway, args));
+  }
+  t.after(() => gateway.stop());
+  const read = <Row>(sql: string): Row[] => {
+    const db = new DatabaseSync(path.join(opts.dataDir, "slack-gateway.db"), { readOnly: true });
+    try {
+      return db.prepare(sql).all() as Row[];
+    } finally {
+      db.close();
+    }
+  };
+  const keys = (table: "seen_messages" | "unsettled_messages") => (): string[] =>
+    read<{ message_key: string }>(`SELECT message_key FROM ${table} ORDER BY message_key`).map(
+      (row) => row.message_key,
+    );
+  return {
+    gateway,
+    sent,
+    seen: keys("seen_messages"),
+    unsettled: keys("unsettled_messages"),
+    turns: () =>
+      read<{ status: string; run_id: string | null; ts: string; delivered: number }>(
+        "SELECT status, run_id, ts, delivered FROM active_turns ORDER BY rowid",
+      ),
+    /** The read of Slack's history that follows a start. */
+    catchUp: (now: number) => gateway.catchUp({ now, urgent: true, pause: async () => {} }),
+    /**
+     * End the worker as a kill does: nothing of it runs again, nothing more is written, and what
+     * it was waiting for is never heard.
+     */
+    kill: () => {
+      self.dead = true;
+      const internals = gateway as unknown as {
+        stopped: boolean;
+        dbClosed: boolean;
+        closing: Promise<void> | null;
+        db: DatabaseSync;
+        timers: Set<ReturnType<typeof setTimeout>>;
+        runWaits: Set<(reason: Error, force?: boolean) => void>;
+      } & Record<string, ReturnType<typeof setInterval> | null>;
+      internals.stopped = true;
+      for (const name of [
+        "autoJoinTimer",
+        "turnsHeartbeatTimer",
+        "followTimer",
+        "hostProbeTimer",
+        "catchUpTimer",
+      ]) {
+        const timer = internals[name];
+        if (timer) clearInterval(timer);
+      }
+      for (const timer of internals.timers) clearTimeout(timer);
+      internals.dbClosed = true;
+      internals.db.close();
+      internals.closing = Promise.resolve();
+      // Its waits end too, so that their timers do. What follows them writes and posts nothing.
+      caller.run(self, () => {
+        for (const abort of internals.runWaits) abort(new Error("the worker was killed"), true);
+      });
+    },
+  };
+}
+
+function sharedDir(t: TestContext): string {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-gateway-restarts-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  return dataDir;
+}
+
+/** A top-level message of the owner's in an issue's channel, where turns share one conversation. */
+const inIssue = (at: string, text: string, thread?: string) => ({
+  type: "message",
+  channel: "CISSUE",
+  ts: at,
+  user: OWNER,
+  text,
+  ...(thread && { thread_ts: thread }),
+});
+
+async function until(holds: () => boolean, what: string): Promise<void> {
+  for (let step = 0; step < 600 && !holds(); step++) await delay(5);
+  assert.ok(holds(), `never happened: ${what}`);
+}
+
+const mentioning = (prompts: string[], text: string): number =>
+  prompts.filter((prompt) => prompt.includes(text)).length;
+
+/** A run that never reports, as one that is still working. */
+const neverAnswers =
+  (runs: Map<string, StoredRun>, runId: string): Send =>
+  async () => {
+    runs.set(runId, { id: runId, status: "running" });
+    return { runId };
+  };
+
+/** A run that answers at once. */
+const answers =
+  (runs: Map<string, StoredRun>, runId: string, text: string): Send =>
+  async ({ emit }) => {
+    runs.set(runId, { id: runId, status: "succeeded", resultJson: { summary: text } });
+    setImmediate(() => emit({ runId, eventType: "done", message: text }));
+    return { runId };
+  };
+
+// ── A held reply in an old thread ─────────────────────────────────────────────────────────────
+// Held messages used to come back only through the read of Slack's history. That read finds a
+// thread's replies only when the thread started less than a day before
+// (CATCH_UP.threadLookBackMs), so a held reply in an older thread was never found. A held message
+// keeps its event now and comes back from that.
+
+async function replyThatWaited(t: TestContext, threadStarted: number) {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const root = ts(threadStarted);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  w.add("CISSUE", { name: "leon-702" }, [
+    { ts: root, user: OWNER, text: "the task", thread_ts: root, latest_reply: second },
+    { ts: first, user: OWNER, text: "what is on today?", thread_ts: root },
+    { ts: second, user: OWNER, text: "and what about tomorrow?", thread_ts: root },
+  ]);
+  const before = worker(t, { dataDir, send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "what is on today?", root), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first reply's turn runs");
+  void before.gateway
+    .handleSlackMessage(inIssue(second, "and what about tomorrow?", root), "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 1, "the second reply waits");
+  assert.deepEqual(before.unsettled(), [`CISSUE:${second}`]);
+
+  // The worker ends here without notice, and the next one starts in its place.
+  const after = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Done.") });
+  after.gateway.start();
+  assert.equal(after.gateway.status().unsettledMessagesAtBoot, 1);
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  await delay(50);
+  return {
+    answered: mentioning(after.sent, "and what about tomorrow?"),
+    listedForTheOwner: w.posts().filter((text) => text.includes(MISSED_NOTICE_OPENING)).length,
+    stillSeen: after.seen().includes(`CISSUE:${second}`),
+    stillHeld: after.unsettled(),
+  };
+}
+
+test("a reply that waited in a thread started an hour ago is answered by the next worker", async (t) => {
+  assert.deepEqual(await replyThatWaited(t, NOW - HOUR), {
+    answered: 1,
+    listedForTheOwner: 0,
+    stillSeen: true,
+    stillHeld: [],
+  });
+});
+
+test("a reply that waited in a thread started two days ago is answered by the next worker", async (t) => {
+  assert.deepEqual(await replyThatWaited(t, NOW - 48 * HOUR), {
+    answered: 1,
+    listedForTheOwner: 0,
+    stillSeen: true,
+    stillHeld: [],
+  });
+});
+
+// ── A worker that ends during a redirect ──────────────────────────────────────────────────────
+// A worker that ended after Paperclip took the request to stop a run, and before the stopped
+// run's messages were held again, left the turn recorded as running. The next worker followed
+// the run, found it cancelled and reported the first message as failed. The request to stop is on
+// record with the turn now, so the next worker gives both messages their turn.
+
+test("a worker that ends while a run is being stopped for a newer message leaves both to be answered", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  w.add("CISSUE", { name: "leon-711" }, [
+    { ts: first, user: OWNER, text: "add my classes to todoist" },
+    { ts: second, user: OWNER, text: "actually only the monday ones" },
+  ]);
+  // Paperclip takes the request, and the run's process ends a moment later.
+  w.state.cancel = (runId) => ({ id: runId, status: "running" });
+  const before = worker(t, { dataDir, apiKey: "board-key", send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void before.gateway
+    .handleSlackMessage(inIssue(second, "actually only the monday ones"), "TTEST")
+    .catch(() => {});
+  await until(() => w.cancels.length === 1, "Paperclip was asked to stop the run");
+
+  // The worker ends here. `stop()` leaves the same rows as an end without notice.
+  before.gateway.stop();
+  assert.deepEqual(
+    before.turns().map((turn) => [turn.status, turn.run_id]),
+    [["running", RUN.one]],
+  );
+  assert.deepEqual(before.unsettled(), [`CISSUE:${second}`]);
+  w.runs.set(RUN.one, {
+    id: RUN.one,
+    status: "cancelled",
+    error: "Cancelled by a board operator",
+    finishedAt: new Date().toISOString(),
+  });
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.two, "Only Mondays, done."),
+  });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(() => after.sent.length >= 1, "the next worker started a turn");
+  await until(
+    () => after.turns().every((turn) => !["running", "following"].includes(turn.status)),
+    "every turn ended",
+  );
+  await after.gateway.settled();
+
+  assert.deepEqual(
+    {
+      promptsWithTheFirstMessage: mentioning(after.sent, "add my classes to todoist"),
+      promptsWithTheSecondMessage: mentioning(after.sent, "actually only the monday ones"),
+      failureNotices: w.posts().filter((text) => text.startsWith(":x:")),
+      // As a redirect ends without a restart: one turn answers both, once the stopped run ended.
+      turnsStarted: after.sent.length,
+    },
+    {
+      promptsWithTheFirstMessage: 1,
+      promptsWithTheSecondMessage: 1,
+      failureNotices: [],
+      turnsStarted: 1,
+    },
+  );
+});
+
+// ── A turn and its messages are one write ─────────────────────────────────────────────────────
+// A turn's row and the keys of the messages it answers were written by separate statements. A
+// worker that ended between them left both a turn to send again and held messages to handle
+// again. They are one write now, so a worker that ends there leaves neither written.
+
+test("a worker that ends between recording a turn and settling its message starts that message once", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  w.add("CISSUE", { name: "leon-702" }, [{ ts: sentAt, user: OWNER, text: "what is on today?" }]);
+  const before = worker(t, { dataDir, send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  // The worker ends after the INSERT into active_turns and before the DELETE from
+  // unsettled_messages. Nothing of this worker runs after that point.
+  const internals = before.gateway as unknown as { settle(keys: string[]): void };
+  internals.settle = (keys) => {
+    if (keys.length) throw new Error("the worker ended here");
+  };
+  await assert.rejects(
+    before.gateway.handleSlackMessage(inIssue(sentAt, "what is on today?"), "TTEST"),
+    /the worker ended here/,
+  );
+  assert.deepEqual(before.sent, []);
+  // The write that was under way is undone as a whole: the message is held, with no turn.
+  assert.deepEqual(before.turns(), []);
+  assert.deepEqual(before.unsettled(), [`CISSUE:${sentAt}`]);
+
+  let started = 0;
+  const after = worker(t, {
+    dataDir,
+    send: async ({ emit }) => {
+      const runId = `11111111-1111-4111-8111-0000000001${String(++started).padStart(2, "0")}`;
+      setImmediate(() => emit({ runId, eventType: "done", message: `Answer ${started}.` }));
+      return { runId };
+    },
+  });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(() => after.sent.length >= 1, "the next worker started a turn");
+  await delay(100);
+  await after.gateway.settled();
+
+  assert.equal(
+    mentioning(after.sent, "what is on today?"),
+    1,
+    `the message got ${after.sent.length} turns, with the replies ${JSON.stringify(w.posts())}`,
+  );
+});
+
+// ── A worker stopped while it posts a reply ───────────────────────────────────────────────────
+// A turn is done only once its reply is posted. A worker stopped in between left the turn
+// recorded as running with its run, and the next worker posted the reply again. The installer
+// disables the plugin within seconds of the last run ending, which is when the gateway posts that
+// run's reply. A stop now waits for the post, and the reply is on record before it is posted.
+
+test("a worker stopped while it posts a reply does not have the next worker post it again", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  // Slack is slow to answer the post that carries the reply.
+  w.hangOn("chat.postMessage");
+  const handling = before.gateway
+    .handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the run started");
+  await delay(30);
+  // Paperclip disables the plugin: no run is live any more.
+  before.gateway.stop();
+  w.letGo();
+  await handling;
+  assert.deepEqual(w.posts(), ["It is due Sunday."]);
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      throw new Error("nothing should be sent again");
+    },
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker settled the turn");
+  assert.deepEqual(w.posts(), ["It is due Sunday."]);
+});
+
+// ── A worker that ends while Paperclip starts a run ───────────────────────────────────────────
+// A turn with no run on record was taken as one Paperclip never started, and was sent again. A
+// worker that ended after Paperclip created the run and before the run's ID was written left
+// exactly that: two runs for one message. A stop now waits for Paperclip's answer.
+
+test("a worker that ends while Paperclip answers its request starts the run once", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const started: string[] = [];
+  let answer = () => {};
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      // Paperclip has created the run. Its answer is on the way to the worker.
+      started.push(RUN.one);
+      w.runs.set(RUN.one, { id: RUN.one, status: "running" });
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return { runId: RUN.one };
+    },
+  });
+  const handling = before.gateway
+    .handleSlackMessage(inIssue(sentAt, "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => started.length === 1, "Paperclip created the run");
+  const closed = before.gateway.stop();
+  answer();
+  await handling;
+  await closed;
+  // The stopping worker waited for Paperclip's answer and recorded the run with the turn.
+  assert.deepEqual(
+    before.turns().map((turn) => [turn.status, turn.run_id]),
+    [["running", RUN.one]],
+  );
+  // The run goes on without the worker, and ends.
+  w.runs.set(RUN.one, { id: RUN.one, status: "succeeded", resultJson: { summary: "Added." } });
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async ({ emit }) => {
+      started.push(RUN.two);
+      setImmediate(() => emit({ runId: RUN.two, eventType: "done", message: "Added." }));
+      return { runId: RUN.two };
+    },
+  });
+  after.gateway.start();
+  await until(
+    () => after.turns().every((turn) => turn.status === "done"),
+    "the next worker settled the turn",
+  );
+  assert.deepEqual(started, [RUN.one], "Paperclip ran the agent on the message this many times");
+  assert.deepEqual(w.posts(), ["Added."]);
+});
+
+// ── The Task Progress card after a redirect ───────────────────────────────────────────────────
+// The Task Progress card of an issue's channel is opened by the turn of the first message and
+// filled by that turn's answer. A redirect ends that turn without an answer, and the turn that
+// takes over belonged to the newer message, a follow-up, whose answer went to the channel. The
+// card said "Thinking…" for good. The turn that takes over answers the card's request too now.
+
+async function taskProgressCard(t: TestContext, redirect: boolean) {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  w.add("CISSUE", { name: "leon-711-classes" });
+  let emitFirst: Parameters<Send>[0]["emit"] = () => {};
+  w.state.cancel = (runId) => {
+    setTimeout(() => {
+      w.runs.set(runId, { id: runId, status: "cancelled", error: "Cancelled by a board operator" });
+      emitFirst({
+        runId,
+        eventType: "error",
+        message: "Cancelled by a board operator",
+        payload: { status: "cancelled", error: "Cancelled by a board operator" },
+      });
+    }, 20);
+    return { id: runId, status: "running" };
+  };
+  let muse: MuseService | undefined;
+  const only = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async ({ emit }) => {
+      if (only.sent.length === 1) {
+        emitFirst = emit;
+        w.runs.set(RUN.one, { id: RUN.one, status: "running" });
+        return { runId: RUN.one };
+      }
+      setImmediate(() => emit({ runId: RUN.two, eventType: "done", message: "Only Mondays." }));
+      return { runId: RUN.two };
+    },
+    // As worker.ts wires them.
+    hooks: (gateway) => ({
+      onStartTaskThread: (turn) => {
+        muse ??= new MuseService({
+          config: config(dataDir),
+          slack: gateway().slack,
+          getActiveTurn: () => undefined,
+          log: () => undefined,
+        });
+        return muse.onStartTaskThread(turn);
+      },
+      onTaskTurnFinished: (turn, finalText) =>
+        muse?.onTaskTurnFinished(turn, finalText) ?? Promise.resolve({ handled: false }),
+      onTaskTurnNotice: (turn, notice) =>
+        muse?.onTaskTurnNotice(turn, notice) ?? Promise.resolve(false),
+    }),
+  });
+  t.after(() => muse?.stop());
+
+  const first = only.gateway.handleSlackMessage(
+    inIssue("100.000001", "add my classes to todoist"),
+    "TTEST",
+  );
+  await until(() => only.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  if (redirect) {
+    await only.gateway.handleSlackMessage(
+      inIssue("100.000002", "actually only the monday ones"),
+      "TTEST",
+    );
+  } else {
+    w.runs.set(RUN.one, { id: RUN.one, status: "succeeded" });
+    emitFirst({ runId: RUN.one, eventType: "done", message: "Added all of them." });
+  }
+  await first;
+
+  const card = w.calls.find(
+    (call) => call.method === "chat.postMessage" && call.body.text === "Thinking…",
+  );
+  assert.ok(card, "the first turn opened the card");
+  const updates = w.calls.filter((call) => call.method === "chat.update");
+  return {
+    card: String(updates.at(-1)?.body.text ?? card.body.text),
+    channelMessages: w.posts().filter((text) => text !== "Thinking…"),
+    turns: only.turns().map((turn) => turn.status),
+  };
+}
+
+test("the answer to an issue's first message is shown on its Task Progress card", async (t) => {
+  assert.deepEqual(await taskProgressCard(t, false), {
+    card: "*Update from Paperclip*\nAdded all of them.",
+    channelMessages: [],
+    turns: ["done"],
+  });
+});
+
+test("after a redirect of an issue's first turn, its Task Progress card stops saying Thinking…", async (t) => {
+  const shown = await taskProgressCard(t, true);
+  assert.deepEqual(shown.turns, ["redirected", "done"]);
+  assert.notEqual(
+    shown.card,
+    "Thinking…",
+    `the answer went to the channel (${JSON.stringify(shown.channelMessages)}) and the card was left as it was`,
+  );
+});
+
+// ── A held message AutoLinear moved ───────────────────────────────────────────────────────────
+// AutoLinear moves the owner's DM to a new issue's channel and puts the channel's link in place
+// of the DM (services/autolinear/intake.ts, #link). The gateway has the owner's words only from
+// the event. A held DM used to be read again from Slack's history, where its text is the link by
+// then. It comes back from its kept event now.
+
+test("a held message AutoLinear moved is given to the agent with the owner's words when it is read again", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const copyAt = ts(NOW - 10 * MINUTE, 500);
+  const withAutolinear: Partial<LeonPluginConfig> = {
+    disabledFeatures: new Set(["agent_threads", "paperclip22muse", "grok_box_browser"]),
+    autolinearToken: "autolinear-token",
+  };
+  // What AutoLinear leaves in Slack: the link in place of the owner's message, and the copy in
+  // the issue's channel under slack-as-leon's marker.
+  w.add("DOWNER", { is_im: true }, [{ ts: sentAt, user: OWNER, text: "<#CNEW>" }]);
+  w.add("CNEW", { name: "leon-712-classes" }, [
+    {
+      ts: copyAt,
+      user: OWNER,
+      text: "add my classes to todoist\n\nMoved from a DM with Paperclip | LEON-712",
+      client_msg_id: "de1e6a7e-0000-4000-8000-000000000000",
+    },
+  ]);
+  w.state.intake = {
+    ok: true,
+    source: "a DM with Paperclip",
+    issue: { identifier: "LEON-712", url: "https://linear.app/leon/issue/LEON-712" },
+    channel: { id: "CNEW", name: "leon-712-classes" },
+    ts: copyAt,
+  };
+  const before = worker(t, {
+    dataDir,
+    overrides: withAutolinear,
+    send: neverAnswers(w.runs, RUN.one),
+  });
+  await before.catchUp(NOW - HOUR);
+  // The worker ends while it puts its reaction on the copy, a moment before the turn is recorded.
+  w.hangOn("reactions.add");
+  const handling = before.gateway
+    .handleSlackMessage(
+      {
+        type: "message",
+        channel: "DOWNER",
+        channel_type: "im",
+        ts: sentAt,
+        user: OWNER,
+        text: "add my classes to todoist",
+      },
+      "TTEST",
+    )
+    .catch(() => {});
+  await until(() => w.calls.some((call) => call.method === "reactions.add"), "moved, and held");
+  assert.equal(w.intakes.length, 1);
+  assert.deepEqual(before.unsettled(), [`DOWNER:${sentAt}`]);
+  assert.deepEqual(before.sent, []);
+  w.state.hanging = "";
+
+  const after = worker(t, {
+    dataDir,
+    overrides: withAutolinear,
+    send: answers(w.runs, RUN.two, "Done."),
+  });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(() => after.sent.length >= 1, "the next worker started the turn");
+  await after.gateway.settled();
+  before.gateway.stop();
+  w.letGo();
+  await handling;
+
+  assert.equal(after.sent.length, 1);
+  const said = (after.sent[0] ?? "").split("\n---\n").at(-1)?.trim();
+  assert.match(after.sent[0] ?? "", /Source: slack channel=CNEW /);
+  assert.equal(said, "add my classes to todoist", "what the agent is given as the owner's message");
+});
+
+// ── A reply is the turn's own once it is recorded ─────────────────────────────────────────────
+// The reply is written to the turn's row before it is posted. Slack not taking it, or the worker
+// ending while it is posted, leaves it on record to be posted later, each part once.
+
+const refusing =
+  (error: string, where?: string) =>
+  (method: string, body: Record<string, unknown>): Record<string, unknown> | null =>
+    method === "chat.postMessage" && (!where || body.channel === where)
+      ? { ok: false, error }
+      : null;
+
+test("a reply Slack does not take is posted later, once", async (t) => {
+  const w = world(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  w.state.refuse = refusing("internal_error");
+  await only.gateway.handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST");
+  assert.deepEqual(
+    only.turns().map((turn) => [turn.status, turn.run_id, turn.delivered]),
+    [["delivering", RUN.one, 0]],
+  );
+  assert.deepEqual(w.taken, []);
+  assert.equal(only.gateway.status().deliveringTurns, 1);
+
+  // Slack still refuses: the reply stays on record, and the status says so after a few tries.
+  for (let tries = 0; tries < 4; tries++) await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(w.taken, []);
+  assert.match(
+    String(only.gateway.status().repliesNotPosted),
+    /^1 reply is waiting for Slack to take it \(Slack did not take the reply \(internal_error\)\)$/,
+  );
+  // Loading the plugin again would not help, so it is not among the gateway's own problems.
+  assert.deepEqual(only.gateway.status().problems, []);
+
+  w.state.refuse = () => null;
+  await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(w.taken, [["CISSUE", "It is due Sunday."]]);
+  assert.deepEqual(
+    only.turns().map((turn) => turn.status),
+    ["done"],
+  );
+  assert.equal(only.gateway.status().repliesNotPosted, null);
+  await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(w.taken, [["CISSUE", "It is due Sunday."]]);
+});
+
+async function endedWhilePosting(t: TestContext, slackHasIt: boolean) {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  w.add("CISSUE", { name: "leon-702" });
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  w.hangOn("chat.postMessage");
+  const handling = before.gateway
+    .handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.status === "delivering", "the reply is on record");
+  await until(() => w.posts().length === 1, "its post is under way");
+  // The worker ends here without notice: its database closes with the post unanswered.
+  await before.gateway.stop(0);
+  w.state.hanging = "";
+  if (slackHasIt) {
+    // Slack had taken the post all the same.
+    w.add("CISSUE", { name: "leon-702" }, [
+      { ts: String(Date.now() / 1000 + 5), user: "UBOT", text: "It is due Sunday." },
+    ]);
+  }
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      throw new Error("nothing should be sent again");
+    },
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker settled the turn");
+  const postedByTheNextWorker = w.posts().length - 1;
+  w.letGo();
+  await handling;
+  return { postedByTheNextWorker, asked: w.calls.map((call) => call.method) };
+}
+
+test("a reply whose post was under way when the worker ended is not posted again when Slack has it", async (t) => {
+  const { postedByTheNextWorker, asked } = await endedWhilePosting(t, true);
+  assert.equal(postedByTheNextWorker, 0);
+  assert.ok(asked.includes("conversations.history"), "the next worker asked Slack");
+});
+
+test("a reply whose post was under way when the worker ended is posted when Slack does not have it", async (t) => {
+  const { postedByTheNextWorker } = await endedWhilePosting(t, false);
+  assert.equal(postedByTheNextWorker, 1);
+});
+
+test("a reply of several parts that a stop interrupts is finished by the next worker, each part once", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const [one, two] = ["first ", "second "].map((word) => word.repeat(500).trim());
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, `${one}\n${two}`),
+  });
+  w.hangOn("chat.postMessage");
+  const handling = before.gateway
+    .handleSlackMessage(inIssue(sentAt, "write it out"), "TTEST")
+    .catch(() => {});
+  await until(() => w.posts().length === 1, "the first part's post is under way");
+  // Stopped with the first part under way: it is recorded when Slack answers, the second is left.
+  const closed = before.gateway.stop();
+  w.letGo();
+  await closed;
+  await handling;
+  assert.deepEqual(
+    before.turns().map((turn) => [turn.status, turn.delivered]),
+    [["delivering", 1]],
+  );
+
+  const after = worker(t, { dataDir, apiKey: "board-key", send: neverAnswers(w.runs, RUN.two) });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker posted the rest");
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    [one, two],
+  );
+  assert.deepEqual(after.sent, []);
+});
+
+test("a reply Slack will never take in its channel goes to the owner's DM", async (t) => {
+  const w = world(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  // The issue's channel was archived while the agent worked.
+  w.state.refuse = refusing("is_archived", "CISSUE");
+  await only.gateway.handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST");
+  assert.deepEqual(w.taken, [
+    ["DOWNER", ":x: I couldn't post my reply in <#CISSUE>: Slack said `is_archived`. Here it is:"],
+    ["DOWNER", "It is due Sunday."],
+  ]);
+  assert.deepEqual(
+    only.turns().map((turn) => turn.status),
+    ["failed"],
+  );
+  // The owner has it, so nothing is left to tell.
+  assert.equal(only.gateway.status().repliesNotPosted, null);
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 2);
+});
+
+test("a reply that can be posted nowhere stays on record, and the status says so", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const only = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "It is due Sunday."),
+  });
+  w.state.refuse = refusing("is_archived");
+  await only.gateway.handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST");
+  assert.deepEqual(w.taken, []);
+  assert.match(
+    String(only.gateway.status().repliesNotPosted),
+    /^1 reply could be posted nowhere in the last day \(/,
+  );
+  const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"), { readOnly: true });
+  t.after(() => db.close());
+  assert.deepEqual(
+    db
+      .prepare("SELECT status, failure_kind, reply FROM active_turns")
+      .all()
+      .map((row) => ({ ...row })),
+    [{ status: "failed", failure_kind: "undeliverable", reply: "It is due Sunday." }],
+  );
+});
+
+test("a failure notice Slack does not take is posted later, once", async (t) => {
+  const w = world(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: async ({ emit }) => {
+      setImmediate(() =>
+        emit({
+          runId: RUN.one,
+          eventType: "error",
+          message: "adapter crashed",
+          payload: { status: "failed", error: "adapter crashed" },
+        }),
+      );
+      return { runId: RUN.one };
+    },
+  });
+  w.state.refuse = refusing("internal_error");
+  await only.gateway.handleSlackMessage(inIssue(sentAt, "when is it due?"), "TTEST");
+  assert.deepEqual(
+    only.turns().map((turn) => turn.status),
+    ["failed"],
+  );
+  assert.equal(w.taken.length, 0);
+
+  // Slack still refuses: the notice stays owed, and nothing goes to the owner's DM for it yet.
+  for (let tries = 0; tries < 3; tries++) await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 0);
+  assert.equal(w.calls.filter((call) => call.method === "conversations.open").length, 0);
+
+  w.state.refuse = () => null;
+  await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(
+    w.taken.map(([channel]) => channel),
+    ["CISSUE"],
+  );
+  assert.match(w.taken[0]?.[1] ?? "", /^:x: I couldn't complete this/);
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 1);
+});
+
+test("a failure notice Slack will never take in its channel goes to the owner's DM", async (t) => {
+  const w = world(t);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: async ({ emit }) => {
+      setImmediate(() =>
+        emit({
+          runId: RUN.one,
+          eventType: "error",
+          message: "adapter crashed",
+          payload: { status: "failed", error: "adapter crashed" },
+        }),
+      );
+      return { runId: RUN.one };
+    },
+  });
+  w.state.refuse = (method, body) =>
+    method === "chat.postMessage" && body.channel === "CISSUE"
+      ? { ok: false, error: "is_archived" }
+      : null;
+  await only.gateway.handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "when is it due?"), "TTEST");
+  await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(
+    w.taken.map(([channel, text]) => [channel, text.split(":").slice(0, 3).join(":")]),
+    [
+      ["DOWNER", ":warning: I couldn't post this in <#CISSUE>"],
+      ["DOWNER", ":x: I couldn't complete this"],
+    ],
+  );
+  // Told once: nothing is owed any more.
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 2);
+});
+
+// ── A run Paperclip started that the gateway never heard of ───────────────────────────────────
+// Paperclip keeps, with each run, the reason it was woken with, and the gateway's reason names the
+// turn. Before a message is sent again, the gateway looks for the run of its turn.
+
+test("a worker that ends without notice while Paperclip answers its request does not start the run again", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const started: string[] = [];
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async ({ context }) => {
+      started.push(RUN.one);
+      w.runs.set(RUN.one, { id: RUN.one, status: "running", contextSnapshot: context });
+      // Paperclip's answer never reaches the worker.
+      return new Promise<{ runId: string }>(() => {});
+    },
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(sentAt, "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => started.length === 1, "Paperclip created the run");
+  assert.deepEqual(
+    before.turns().map((turn) => [turn.status, turn.run_id]),
+    [["running", null]],
+  );
+  // An earlier turn of the same message, stopped for a newer one, left a cancelled run behind.
+  const context = w.runs.get(RUN.one)?.contextSnapshot;
+  assert.ok(context);
+  w.runs.set(RUN.two, {
+    id: RUN.two,
+    status: "cancelled",
+    contextSnapshot: { ...context, wakeReason: context.wakeReason.replace(/\d+\)$/, "1)") },
+  });
+  assert.notEqual(w.runs.get(RUN.two)?.contextSnapshot?.wakeReason, context.wakeReason);
+  w.runs.set(RUN.one, {
+    id: RUN.one,
+    status: "succeeded",
+    resultJson: { summary: "Added." },
+    contextSnapshot: context,
+  });
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      started.push("again");
+      throw new Error("nothing should be sent again");
+    },
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker settled the turn");
+  assert.deepEqual(started, [RUN.one]);
+  assert.deepEqual(
+    after.turns().map((turn) => turn.run_id),
+    [RUN.one],
+  );
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Added."],
+  );
+  // The request that never got its answer is not waited for.
+  await before.gateway.stop(0);
+});
+
+test("while Paperclip cannot say whether it started a run, the message is not sent again", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const started: string[] = [];
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async ({ context }) => {
+      started.push(RUN.one);
+      w.runs.set(RUN.one, { id: RUN.one, status: "running", contextSnapshot: context });
+      // Paperclip's answer never reaches the worker.
+      return new Promise<{ runId: string }>(() => {});
+    },
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => started.length === 1, "Paperclip created the run");
+  before.kill();
+
+  // Paperclip finished the run meanwhile, and for a while it cannot be asked for its runs.
+  w.runs.set(RUN.one, {
+    ...w.runs.get(RUN.one),
+    id: RUN.one,
+    status: "succeeded",
+    resultJson: { summary: "Added." },
+  });
+  w.state.runsUnreadable = 2;
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      started.push("again");
+      throw new Error("nothing should be sent again");
+    },
+  });
+  after.gateway.start();
+  const whileUnreadable: unknown[] = [];
+  for (let look = 0; look < 12 && after.turns()[0]?.status !== "done"; look++) {
+    const unreadable = w.state.runsUnreadable > 0;
+    await after.gateway.followDueTurns({ all: true });
+    if (unreadable) whileUnreadable.push(after.turns().map((turn) => [turn.status, turn.run_id]));
+    await delay(20);
+  }
+  assert.ok(w.state.runsUnreadable <= 0, "Paperclip was asked until it answered");
+  // Each look that got no answer left the turn queued, with no run and nothing sent.
+  assert.ok(whileUnreadable.length > 0);
+  for (const turns of whileUnreadable) assert.deepEqual(turns, [["queued", null]]);
+  assert.deepEqual(
+    after.turns().map((turn) => [turn.status, turn.run_id]),
+    [["done", RUN.one]],
+  );
+  assert.deepEqual(started, [RUN.one]);
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Added."],
+  );
+});
+
+test("a message Paperclip cannot be asked about for long is sent all the same", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => new Promise<{ runId: string }>(() => {}),
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns().length === 1, "the turn is on record");
+  before.kill();
+
+  w.state.runsUnreadable = 1_000;
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.two, "Added."),
+  });
+  after.gateway.start();
+  for (let look = 0; look < 12 && after.turns()[0]?.status !== "done"; look++) {
+    await after.gateway.followDueTurns({ all: true });
+    await delay(20);
+  }
+  assert.deepEqual(
+    w.taken.map(([, text]) => text),
+    ["Added."],
+  );
+  assert.equal(after.sent.length, 1);
+});
+
+test("a message Paperclip started no run for is sent again by the next worker", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  const before = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    // The request never reaches Paperclip.
+    send: () => new Promise<{ runId: string }>(() => {}),
+  });
+  void before.gateway
+    .handleSlackMessage(inIssue(sentAt, "add my classes to todoist"), "TTEST")
+    .catch(() => {});
+  await until(() => before.sent.length === 1, "the request was made");
+  // Another conversation's run is no reason to hold this message back.
+  w.runs.set(RUN.two, {
+    id: RUN.two,
+    status: "running",
+    contextSnapshot: {
+      taskKey: "plugin:leonsilicon.leon:session:slack:COTHER:top",
+      wakeReason: "x",
+    },
+  });
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "Added."),
+  });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "done", "the next worker answered it");
+  assert.equal(mentioning(after.sent, "add my classes to todoist"), 1);
+  await before.gateway.stop(0);
+});
+
+// ── Held messages nobody has in hand ──────────────────────────────────────────────────────────
+
+test("a message whose handling failed is handled again by the same worker's next recall", async (t) => {
+  const w = world(t);
+  const sentAt = ts(NOW - 10 * MINUTE);
+  w.add("CISSUE", { name: "leon-702" }, [{ ts: sentAt, user: OWNER, text: "what is on today?" }]);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: answers(w.runs, RUN.one, "Two meetings."),
+  });
+  await only.catchUp(NOW - HOUR);
+  const internals = only.gateway as unknown as { keepRequest(request: unknown): void };
+  const keep = internals.keepRequest.bind(only.gateway);
+  internals.keepRequest = () => {
+    internals.keepRequest = keep;
+    throw new Error("database is locked");
+  };
+  await assert.rejects(
+    only.gateway.handleSlackMessage(inIssue(sentAt, "what is on today?"), "TTEST"),
+    /database is locked/,
+  );
+  assert.deepEqual(only.sent, []);
+  assert.deepEqual(only.unsettled(), [`CISSUE:${sentAt}`]);
+
+  await only.catchUp(NOW);
+  await only.gateway.settled();
+  assert.equal(mentioning(only.sent, "what is on today?"), 1);
+  assert.deepEqual(only.unsettled(), []);
+  await only.catchUp(NOW + MINUTE);
+  await only.gateway.settled();
+  assert.equal(only.sent.length, 1);
+});
+
+test("a waiting message whose turn failed to start is started by the worker's next recall", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const [first, second] = [10, 9].map((minutes) => ts(NOW - minutes * MINUTE));
+  assert.ok(first && second);
+  const before = worker(t, { dataDir, send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "start the report"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void before.gateway
+    .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 1, "the second message waits");
+  await before.gateway.stop();
+
+  const after = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Not yet.") });
+  const internals = after.gateway as unknown as {
+    executePaperclipTurn(...args: unknown[]): Promise<void>;
+  };
+  const execute = internals.executePaperclipTurn.bind(after.gateway);
+  internals.executePaperclipTurn = async () => {
+    internals.executePaperclipTurn = execute;
+    throw new Error("database is locked");
+  };
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.sent, "is it ready?"), 0);
+  assert.deepEqual(after.unsettled(), [`CISSUE:${second}`]);
+
+  await after.catchUp(NOW + MINUTE);
+  await until(
+    () => mentioning(after.sent, "is it ready?") === 1,
+    "the waiting message got its turn",
+  );
+  await after.gateway.settled();
+  assert.deepEqual(after.unsettled(), []);
+  await after.catchUp(NOW + 2 * MINUTE);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.sent, "is it ready?"), 1);
+});
+
+test("messages of the owner and of someone else that waited each get their turn from the next worker", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const [first, second, third] = [10, 9, 8].map((minutes) => ts(NOW - minutes * MINUTE));
+  assert.ok(first && second && third);
+  const before = worker(t, { dataDir, send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "start the report"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void before.gateway
+    .handleSlackMessage(inIssue(second, "include the receipts"), "TTEST")
+    .catch(() => {});
+  void before.gateway
+    .handleSlackMessage({ ...inIssue(third, "is it ready?"), user: "UFRIEND1" }, "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 2, "two messages wait");
+
+  let runs = 0;
+  const after = worker(t, {
+    dataDir,
+    send: async ({ emit }) => {
+      const runId = `11111111-1111-4111-8111-0000000002${String(++runs).padStart(2, "0")}`;
+      setImmediate(() => emit({ runId, eventType: "done", message: `Answer ${runs}.` }));
+      return { runId };
+    },
+  });
+  after.gateway.start();
+  await after.catchUp(NOW);
+  await until(() => after.sent.length === 2, "both waiting messages got a turn");
+  await after.gateway.settled();
+  assert.equal(mentioning(after.sent, "include the receipts"), 1);
+  assert.equal(mentioning(after.sent, "is it ready?"), 1);
+  assert.deepEqual(after.unsettled(), []);
+});
+
+test("a message that waited for a turn for more than two hours is listed for the owner by the next worker", async (t) => {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  const first = ts(NOW - 10 * MINUTE);
+  const second = ts(NOW - 9 * MINUTE);
+  const before = worker(t, { dataDir, send: neverAnswers(w.runs, RUN.one) });
+  await before.catchUp(NOW - HOUR);
+  void before.gateway
+    .handleSlackMessage(inIssue(first, "start the report"), "TTEST")
+    .catch(() => {});
+  await until(() => before.turns()[0]?.run_id === RUN.one, "the first turn runs");
+  void before.gateway
+    .handleSlackMessage(inIssue(second, "cancel the order"), "TTEST")
+    .catch(() => {});
+  await until(() => before.unsettled().length === 1, "the second message waits");
+
+  // The next worker starts three hours later.
+  const after = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Done.") });
+  after.gateway.start();
+  await after.catchUp(NOW + 3 * HOUR);
+  await after.gateway.settled();
+  assert.equal(mentioning(after.sent, "cancel the order"), 0);
+  const notices = w.taken.filter(([, text]) => text.includes(MISSED_NOTICE_OPENING));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]?.[1] ?? "", /“cancel the order”/);
+  assert.deepEqual(after.unsettled(), []);
+  await after.catchUp(NOW + 3 * HOUR + MINUTE);
+  assert.equal(w.taken.filter(([, text]) => text.includes(MISSED_NOTICE_OPENING)).length, 1);
+});
+
+// ── The Task Progress card when Slack does not take its update ────────────────────────────────
+
+async function cardRefused(t: TestContext, error: string) {
+  const w = world(t);
+  const dataDir = sharedDir(t);
+  w.add("CISSUE", { name: "leon-711-classes" });
+  let muse: MuseService | undefined;
+  const only = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: answers(w.runs, RUN.one, "Added all of them."),
+    hooks: (gateway) => ({
+      onStartTaskThread: (turn) => {
+        muse ??= new MuseService({
+          config: config(dataDir),
+          slack: gateway().slack,
+          getActiveTurn: () => undefined,
+          log: () => undefined,
+        });
+        return muse.onStartTaskThread(turn);
+      },
+      onTaskTurnFinished: (turn, finalText) =>
+        muse?.onTaskTurnFinished(turn, finalText) ?? Promise.resolve({ handled: false }),
+      onTaskTurnNotice: (turn, notice) =>
+        muse?.onTaskTurnNotice(turn, notice) ?? Promise.resolve(false),
+    }),
+  });
+  t.after(() => muse?.stop());
+  w.state.refuse = (method) => (method === "chat.update" ? { ok: false, error } : null);
+  await only.gateway.handleSlackMessage(
+    inIssue("100.000001", "add my classes to todoist"),
+    "TTEST",
+  );
+  const whileRefused = {
+    turns: only.turns().map((turn) => turn.status),
+    messages: w.taken.map(([, text]) => text).filter((text) => text !== "Thinking…"),
+  };
+  w.state.refuse = () => null;
+  await only.gateway.followDueTurns({ all: true });
+  const updates = w.calls.filter((call) => call.method === "chat.update");
+  return {
+    whileRefused,
+    turns: only.turns().map((turn) => turn.status),
+    card: String(updates.at(-1)?.body.text ?? ""),
+    messages: w.taken.map(([, text]) => text).filter((text) => text !== "Thinking…"),
+  };
+}
+
+test("an answer the Task Progress card did not take while Slack was busy is put on the card later", async (t) => {
+  assert.deepEqual(await cardRefused(t, "internal_error"), {
+    whileRefused: { turns: ["delivering"], messages: [] },
+    turns: ["done"],
+    card: "*Update from Paperclip*\nAdded all of them.",
+    messages: [],
+  });
+});
+
+test("an answer for a Task Progress card Slack will not update goes out as a message", async (t) => {
+  const shown = await cardRefused(t, "message_not_found");
+  assert.deepEqual(shown.whileRefused, { turns: ["done"], messages: ["Added all of them."] });
+  assert.deepEqual(shown.messages, ["Added all of them."]);
+});
+
+// ── What held: random sequences ───────────────────────────────────────────────────────────────
+// Messages of the owner and of someone else arrive in one issue's channel at random moments while
+// Paperclip, at random, finishes a run, refuses to stop it, stops it late, loses the final event
+// or skips the wakeup, and Slack, at random, does not take a reply. With "stop", the worker is stopped at a random moment, as Paperclip stops
+// it for an install or a restart, and another one starts on the same database and reads Slack's
+// history. With "kill" it ends there without notice, as when it is out of memory or its host goes
+// down: whatever it had asked of Slack or Paperclip is done, and it never hears of it.
+
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+interface Outcome {
+  /** Owner's and others' messages no prompt of a run that succeeded carries, and no notice names. */
+  silent: string[];
+  /** Messages carried by more than one prompt whose run was not stopped for a redirect. */
+  twice: string[];
+  /** Replies Slack got more than once. */
+  repliedTwice: string[];
+  /** What is left over once everything has ended. */
+  stuck: string[];
+  notices: string[];
+  /** What the sequence exercised. */
+  exercised: Record<string, number>;
+}
+
+type WorkerEnds = "never" | "stop" | "kill";
+
+async function randomSequence(t: TestContext, seed: number, ends: WorkerEnds): Promise<Outcome> {
+  const restart = ends !== "never";
+  const next = random(seed);
+  const between = (low: number, high: number) => low + Math.floor(next() * (high - low + 1));
+  const w = world(t);
+  w.state.keepPosts = true;
+  const dataDir = sharedDir(t);
+  const emitters = new Map<string, Parameters<Send>[0]["emit"]>();
+  const promptOf = new Map<string, string>();
+  let runCount = 0;
+
+  const send: Send = async ({ prompt, emit, context }) => {
+    if (next() < 0.12) throw new Error("Agent wakeup was skipped by heartbeat policy");
+    const runId = `11111111-1111-4111-8111-${String(++runCount).padStart(12, "0")}`;
+    const record = { createdAt: new Date().toISOString(), contextSnapshot: context };
+    w.runs.set(runId, { id: runId, status: "running", ...record });
+    emitters.set(runId, emit);
+    promptOf.set(runId, prompt);
+    const loseEvent = next() < 0.2;
+    setTimeout(
+      () => {
+        if (w.runs.get(runId)?.status !== "running") return;
+        const text = `answer of run ${runId.slice(-3)}`;
+        w.runs.set(runId, {
+          id: runId,
+          status: "succeeded",
+          resultJson: { summary: text },
+          ...record,
+        });
+        if (!loseEvent) emitters.get(runId)?.({ runId, eventType: "done", message: text });
+      },
+      between(10, 90),
+    );
+    // The answer with the run's ID can take a moment.
+    await delay(between(0, 12));
+    return { runId };
+  };
+  w.state.cancel = (runId) => {
+    const run = w.runs.get(runId);
+    if (!run || run.status !== "running") return null;
+    const roll = next();
+    if (roll < 0.25) return null;
+    if (roll < 0.85) {
+      const loseEvent = next() < 0.25;
+      setTimeout(
+        () => {
+          if (w.runs.get(runId)?.status !== "running") return;
+          w.runs.set(runId, {
+            ...w.runs.get(runId),
+            id: runId,
+            status: "cancelled",
+            error: "Cancelled by a board operator",
+            finishedAt: new Date().toISOString(),
+          });
+          if (!loseEvent) {
+            emitters.get(runId)?.({
+              runId,
+              eventType: "error",
+              message: "Cancelled by a board operator",
+              payload: { status: "cancelled", error: "Cancelled by a board operator" },
+            });
+          }
+        },
+        between(0, 25),
+      );
+    }
+    return { id: runId, status: "running" };
+  };
+
+  let refusedPosts = 0;
+  w.state.refuse = (method, body) => {
+    if (method !== "chat.postMessage" || !String(body.text).startsWith("answer of run"))
+      return null;
+    if (next() >= 0.15) return null;
+    refusedPosts++;
+    return { ok: false, error: "internal_error" };
+  };
+
+  const count = between(3, 7);
+  const messages = Array.from({ length: count }, (_, n) => ({
+    ts: ts(NOW - 10 * MINUTE, n + 1),
+    user: next() < 0.85 ? OWNER : "UFRIEND1",
+    text: `message-${seed}-${n + 1}.`,
+  }));
+  // Slack's own list, which the bot's posts join.
+  w.add("CISSUE", { name: "leon-702" }, [...messages]);
+
+  const timing: Partial<SlackGatewayTiming> = { redirectCheckMs: 3, runPollMs: 10 };
+  let current = worker(t, { dataDir, apiKey: "board-key", send, timing });
+  await current.catchUp(NOW - HOUR);
+  const workers = [current];
+  const stopAt = restart ? between(5, 160) : Number.POSITIVE_INFINITY;
+  const began = Date.now();
+  const restartNow = async () => {
+    // As worker.ts does: the next gateway starts once this one has recorded what was in flight.
+    if (ends === "kill") current.kill();
+    else await current.gateway.stop();
+    current = worker(t, { dataDir, apiKey: "board-key", send, timing });
+    workers.push(current);
+    current.gateway.start();
+    await current.catchUp(NOW);
+  };
+  let restarted = false;
+  for (const message of messages) {
+    await delay(between(0, 45));
+    if (!restarted && Date.now() - began >= stopAt) {
+      restarted = true;
+      await restartNow();
+    }
+    // A message that arrives after the start reaches the new worker's socket.
+    void current.gateway
+      .handleSlackMessage({ type: "message", channel: "CISSUE", ...message }, "TTEST")
+      .catch(() => {});
+  }
+  if (restart && !restarted) {
+    await delay(Math.max(0, stopAt - (Date.now() - began)));
+    await restartNow();
+  }
+
+  const open = () =>
+    current
+      .turns()
+      .filter((turn) => ["running", "queued", "following", "delivering"].includes(turn.status))
+      .length;
+  const internals = current.gateway as unknown as {
+    waitingTurns: Map<string, unknown[]>;
+    runningTurns: Map<string, unknown>;
+    conversationChains: Map<string, unknown>;
+  };
+  const quiet = () =>
+    open() === 0 &&
+    internals.waitingTurns.size === 0 &&
+    internals.runningTurns.size === 0 &&
+    internals.conversationChains.size === 0 &&
+    current.unsettled().length === 0;
+  for (let step = 0; step < 400 && !(quiet() && step > 20); step++) {
+    await current.gateway.followDueTurns({ all: true });
+    await delay(10);
+  }
+  await delay(60);
+
+  // What Slack took: a reply it refused and took later was posted once.
+  const posts = w.taken.map(([, text]) => text);
+  const notices = posts.filter((text) => /^:(x|warning|zzz|hourglass_flowing_sand):/.test(text));
+  const succeeded = [...w.runs.values()].filter((run) => run.status === "succeeded");
+  const carried = (text: string, runs: StoredRun[]) =>
+    runs.filter((run) => (promptOf.get(run.id) ?? "").includes(text)).length;
+  const answersPosted = succeeded.map((run) => run.resultJson?.summary ?? "");
+  return {
+    silent: messages
+      .filter((message) => carried(message.text, succeeded) === 0)
+      .map((message) => message.text),
+    twice: messages
+      .filter((message) => carried(message.text, succeeded) > 1)
+      .map((message) => message.text),
+    repliedTwice: answersPosted.filter(
+      (answer) => posts.filter((text) => text === answer).length > 1,
+    ),
+    stuck: [
+      ...(open() ? [`${open()} turn(s) not ended`] : []),
+      ...(internals.waitingTurns.size ? ["waitingTurns"] : []),
+      ...(internals.runningTurns.size ? ["runningTurns"] : []),
+      ...(internals.conversationChains.size ? ["conversationChains"] : []),
+      ...current.unsettled().map((key) => `held ${key}`),
+      ...succeeded
+        .filter((run) => !posts.includes(run.resultJson?.summary ?? ""))
+        .map((run) => `no reply posted for run ${run.id.slice(-3)}`),
+    ],
+    notices,
+    exercised: {
+      messages: count,
+      runs: w.runs.size,
+      stopRequests: w.cancels.length,
+      redirected: workers.flatMap((one) => one.turns()).filter((x) => x.status === "redirected")
+        .length,
+      joinedPrompts: [...promptOf.values()].filter((prompt) => prompt.includes("Message 1 of"))
+        .length,
+      queuedNotices: notices.filter((text) => text.includes("queued")).length,
+      refusedPosts,
+    },
+  };
+}
+
+const SEEDS = Number(process.env.GATEWAY_SEQUENCES ?? 0);
+/** GATEWAY_SEQUENCE_ONLY=<seed> runs that one sequence of each kind. */
+const ONLY = Number(process.env.GATEWAY_SEQUENCE_ONLY ?? 0);
+const seeds = (): number[] =>
+  ONLY ? [ONLY] : Array.from({ length: SEEDS }, (_, index) => index + 1);
+const sequences = { skip: SEEDS || ONLY ? false : "set GATEWAY_SEQUENCES=<count> to run" };
+
+/** Every message is answered once, every reply posted once, and nothing is left waiting. */
+async function answersEveryMessageOnce(t: TestContext, ends: WorkerEnds, firstSeed: number) {
+  const total: Record<string, number> = {};
+  t.after(() => t.diagnostic(`exercised over ${SEEDS} sequences: ${JSON.stringify(total)}`));
+  for (const seed of seeds()) {
+    await t.test(`seed ${seed}`, async (st) => {
+      const { exercised, ...outcome } = await randomSequence(st, firstSeed + seed, ends);
+      for (const [what, n] of Object.entries(exercised)) total[what] = (total[what] ?? 0) + n;
+      assert.deepEqual(
+        { ...outcome, notices: outcome.notices.filter((text) => !text.includes("queued")) },
+        { silent: [], twice: [], repliedTwice: [], stuck: [], notices: [] },
+      );
+    });
+  }
+}
+
+test(
+  "in one worker, random sequences answer every message once and leave nothing waiting",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "never", 0),
+);
+
+test(
+  "with the worker stopped at a random moment, random sequences answer every message once",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "stop", 10_000),
+);
+
+test(
+  "with the worker killed at a random moment, random sequences answer every message once",
+  sequences,
+  (t) => answersEveryMessageOnce(t, "kill", 20_000),
+);

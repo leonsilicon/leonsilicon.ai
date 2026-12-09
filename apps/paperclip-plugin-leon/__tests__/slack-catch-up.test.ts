@@ -549,12 +549,13 @@ test("a message that waited for a running turn when the worker ended is answered
   const after = gatewayFor(t, { dataDir });
   after.gateway.start();
   assert.equal(after.gateway.status().unsettledMessagesAtBoot, 1);
-  assert.deepEqual(after.unsettled(), []);
-  assert.deepEqual(after.seen(), [`CISSUE:${first}`]);
+  // It stays held, and seen, until its turn is on record.
+  assert.deepEqual(after.unsettled(), [`CISSUE:${second}`]);
+  assert.deepEqual(after.seen(), [`CISSUE:${first}`, `CISSUE:${second}`]);
   await after.catchUp(NOW);
   await until(() => after.prompts.length === 2, "the next worker sent both");
   await after.gateway.settled();
-  // The first is sent again from its recorded turn, the second is read from Slack.
+  // The first is sent again from its recorded turn, the second from the request kept with it.
   assert.equal(mentioning(after.prompts, "what is on today?"), 1);
   assert.equal(mentioning(after.prompts, "and what about tomorrow?"), 1);
   assert.deepEqual(after.unsettled(), []);
@@ -613,9 +614,10 @@ test("the messages one turn answers together are on record with it, and none is 
 });
 
 test("the messages of a redirected turn are held until the turn that takes them over is on record", async (t) => {
-  // A redirect stops the owner's run and puts its messages back in memory, for the next turn of
-  // the conversation. A worker that ends before that turn is on record leaves them to the next
-  // worker's read of Slack's history, instead of seen and nowhere else.
+  // A redirect stops the owner's run and puts its messages back among the waiting, for the next
+  // turn of the conversation. They are held again with their request, so a worker that ends
+  // before that turn is on record leaves them for the next worker, instead of seen and nowhere
+  // else.
   const slack = slackWorkspace(t);
   const dataDir = sharedDir(t);
   const [first, second] = [10, 9].map((minutes) => ts(NOW - minutes * MINUTE));
@@ -637,9 +639,9 @@ test("the messages of a redirected turn are held until the turn that takes them 
   db.close();
 
   const internals = before.gateway as unknown as {
-    requeueRedirected(request: Record<string, unknown>): void;
+    redirectTurn(turnId: string, request: Record<string, unknown>): void;
   };
-  internals.requeueRedirected({
+  internals.redirectTurn("CISSUE:top:stopped", {
     convKey: "CISSUE:top",
     turnContext: {
       platform: "slack",
@@ -667,7 +669,7 @@ test("the messages of a redirected turn are held until the turn that takes them 
   const after = gatewayFor(t, { dataDir });
   after.gateway.start();
   assert.equal(after.gateway.status().unsettledMessagesAtBoot, 2);
-  assert.deepEqual(after.seen(), []);
+  assert.deepEqual(after.seen(), [`CISSUE:${first}`, `CISSUE:${second}`]);
   await after.catchUp(NOW);
   await until(() => after.prompts.length >= 1, "the next worker answered them");
   await after.gateway.settled();

@@ -7,7 +7,12 @@ import { promisify } from "node:util";
 import { paperclip22muse } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
 import type { LeonPluginConfig } from "#config";
-import { markdownToSlack, SlackWebClient, splitSlackMrkdwn } from "#slack-client";
+import {
+  markdownToSlack,
+  type SlackApiResponse,
+  SlackWebClient,
+  splitSlackMrkdwn,
+} from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +33,25 @@ const MAX_TOOL_WAIT_SECONDS = 5;
 
 function toolWaitSeconds(seconds = MAX_TOOL_WAIT_SECONDS): number {
   return Math.min(MAX_TOOL_WAIT_SECONDS, Math.max(0, seconds));
+}
+
+/** Why Slack did not take a call. */
+function slackError(res: SlackApiResponse): string {
+  return res.error ?? (res.requestFailed ? "request_failed" : "unknown_error");
+}
+
+/** Whether the same call may work a little later: Slack was busy or out of reach. */
+function passing(res: SlackApiResponse): boolean {
+  return (
+    Boolean(res.requestFailed) ||
+    [
+      "ratelimited",
+      "internal_error",
+      "fatal_error",
+      "service_unavailable",
+      "request_timeout",
+    ].includes(res.error ?? "")
+  );
 }
 
 function sleep(ms: number): Promise<void> {
@@ -518,8 +542,12 @@ elif action == "file":
     }
 
     if (existingCard) {
-      const isTopLevelFollowUp =
-        !turn.thread_id && turn.message_id !== existingCard.request_ts && !turn.is_agent_report;
+      // The turn of a newer message can take over the turn of the card's request, which then
+      // ended without an answer. Its answer is the request's, and belongs on the card.
+      const answersRequest = [turn.message_id, ...(turn.earlier_message_ids ?? [])].includes(
+        existingCard.request_ts,
+      );
+      const isTopLevelFollowUp = !turn.thread_id && !answersRequest && !turn.is_agent_report;
       return {
         progressTs: existingCard.root_ts,
         needsPlan: !existingCard.quick_answer && !isTopLevelFollowUp && !turn.is_agent_report,
@@ -581,10 +609,15 @@ elif action == "file":
     return shown;
   }
 
+  /**
+   * Show a turn's answer on the task's card, or as a channel message when it pings the owner.
+   * `failed` says why Slack did not take it. The caller then calls again later, which is safe:
+   * nothing is recorded as shown until Slack took it.
+   */
   async onTaskTurnFinished(
     turn: SlackTurnContext,
     finalText: string,
-  ): Promise<{ handled: boolean; postedTs?: string }> {
+  ): Promise<{ handled: boolean; postedTs?: string; failed?: string }> {
     if (!paperclip22muse.publishTaskAnswer(finalText)) return { handled: false };
     const card = this.db
       .prepare("SELECT * FROM task_progress WHERE channel = ?")
@@ -600,6 +633,8 @@ elif action == "file":
         channel: turn.chat_id,
         text: markdownToSlack(finalText),
       });
+      // Not taken: the gateway posts the answer itself, later when Slack was only busy.
+      if (!res.ok) return { handled: false, ...(passing(res) && { failed: slackError(res) }) };
       const postedTs = typeof res.ts === "string" ? res.ts : undefined;
       const note = paperclip22muse.pingedOwnerNote(turn.chat_id, postedTs);
       this.db
@@ -616,11 +651,17 @@ elif action == "file":
         "UPDATE task_progress SET answer = ?, notice = '', revision = revision + 1 WHERE channel = ?",
       )
       .run(finalText, turn.chat_id);
-    await this.renderProgressCard(turn.chat_id);
+    // A card Slack did not update still says "Thinking…", so the answer is not shown yet. When
+    // Slack was only busy the caller calls again. When Slack will not update this card, e.g. it
+    // was deleted, the answer goes out as a message instead.
+    const refused = await this.renderProgressCard(turn.chat_id);
+    if (refused)
+      return { handled: false, ...(passing(refused) && { failed: slackError(refused) }) };
     return { handled: true, postedTs: card.root_ts };
   }
 
-  private async renderProgressCard(channel: string): Promise<void> {
+  /** Draw the card from what is recorded. Resolves to Slack's answer when it did not take it. */
+  private async renderProgressCard(channel: string): Promise<SlackApiResponse | undefined> {
     const card = this.db.prepare("SELECT * FROM task_progress WHERE channel = ?").get(channel) as
       | {
           root_ts: string;
@@ -632,7 +673,7 @@ elif action == "file":
           notice: string;
         }
       | undefined;
-    if (!card) return;
+    if (!card) return undefined;
     const reports = JSON.parse(card.reports_json) as {
       agent: string;
       text: string;
@@ -651,12 +692,13 @@ elif action == "file":
       card.revision,
       answerParts,
     ) as { text: string; blocks: unknown[] };
-    await this.slack.updateMessage({
+    const res = await this.slack.updateMessage({
       channel,
       ts: card.root_ts,
       text: rendered.text,
       blocks: rendered.blocks,
     });
+    return res.ok ? undefined : res;
   }
 
   async slackTaskProgressTool(

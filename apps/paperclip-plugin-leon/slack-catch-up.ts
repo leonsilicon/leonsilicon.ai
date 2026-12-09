@@ -192,22 +192,32 @@ export async function findMissedMessages(opts: {
     for (const [ts, message] of found) {
       const subtype = typeof message.subtype === "string" ? message.subtype : "";
       if (subtype && !HANDLED_SUBTYPES.has(subtype)) continue;
-      messages.push({
-        channel,
-        channelType: type,
-        ts,
-        event: { ...message, type: "message", channel, channel_type: type },
-        fromPerson:
-          !subtype.includes("bot") &&
-          !message.bot_id &&
-          !message.app_id &&
-          typeof message.user === "string" &&
-          message.user !== "",
-      });
+      messages.push(missedMessage(channel, type, message));
     }
   }
   messages.sort((a, b) => tsMs(a.ts) - tsMs(b.ts));
   return { messages, conversations: conversations.length, incomplete };
+}
+
+/** A message of a conversation, as the gateway handles one it did not receive when it was sent. */
+export function missedMessage(
+  channel: string,
+  type: ChannelType,
+  message: Record<string, unknown>,
+): MissedMessage {
+  const subtype = typeof message.subtype === "string" ? message.subtype : "";
+  return {
+    channel,
+    channelType: type,
+    ts: typeof message.ts === "string" ? message.ts : "",
+    event: { ...message, type: "message", channel, channel_type: type },
+    fromPerson:
+      !subtype.includes("bot") &&
+      !message.bot_id &&
+      !message.app_id &&
+      typeof message.user === "string" &&
+      message.user !== "",
+  };
 }
 
 function preview(text: unknown): string {

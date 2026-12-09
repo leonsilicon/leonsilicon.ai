@@ -24,6 +24,9 @@ export interface RunInfo {
   scheduledRetryAt: Date | null;
   createdAt: Date | null;
   finishedAt: Date | null;
+  /** The task key of the session the run belongs to, and the reason it was woken with. */
+  taskKey: string;
+  wakeReason: string;
 }
 
 const TERMINAL_STATUSES = new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]);
@@ -50,6 +53,10 @@ function toRunInfo(raw: unknown): RunInfo | null {
     run.resultJson && typeof run.resultJson === "object"
       ? (run.resultJson as Record<string, unknown>)
       : {};
+  const context =
+    run.contextSnapshot && typeof run.contextSnapshot === "object"
+      ? (run.contextSnapshot as Record<string, unknown>)
+      : {};
   // Paperclip's event stream carries the reply it resolved from these same fields.
   const reply = text(result.summary) || text(result.result) || text(result.message);
   return {
@@ -64,6 +71,8 @@ function toRunInfo(raw: unknown): RunInfo | null {
     scheduledRetryAt: date(run.scheduledRetryAt),
     createdAt: date(run.createdAt),
     finishedAt: date(run.finishedAt),
+    taskKey: text(context.taskKey),
+    wakeReason: text(context.wakeReason),
   };
 }
 

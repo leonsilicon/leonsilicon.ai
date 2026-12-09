@@ -162,6 +162,10 @@ export const NOTICE_OPENINGS = [
   "I couldn't answer this",
   "I lost track of this run",
   "I couldn't complete this",
+  // A reply or a notice Slack would not take where it belongs, sent to the owner's DM instead (in
+  // slack-gateway.ts).
+  "I couldn't post my reply",
+  "I couldn't post this",
   // The list of missed messages, in slack-catch-up.ts.
   "Slack messages I missed",
 ] as const;

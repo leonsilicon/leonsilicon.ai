@@ -21,6 +21,8 @@ test("the Paperclip gateway's notices about a turn are not handed to a Grok bot 
     ":x: I couldn’t answer this: the model provider's usage limit was reached, and Paperclip has stopped retrying. Send it again once the limit has reset.",
     ":warning: I lost track of this run: it may have done some of the work. Reply here and I'll check what was done before continuing.",
     "❌ I couldn't complete this: the run failed. Reply here to have me try again.",
+    ":x: I couldn't post my reply in <#C0ISSUE>: Slack said `is_archived`. Here it is:",
+    ":warning: I couldn't post this in our DM: Slack said `channel_not_found`.",
     ":zzz: Slack messages I missed while I was not connected. It is more than 2 hours old, so I have not acted on it:\n• our DM: “book the dentist”",
   ];
   for (const text of notices) assert.deepEqual(reply(text), { label: "", body: "" }, text);
