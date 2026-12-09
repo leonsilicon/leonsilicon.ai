@@ -48,6 +48,7 @@ import {
   RESEND_WINDOW_SECONDS,
   resendDelaySeconds,
   TurnRunError,
+  UNCLASSIFIED_RESENDS,
   waitingNotice,
   type TurnFailure,
 } from "#turn-failures";
@@ -2631,23 +2632,49 @@ export class SlackGateway {
       if (existing?.session_id) return existing.session_id;
     }
 
-    const session = await this.ctx.agents.sessions.create(
-      this.config.agentId,
-      this.config.companyId,
-      {
-        taskKey: sessionTaskKey(convKey),
-        reason: `Slack conversation ${channel}/${threadKey}`,
-      },
-    );
+    let sessionId: string;
+    try {
+      const session = await this.ctx.agents.sessions.create(
+        this.config.agentId,
+        this.config.companyId,
+        {
+          taskKey: sessionTaskKey(convKey),
+          reason: `Slack conversation ${channel}/${threadKey}`,
+        },
+      );
+      sessionId = session.sessionId;
+    } catch (err) {
+      // Paperclip keeps one session for a task key and refuses a second. It has one this gateway
+      // has no record of when it replaced the session under a new ID (a run that ended after the
+      // run before it was stopped, as a redirect does), or when a worker ended between opening
+      // one and writing it down. An ID only stands for the task key, so that session is this
+      // conversation's as much as the one on record was.
+      sessionId = await this.heldPaperclipSession(convKey).catch(() => "");
+      if (!sessionId) throw err;
+      this.log(
+        "warn",
+        `slack-gateway: Paperclip opened no session for ${channel}/${threadKey} (${errorText(err).slice(0, 120)}); taking up the one it holds`,
+      );
+    }
     // The gateway stopped meanwhile and its database is closed. Nothing was sent to this session,
-    // so the next worker opens one of its own, and this one stays empty.
-    if (this.dbClosed) return session.sessionId;
+    // and the next worker takes it up when Paperclip refuses it a second one.
+    if (this.dbClosed) return sessionId;
     this.db
       .prepare(
         "INSERT OR REPLACE INTO slack_sessions(conv_key, session_id, channel, thread_key, updated_at) VALUES (?, ?, ?, ?, ?)",
       )
-      .run(convKey, session.sessionId, channel, threadKey, Math.floor(Date.now() / 1000));
-    return session.sessionId;
+      .run(convKey, sessionId, channel, threadKey, Math.floor(Date.now() / 1000));
+    return sessionId;
+  }
+
+  /**
+   * The session Paperclip holds for a conversation's task key, "" when it holds none or its API
+   * does not say. The host's own list of sessions carries no task keys, so nothing is taken up
+   * from it on a guess: in a session of another conversation this one's messages would be
+   * answered from that one's history.
+   */
+  private async heldPaperclipSession(convKey: string): Promise<string> {
+    return (await this.api.findTaskSession(this.config.agentId, sessionTaskKey(convKey))) ?? "";
   }
 
   private async executePaperclipTurn(
@@ -2894,7 +2921,15 @@ export class SlackGateway {
             await this.lookForRun(turnId, request, failure);
           } else if (failure.resend && !runId) {
             await this.queueTurn(turnId, request, failure, attempt);
-          } else await this.failTurn(turnId, request, failure);
+          } else if (failure.kind === "unknown" && !runId && attempt < UNCLASSIFIED_RESENDS) {
+            // An error nobody has classified, and no run came of the request. It is sent again
+            // a few times, each after a look for a run that came of it all the same.
+            await this.queueTurn(turnId, request, failure, attempt);
+          } else {
+            await this.failTurn(turnId, request, failure, {
+              gaveUp: failure.kind === "unknown" && !runId && attempt > 0,
+            });
+          }
         } catch (settleErr) {
           this.log(
             "error",

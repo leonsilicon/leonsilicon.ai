@@ -5,8 +5,8 @@ import path from "node:path";
 /**
  * The parts of Paperclip's REST API the plugin uses where its own host connection can't help:
  * reading how a run ended after its event stream was lost, finding the run Paperclip started to
- * retry a failed one, and reloading the plugin when the host handed the worker services that are
- * already disposed.
+ * retry a failed one, finding the session it holds for a task key, and reloading the plugin when
+ * the host handed the worker services that are already disposed.
  */
 
 export interface RunInfo {
@@ -146,6 +146,30 @@ export class PaperclipApi {
     );
     if (!Array.isArray(rows)) return null;
     return rows.map(toRunInfo).filter((run): run is RunInfo => run !== null);
+  }
+
+  /**
+   * The ID of the session Paperclip holds for one of the agent's task keys: the one last used,
+   * when an agent whose adapter changed has several. "" when it holds none, and null when the API
+   * can't say.
+   */
+  async findTaskSession(agentId: string, taskKey: string): Promise<string | null> {
+    if (!agentId || !taskKey) return null;
+    const rows = await this.get(`/api/agents/${encodeURIComponent(agentId)}/task-sessions`);
+    if (!Array.isArray(rows)) return null;
+    let found = "";
+    let foundAt = -1;
+    for (const raw of rows) {
+      if (!raw || typeof raw !== "object") continue;
+      const row = raw as Record<string, unknown>;
+      if (text(row.taskKey) !== taskKey || !text(row.id)) continue;
+      const at = (date(row.updatedAt) ?? date(row.createdAt))?.getTime() ?? 0;
+      if (at > foundAt) {
+        found = text(row.id);
+        foundAt = at;
+      }
+    }
+    return found;
   }
 
   /**

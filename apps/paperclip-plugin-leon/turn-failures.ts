@@ -146,8 +146,30 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       detail: "I lost the connection to the agent run before it reported a result",
     };
   }
+  // Paperclip's own database refused a statement. Its text is a column list of no use to a reader.
+  // Paperclip's database layer names the statement it could not run, in full. The table says
+  // enough, and the rest is column lists and placeholders.
+  const query =
+    /^Failed query: (insert into|update|delete from|select\b[\s\S]*? from) "([\w.]+)"/i.exec(
+      message,
+    );
+  if (query) {
+    const wrote = !/^select/i.test(query[1] ?? "");
+    return {
+      kind: "unknown",
+      resend: false,
+      detail: `Paperclip's database refused a ${wrote ? "write to" : "read of"} "${query[2] ?? ""}"`,
+    };
+  }
   return { kind: "unknown", resend: false, detail: oneLine(message) || "unknown error" };
 }
+
+/**
+ * How often the gateway sends a message again after an error nobody has classified, when no run
+ * came of the request. Such an error often passes (Paperclip's database refusing one write), and
+ * nothing has acted yet. After these tries the message is called failed, with the reason.
+ */
+export const UNCLASSIFIED_RESENDS = 3;
 
 /** Seconds until the gateway sends a queued message again. */
 export function resendDelaySeconds(attempt: number): number {
