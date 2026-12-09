@@ -48,8 +48,16 @@ interface Job {
 // memory alike (measured 2026-12-09: a job answered "done" was unknown to the broker 15 seconds
 // later, and a click it had answered was gone from the page). So every action names the task's last
 // answered ones, and a broker that no longer knows one carries it out again first and says so.
-// Only an action that changes the page or the tabs is worth naming.
+// An action that changes the page or the tabs is named to be carried out again. A snapshot is named
+// to be taken again: its refs are element ids Chrome hands out for it, and the Chrome that came
+// back has not handed them out (measured 2026-12-09: the first click after a page's first snapshot
+// could not be carried out again). Each is named with what it showed (`sum`), and every action
+// with a ref names the snapshot the ref is from (`from`), so the box uses a ref only when that
+// snapshot is one it knows, or one that shows the same when taken again.
 const CHANGING_ACTIONS = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
+/** How many of a task's last answered actions are named, and how many snapshots' refs are kept. */
+const ANSWERED_MAX = 16;
+const SNAPSHOTS_MAX = 6;
 /** Answered actions this close to the task's last one are named with it: the snapshot is never older. */
 const UNDONE_WINDOW_MS = 15_000;
 /** The broker knows an answered action's id for twelve hours. Older ones are not named. */
@@ -63,10 +71,14 @@ const CONFIRM_AFTER_MS = 25_000;
 /** How long a confirmation keeps asking a box that does not answer. */
 const CONFIRM_FOR_MS = 150_000;
 
-/** A task's last answered actions that changed something, and the broker process that answered. */
+/**
+ * A task's last answered actions that changed something or were snapshots, the refs its last
+ * snapshots gave, and the broker process that answered.
+ */
 interface Answered {
   epoch: string;
-  actions: { id: string; action: BrowserAction; at: number }[];
+  actions: { id: string; action: BrowserAction; at: number; from?: string; sum?: string }[];
+  snapshots: { id: string; at: number; refs: Set<number> }[];
 }
 
 const CDP_PATH = /^\/(?:s|r)\/[\w-]+\/devtools\/browser\/[\w-]+$/;
@@ -482,10 +494,17 @@ export class GrokBoxBrowserService {
     return job;
   }
 
-  /** What an action request says came before it: see `CHANGING_ACTIONS`. */
-  private followed(task: string): {
+  /**
+   * What an action request says came before it, and the snapshot the action's own ref is from:
+   * see `CHANGING_ACTIONS`.
+   */
+  private followed(
+    task: string,
+    input?: BrowserAction,
+  ): {
     epoch?: string;
-    after?: { id: string; action: BrowserAction }[];
+    after?: { id: string; action: BrowserAction; from?: string; sum?: string }[];
+    from?: string;
   } {
     const known = this.answered.get(task);
     const last = known?.actions.at(-1);
@@ -494,21 +513,57 @@ export class GrokBoxBrowserService {
       this.answered.delete(task);
       return {};
     }
+    const from = input && this.snapshotOf(task, input);
     return {
       epoch: known.epoch,
       after: known.actions
         .filter((earlier) => last.at - earlier.at <= UNDONE_WINDOW_MS)
-        .map(({ id, action }) => ({ id, action })),
+        .map(({ id, action, from, sum }) => ({ id, action, from, sum })),
+      ...(from ? { from } : {}),
     };
   }
 
-  private remember(task: string, job: Job, action: BrowserAction, epoch: unknown): void {
-    if (typeof epoch !== "string" || !CHANGING_ACTIONS.has(action.action)) return;
+  /** The task's latest snapshot that gave the action's ref, if it is one of its last. */
+  private snapshotOf(task: string, action: BrowserAction): string | undefined {
+    const ref = action.ref;
+    if (ref === undefined) return undefined;
+    return this.answered
+      .get(task)
+      ?.snapshots.findLast(
+        (snapshot) => snapshot.refs.has(ref) && Date.now() - snapshot.at <= ANSWERED_KEEP_MS,
+      )?.id;
+  }
+
+  private remember(
+    task: string,
+    job: Job,
+    action: BrowserAction,
+    epoch: unknown,
+    outcome: Record<string, unknown>,
+  ): void {
+    const looked = action.action === "snapshot";
+    if (typeof epoch !== "string" || !(looked || CHANGING_ACTIONS.has(action.action))) return;
     const known = this.answered.get(task);
     // Another broker process has other tabs: what the one before it answered is not its to redo.
-    const actions = known?.epoch === epoch ? known.actions : [];
-    actions.push({ id: job.id, action, at: Date.now() });
-    this.answered.set(task, { epoch, actions: actions.slice(-8) });
+    const { actions, snapshots }: Pick<Answered, "actions" | "snapshots"> =
+      known?.epoch === epoch ? known : { actions: [], snapshots: [] };
+    const at = Date.now();
+    if (looked) {
+      // A box that sends no sum takes no snapshot again: nothing to name.
+      if (typeof outcome.sum !== "string" || !Array.isArray(outcome.snapshot)) return;
+      const refs = new Set<number>();
+      for (const node of outcome.snapshot as { ref?: unknown }[])
+        if (typeof node?.ref === "number") refs.add(node.ref);
+      snapshots.push({ id: job.id, at, refs });
+      actions.push({ id: job.id, action, at, sum: outcome.sum });
+    } else actions.push({ id: job.id, action, at, from: this.snapshotOf(task, action) });
+    this.answered.set(task, {
+      epoch,
+      actions: actions.slice(-ANSWERED_MAX),
+      snapshots: snapshots.slice(-SNAPSHOTS_MAX),
+    });
+    // A snapshot changed nothing: the task's last change is still the one to ask about.
+    if (looked) return;
     clearTimeout(this.confirmations.get(task));
     if (this.confirmAfterMs === null || this.stopped) return;
     const timer = setTimeout(() => {
@@ -594,7 +649,7 @@ export class GrokBoxBrowserService {
     this.inUse();
     const job = this.jobFor(task, input);
     job.callers++;
-    const follows = this.followed(task);
+    const follows = this.followed(task, input);
     // After a request that got no answer, the next ones only ask whether the box is back.
     let waitMs = ACTION_WAIT_MS;
     try {
@@ -632,8 +687,9 @@ export class GrokBoxBrowserService {
         if (res.ok && body?.state === "done" && body.outcome) {
           this.forget(task, job);
           this.activeTasks.add(task);
-          const { ok, ...rest } = body.outcome;
-          if (ok === true) this.remember(task, job, input, body.epoch);
+          // The sum is for this plugin: it says what a snapshot showed, to a box that lost it.
+          const { ok, sum: _sum, ...rest } = body.outcome;
+          if (ok === true) this.remember(task, job, input, body.epoch, body.outcome);
           const said = this.notices.get(task);
           if (said) {
             this.notices.delete(task);

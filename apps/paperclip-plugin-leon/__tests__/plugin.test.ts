@@ -600,19 +600,24 @@ test("every browser action names the task's last answered ones, for a box that c
     id: string;
     action: { action: string };
     epoch?: string;
-    after?: { id: string; action: { action: string } }[];
+    from?: string;
+    after?: { id: string; action: { action: string }; from?: string; sum?: string }[];
   };
   const sent: Sent[] = [];
   let epoch = "0123456789ab";
+  const shown = [{ role: "button", name: "Go", ref: 7 }];
   const broker = await listenLocal(async (request) => {
     const body = (await request.json()) as Sent;
     sent.push(body);
-    const failed = body.action.action === "type";
+    const kind = body.action.action;
     return Response.json({
       state: "done",
-      outcome: failed
-        ? { ok: false, error: "The element is no longer on the page." }
-        : { ok: true },
+      outcome:
+        kind === "type"
+          ? { ok: false, error: "The element is no longer on the page." }
+          : kind === "snapshot"
+            ? { ok: true, snapshot: shown, next_offset: null, sum: "0123456789abcdef" }
+            : { ok: true },
       epoch,
     });
   });
@@ -623,35 +628,49 @@ test("every browser action names the task's last answered ones, for a box that c
   const box = new GrokBoxBrowserService({ config: cfg, log() {} });
   const scope = { task: "leon-812" };
   const navigate = { action: "navigate", url: "https://example.com" } as const;
-  const click = { action: "click", tab_id: "t", selector: "#go" } as const;
+  const click = { action: "click", tab_id: "t", ref: 7 } as const;
 
   await box.act(navigate, scope);
-  await box.act({ action: "snapshot" }, scope);
+  const seen = await box.act({ action: "snapshot" }, scope);
   await box.act({ action: "type", tab_id: "t", selector: "#q", text: "x" }, scope);
   await box.act(click, scope);
   await box.act({ action: "tabs" }, { task: "leon-813" });
-  await box.act({ action: "tabs" }, scope);
-  // Nothing came before the first. What only read the page, or failed, is not named afterwards.
+  await box.act({ action: "click", tab_id: "t", ref: 8 }, scope);
+  // The sum of a snapshot is for the box, not for the agent.
+  assert.deepEqual(seen, { ok: true, task: "leon-812", snapshot: shown, next_offset: null });
+  // Nothing came before the first. A snapshot is named with what it showed, and what failed is
+  // not named.
   assert.equal(sent[0]!.after, undefined);
   const first = { id: sent[0]!.id, action: navigate };
-  for (const index of [1, 2, 3]) {
-    assert.deepEqual(sent[index]!.after, [first]);
-    assert.equal(sent[index]!.epoch, "0123456789ab");
-  }
+  const look = { id: sent[1]!.id, action: { action: "snapshot" }, sum: "0123456789abcdef" };
+  assert.deepEqual(sent[1]!.after, [first]);
+  assert.deepEqual(sent[2]!.after, [first, look]);
+  assert.deepEqual(sent[3]!.after, [first, look]);
+  for (const index of [1, 2, 3]) assert.equal(sent[index]!.epoch, "0123456789ab");
+  // An action on a ref names the snapshot that gave the ref, when it is sent and afterwards.
+  assert.equal(sent[2]!.from, undefined);
+  assert.equal(sent[3]!.from, sent[1]!.id);
   // Each task has its own.
   assert.equal(sent[4]!.after, undefined);
-  assert.deepEqual(sent[5]!.after, [first, { id: sent[3]!.id, action: click }]);
+  assert.deepEqual(sent[5]!.after, [
+    first,
+    look,
+    { id: sent[3]!.id, action: click, from: sent[1]!.id },
+  ]);
+  // No snapshot of the task gave this ref: nothing is said about where it is from.
+  assert.equal(sent[5]!.from, undefined);
 
   // A new broker process has new tabs: the actions the one before answered are not named to it
-  // as its own, and its first answered action starts the list again.
+  // as its own, nor are that one's snapshots, and its first answered action starts the list again.
   epoch = "ba9876543210";
   await box.act({ action: "press", key: "Enter" }, scope);
-  await box.act({ action: "tabs" }, scope);
+  await box.act(click, scope);
   assert.equal(sent[6]!.epoch, "0123456789ab");
   assert.equal(sent[7]!.epoch, "ba9876543210");
   assert.deepEqual(sent[7]!.after, [
     { id: sent[6]!.id, action: { action: "press", key: "Enter" } },
   ]);
+  assert.equal(sent[7]!.from, undefined);
 });
 
 test("a task's last action is confirmed by the plugin itself, and what the box says then reaches the agent", async (t) => {
@@ -684,7 +703,9 @@ test("a task's last action is confirmed by the plugin itself, and what the box s
   await box.act({ action: "navigate", url: "https://example.com" }, scope);
   await box.act({ action: "click", tab_id: "t", selector: "#send" }, scope);
   assert.equal(sent.length, 2);
-  await delay(250);
+  // The question comes by itself, a moment later (however busy this machine is).
+  for (let waited = 0; waited < 100 && sent.length < 3; waited++) await delay(50);
+  await delay(100);
   assert.equal(sent.length, 3);
   assert.deepEqual(sent[2]!.action, { action: "tabs" });
   assert.deepEqual(
