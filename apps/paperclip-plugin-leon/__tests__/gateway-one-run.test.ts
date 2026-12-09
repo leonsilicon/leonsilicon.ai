@@ -1170,3 +1170,92 @@ test("a followed turn's image directory clears away image directories older than
   assert.ok(existsSync(path.join(unrelated, "image-1.png")));
   assert.equal(imageDirs(tmp).length, 2, "the recent one and this turn's own");
 });
+
+// ── A run nobody waits for, ahead in a conversation ──────────────────────────────────────────
+
+/** A conversation whose first turn was given up, while Paperclip may still have a run of it. */
+async function givenUpTurn(t: TestContext) {
+  const w = world(t);
+  const h = worker(t, w);
+  const first = h.say("100.000001", "first question");
+  await until(() => h.turns()[0]?.run_id === idOf(1), "the first run started");
+  Object.assign(w.runs.get(idOf(1)) ?? {}, {
+    status: "failed",
+    error: "boom",
+    finishedAt: new Date().toISOString(),
+  });
+  await first;
+  await h.follow(() => h.turns()[0]?.status === "failed");
+  return { w, h };
+}
+
+const STRAY = idOf(700);
+const agoMs = (ms: number) => new Date(Date.now() - ms).toISOString();
+
+test("a retry that waits at Paperclip with no turn following it is asked to stop, and the message is sent once it has stopped", async (t) => {
+  const { w, h } = await givenUpTurn(t);
+  w.add({
+    id: STRAY,
+    status: "scheduled_retry",
+    retryOfRunId: idOf(699),
+    createdAt: agoMs(600_000),
+  });
+  w.state.answer = (n) => (n === 2 ? "Second." : undefined);
+
+  await h.say("100.000002", "second question");
+  assert.deepEqual(w.cancels, [STRAY]);
+  assert.equal(w.sends.length, 1, "nothing is sent while the run is still going");
+  assert.equal(h.turns()[0]?.status, "failed");
+  assert.equal(h.turns()[1]?.status, "queued");
+  assert.equal(h.turns()[1]?.failure_kind, "run_ahead");
+  await h.passes(3);
+  assert.equal(w.sends.length, 1);
+
+  w.stop(STRAY);
+  await h.follow(() => h.turns()[1]?.status === "done");
+  assert.equal(w.sends.length, 2);
+  assert.equal(w.sends[1]?.merged, false);
+  assert.equal(h.turns()[1]?.run_id, idOf(2));
+  assert.equal(w.posts().filter((text) => text === "Second.").length, 1);
+});
+
+test("a run that is working is not asked to stop: the message is held behind it", async (t) => {
+  const { w, h } = await givenUpTurn(t);
+  w.add({ id: STRAY, status: "running", createdAt: agoMs(600_000) });
+  await h.say("100.000002", "second question");
+  assert.deepEqual(w.cancels, []);
+  assert.equal(w.sends.length, 1);
+  assert.equal(h.turns()[1]?.status, "queued");
+  assert.equal(h.turns()[1]?.failure_kind, "run_ahead");
+});
+
+test("a waiting run created ten seconds ago is not asked to stop: the message is held behind it", async (t) => {
+  const { w, h } = await givenUpTurn(t);
+  w.add({ id: STRAY, status: "scheduled_retry", createdAt: agoMs(10_000) });
+  await h.say("100.000002", "second question");
+  assert.deepEqual(w.cancels, []);
+  assert.equal(w.sends.length, 1);
+  assert.equal(h.turns()[1]?.status, "queued");
+  assert.equal(h.turns()[1]?.failure_kind, "run_ahead");
+});
+
+test("a retry of the run a following turn has on record is not asked to stop by a message waiting behind it", async (t) => {
+  const w = world(t);
+  const h = worker(t, w, { timing: { inTurnCapMs: 40 } });
+  await h.say("100.000001", "plan my week");
+  assert.deepEqual(statuses(h), ["following"]);
+  const followed = h.turns()[0]?.run_id ?? "";
+  // Paperclip has made the retry; the follower has not recorded it yet.
+  w.add({
+    id: STRAY,
+    status: "scheduled_retry",
+    retryOfRunId: followed,
+    createdAt: agoMs(600_000),
+  });
+
+  await h.say("100.000002", "hi", FRIEND);
+  assert.deepEqual(w.cancels, []);
+  assert.equal(w.sends.length, 1);
+  assert.equal(h.turns()[1]?.status, "queued");
+  assert.equal(h.turns()[1]?.failure_kind, "run_ahead");
+});

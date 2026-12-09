@@ -2966,7 +2966,19 @@ export class SlackGateway {
       // answers with that run: nothing is sent while it has one.
       const ahead = await this.runAhead(convKey, turnId);
       if (this.stopped) throw new Error("Slack gateway stopped");
-      if (ahead) throw new RunAheadError(ahead.id);
+      if (ahead) {
+        if (this.leftWaiting(ahead)) {
+          // Nobody here waits for this run, and it is not working: its turn was given up while
+          // Paperclip went on trying. Its reply would reach no one, and it would hold this
+          // conversation for as long as Paperclip tries. It is asked to stop.
+          this.log(
+            "warn",
+            `slack-gateway: run ${ahead.id} in ${channel} is ${ahead.status} and no turn follows it; asking Paperclip to stop it`,
+          );
+          void this.api.cancelRun(ahead.id);
+        }
+        throw new RunAheadError(ahead.id);
+      }
 
       let result: RunResult;
       try {
@@ -4308,6 +4320,26 @@ export class SlackGateway {
     const taskKey = sessionTaskKey(convKey);
     const own = this.getTurn(turnId)?.run_id ?? "";
     return recent.find((run) => !run.terminal && run.taskKey === taskKey && run.id !== own) ?? null;
+  }
+
+  /**
+   * Whether a run that is ahead in a conversation waits at Paperclip (to start, or to be tried
+   * again) with no turn on record that follows it or the run it retries. A run a minute old or
+   * less is left alone: the turn that started it may not have it on record yet.
+   */
+  private leftWaiting(run: RunInfo): boolean {
+    if (run.status === "running" || this.dbClosed) return false;
+    if (!run.createdAt || Date.now() - run.createdAt.getTime() < 60_000) return false;
+    const followed = (runId: string): boolean =>
+      Boolean(
+        runId &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM active_turns WHERE run_id = ? AND status IN ('running', 'queued', 'following', 'delivering') LIMIT 1",
+          )
+          .get(runId),
+      );
+    return !followed(run.id) && !followed(run.retryOfRunId);
   }
 
   /**
