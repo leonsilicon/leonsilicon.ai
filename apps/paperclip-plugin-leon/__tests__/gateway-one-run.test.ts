@@ -707,6 +707,82 @@ test("a request to stop that Paperclip refuses because the run has ended does no
   assert.equal(h.gateway.status().consecutiveFailures, 0);
 });
 
+test("a later request to stop that Paperclip refuses does not take back the one the last worker made, which Paperclip took", async (t) => {
+  const w = world(t);
+  const before = worker(t, w);
+  // Sent a minute ago: what the worker leaves held is still young enough to act on.
+  const at = (n: number): string => `${Math.floor(Date.now() / 1000) - 60}.00000${n}`;
+  void before.say(at(1), "add my classes to todoist").catch(() => {});
+  await until(() => before.turns()[0]?.run_id === idOf(1), "the first run started");
+  // The owner's newer message: the worker asks Paperclip to stop the run, and Paperclip takes it.
+  void before.say(at(2), "actually only the monday ones").catch(() => {});
+  await until(() => w.cancels.length === 1, "the run was asked to stop");
+  assert.ok((before.turns()[0]?.redirect_asked ?? 0) > 0, "on record with the turn");
+  void before.gateway.stop(0);
+
+  // The run is still stopping. Paperclip refuses what the next worker asks of it meanwhile.
+  w.state.cancel = () => Response.json({ error: "conflict" }, { status: 409 });
+  const after = worker(t, w, { dataDir: before.dataDir });
+  after.gateway.start();
+  await until(() => after.turns()[0]?.status === "following", "the next worker follows the run");
+  w.state.answer = (n) => (n === 2 ? "Only Mondays, done." : undefined);
+  const asked = w.cancels.length;
+  const third = after.say(at(3), "and remind me on Sunday");
+  await until(() => w.cancels.length > asked, "Paperclip was asked again");
+  await after.passes(4);
+  assert.ok(
+    (after.turns()[0]?.redirect_asked ?? 0) > 0,
+    "the record that the run was asked to stop stays",
+  );
+  assert.equal(w.sends.length, 1, "nothing is sent while the run is going");
+
+  w.stop(idOf(1));
+  await third;
+  await after.follow(() => statuses(after).join() === "redirected,done");
+
+  const joined = w.sends[1]?.prompt ?? "";
+  assert.match(joined, /add my classes to todoist/);
+  assert.match(joined, /actually only the monday ones/);
+  assert.match(joined, /and remind me on Sunday$/);
+  assert.equal(w.sends.length, 2);
+  assert.deepEqual(w.posts(), ["Only Mondays, done."]);
+});
+
+test("a refusal after a request to stop that got no answer does not take back that the run was asked to stop", async (t) => {
+  const w = world(t);
+  const h = worker(t, w);
+  const first = h.say("100.000001", "add my classes to todoist");
+  await until(() => h.turns()[0]?.run_id === idOf(1), "the first run started");
+
+  // The first request gets no answer: the connection drops. Paperclip took it all the same.
+  w.state.cancel = () => Promise.reject(new Error("socket hang up"));
+  const second = h.say("100.000002", "actually only the monday ones");
+  await until(() => w.cancels.length === 1, "the run was asked to stop");
+  // Long enough for the worker to stop watching for the run to end (60 checks, 5 ms apart).
+  await delay(600);
+  assert.ok((h.turns()[0]?.redirect_asked ?? 0) > 0, "on record with the turn");
+
+  // A later message asks again, and this time Paperclip refuses: the stop is under way.
+  w.state.cancel = () => Response.json({ error: "conflict" }, { status: 409 });
+  w.state.answer = (n) => (n === 2 ? "Only Mondays, done." : undefined);
+  const third = h.say("100.000003", "and remind me on Sunday");
+  await until(() => w.cancels.length === 2, "Paperclip was asked again");
+  await delay(30);
+  assert.ok(
+    (h.turns()[0]?.redirect_asked ?? 0) > 0,
+    "the record that the run was asked to stop stays",
+  );
+
+  w.stop(idOf(1));
+  await Promise.all([first, second, third]);
+  await h.follow(() => statuses(h).join() === "redirected,done");
+
+  const joined = w.sends[1]?.prompt ?? "";
+  assert.match(joined, /add my classes to todoist/);
+  assert.match(joined, /and remind me on Sunday$/);
+  assert.deepEqual(w.posts(), ["Only Mondays, done."]);
+});
+
 // ── 5. A stop that Paperclip answers as pending ──────────────────────────────────────────────
 
 test("a stop Paperclip answers with a conflict that says the stop is pending ends the turn redirected, and the next turn answers both", async (t) => {
@@ -775,12 +851,15 @@ test("cancelRun tells a refusal from a stop that is pending and from no answer",
     null,
   );
   assert.equal(await cancel(() => new Response("", { status: 409 })), null);
-  assert.equal(await cancel(() => Response.json({ error: "boom" }, { status: 500 })), null);
+  // A server error can come after the stop was recorded: it is no refusal.
+  assert.equal(await cancel(() => Response.json({ error: "boom" }, { status: 500 })), undefined);
+  assert.equal(await cancel(() => new Response("", { status: 503 })), undefined);
+  assert.equal(await cancel(() => Response.json({ error: "forbidden" }, { status: 403 })), null);
   assert.equal(await cancel(() => pending("adapter_stop_pending").clone()), undefined);
-  // Only a conflict says a stop is pending.
+  // Only a conflict says a stop is pending: the same words with another refusal are a refusal.
   assert.equal(
     await cancel(() =>
-      Response.json({ details: { code: "adapter_stop_pending" } }, { status: 500 }),
+      Response.json({ details: { code: "adapter_stop_pending" } }, { status: 422 }),
     ),
     null,
   );

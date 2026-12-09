@@ -2723,21 +2723,34 @@ export class SlackGateway {
       const stop = `${row.turn_id}:${row.run_id}`;
       if (this.followedStops.has(stop)) continue;
       this.followedStops.add(stop);
-      void this.stopFollowedRun(row.turn_id, row.run_id, convKey).catch((err: unknown) => {
-        this.followedStops.delete(stop);
-        this.log("warn", `slack-gateway: redirect in ${convKey} failed: ${errorText(err)}`);
-      });
+      void this.stopFollowedRun(row.turn_id, row.run_id, convKey, row.redirect_asked).catch(
+        (err: unknown) => {
+          this.followedStops.delete(stop);
+          this.log("warn", `slack-gateway: redirect in ${convKey} failed: ${errorText(err)}`);
+        },
+      );
     }
   }
 
-  private async stopFollowedRun(turnId: string, runId: string, convKey: string): Promise<void> {
+  /**
+   * Ask Paperclip to stop a followed run. `askedBefore` is when the turn's record says the run
+   * was asked to stop before this request, by the last worker or while the turn was in hand, or
+   * 0. Paperclip may have taken that request, so a refusal of this one does not take it back:
+   * the run can still end cancelled for it, and that is no failure to report.
+   */
+  private async stopFollowedRun(
+    turnId: string,
+    runId: string,
+    convKey: string,
+    askedBefore: number,
+  ): Promise<void> {
     const answer = await this.api.cancelRun(runId);
     if (this.stopped) return;
-    // Refused, it can be asked again for a later message.
-    if (answer === null) this.followedStops.delete(`${turnId}:${runId}`);
+    // Refused or not answered: a later message asks again.
+    if (!answer) this.followedStops.delete(`${turnId}:${runId}`);
     if (answer === null) {
-      // Refused. A run that has ended is refused too, also one an earlier request stopped: the
-      // follower sees how it ended, and the turn keeps the record that it was asked to stop.
+      // A run that has ended is refused too, also one an earlier request stopped: the follower
+      // sees how it ended, and the turn keeps the record that it was asked to stop.
       const run = await this.api.getRun(runId);
       if (this.stopped) return;
       if (run?.terminal) {
@@ -2747,7 +2760,7 @@ export class SlackGateway {
       // The run goes on, and the newer message is sent when it has ended.
       const row = this.getTurn(turnId);
       if (row?.status === "following" && row.run_id === runId) {
-        this.setTurn(turnId, { redirect_asked: 0 });
+        this.setTurn(turnId, { redirect_asked: askedBefore });
       }
       this.log(
         "warn",
@@ -3254,6 +3267,8 @@ export class SlackGateway {
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let redirecting: Promise<boolean> | undefined;
       let redirectAsked = false;
+      // A request to stop the run got no answer: Paperclip may have taken it.
+      let stopInDoubt = false;
       // Events can arrive before sendMessage returns the run they belong to.
       const early: AgentSessionEvent[] = [];
 
@@ -3396,12 +3411,17 @@ export class SlackGateway {
                 runId,
                 poll,
                 (asked) => {
-                  redirectAsked = asked;
-                  opts.onRedirectAsked(asked);
+                  // A refusal takes back that the run was asked to stop, unless an earlier
+                  // request may have been taken: the run can still end cancelled for that one.
+                  if (asked || !stopInDoubt) {
+                    redirectAsked = asked;
+                    opts.onRedirectAsked(asked);
+                  }
                   // Refused: the run goes on, and a later message may ask again.
                   if (!asked) redirecting = undefined;
                 },
                 () => {
+                  stopInDoubt = true;
                   redirecting = undefined;
                 },
               )),
