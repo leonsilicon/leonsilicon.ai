@@ -616,6 +616,60 @@ test("a ref is not used when its snapshot shows another page, is unknown, or is 
   );
 });
 
+test("an action that had sent something to a site is not carried out again, nor is what followed it", async () => {
+  const { ran, send } = await recording();
+  const navigate = { action: "navigate", url: "https://a.example/" };
+  const fill = { action: "type", tab_id: "tab-1", selector: "#note", text: "x" };
+  const submit = { action: "click", tab_id: "tab-1", selector: "#send" };
+  const { epoch } = await send({ id: "action-0001", action: navigate });
+  // Typing, a click that sent a form, and a key after it: all answered, none known here.
+  const after = [
+    { id: "action-0002", action: fill },
+    { id: "action-0003", action: submit, sent: ["POST a.example", "<script>"] },
+    { id: "action-0004", action: { action: "press", key: "Enter" } },
+    { id: "action-0005", action: { action: "snapshot" }, sum: SAME },
+  ];
+  // The agent's next action would change the page: it is not carried out either.
+  const next = await send({ id: "action-0006", action: submit, after, epoch });
+  assert.deepEqual(ran, ["navigatehttps://a.example/", "type#note"]);
+  assert.equal(next.outcome.ok, false);
+  assert.equal(
+    next.outcome.error,
+    "The cloud computer came back from a pause as it was a few seconds earlier. Of your last actions, the first 1 (type) was carried out again. Your click before the pause had sent data to a site (POST a.example), so it was not carried out again, nor was what followed it (press): the page is as it was before that click, and the site may already have what it sent. Take a snapshot and check whether it went through. Repeat it only if it did not. This action was not carried out.",
+  );
+  // Said once: the agent looks, and goes on from what it sees.
+  const look = await send({ id: "action-0007", action: { action: "snapshot" }, after, epoch });
+  assert.equal(look.outcome.ok, true);
+  assert.equal(look.outcome.notice, undefined);
+  assert.equal((await send({ id: "action-0003", action: submit })).outcome.ok, false);
+  // The snapshot taken after the click showed a page that is not there: its refs are not used.
+  const stale = await send({
+    id: "action-0010",
+    action: { action: "click", tab_id: "tab-1", ref: 7 },
+    after,
+    epoch,
+    from: "action-0005",
+  });
+  assert.match(stale.outcome.error, new RegExp(`^${STALE.source}$`));
+  assert.deepEqual(ran.slice(2), ["snapshot"]);
+
+  // When the next action only looks, it is carried out and its answer says the same.
+  const again = await send({
+    id: "action-0009",
+    action: { action: "snapshot" },
+    after: [
+      { id: "action-0008", action: { action: "press", key: "Enter" }, sent: ["POST a.example"] },
+    ],
+    epoch,
+  });
+  assert.equal(again.outcome.ok, true);
+  assert.match(
+    again.outcome.notice,
+    /^The cloud computer came back from a pause as it was a few seconds earlier\. Your press before the pause had sent data to a site \(POST a\.example\), so it was not carried out again: the page is as it was before that press, and the site may already have what it sent\. Take a snapshot and check whether it went through\. Repeat it only if it did not\.$/,
+  );
+  assert.deepEqual(ran.slice(3), ["snapshot"]);
+});
+
 test("an action that cannot be carried out again is said, and the next one waits for the agent", async () => {
   const { ran, send } = await recording((input) =>
     input.action === "click" ? "The element cannot be clicked. Take a fresh snapshot." : null,
@@ -1158,12 +1212,20 @@ function fakeDevtools(responses, commands) {
       commands.push(command);
       let answer = responses[command.method];
       if (typeof answer === "function") answer = answer(command);
+      // A Chrome answers this one, unless the test says it does not.
+      if (command.method === "Network.enable" && !Object.hasOwn(responses, command.method))
+        answer = {};
       if (answer === undefined) return;
       const message =
         answer instanceof Error
           ? { id: command.id, error: { message: answer.message } }
           : { id: command.id, result: answer };
-      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(message) }));
+      // What Chrome reports by itself while it carries the command out, before it answers.
+      const events = responses.events?.(command) ?? [];
+      queueMicrotask(() => {
+        for (const event of events) this.onmessage?.({ data: JSON.stringify(event) });
+        this.onmessage?.({ data: JSON.stringify(message) });
+      });
     }
     close() {
       queueMicrotask(() => this.onclose?.());
@@ -1299,8 +1361,60 @@ function clickingChrome(reads) {
     );
   const mouse = () =>
     commands.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => c.params.type);
-  return { run, mouse };
+  return { run, mouse, responses, commands };
 }
+
+test("a click or a key that made the page send something other than a read says so", async () => {
+  const request = (method, url, type) => ({
+    method: "Network.requestWillBeSent",
+    params: { request: { method, url }, type },
+    sessionId: "page-session",
+  });
+  const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
+  const { run, responses, commands } = clickingChrome([arrived, arrived, arrived]);
+  responses["Input.dispatchKeyEvent"] = {};
+  let reported = [];
+  responses.events = ({ method, params }) =>
+    (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") ||
+    (method === "Input.dispatchKeyEvent" && params.type === "keyDown")
+      ? reported
+      : [];
+  // A page that only reads, or reports to its statistics, sent nothing worth saying.
+  reported = [
+    request("GET", "https://a.example/next", "Document"),
+    request("POST", "https://stats.example/collect", "Ping"),
+    request("OPTIONS", "https://api.example/save", "Preflight"),
+  ];
+  const read = await run();
+  assert.equal(read.sent, undefined);
+  // The Network events are asked for before the click, so none is missed.
+  const order = commands.map((c) => c.method);
+  assert.ok(order.indexOf("Network.enable") < order.indexOf("Input.dispatchMouseEvent"));
+  // A form, a save and a message are said, each once, by method and host only.
+  reported = [
+    request("POST", "https://a.example/submit?token=secret", "Document"),
+    request("post", "https://a.example/submit", "Fetch"),
+    request("PUT", "https://api.example:8443/save", "XHR"),
+    { method: "Network.webSocketFrameSent", params: {}, sessionId: "page-session" },
+  ];
+  assert.deepEqual((await run()).sent, [
+    "POST a.example",
+    "PUT api.example:8443",
+    "a WebSocket message",
+  ]);
+  const key = await runAction(
+    "ws://127.0.0.1:9401/devtools/browser/abc",
+    { action: "press", key: "Enter" },
+    fakeDevtools(responses, commands),
+  );
+  assert.deepEqual(key.sent, ["POST a.example", "PUT api.example:8443", "a WebSocket message"]);
+  // A Chrome that says nothing about its network is clicked all the same.
+  responses["Network.enable"] = undefined;
+  commands.length = 0;
+  const quiet = await run();
+  assert.equal(quiet.sent, undefined);
+  assert.equal(commands.filter((c) => c.method === "Input.dispatchMouseEvent").length, 2);
+});
 
 test("a click the page received is sent once", async () => {
   const arrived = { mousedown: 1, mouseup: 1, click: 1, disabled: false, active: true };
