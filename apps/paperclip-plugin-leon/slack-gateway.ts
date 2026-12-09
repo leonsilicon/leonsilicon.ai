@@ -281,6 +281,11 @@ interface TurnRow {
    * A try that finds this asks Slack about each part there before it posts it.
    */
   dm_began_at: number | null;
+  /**
+   * How many parts of that reply the owner's DM has taken, each put on record as it is posted.
+   * A later try goes on from here, so no part is posted twice and none is left out.
+   */
+  dm_delivered: number;
   updated_at: number | null;
 }
 
@@ -298,7 +303,7 @@ const NOTICED_SILENCE = 8;
 const HOST_PROBE_SESSION_ID = "00000000-0000-4000-8000-000000000000";
 
 const TURN_COLUMNS =
-  "turn_id, conv_key, channel, ts, started_at, status, run_id, payload, attempts, noticed, failure_kind, last_error, redirect_asked, reply, delivered, start_asked_at, post_began_at, dm_began_at, updated_at";
+  "turn_id, conv_key, channel, ts, started_at, status, run_id, payload, attempts, noticed, failure_kind, last_error, redirect_asked, reply, delivered, start_asked_at, post_began_at, dm_began_at, dm_delivered, updated_at";
 
 /** A failure notice as a turn's row keeps it in `reply` until Slack has taken it. */
 interface OwedNotice {
@@ -814,6 +819,7 @@ export class SlackGateway {
       ["start_asked_at", "INTEGER"],
       ["post_began_at", "INTEGER"],
       ["dm_began_at", "INTEGER"],
+      ["dm_delivered", "INTEGER NOT NULL DEFAULT 0"],
     ] as const) {
       if (!turnColumns.has(name)) {
         this.db.exec(`ALTER TABLE active_turns ADD COLUMN ${name} ${definition}`);
@@ -3750,6 +3756,7 @@ export class SlackGateway {
       next_check_at: null,
       post_began_at: null,
       dm_began_at: null,
+      dm_delivered: 0,
     });
     await this.postRecordedReply(turnId, request, runId, finalText, { from: 0, tries: 0 });
   }
@@ -3885,7 +3892,7 @@ export class SlackGateway {
     const where = turn.is_dm ? "our DM" : `<#${turn.chat_id}>`;
     if (this.dbClosed) return;
     // On record before the first post to the DM: a worker that ends in between leaves it, and
-    // the next one asks Slack about each part before it posts it.
+    // the next one asks Slack about what that worker may have posted before it posts it.
     const began = this.getTurn(turnId)?.dm_began_at ?? null;
     if (began === null) this.setTurn(turnId, { dm_began_at: nowSeconds() });
     const outcome = await this.tellOwner(
@@ -3945,9 +3952,16 @@ export class SlackGateway {
 
   /**
    * Post a turn's reply in the owner's DM with this bot, part by part, each under a name of its
-   * own that the turn's next try finds again. "failed" when a part was not posted. When `began`
-   * says an earlier try may have posted, Slack is asked about each part first, and "asking"
-   * means it could not say, so nothing was posted.
+   * own that the turn's next try finds again, and each put on record once Slack has it. "failed"
+   * when a part was not posted.
+   *
+   * A try goes on after the parts on record. When `began` says an earlier try may have posted,
+   * the next part is in doubt: that try can have ended with it posted and not recorded. Slack is
+   * asked about it first, and "asking" means it could not say, so nothing was posted. Parts go up
+   * in order, so the first one Slack does not have ends the doubt for those after it. (A build
+   * before parts were recorded can have left several: each is found, and recorded, in turn.)
+   * Once Slack has not been able to say for long enough the part is posted all the same, and
+   * recorded, so the parts after it follow and it is not posted again.
    */
   private async tellOwner(
     turnId: string,
@@ -3956,9 +3970,14 @@ export class SlackGateway {
   ): Promise<"told" | "failed" | "asking"> {
     const dm = await this.ownerDm();
     if (!dm) return "failed";
+    const taken = this.getTurn(turnId)?.dm_delivered ?? 0;
+    let inDoubt = began !== null;
     for (const [part, text] of texts.entries()) {
+      if (part < taken) continue;
+      // A part that could not be put on record is not posted: the next try could not know of it.
+      if (this.dbClosed) return "asking";
       const as = `dm:${turnId}:${part}`;
-      if (began !== null) {
+      if (began !== null && inDoubt) {
         const found = await this.slack.findOwnPost({
           channel: dm,
           since: began - POST_CLOCK_SECONDS,
@@ -3967,9 +3986,14 @@ export class SlackGateway {
         });
         if (found === undefined && !this.askedInVain(turnId)) return "asking";
         if (found !== undefined) this.unansweredAsks.delete(turnId);
-        if (typeof found === "string") continue;
+        if (typeof found === "string") {
+          this.setTurn(turnId, { dm_delivered: part + 1 });
+          continue;
+        }
+        inDoubt = false;
       }
       if ((await this.post({ channel: dm, text }, as)).error) return "failed";
+      this.setTurn(turnId, { dm_delivered: part + 1 });
     }
     return "told";
   }
