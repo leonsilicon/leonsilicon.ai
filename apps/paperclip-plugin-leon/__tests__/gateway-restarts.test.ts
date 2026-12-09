@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -59,6 +59,7 @@ interface StoredRun {
   resultJson?: { summary?: string };
   /** What Paperclip keeps of why the run was started. */
   contextSnapshot?: { taskKey: string; wakeReason: string };
+  retryOfRunId?: string;
 }
 
 /** Slack and Paperclip's REST API as every worker of one test sees them. */
@@ -69,7 +70,7 @@ function world(t: TestContext) {
   const cancels: string[] = [];
   const state = {
     /** Paperclip's answer to a request to stop a run; null refuses it. */
-    cancel: (_runId: string): StoredRun | null => null,
+    cancel: (_runId: string): StoredRun | Response | null => null,
     hanging: "",
     /** AutoLinear's answer to an intake request, as the Worker gives it for 24 hours. */
     intake: null as Record<string, unknown> | null,
@@ -106,6 +107,7 @@ function world(t: TestContext) {
       if (cancel && init?.method === "POST") {
         cancels.push(cancel[1] ?? "");
         const run = state.cancel(cancel[1] ?? "");
+        if (run instanceof Response) return run;
         return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
       }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
@@ -238,18 +240,24 @@ function worker(
     timing?: Partial<SlackGatewayTiming>;
     /** The time the gateway goes by. The tests' fixed time, unless a test runs in real time. */
     now?: () => number;
+    /** Every line the gateway logs. */
+    onLog?: (message: string) => void;
   },
 ) {
   const sent: string[] = [];
   const self = { dead: false };
   // GATEWAY_SEQUENCE_LOG=1 prints what the gateway logs, to follow one sequence, each line with
   // the milliseconds of its moment.
-  const say = process.env.GATEWAY_SEQUENCE_LOG
+  const printed = process.env.GATEWAY_SEQUENCE_LOG
     ? (message: string) =>
         console.log(
           `    ${String(Date.now() % 100_000).padStart(5)} [${opts.dataDir.slice(-6)}] ${message}`,
         )
     : () => {};
+  const say = (message: string) => {
+    opts.onLog?.(message);
+    printed(message);
+  };
   const ctx = {
     logger: { info: say, warn: say, error: say },
     agents: {
@@ -2232,6 +2240,8 @@ interface Outcome {
   /** Messages the agent was first given after one that was sent later. */
   outOfOrder: string[];
   notices: string[];
+  /** Messages the fake Paperclip folded into a run that was already going: there must be none. */
+  merged: string[];
   /** What the sequence exercised. */
   exercised: Record<string, number>;
 }
@@ -2250,6 +2260,15 @@ async function randomSequence(
   const restart = ends !== "never";
   const next = random(seed);
   const between = (low: number, high: number) => low + Math.floor(next() * (high - low + 1));
+  // Long prompts go into files in the temporary directory, which is the sequence's own.
+  const ownTmp = mkdtempSync(path.join(os.tmpdir(), "paperclip-sequence-tmp-"));
+  const tmpBefore = process.env.TMPDIR;
+  process.env.TMPDIR = ownTmp;
+  t.after(() => {
+    if (tmpBefore === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = tmpBefore;
+    rmSync(ownTmp, { recursive: true, force: true });
+  });
   const w = world(t);
   w.state.keepPosts = true;
   const dataDir = sharedDir(t);
@@ -2261,21 +2280,64 @@ async function randomSequence(
   let droppedPosts = 0;
   let unansweredReads = 0;
 
+  // As Paperclip does: a message sent into a session whose task has a run queued, scheduled for
+  // retry or running starts no run. It is folded into that run, which is answered with. A run
+  // that is not shown yet is as live as one that is.
+  const LIVE = new Set(["queued", "scheduled_retry", "running"]);
+  const statusOf = (runId: string): string => w.runs.get(runId)?.status ?? "running";
+  const taskOf = new Map<string, string>();
+  const merged: string[] = [];
+  let heldBehind = 0;
+  let pending409 = 0;
+  let queuedRuns = 0;
+  // Paperclip passes on 12,000 characters of a prompt. The file a prompt names is the agent's to
+  // read, so what it holds counts as carried by the run.
+  const withFile = (prompt: string): string => {
+    const file = /(\S+paperclip-slack-messages\/\S+?\.txt)(?=\.\s)/.exec(prompt)?.[1];
+    if (!file) return prompt;
+    try {
+      return `${prompt}\n${readFileSync(file, "utf8")}`;
+    } catch {
+      return prompt;
+    }
+  };
+
   const send: Send = async ({ prompt, emit, context }) => {
     if (next() < 0.12) throw new Error("Agent wakeup was skipped by heartbeat policy");
+    const ahead = [...taskOf].find(
+      ([id, key]) => key === context.taskKey && LIVE.has(statusOf(id)),
+    )?.[0];
+    if (ahead) {
+      merged.push(
+        ...messages.filter((message) => prompt.includes(message.text)).map((m) => m.text),
+      );
+      // A run that waits runs the newer prompt, and one that works never reads it.
+      if (statusOf(ahead) === "queued") promptOf.set(ahead, withFile(prompt.slice(0, 12_000)));
+      await delay(between(0, 12));
+      return { runId: ahead };
+    }
     // Paperclip starts the run and answers too late for the worker. A Paperclip that slow may
     // also show the run only a moment later.
     const late = doubts && next() < 0.1;
+    const queuedFor = next() < 0.08 ? between(30, 120) : 0;
+    if (queuedFor) queuedRuns++;
     const runId = `11111111-1111-4111-8111-${String(++runCount).padStart(12, "0")}`;
+    taskOf.set(runId, context.taskKey);
     const record = { createdAt: new Date().toISOString(), contextSnapshot: context };
     const appear = (): void => {
-      w.runs.set(runId, { id: runId, status: "running", ...record });
+      w.runs.set(runId, { id: runId, status: queuedFor ? "queued" : "running", ...record });
     };
     const appearsIn = late ? between(0, 15) : 0;
     if (late) setTimeout(appear, appearsIn);
     else appear();
+    if (queuedFor) {
+      setTimeout(() => {
+        const run = w.runs.get(runId);
+        if (run?.status === "queued") w.runs.set(runId, { ...run, status: "running" });
+      }, appearsIn + queuedFor);
+    }
     emitters.set(runId, emit);
-    promptOf.set(runId, prompt);
+    promptOf.set(runId, withFile(prompt.slice(0, 12_000)));
     const loseEvent = next() < 0.2;
     setTimeout(
       () => {
@@ -2289,7 +2351,7 @@ async function randomSequence(
         });
         if (!loseEvent) emitters.get(runId)?.({ runId, eventType: "done", message: text });
       },
-      appearsIn + between(10, 90),
+      appearsIn + queuedFor + between(10, 90),
     );
     // The answer with the run's ID can take a moment.
     await delay(between(0, 12));
@@ -2300,36 +2362,53 @@ async function randomSequence(
     }
     return { runId };
   };
+  /** The run ends cancelled a moment after Paperclip took the request to stop it. */
+  const endsCancelled = (runId: string, loseEvent: boolean): void => {
+    setTimeout(
+      () => {
+        const run = w.runs.get(runId);
+        if (!run || !LIVE.has(run.status)) return;
+        w.runs.set(runId, {
+          ...run,
+          id: runId,
+          status: "cancelled",
+          error: "Cancelled by a board operator",
+          finishedAt: new Date().toISOString(),
+        });
+        if (!loseEvent) {
+          emitters.get(runId)?.({
+            runId,
+            eventType: "error",
+            message: "Cancelled by a board operator",
+            payload: { status: "cancelled", error: "Cancelled by a board operator" },
+          });
+        }
+      },
+      between(0, 25),
+    );
+  };
   w.state.cancel = (runId) => {
     const run = w.runs.get(runId);
-    if (!run || run.status !== "running") return null;
+    if (!run || !LIVE.has(run.status)) return null;
     const roll = next();
-    if (roll < 0.25) return null;
-    if (roll < 0.85) {
-      const loseEvent = next() < 0.25;
-      setTimeout(
-        () => {
-          if (w.runs.get(runId)?.status !== "running") return;
-          w.runs.set(runId, {
-            ...w.runs.get(runId),
-            id: runId,
-            status: "cancelled",
-            error: "Cancelled by a board operator",
-            finishedAt: new Date().toISOString(),
-          });
-          if (!loseEvent) {
-            emitters.get(runId)?.({
-              runId,
-              eventType: "error",
-              message: "Cancelled by a board operator",
-              payload: { status: "cancelled", error: "Cancelled by a board operator" },
-            });
-          }
+    if (roll < 0.2) return null;
+    if (roll < 0.35) {
+      // Paperclip has recorded the stop, and says the run is still stopping.
+      pending409++;
+      endsCancelled(runId, next() < 0.25);
+      return Response.json(
+        {
+          error: "Run stop is pending",
+          details: {
+            code: next() < 0.5 ? "native_stop_pending" : "adapter_stop_pending",
+            runId,
+          },
         },
-        between(0, 25),
+        { status: 409 },
       );
     }
-    return { id: runId, status: "running" };
+    if (roll < 0.8) endsCancelled(runId, next() < 0.25);
+    return { id: runId, status: run.status };
   };
 
   let refusedPosts = 0;
@@ -2370,13 +2449,18 @@ async function randomSequence(
   const messages = Array.from({ length: count }, (_, n) => ({
     ts: ts(NOW - 10 * MINUTE, n + 1),
     user: next() < 0.85 ? OWNER : "UFRIEND1",
-    text: `message-${seed}-${n + 1}.`,
+    // Now and then one so long that its prompt passes what Paperclip passes on.
+    text: `message-${seed}-${n + 1}.${next() < 0.08 ? " pad".repeat(2_900) : ""}`,
   }));
+  const longMessages = messages.filter((message) => message.text.length > 5_000).length;
   // Slack's own list, which the bot's posts join.
   w.add("CISSUE", { name: "leon-702" }, [...messages]);
 
   const timing: Partial<SlackGatewayTiming> = { redirectCheckMs: 3, runPollMs: 10 };
-  let current = worker(t, { dataDir, apiKey: "board-key", send, timing });
+  const onLog = (line: string): void => {
+    if (line.includes(" waits: run ")) heldBehind++;
+  };
+  let current = worker(t, { dataDir, apiKey: "board-key", send, timing, onLog });
   await current.catchUp(NOW - HOUR);
   const workers = [current];
   const stopAt = restart ? between(5, 160) : Number.POSITIVE_INFINITY;
@@ -2385,7 +2469,7 @@ async function randomSequence(
     // As worker.ts does: the next gateway starts once this one has recorded what was in flight.
     if (ends === "kill") current.kill();
     else await current.gateway.stop();
-    current = worker(t, { dataDir, apiKey: "board-key", send, timing });
+    current = worker(t, { dataDir, apiKey: "board-key", send, timing, onLog });
     workers.push(current);
     current.gateway.start();
     await current.catchUp(NOW);
@@ -2488,6 +2572,7 @@ async function randomSequence(
     ],
     outOfOrder,
     notices,
+    merged,
     exercised: {
       messages: count,
       runs: w.runs.size,
@@ -2498,6 +2583,10 @@ async function randomSequence(
         .length,
       queuedNotices: notices.filter((text) => text.includes("queued")).length,
       refusedPosts,
+      heldBehindRun: heldBehind,
+      stop409Pending: pending409,
+      queuedRuns,
+      longMessages,
       ...(doubts && { lateStarts, lostPosts, droppedPosts, unansweredReads }),
     },
   };
@@ -2510,6 +2599,7 @@ async function randomSequence(
     outcome.repliedTwice,
     outcome.stuck,
     outcome.outOfOrder,
+    outcome.merged,
     // A notice that a message is queued is no failure.
     outcome.notices.filter((text) => !text.includes("queued")),
   ].some((list) => list.length > 0);
@@ -2564,7 +2654,15 @@ async function answersEveryMessageOnce(
       for (const [what, n] of Object.entries(exercised)) total[what] = (total[what] ?? 0) + n;
       assert.deepEqual(
         { ...outcome, notices: outcome.notices.filter((text) => !text.includes("queued")) },
-        { silent: [], twice: [], repliedTwice: [], stuck: [], outOfOrder: [], notices: [] },
+        {
+          silent: [],
+          twice: [],
+          repliedTwice: [],
+          stuck: [],
+          outOfOrder: [],
+          notices: [],
+          merged: [],
+        },
       );
     });
   }
