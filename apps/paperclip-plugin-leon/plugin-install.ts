@@ -312,7 +312,10 @@ export async function installPlugin(opts: InstallOptions): Promise<InstallResult
       // behind a run, or follows, may mean something else to it: it could send a message into a
       // run that is going. A plugin that does not serve says nothing, and is rolled back.
       const gateway = await gatewayStatus();
-      const open = Number(gateway?.queuedTurns ?? 0) + Number(gateway?.followedTurns ?? 0);
+      const open = Math.max(
+        Number(gateway?.openTurns ?? 0),
+        Number(gateway?.queuedTurns ?? 0) + Number(gateway?.followedTurns ?? 0),
+      );
       if (open > 0) {
         return fail(
           `${open} Slack turn(s) wait or are followed on the gateway's record, which the earlier build may read differently; roll back when they have ended, or force it`,

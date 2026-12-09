@@ -24,6 +24,7 @@ interface Host {
   /** Slack turns the gateway has on record as waiting to be sent, or as followed. */
   queuedTurns: number;
   followedTurns: number;
+  openTurns: number;
   /** The bundles whose gateway never becomes healthy. */
   broken: Set<string>;
   pluginStatus: string;
@@ -73,6 +74,7 @@ async function host(t: TestContext): Promise<Host> {
     activeTurns: 0,
     queuedTurns: 0,
     followedTurns: 0,
+    openTurns: 0,
     broken: new Set(),
     pluginStatus: "ready",
   };
@@ -115,6 +117,7 @@ async function host(t: TestContext): Promise<Host> {
           activeTurns: state.activeTurns,
           queuedTurns: state.queuedTurns,
           followedTurns: state.followedTurns,
+          openTurns: state.openTurns,
         },
       });
     }
@@ -235,8 +238,9 @@ test("a rollback is refused while the gateway has turns on record that wait or a
   assert.equal((await installPlugin(h.options())).ok, true);
   const rollback = { incomingDir: undefined, rollback: true };
 
-  for (const open of [{ queuedTurns: 1 }, { followedTurns: 2 }]) {
-    Object.assign(h, { queuedTurns: 0, followedTurns: 0 }, open);
+  // `openTurns` also counts a turn between two states, such as one being sent again.
+  for (const open of [{ queuedTurns: 1 }, { followedTurns: 2 }, { openTurns: 1 }]) {
+    Object.assign(h, { queuedTurns: 0, followedTurns: 0, openTurns: 0 }, open);
     const refused = await installPlugin(h.options(rollback));
     assert.equal(refused.ok, false);
     assert.match(refused.message, /Slack turn\(s\) wait or are followed/);
