@@ -1,5 +1,5 @@
 /**
- * A Worker's static assets binding (`"assets": { "binding": "ASSETS" }` in wrangler.jsonc), holding
+ * A Worker's static assets binding (`ASSETS: bindings.assets()` in cloudflare.config.ts), holding
  * the Vite build of `www/` (`dist/www`).
  */
 export interface Assets {

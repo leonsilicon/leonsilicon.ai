@@ -94,6 +94,7 @@ export default defineConfig({
           `${ai}/configs/silicon-dot/agents-vault/__tests__/*.test.ts`,
           `${ai}/configs/silicon-dot/paperclip-thread/__tests__/*.test.ts`,
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
+          `${ai}/configs/varlock-cf/__tests__/*.test.ts`,
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/autolinear/__tests__/*.test.ts",
@@ -153,9 +154,9 @@ export default defineConfig({
       "deploy:cronometer": {
         cache: false,
         // The Worker only: Cronometer's MCP server itself runs on the Paperclip host and is deployed with
-        // apps/cronometer/_deploy-cronometer-host.sh. varlock-wrangler uploads the #cronometer items.
+        // apps/cronometer/_deploy-cronometer-host.sh. _varlock-cf uploads the #cronometer items.
         command:
-          "tsc --noEmit && vp build && cd apps/cronometer && varlock-wrangler deploy -c wrangler.jsonc",
+          "tsc --noEmit && vp build && cd apps/cronometer && node_modules/.bin/_varlock-cf deploy",
       },
       "deploy:kvm-pilot": {
         cache: false,
@@ -203,12 +204,8 @@ export default defineConfig({
       },
       "deploy:landing": {
         cache: false,
-        command: [
-          "vp build www/ai/leonsilicon --outDir ../../../dist/landing --emptyOutDir",
-          "cp www/ai/leonsilicon/@assets/space-grotesk-OFL.txt dist/landing/assets/",
-          "cd apps/landing",
-          "wrangler deploy -c wrangler.jsonc",
-        ].join(" && "),
+        // A redirect only: no assets and no vars.
+        command: "cd apps/landing && node_modules/.bin/cf deploy",
       },
       "deploy:slack-as-leon": {
         cache: false,

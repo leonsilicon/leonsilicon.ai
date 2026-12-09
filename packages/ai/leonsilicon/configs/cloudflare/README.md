@@ -39,4 +39,4 @@ From `@-/ai.leonsilicon.configs.cloudflare/client` (browser side, imported by th
 node --test packages/ai/leonsilicon/configs/cloudflare/__tests__/*.test.ts
 ```
 
-Tests check that every Custom Domain in `apps/*/wrangler.jsonc` has a page in `www/` and that each site is a private application with no exports or workspace dependents.
+Tests check that every Custom Domain in the Workers' configs (`worker.domains` in `apps/*/cloudflare.config.ts`, and the Wrangler configs still in use) has a page in `www/` and that each site is a private application with no exports or workspace dependents.

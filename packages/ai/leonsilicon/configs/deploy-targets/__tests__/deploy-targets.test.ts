@@ -9,7 +9,7 @@ import { affectedWorkers, connectedBeeperApps, readWorkspace } from "#deploy-tar
 const root = fileURLToPath(new URL("../../../../../../", import.meta.url));
 const workspace = readWorkspace(root);
 
-test("the Workers are the apps with a wrangler.jsonc, each with a deploy task", () => {
+test("the Workers are the apps with a cf or Wrangler config, each with a deploy task", () => {
   const apps = workspace.workers.map((worker) => worker.app);
   assert.deepEqual(apps, [
     "autolinear",
@@ -48,7 +48,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "slack22grokbot",
   ]);
   assert.deepEqual(affected("beeper-sites.vite.config.mjs"), ["beeper-inbox", "slack22grokbot"]);
-  assert.deepEqual(affected("apps/landing/wrangler.jsonc"), ["landing"]);
+  assert.deepEqual(affected("apps/landing/cloudflare.config.ts"), ["landing"]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/grok-bot-roster/roster.ts"), [
     "grok-bot-roster",
   ]);

@@ -48,6 +48,15 @@ jobs:
           for app in beeper-inbox beeper-to-slack slack22grokbot slack22linear slack-as-leon grok-bot-roster feedwaker autolinear grokbot22zami; do
             node_modules/.bin/wrangler deploy --dry-run --config "apps/$app/wrangler.jsonc" || exit
           done
+      # The Workers deployed with cf: cf builds each through Vite+ and checks its bindings, without
+      # credentials. Their vars and secrets come from Infisical only at deploy time, so aren't checked here.
+      - name: Build and check the cf Workers offline
+        env:
+          CF_SEND_TELEMETRY: "false"
+        run: |
+          for config in apps/*/cloudflare.config.ts; do
+            (cd "$(dirname "$config")" && node_modules/.bin/cf deploy --dry-run) || exit
+          done
 
   # Pushes to main deploy the Cloudflare Workers they changed, once the checks above pass.
   deploy:

@@ -26,7 +26,7 @@ History: until 2026-11-21 the server ran on the Mac mini behind the gateway ([`c
 
 | Piece   | Where                                                                                                                                                                                                                            |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker  | `cronometer`, config in [`wrangler.jsonc`](wrangler.jsonc); Custom Domain `cronometer.leonsilicon.ai`, no workers.dev address                                                                                                    |
+| Worker  | `cronometer`, config in [`cloudflare.config.ts`](cloudflare.config.ts); Custom Domain `cronometer.leonsilicon.ai`, no workers.dev address                                                                                        |
 | VPC     | Workers VPC service `paperclip-cronometer` (`01a233cd-d3f8-76a3-a441-d893cda21e5d`): HTTP to `127.0.0.1:7901` through tunnel `paperclip-host` (`3cae68bd-b634-4b60-953d-3d6196f9735e`), which has no public hostname             |
 | Server  | Paperclip container, `/paperclip/cronometer`: `src/`, `.venv` (synced to [`uv.lock`](uv.lock) with `/paperclip/.local/bin/uv`), `env` (mode 600), `cache/`; host systemd unit `cronometer.service`                               |
 | Tunnel  | `/paperclip/.local/bin/cloudflared` 2026.11.0 in the container, token in `/paperclip/.config/cloudflared/paperclip-host.token` (mode 600); host systemd unit `paperclip-tunnel.service`                                          |
@@ -37,7 +37,7 @@ The host units run their program inside the container with `docker exec`, like t
 
 ## Deploy
 
-- **Worker.** Pushes to `main` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:cronometer`. `varlock-wrangler deploy` uploads its secret too. The Workers VPC binding needs the deploy token's Connectivity Directory bind permission.
+- **Worker.** Pushes to `main` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:cronometer`. `_varlock-cf deploy` uploads its secret too. The Workers VPC binding needs the deploy token's Connectivity Directory bind permission.
 - **Server.** By hand, from the MacBook:
 
   ```sh
@@ -63,6 +63,6 @@ Locally: `CRONOMETER_HOME=<dir with an env file> uv run src/serve.py` in this di
 - **Rotate the token.** A new `openssl rand -hex 32` as `CRONOMETER_HTTP_TOKEN` in Infisical, deploy the Worker, run the server deploy with `--start`, then update the token in Paperclip (Tools → Cronometer → Reconnect) and in any Grok bot connector.
 - **Change the login.** Update `CRONOMETER_USERNAME` and `CRONOMETER_PASSWORD` in Infisical and run the server deploy with `--start`. Upstream ties the saved session to the username, so a new account signs in afresh.
 - **Force a new sign-in.** Delete `/paperclip/cronometer/cache/cronometer-mcp/session.json` in the container. Don't do it often: Cronometer throttles logins and can lock the account for a while.
-- **Logs.** `journalctl -u cronometer -u paperclip-tunnel` on the Paperclip host; the Worker's in Cloudflare (`wrangler tail cronometer`).
-- **Turn it off.** `systemctl disable --now cronometer paperclip-tunnel` on the host; for good, also `vpx wrangler delete --config apps/cronometer/wrangler.jsonc`, `vpx wrangler vpc service delete 01a233cd-d3f8-76a3-a441-d893cda21e5d` and `vpx wrangler tunnel delete 3cae68bd-b634-4b60-953d-3d6196f9735e`.
+- **Logs.** `journalctl -u cronometer -u paperclip-tunnel` on the Paperclip host; the Worker's in Cloudflare (`vpx cf observability tail --worker cronometer`).
+- **Turn it off.** `systemctl disable --now cronometer paperclip-tunnel` on the host; for good, also `vpx cf workers delete cronometer`, `vpx cf workers-vpc services delete 01a233cd-d3f8-76a3-a441-d893cda21e5d` and `vpx cf tunnels delete 3cae68bd-b634-4b60-953d-3d6196f9735e`.
 - KV namespace `cronometer-session` (`52aae9cdc5ff4f15b1e0b29f67c98d6a`) held the Python Worker's session and is no longer used.
