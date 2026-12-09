@@ -822,7 +822,7 @@ const slackHandsOut = (w: World, what: "the report" | "nothing more for now") =>
 
 /** What a prompt gives the agent of the report. */
 function givenOfTheReport(prompt: string): string {
-  const kept = /^\/\S+\/slack-images\/\S+\/file-1-Report\.pdf$/m.exec(prompt)?.[0];
+  const kept = /^\/\S+\/slack-images\/\S+\/file-1\.F0REPORT1-Report\.pdf$/m.exec(prompt)?.[0];
   if (!kept)
     return prompt.includes("Report.pdf: ") ? "word that it could not be loaded" : "nothing";
   try {

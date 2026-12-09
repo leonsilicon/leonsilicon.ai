@@ -1281,7 +1281,7 @@ const imageFile = {
 /** What the gateway used to leave in the system's temporary directory, and no longer does. */
 const imageDirs = (tmp: string) =>
   readdirSync(tmp).filter((name) => name.startsWith("paperclip-slack-images-"));
-const imagePathIn = (prompt: string) => /^\/.*\/image-1\.png$/m.exec(prompt)?.[0] ?? "";
+const imagePathIn = (prompt: string) => /^\/.*\/image-1\.FIMAGE\.png$/m.exec(prompt)?.[0] ?? "";
 const KEPT = `${path.sep}slack-images${path.sep}`;
 
 test("the image of a turn that ends in hand is kept, in the plugin's own directory", async (t) => {

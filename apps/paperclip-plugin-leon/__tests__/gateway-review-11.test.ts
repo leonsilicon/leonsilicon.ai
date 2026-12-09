@@ -576,12 +576,6 @@ function retryOf(w: World, failed: string, retry: string, dueInMs = 60_000): Fak
   });
 }
 
-/** The run's process is lost, and Paperclip retries it. */
-function retried(w: World, failed: string, retry: string): FakeRun {
-  lost(w, failed);
-  return retryOf(w, failed, retry);
-}
-
 /** Paperclip takes a run that waited up to work: it notes the start, and the run reads its message. */
 function takeUp(w: World, id: string): FakeRun {
   const run = w.runs.get(id);
@@ -1010,7 +1004,7 @@ const shot = (id: string, bytes: number) => ({
 
 /** The paths a prompt gives the agent as the message's own images. */
 function ownImages(prompt: string): string[] {
-  return prompt.match(/^\/\S+\/slack-images\/\S+\/image-\d+\.png$/gm) ?? [];
+  return prompt.match(/^\/\S+\/slack-images\/\S+\/image-\d+(?:\.F[A-Z0-9]+)?\.png$/gm) ?? [];
 }
 
 /**
@@ -1087,7 +1081,7 @@ const slackHandsOut = (w: World, what: "the report" | "nothing more for now") =>
 
 /** What a prompt gives the agent of the report. */
 function givenOfTheReport(prompt: string): string {
-  const kept = /^\/\S+\/slack-images\/\S+\/file-1-Report\.pdf$/m.exec(prompt)?.[0];
+  const kept = /^\/\S+\/slack-images\/\S+\/file-1\.F0REPORT1-Report\.pdf$/m.exec(prompt)?.[0];
   if (!kept)
     return prompt.includes("Report.pdf: ") ? "word that it could not be loaded" : "nothing";
   try {
@@ -1656,17 +1650,6 @@ test("T8 (six messages with a file each, in six conversations, one of them waiti
     }
     return [];
   };
-  const listOf = (n: number): unknown => {
-    const store = path.join(h.dataDir, "slack-images");
-    for (const conversation of readdirSync(store)) {
-      try {
-        return JSON.parse(readFileSync(path.join(store, conversation, at(n), "kept.json"), "utf8"));
-      } catch {
-        // Not in this conversation.
-      }
-    }
-    return null;
-  };
   await h.sayIn("CWAITS", at(1), "read this", OWNER, { subtype: "file_share", files: [report()] });
   await h.gateway.settled();
   assert.equal(h.turns()[0]?.failure_kind, "run_ahead");
@@ -1683,12 +1666,8 @@ test("T8 (six messages with a file each, in six conversations, one of them waiti
   await h.live(() => h.ended());
   assert.equal(w.downloads.length, 6, "the message that waited did not fetch its file again");
   for (const n of [1, 2, 3, 4, 5, 6]) {
-    assert.deepEqual(
-      directoryOf(n),
-      ["file-1-Report.pdf", "kept.json"],
-      `message ${n}'s directory`,
-    );
-    assert.deepEqual(listOf(n), { F0REPORT1: "file-1-Report.pdf" }, `message ${n}'s list`);
+    // The Slack file's ID is in the name of the copy: that is all the directory remembers.
+    assert.deepEqual(directoryOf(n), ["file-1.F0REPORT1-Report.pdf"], `message ${n}'s directory`);
   }
   // The same Slack file again, in a second message of one of the conversations.
   await h.sayIn("CROOM2", at(7), "and once more", OWNER, {
@@ -1697,14 +1676,13 @@ test("T8 (six messages with a file each, in six conversations, one of them waiti
   });
   await h.live(() => h.ended());
   assert.equal(w.downloads.length, 7, "the second message fetched its own copy");
-  assert.deepEqual(directoryOf(7), ["file-1-Report.pdf", "kept.json"]);
-  assert.deepEqual(listOf(7), { F0REPORT1: "file-1-Report.pdf" });
+  assert.deepEqual(directoryOf(7), ["file-1.F0REPORT1-Report.pdf"]);
   const prompt = w.sends.at(-1)?.prompt ?? "";
-  const own = /^\/\S+\/slack-images\/\S+\/file-1-Report\.pdf$/m.exec(prompt)?.[0] ?? "";
+  const own = /^\/\S+\/slack-images\/\S+\/file-1\.F0REPORT1-Report\.pdf$/m.exec(prompt)?.[0] ?? "";
   assert.ok(own.includes(`/${at(7)}/`), `its own file is in its own directory: ${own}`);
   assert.ok(readFileSync(own).equals(REPORT));
   assert.ok(
-    prompt.includes(`/${at(2)}/file-1-Report.pdf (Slack message ts=${at(2)})`),
+    prompt.includes(`/${at(2)}/file-1.F0REPORT1-Report.pdf (Slack message ts=${at(2)})`),
     "the earlier message's copy is listed as the earlier one",
   );
 });

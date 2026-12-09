@@ -592,7 +592,7 @@ test("a message with a PDF gives the agent its local path, with the bytes, still
   assert.equal(lines.length, 2);
   const kept = lines[1] ?? "";
   assert.ok(kept.startsWith(path.join(h.dataDir, "slack-images") + path.sep), kept);
-  assert.match(kept, /\/file-1-Report\.pdf$/);
+  assert.match(kept, /\/file-1\.F0FILE\d+-Report\.pdf$/);
   assert.deepEqual(h.seen[0], [{ path: kept, bytes: PDF }]);
   await until(() => h.finished() === 1, "the turn ends");
   assert.deepEqual(await readFile(kept), PDF);
@@ -624,9 +624,9 @@ test("a message with an image and a PDF gives each its own block and its own pat
   const files = block(prompt, OWN_FILES);
   assert.equal(images?.length, 2);
   assert.equal(files?.length, 2);
-  assert.match(images?.[1] ?? "", /\/image-1\.png$/);
+  assert.match(images?.[1] ?? "", /\/image-1\.F0SHOT\d+\.png$/);
   // An attachment's number is its position in the message: the image is 1st, the PDF 2nd.
-  assert.match(files?.[1] ?? "", /\/file-2-Report\.pdf$/);
+  assert.match(files?.[1] ?? "", /\/file-2\.F0FILE\d+-Report\.pdf$/);
   assert.deepEqual(h.seen[0], [
     { path: images?.[1] ?? "", bytes: PNG },
     { path: files?.[1] ?? "", bytes: PDF },
@@ -687,8 +687,8 @@ test("two files of one message with the same name are both kept", async (t) => {
   await h.say("CISSUE", "two reports", [pdf("Report.pdf"), second]);
   const lines = block(h.prompts[0] ?? "", OWN_FILES)?.slice(1) ?? [];
   assert.equal(lines.length, 2);
-  assert.match(lines[0] ?? "", /\/file-1-Report\.pdf$/);
-  assert.match(lines[1] ?? "", /\/file-2-Report\.pdf$/);
+  assert.match(lines[0] ?? "", /\/file-1\.F0FILE\d+-Report\.pdf$/);
+  assert.match(lines[1] ?? "", /\/file-2\.F0FILE\d+-Report\.pdf$/);
   assert.deepEqual(h.seen[0], [
     { path: lines[0] ?? "", bytes: PDF },
     { path: lines[1] ?? "", bytes: Buffer.from("%PDF the other one") },
@@ -706,13 +706,11 @@ test("of two files with the same name, the one whose download fails is named and
   const prompt = h.prompts[0] ?? "";
   const lines = block(prompt, OWN_FILES)?.slice(1) ?? [];
   assert.equal(lines.length, 1);
-  assert.match(lines[0] ?? "", /\/file-2-report\.pdf$/);
+  assert.match(lines[0] ?? "", /\/file-2\.F0FILE\d+-report\.pdf$/);
   assert.deepEqual(h.seen[0], [{ path: lines[0] ?? "", bytes: PDF }]);
   assert.deepEqual(
-    (await filesUnder(path.join(h.dataDir, "slack-images")))
-      .map((file) => path.basename(file))
-      .sort(),
-    ["file-2-report.pdf", "kept.json"],
+    (await filesUnder(path.join(h.dataDir, "slack-images"))).map((file) => path.basename(file)),
+    [path.basename(lines[0] ?? "")],
   );
   const missed = block(prompt, NOT_LOADED)?.slice(1) ?? [];
   assert.equal(missed.length, 1);
@@ -743,16 +741,16 @@ test("a file with a hostile name stays inside the store, at the path in the prom
   const store = path.join(h.dataDir, "slack-images");
   assert.ok(kept.startsWith(store + path.sep), kept);
   assert.doesNotMatch(path.relative(store, kept), /\.\./);
-  assert.match(kept, /\/file-1-x$/);
+  assert.match(kept, /\/file-1\.F0FILE\d+-x$/);
   assert.deepEqual(await readFile(kept), PDF);
   const beside = (await readdir(h.dataDir)).filter(
     (entry) => !/^slack-(gateway|auto-join|images)/.test(entry),
   );
   assert.deepEqual(beside, [], "nothing was written outside the store");
-  assert.deepEqual((await filesUnder(store)).map((file) => path.basename(file)).sort(), [
-    "file-1-x",
-    "kept.json",
-  ]);
+  assert.deepEqual(
+    (await filesUnder(store)).map((file) => path.basename(file)),
+    [path.basename(kept)],
+  );
 });
 
 test("a new worker on the same data directory still gives the conversation its earlier file", async (t) => {
@@ -805,7 +803,7 @@ test("after 90 seconds of fetching the rest are named as not fetched in time and
   const prompt = h.prompts[0] ?? "";
   const files = block(prompt, OWN_FILES);
   assert.equal(files?.length, 2, "only the file fetched in time is given");
-  assert.match(files?.[1] ?? "", /\/file-1-Slow\.pdf$/);
+  assert.match(files?.[1] ?? "", /\/file-1\.F0FILE\d+-Slow\.pdf$/);
   const missed = block(prompt, NOT_LOADED)?.slice(1);
   assert.deepEqual(missed, [
     "Second.pdf: not fetched in time",

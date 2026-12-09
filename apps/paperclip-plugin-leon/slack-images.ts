@@ -10,15 +10,18 @@
  * They are removed after two weeks, and the oldest go first when all of them together pass a
  * size limit, so the disk the gateway's own record is on cannot fill up with them.
  *
- * Layout: `<data>/slack-images/<conversation>/<message time>/`, holding `image-<n>.<extension>`
- * for an image and `file-<n>-<its name>` for any other file. The directory keeps the name it had
- * when it held images only: what is in it on a server stays where a turn was told it is. Beside
- * them, `kept.json` says which of Slack's files each one is, so a message that is taken up again
- * (it waited behind a run, or the worker was restarted) fetches nothing it already has.
+ * Layout: `<data>/slack-images/<conversation>/<message time>/`, holding
+ * `image-<n>.<Slack's file ID>.<extension>` for an image and `file-<n>.<Slack's file ID>-<its name>`
+ * for any other file. The directory keeps the name it had when it held images only, and a file
+ * kept without an ID has the name it had then (`image-<n>.<extension>`, `file-<n>-<its name>`):
+ * what is in it on a server stays where a turn was told it is. The ID in a name says which of
+ * Slack's files the kept file is, so a message that is taken up again (it waited behind a run,
+ * the worker was restarted, or a later message's turn answers it too) fetches nothing it already
+ * has, and two turns that number a message's files differently never write over each other's.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const SLACK_IMAGES_DIR = "slack-images";
@@ -51,17 +54,40 @@ interface KeptFile {
   size: number;
 }
 
-/** The list, in a message's directory, of which of Slack's files each kept file is. */
-const KEPT_LIST = "kept.json";
-const SLACK_FILE_ID = /^F[A-Z0-9]+$/;
+/** Slack's ID of a file. Of a length that leaves a kept file's name within what a disk takes. */
+export const SLACK_FILE_ID = /^F[A-Z0-9]{1,30}$/;
 /**
  * How often a file is tried when a directory it needs is gone: a clean-up that runs beside it
  * takes a directory that is still empty, the message's and then the conversation's.
  */
 const WRITE_TRIES = 5;
 
-const IMAGE_NAME = /^image-(\d+)\.[a-z0-9]+$/i;
-const FILE_NAME = /^file-(\d+)-[^/\\]+$/;
+/**
+ * The names the store gives: the file's number in its turn, then Slack's ID of it when it has
+ * one. After the number a name with an ID goes on with a dot and one without with what it always
+ * had (an image's extension has no second dot, another file's name begins with a dash), so the
+ * ID is never mistaken for part of a file's own name.
+ */
+const IMAGE_NAME = /^image-(\d+)(?:\.(F[A-Z0-9]{1,30}))?\.[a-zA-Z0-9]+$/;
+const FILE_NAME = /^file-(\d+)(?:\.(F[A-Z0-9]{1,30}))?-[^/\\]+$/;
+const KINDS = [
+  ["image", IMAGE_NAME],
+  ["file", FILE_NAME],
+] as const;
+
+/** What a name in a message's directory says of the file, when it is one the store gave. */
+function kept(name: string): { kind: "image" | "file"; index: number; id?: string } | null {
+  for (const [kind, pattern] of KINDS) {
+    const found = pattern.exec(name);
+    if (found?.[1]) return { kind, index: Number(found[1]), ...(found[2] && { id: found[2] }) };
+  }
+  return null;
+}
+
+/** The part of a kept file's name that says which of Slack's files it is. */
+function idPart(id?: string | null): string {
+  return id && SLACK_FILE_ID.test(id) ? `.${id}` : "";
+}
 
 /**
  * A file's own name as part of a name on this disk: its last path segment, with every character
@@ -142,8 +168,9 @@ export class SlackImages {
   }
 
   /**
-   * Keep an image of a turn and return its path. A turn that is sent again writes over what it
-   * kept before, under the same names. `id` is Slack's ID of the file, when it has one.
+   * Keep an image of a turn and return its path. `id` is Slack's ID of the file, when it has
+   * one: it goes into the name. Without one, a turn that is sent again writes over what it kept
+   * before, under the same names.
    */
   async keep(
     convKey: string,
@@ -154,7 +181,7 @@ export class SlackImages {
     id?: string | null,
   ): Promise<string> {
     const safeExtension = /^[a-z0-9]{1,8}$/i.test(extension) ? extension : "bin";
-    return this.write(convKey, ts, `image-${index}.${safeExtension}`, bytes, id);
+    return this.write(convKey, ts, `image-${index}${idPart(id)}.${safeExtension}`, bytes);
   }
 
   /**
@@ -169,7 +196,7 @@ export class SlackImages {
     bytes: Uint8Array,
     id?: string | null,
   ): Promise<string> {
-    return this.write(convKey, ts, `file-${index}-${safeFileName(name)}`, bytes, id);
+    return this.write(convKey, ts, `file-${index}${idPart(id)}-${safeFileName(name)}`, bytes);
   }
 
   private async write(
@@ -177,7 +204,6 @@ export class SlackImages {
     ts: string,
     name: string,
     bytes: Uint8Array,
-    id?: string | null,
   ): Promise<string> {
     const conversation = this.dirOf(convKey);
     const dir = path.join(conversation, SlackImages.turnDir(ts));
@@ -200,7 +226,6 @@ export class SlackImages {
           throw new Error("the place to keep the file is taken by something that is not a file");
         }
         await this.put(dir, name, bytes);
-        if (id && SLACK_FILE_ID.test(id)) await this.note(dir, id, name);
         return file;
       } catch (err) {
         // A directory was new and still empty, and a clean-up took it in between.
@@ -215,7 +240,7 @@ export class SlackImages {
    * Write a file beside its place and move it there, so that a file with the name is always
    * whole: a worker that ends in the middle leaves no half of it for a later look to hand on.
    */
-  private async put(dir: string, name: string, bytes: Uint8Array | string): Promise<void> {
+  private async put(dir: string, name: string, bytes: Uint8Array): Promise<void> {
     const part = path.join(dir, `part-${randomBytes(8).toString("hex")}`);
     try {
       await writeFile(part, bytes, { mode: 0o600, flag: WRITE_NEW_FILE });
@@ -226,56 +251,28 @@ export class SlackImages {
     }
   }
 
-  /** Which of Slack's files the kept files of a message's directory are: ID to name. */
-  private async listOf(dir: string): Promise<Map<string, string>> {
-    const list = new Map<string, string>();
-    try {
-      const file = path.join(dir, KEPT_LIST);
-      if (!(await lstat(file)).isFile()) return list;
-      const read: unknown = JSON.parse(await readFile(file, "utf8"));
-      if (!read || typeof read !== "object") return list;
-      for (const [id, name] of Object.entries(read)) {
-        // Only a name the store itself gives a file: one plain segment of the directory.
-        if (!SLACK_FILE_ID.test(id) || typeof name !== "string") continue;
-        if (IMAGE_NAME.test(name) || FILE_NAME.test(name)) list.set(id, name);
-      }
-    } catch {
-      // No list, or one that cannot be read: nothing is known to be kept.
-    }
-    return list;
-  }
-
-  /** Put on the list that a kept file is this one of Slack's. Never throws. */
-  private async note(dir: string, id: string, name: string): Promise<void> {
-    try {
-      const list = await this.listOf(dir);
-      list.set(id, name);
-      await this.put(dir, KEPT_LIST, JSON.stringify(Object.fromEntries(list)));
-    } catch {
-      // The file is kept all the same. A later look fetches it again.
-    }
-  }
-
   /**
-   * What the turn of a message kept before, by Slack's file ID: on its list, and still there.
+   * What the turns of a message kept before, by Slack's file ID: the files of its directory
+   * whose names carry one. A file is moved to its name whole, so one that is there is all of it.
    * Never throws: a message that cannot tell fetches its files.
    */
   async own(convKey: string, ts: string): Promise<Map<string, OwnKept>> {
-    const kept = new Map<string, OwnKept>();
+    const own = new Map<string, OwnKept>();
     try {
       const conversation = this.dirOf(convKey);
       const dir = path.join(conversation, SlackImages.turnDir(ts));
-      if (!(await ownDirectory(conversation)) || !(await ownDirectory(dir))) return kept;
-      for (const [id, name] of await this.listOf(dir)) {
+      if (!(await ownDirectory(conversation)) || !(await ownDirectory(dir))) return own;
+      for (const name of (await names(dir, false)).sort()) {
+        const found = kept(name);
+        if (!found?.id || own.has(found.id)) continue;
         const file = path.join(dir, name);
         const size = await this.sizeOf(file);
-        if (size === null) continue;
-        kept.set(id, { path: file, kind: IMAGE_NAME.test(name) ? "image" : "file", size });
+        if (size !== null) own.set(found.id, { path: file, kind: found.kind, size });
       }
     } catch {
       // Nothing is known to be kept.
     }
-    return kept;
+    return own;
   }
 
   /** The size of a file the store kept, or null when it is no longer there. */
@@ -296,19 +293,12 @@ export class SlackImages {
       if (!(await ownDirectory(conversation))) return [];
       const own = SlackImages.turnDir(ts);
       const before = Date.now() - this.keptMs;
-      const kept: (KeptImage & { order: number; index: number })[] = [];
-      const kinds = [
-        ["image", IMAGE_NAME],
-        ["file", FILE_NAME],
-      ] as const;
+      const earlier: (KeptImage & { order: number; index: number })[] = [];
       for (const turn of await names(conversation, true)) {
         if (turn === own) continue;
         const dir = path.join(conversation, turn);
         for (const name of await names(dir, false)) {
-          const found = kinds.flatMap(([kind, pattern]) => {
-            const index = pattern.exec(name)?.[1];
-            return index ? [{ kind, index: Number(index) }] : [];
-          })[0];
+          const found = kept(name);
           if (!found) continue;
           const file = path.join(dir, name);
           const info = await lstat(file).catch(() => null);
@@ -317,7 +307,7 @@ export class SlackImages {
             await rm(file, { force: true }).catch(() => {});
             continue;
           }
-          kept.push({
+          earlier.push({
             path: file,
             ts: turn,
             kind: found.kind,
@@ -327,13 +317,13 @@ export class SlackImages {
         }
       }
       // Within a message, its images before its other files, each in the order they came.
-      kept.sort(
+      earlier.sort(
         (a, b) =>
           a.order - b.order ||
           Number(a.kind === "file") - Number(b.kind === "file") ||
           a.index - b.index,
       );
-      return kept
+      return earlier
         .slice(-EARLIER_IMAGES_TOLD)
         .map(({ path: file, ts: turn, kind }) => ({ path: file, ts: turn, kind }));
     } catch {
