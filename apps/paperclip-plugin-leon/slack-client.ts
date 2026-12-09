@@ -109,6 +109,20 @@ const UNREADABLE_ERRORS = new Set([
  * answer, or Slack answered with an error after which, by its own account, part of the operation
  * may have succeeded.
  */
+/** Whether the same call may work a little later: Slack was busy or out of reach. */
+export function passing(res: SlackApiResponse): boolean {
+  return (
+    Boolean(res.requestFailed) ||
+    [
+      "ratelimited",
+      "internal_error",
+      "fatal_error",
+      "service_unavailable",
+      "request_timeout",
+    ].includes(res.error ?? "")
+  );
+}
+
 export function mayHaveTaken(res: SlackApiResponse): boolean {
   return (
     res.requestFailed === true || res.error === "internal_error" || res.error === "fatal_error"
@@ -185,14 +199,74 @@ function slackFilesUrl(value: string | undefined): URL | null {
   return url?.origin === "https://files.slack.com" && !url.username && !url.password ? url : null;
 }
 
+/**
+ * A lasting record of this bot's posts and whose each one is, by channel and `ts`: a client that
+ * starts later then knows them as well.
+ */
+export interface OwnPostRecord {
+  /** Put a post on record as `owner`'s. A post on record keeps the owner it has. */
+  add(channel: string, ts: string, owner: string): void;
+  /** Whose the post is. Undefined when it is not on record. */
+  ownerOf(channel: string, ts: string): string | undefined;
+}
+
+/** The owner of a post nobody will look for. */
+const NOBODY = "";
+
+/** How long a post stays known in memory, and how many are kept there at most. */
+const KNOWN_POST_MS = 2 * 86_400_000;
+const KNOWN_POSTS = 5_000;
+
 export class SlackWebClient {
   readonly token: string;
   private identityPromise: Promise<SlackIdentity> | null = null;
   private channelNames = new Map<string, string>();
   private channelInfoAt = new Map<string, number>();
+  /**
+   * The posts this client knows to be in Slack, by `channel:ts`, each with whose it is and when
+   * the client learned of it: those Slack confirmed, and those a search for a post in doubt was
+   * answered with. A post that is looked for is none of another owner's, however alike they read.
+   */
+  private readonly knownPosts = new Map<string, { owner: string; at: number }>();
+  private postRecord: OwnPostRecord | null = null;
 
   constructor(token: string) {
     this.token = token;
+  }
+
+  /** Keep whose each post is in a record that outlives this client. */
+  recordPostsIn(record: OwnPostRecord): void {
+    this.postRecord = record;
+  }
+
+  /** Whose a post is. Undefined when this client, and the record, know nothing of it. */
+  private postOwner(channel: string, ts: string): string | undefined {
+    const known = this.knownPosts.get(`${channel}:${ts}`);
+    if (known) return known.owner;
+    try {
+      return this.postRecord?.ownerOf(channel, ts);
+    } catch {
+      // The record is closed, as when a worker is stopping.
+      return undefined;
+    }
+  }
+
+  private knowPost(channel: string, ts: string, owner: string): void {
+    if (!channel || !ts || this.postOwner(channel, ts) !== undefined) return;
+    const now = Date.now();
+    if (this.knownPosts.size >= KNOWN_POSTS) {
+      // The oldest first: a map keeps the order its entries were added in.
+      for (const [key, known] of this.knownPosts) {
+        if (now - known.at <= KNOWN_POST_MS && this.knownPosts.size < KNOWN_POSTS) break;
+        this.knownPosts.delete(key);
+      }
+    }
+    this.knownPosts.set(`${channel}:${ts}`, { owner, at: now });
+    try {
+      this.postRecord?.add(channel, ts, owner);
+    } catch {
+      // The record is closed. The next client finds the post unowned, and a search may take it.
+    }
   }
 
   async call(
@@ -320,16 +394,23 @@ export class SlackWebClient {
    * cannot read the place at all. Undefined when Slack cannot say now: it did not answer, or more
    * was posted there since than is read through here. The two are not the same to a caller that
    * must not post a text twice.
+   *
+   * `as` names whose post is looked for, the same name its post was made under (`postMessage`). A
+   * post known to be someone else's is never the answer: one Slack confirmed under another name,
+   * to this client or to one before it, or one another's search was answered with. So a post that
+   * got no answer is not taken for another that reads the same, such as the reply before it. The
+   * post that is found is this owner's from then on, and is found again by the same name. A text
+   * of emoji and signs alone has no letters to know it by, and is taken for any such post that is
+   * not someone else's.
    */
   async findOwnPost(where: {
     channel: string;
     thread?: string;
     since: number;
     text: string;
+    as: string;
   }): Promise<string | null | undefined> {
     const wanted = comparableText(where.text);
-    // A text of emoji and signs alone has nothing to know it by.
-    if (!wanted) return null;
     try {
       const identity = await this.authTest();
       let cursor = "";
@@ -346,16 +427,26 @@ export class SlackWebClient {
         );
         if (!res.ok) return UNREADABLE_ERRORS.has(res.error ?? "") ? null : undefined;
         if (!Array.isArray(res.messages)) return undefined;
-        const found = (res.messages as (Record<string, unknown> | null)[]).find(
-          (message) =>
-            message &&
-            (message.user === identity.userId ||
-              (Boolean(identity.botId) && message.bot_id === identity.botId)) &&
-            // A thread's first message comes with every page of it, whenever it was posted.
-            Number(message.ts) >= where.since &&
-            comparableText(typeof message.text === "string" ? message.text : "") === wanted,
-        );
-        if (typeof found?.ts === "string") return found.ts;
+        const found = (res.messages as (Record<string, unknown> | null)[]).find((message) => {
+          if (
+            !message ||
+            typeof message.ts !== "string" ||
+            (message.user !== identity.userId &&
+              !(Boolean(identity.botId) && message.bot_id === identity.botId))
+          ) {
+            return false;
+          }
+          // A thread's first message comes with every page of it, whenever it was posted.
+          if (Number(message.ts) < where.since) return false;
+          const text = typeof message.text === "string" ? message.text.trim() : "";
+          if (!text || comparableText(text) !== wanted) return false;
+          const owner = this.postOwner(where.channel, message.ts);
+          return owner === undefined || owner === where.as;
+        });
+        if (typeof found?.ts === "string") {
+          this.knowPost(where.channel, found.ts, where.as);
+          return found.ts;
+        }
         const next = (res.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
         if (res.has_more !== true || typeof next !== "string" || !next) return null;
         cursor = next;
@@ -477,20 +568,35 @@ export class SlackWebClient {
     }
   }
 
-  async postMessage(params: {
-    channel: string;
-    text: string;
-    thread_ts?: string;
-    blocks?: unknown[];
-    client_msg_id?: string;
-    unfurl_links?: boolean;
-    unfurl_media?: boolean;
-  }): Promise<SlackApiResponse> {
-    return this.call("chat.postMessage", {
+  /**
+   * Post a message. `as` names whose post it is, for a caller that looks for it again when its
+   * answer is lost (`findOwnPost`). A post Slack confirms is on record under that name, or as
+   * nobody's, and no search takes it for another's.
+   */
+  async postMessage(
+    params: {
+      channel: string;
+      text: string;
+      thread_ts?: string;
+      blocks?: unknown[];
+      client_msg_id?: string;
+      unfurl_links?: boolean;
+      unfurl_media?: boolean;
+    },
+    opts: { as?: string } = {},
+  ): Promise<SlackApiResponse> {
+    const res = await this.call("chat.postMessage", {
       unfurl_links: false,
       unfurl_media: false,
       ...params,
     });
+    if (res.ok && typeof res.ts === "string") {
+      // Slack names a DM opened by user ID by the DM's own ID in its answer.
+      const channel = typeof res.channel === "string" ? res.channel : params.channel;
+      this.knowPost(channel, res.ts, opts.as ?? NOBODY);
+      if (channel !== params.channel) this.knowPost(params.channel, res.ts, opts.as ?? NOBODY);
+    }
+    return res;
   }
 
   async updateMessage(params: {

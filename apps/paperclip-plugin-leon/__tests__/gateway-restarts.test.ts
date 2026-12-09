@@ -89,6 +89,13 @@ function world(t: TestContext) {
   };
   /** The messages Slack took, as `[channel, text]`. */
   const taken: [string, string][] = [];
+  // Each post gets a `ts` of its own, as in Slack, also when two are taken in one millisecond:
+  // the gateway knows a post by its channel and `ts`.
+  let lastMicros = 0;
+  const stamp = (): string => {
+    lastMicros = Math.max(lastMicros + 1, Math.round(Date.now() * 1000));
+    return `${Math.floor(lastMicros / 1_000_000)}.${String(lastMicros % 1_000_000).padStart(6, "0")}`;
+  };
   const intakes: Record<string, unknown>[] = [];
   const hung: (() => void)[] = [];
 
@@ -166,7 +173,7 @@ function world(t: TestContext) {
     if (method === "chat.postMessage") {
       taken.push([String(body.channel), String(body.text)]);
       if (state.keepPosts) {
-        const at = (Date.now() / 1000).toFixed(6);
+        const at = stamp();
         conversations.get(String(body.channel))?.messages.push({
           ts: at,
           user: "UBOT",
@@ -235,9 +242,13 @@ function worker(
 ) {
   const sent: string[] = [];
   const self = { dead: false };
-  // GATEWAY_SEQUENCE_LOG=1 prints what the gateway logs, to follow one sequence.
+  // GATEWAY_SEQUENCE_LOG=1 prints what the gateway logs, to follow one sequence, each line with
+  // the milliseconds of its moment.
   const say = process.env.GATEWAY_SEQUENCE_LOG
-    ? (message: string) => console.log(`    [${opts.dataDir.slice(-6)}] ${message}`)
+    ? (message: string) =>
+        console.log(
+          `    ${String(Date.now() % 100_000).padStart(5)} [${opts.dataDir.slice(-6)}] ${message}`,
+        )
     : () => {};
   const ctx = {
     logger: { info: say, warn: say, error: say },
@@ -327,8 +338,15 @@ function worker(
     seen: keys("seen_messages"),
     unsettled: keys("unsettled_messages"),
     turns: () =>
-      read<{ status: string; run_id: string | null; ts: string; delivered: number }>(
-        "SELECT status, run_id, ts, delivered FROM active_turns ORDER BY rowid",
+      read<{
+        status: string;
+        run_id: string | null;
+        ts: string;
+        delivered: number;
+        reply: string | null;
+        failure_kind: string | null;
+      }>(
+        "SELECT status, run_id, ts, delivered, reply, failure_kind FROM active_turns ORDER BY rowid",
       ),
     /** The read of Slack's history that follows a start. */
     catchUp: (now: number) => gateway.catchUp({ now, urgent: true, pause: async () => {} }),
@@ -1084,7 +1102,7 @@ test("a reply that can be posted nowhere stays on record, and the status says so
   assert.deepEqual(w.taken, []);
   assert.match(
     String(only.gateway.status().repliesNotPosted),
-    /^1 reply could be posted nowhere in the last day \(/,
+    /^1 reply or failure notice could be posted nowhere in the last day \(/,
   );
   const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"), { readOnly: true });
   t.after(() => db.close());
@@ -1160,16 +1178,105 @@ test("a failure notice Slack will never take in its channel goes to the owner's 
       : null;
   await only.gateway.handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "when is it due?"), "TTEST");
   await only.gateway.followDueTurns({ all: true });
+  // One message there: why it is there, and the notice itself.
   assert.deepEqual(
     w.taken.map(([channel, text]) => [channel, text.split(":").slice(0, 3).join(":")]),
-    [
-      ["DOWNER", ":warning: I couldn't post this in <#CISSUE>"],
-      ["DOWNER", ":x: I couldn't complete this"],
-    ],
+    [["DOWNER", ":warning: I couldn't post this in <#CISSUE>"]],
   );
+  assert.match(w.taken[0]?.[1] ?? "", /\n\n:x: I couldn't complete this/);
   // Told once: nothing is owed any more.
   await only.gateway.followDueTurns({ all: true });
-  assert.equal(w.taken.length, 2);
+  assert.equal(w.taken.length, 1);
+  assert.deepEqual(
+    only.turns().map((turn) => [turn.status, turn.reply]),
+    [["failed", null]],
+  );
+});
+
+test("a failure notice the owner's DM does not take either is tried there again, and is on record when it can be posted nowhere", async (t) => {
+  const w = world(t);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: async ({ emit }) => {
+      setImmediate(() =>
+        emit({
+          runId: RUN.one,
+          eventType: "error",
+          message: "adapter crashed",
+          payload: { status: "failed", error: "adapter crashed" },
+        }),
+      );
+      return { runId: RUN.one };
+    },
+  });
+  // The channel is archived, and Slack is busy whenever the DM is tried.
+  w.state.refuse = (method, body) => {
+    if (method !== "chat.postMessage") return null;
+    return { ok: false, error: body.channel === "CISSUE" ? "is_archived" : "service_unavailable" };
+  };
+  await only.gateway.handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "when is it due?"), "TTEST");
+  for (let tries = 0; tries < 3; tries++) await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 0);
+  // Still owed, now in the DM, and nothing is said of it yet: Slack was only busy.
+  const [owed] = only.turns();
+  assert.equal(owed?.status, "failed");
+  assert.match(String(owed?.reply), /"channel":"DOWNER"/);
+  assert.match(String(owed?.reply), /"marksIn":"CISSUE"/);
+  assert.equal(only.gateway.status().repliesNotPosted, null);
+
+  // The DM takes it at a later try, once.
+  w.state.refuse = (method, body) =>
+    method === "chat.postMessage" && body.channel === "CISSUE"
+      ? { ok: false, error: "is_archived" }
+      : null;
+  await only.gateway.followDueTurns({ all: true });
+  assert.deepEqual(
+    w.taken.map(([channel]) => channel),
+    ["DOWNER"],
+  );
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 1);
+  assert.equal(only.turns()[0]?.reply, null);
+});
+
+test("a failure notice Slack will take neither in its channel nor in the owner's DM stays on record, and the status says so", async (t) => {
+  const w = world(t);
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: async ({ emit }) => {
+      setImmediate(() =>
+        emit({
+          runId: RUN.one,
+          eventType: "error",
+          message: "adapter crashed",
+          payload: { status: "failed", error: "adapter crashed" },
+        }),
+      );
+      return { runId: RUN.one };
+    },
+  });
+  w.state.refuse = (method, body) => {
+    if (method !== "chat.postMessage") return null;
+    return {
+      ok: false,
+      error: body.channel === "CISSUE" ? "is_archived" : "messages_tab_disabled",
+    };
+  };
+  await only.gateway.handleSlackMessage(inIssue(ts(NOW - 10 * MINUTE), "when is it due?"), "TTEST");
+  for (let tries = 0; tries < 3; tries++) await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.taken.length, 0);
+  const [lost] = only.turns();
+  assert.equal(lost?.status, "failed");
+  assert.equal(lost?.failure_kind, "undeliverable");
+  assert.match(String(lost?.reply), /I couldn't complete this/);
+  assert.match(
+    String(only.gateway.status().repliesNotPosted),
+    /^1 reply or failure notice could be posted nowhere in the last day \(Slack did not take the notice that the turn failed \(messages_tab_disabled\)\)/,
+  );
+  // Nothing is tried any more.
+  const calls = w.calls.length;
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(w.calls.length, calls);
 });
 
 // ── A run Paperclip started that the gateway never heard of ───────────────────────────────────
@@ -2117,6 +2224,8 @@ interface Outcome {
   repliedTwice: string[];
   /** What is left over once everything has ended. */
   stuck: string[];
+  /** Messages the agent was first given after one that was sent later. */
+  outOfOrder: string[];
   notices: string[];
   /** What the sequence exercised. */
   exercised: Record<string, number>;
@@ -2330,7 +2439,29 @@ async function randomSequence(
   const carried = (text: string, runs: StoredRun[]) =>
     runs.filter((run) => (promptOf.get(run.id) ?? "").includes(text)).length;
   const answersPosted = succeeded.map((run) => run.resultJson?.summary ?? "");
-  return {
+  // The prompts in the order Paperclip was given them, also those of runs that were stopped.
+  const prompts = [...promptOf.values()];
+  const firstGiven = messages.map((message) =>
+    prompts.findIndex((prompt) => prompt.includes(message.text)),
+  );
+  const outOfOrder = messages
+    .filter((message, n) => {
+      const mine = firstGiven[n] ?? -1;
+      if (mine < 0) return false;
+      const laterFirst = firstGiven.slice(n + 1).some((other) => other >= 0 && other < mine);
+      // Within one prompt the messages stand oldest first.
+      const prompt = prompts[mine] ?? "";
+      const behind = messages
+        .slice(n + 1)
+        .some(
+          (other) =>
+            prompt.includes(other.text) &&
+            prompt.indexOf(other.text) < prompt.indexOf(message.text),
+        );
+      return laterFirst || behind;
+    })
+    .map((message) => message.text);
+  const outcome: Outcome = {
     silent: messages
       .filter((message) => carried(message.text, succeeded) === 0)
       .map((message) => message.text),
@@ -2350,6 +2481,7 @@ async function randomSequence(
         .filter((run) => !posts.includes(run.resultJson?.summary ?? ""))
         .map((run) => `no reply posted for run ${run.id.slice(-3)}`),
     ],
+    outOfOrder,
     notices,
     exercised: {
       messages: count,
@@ -2364,6 +2496,45 @@ async function randomSequence(
       ...(doubts && { lateStarts, lostPosts, droppedPosts, unansweredReads }),
     },
   };
+  // GATEWAY_SEQUENCE_TRACE=1 prints what a sequence did that fails a check, and =all what every
+  // sequence did. A seed does not repeat a sequence exactly: its timers fire at other moments on
+  // a busy machine, so the trace of the run that failed is the one to read.
+  const failed = [
+    outcome.silent,
+    outcome.twice,
+    outcome.repliedTwice,
+    outcome.stuck,
+    outcome.outOfOrder,
+    // A notice that a message is queued is no failure.
+    outcome.notices.filter((text) => !text.includes("queued")),
+  ].some((list) => list.length > 0);
+  const trace = process.env.GATEWAY_SEQUENCE_TRACE;
+  if (trace === "all" || (trace && failed)) {
+    console.error(
+      JSON.stringify(
+        {
+          seed,
+          ends,
+          from: messages.map((message) => (message.user === OWNER ? "owner" : "friend")),
+          runs: [...promptOf.entries()].map(([id, prompt]) => ({
+            run: id.slice(-3),
+            status: w.runs.get(id)?.status,
+            carries: messages
+              .filter((message) => prompt.includes(message.text))
+              .sort((a, b) => prompt.indexOf(a.text) - prompt.indexOf(b.text))
+              .map((message) => message.text.split("-")[2]),
+          })),
+          turns: workers.map((one) =>
+            one.turns().map((turn) => `${turn.status}:${String(turn.run_id ?? "").slice(-3)}`),
+          ),
+          posts: posts.map((text) => text.slice(0, 40)),
+        },
+        null,
+        1,
+      ),
+    );
+  }
+  return outcome;
 }
 
 const SEEDS = Number(process.env.GATEWAY_SEQUENCES ?? 0);
@@ -2388,7 +2559,7 @@ async function answersEveryMessageOnce(
       for (const [what, n] of Object.entries(exercised)) total[what] = (total[what] ?? 0) + n;
       assert.deepEqual(
         { ...outcome, notices: outcome.notices.filter((text) => !text.includes("queued")) },
-        { silent: [], twice: [], repliedTwice: [], stuck: [], notices: [] },
+        { silent: [], twice: [], repliedTwice: [], stuck: [], outOfOrder: [], notices: [] },
       );
     });
   }

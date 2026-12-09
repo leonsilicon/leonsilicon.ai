@@ -97,6 +97,13 @@ function world(t: TestContext) {
   };
   /** The messages Slack took, as `[channel, text]`. */
   const taken: [string, string][] = [];
+  // Each post gets a `ts` of its own, as in Slack, also when two are taken in one millisecond:
+  // the gateway knows a post by its channel and `ts`.
+  let lastMicros = 0;
+  const stamp = (): string => {
+    lastMicros = Math.max(lastMicros + 1, Math.round(Date.now() * 1000));
+    return `${Math.floor(lastMicros / 1_000_000)}.${String(lastMicros % 1_000_000).padStart(6, "0")}`;
+  };
   const gates: {
     match: (what: string, body: Record<string, unknown>) => boolean;
     opened: boolean;
@@ -195,7 +202,7 @@ function world(t: TestContext) {
     if (state.dropped(method, body)) throw new TypeError("fetch failed");
     if (method === "chat.postMessage") {
       taken.push([String(body.channel), String(body.text)]);
-      const at = (Date.now() / 1000).toFixed(6);
+      const at = stamp();
       if (state.keepPosts) {
         conversations.get(String(body.channel))?.messages.push({
           ts: at,
@@ -960,6 +967,47 @@ test("a reply Slack took without answering is not posted again by the next worke
   });
 });
 
+test("a worker stopped while it waits to post a reply again posts nothing once its database is closed", async (t) => {
+  const w = world(t);
+  w.state.keepPosts = true;
+  const dataDir = sharedDir(t);
+  const reply = "It is due Sunday.";
+  w.add("CISSUE", { name: "leon-702" });
+  const before = worker(t, { dataDir, apiKey: "board-key", send: answering(w.runs, () => reply) });
+  // Slack does not take the reply's first post and does not answer it.
+  let dropped = 0;
+  w.state.dropped = (method, body) =>
+    method === "chat.postMessage" && body.text === reply && dropped++ === 0;
+  const posts = (): number =>
+    w.calls.filter((call) => call.method === "chat.postMessage" && call.body.text === reply).length;
+  void before.gateway
+    .handleSlackMessage(inChannel("CISSUE", ts(NOW - 10 * MINUTE), "when is it due?"), "TTEST")
+    .catch(() => {});
+  await until(() => dropped === 1, "the reply's first post got no answer");
+  // The worker waits a second before it asks Slack and posts again. It is stopped meanwhile, and
+  // its time to finish runs out before that wait does.
+  await before.gateway.stop(20);
+  await delay(1_300);
+  // It could not put a post on record now, and the next worker posts from the record.
+  assert.equal(posts(), 1, "the stopped worker did not post again");
+
+  const after = worker(t, {
+    dataDir,
+    apiKey: "board-key",
+    send: async () => {
+      throw new Error("nothing should be sent again");
+    },
+    timing: { followTickMs: 3_600_000 },
+  });
+  after.gateway.start();
+  for (let look = 0; look < 3; look++) await after.gateway.followDueTurns({ all: true });
+  assert.deepEqual(
+    after.turns().map((turn) => turn.status),
+    ["done"],
+  );
+  assert.equal(w.texts().filter((text) => text === reply).length, 1);
+});
+
 test("a reply whose post was under way when the worker ended is not posted again, also when Slack could not say at the next worker's first try", async (t) => {
   assert.deepEqual(await replyTheLastWorkerMayHavePosted(t, "asked at the second try"), {
     statuses: ["done"],
@@ -1229,7 +1277,7 @@ test("a post is found also behind more than one page of newer messages, and past
   w.add("CBUSY", { name: "busy" }, [
     { ts: ts(NOW + 1000), user: "UBOT", text: "It is due Sunday." },
     // A post of the bot's with nothing to know it by, as Slack returns an emoji.
-    { ts: ts(NOW + 1500), user: "UBOT", text: ":white_check_mark:" },
+    { ts: ts(NOW + 1000, 5), user: "UBOT", text: ":white_check_mark:" },
     ...filler(450, 2),
   ]);
   w.add("CFULL", { name: "full" }, [
@@ -1243,14 +1291,22 @@ test("a post is found also behind more than one page of newer messages, and past
       throw new Error("nothing is sent in this test");
     },
   });
-  const find = (channel: string) =>
-    only.gateway.slack.findOwnPost({ channel, since, text: "It is due Sunday." });
+  const find = (channel: string, as = "reply:one") =>
+    only.gateway.slack.findOwnPost({ channel, since, text: "It is due Sunday.", as });
   assert.equal(await find("CBUSY"), ts(NOW + 1000));
   assert.equal(await find("CNONE"), null);
   assert.equal(await find("CFULL"), undefined);
-  // An emoji alone has nothing to know it by: never taken for found, also where the bot posted
-  // another one since.
-  assert.equal(await only.gateway.slack.findOwnPost({ channel: "CBUSY", since, text: "👍" }), null);
+  // The post that was found is that owner's from then on: found again under the same name, and
+  // never taken for another's that reads the same.
+  assert.equal(await find("CBUSY"), ts(NOW + 1000));
+  assert.equal(await find("CBUSY", "reply:two"), null);
+  // An emoji alone has no letters to know it by. It is taken for a post of the bot's that has
+  // none either, which is as much as Slack can say, and only while that post is nobody else's.
+  const emoji = (channel: string, as: string) =>
+    only.gateway.slack.findOwnPost({ channel, since, text: "👍", as });
+  assert.equal(await emoji("CNONE", "reply:three"), null);
+  assert.equal(await emoji("CBUSY", "reply:three"), ts(NOW + 1000, 5));
+  assert.equal(await emoji("CBUSY", "reply:four"), null);
 });
 
 // ── 11. A message that arrives while Slack does not say who the bot is ────────────────────────
@@ -1745,6 +1801,46 @@ test("a failure notice that never reached Slack is posted after six tries at whi
   );
 });
 
+test("the tries at which Slack could not say whether it has a failure notice count in a row: an answer in between starts the count again", async (t) => {
+  const w = world(t);
+  w.state.keepPosts = true;
+  w.add("CISSUE", { name: "leon-702" });
+  const only = worker(t, {
+    dataDir: sharedDir(t),
+    send: runThatFails,
+    timing: { followTickMs: 3_600_000 },
+  });
+  // Slack answers every post of the notice with an error that says nothing of whether it took
+  // it, and it took none of them.
+  w.state.refuse = (method, body) =>
+    method === "chat.postMessage" && isNotice(String(body.text))
+      ? { ok: false, error: "internal_error" }
+      : null;
+  // Which reads of the channel Slack answers, in order. It answers none that is not listed.
+  const answered: boolean[] = [];
+  w.state.unreadable = () => !(answered.shift() ?? false);
+  const posts = (): number =>
+    w.calls.filter((call) => call.method === "chat.postMessage" && isNotice(String(call.body.text)))
+      .length;
+  await only.gateway.handleSlackMessage(
+    inChannel("CISSUE", ts(NOW - 10 * MINUTE), "when is it due?"),
+    "TTEST",
+  );
+  assert.equal(posts(), 1);
+  // Five tries at which Slack cannot say: nothing is posted on top.
+  for (let look = 0; look < 5; look++) await only.gateway.followDueTurns({ all: true });
+  assert.equal(posts(), 1);
+  // Slack answers once, that it has no such post: posted again, and in doubt again.
+  answered.push(true);
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(posts(), 2);
+  // The next try Slack cannot answer is the first of six, not the sixth.
+  for (let look = 0; look < 5; look++) await only.gateway.followDueTurns({ all: true });
+  assert.equal(posts(), 2);
+  await only.gateway.followDueTurns({ all: true });
+  assert.equal(posts(), 3);
+});
+
 test("an answer that pings the owner, which never reached Slack, is posted after six tries at which Slack could not say", async (t) => {
   const w = world(t);
   w.state.keepPosts = true;
@@ -1856,6 +1952,7 @@ test("Slack's answer that the bot cannot read a place is told from no answer", a
       thread: ts(NOW),
       since,
       text: "It is due Sunday.",
+      as: "reply:one",
     });
   }
   assert.deepEqual(answers, {

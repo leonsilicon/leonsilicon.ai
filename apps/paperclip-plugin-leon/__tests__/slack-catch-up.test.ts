@@ -9,6 +9,7 @@ import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai_
 import { API, config, OWNER } from "#fixtures";
 import {
   CATCH_UP,
+  compareTs,
   findMissedMessages,
   lasting,
   MISSED_NOTICE_OPENING,
@@ -464,6 +465,33 @@ test("a rate limit is waited out, and a conversation that cannot be read is name
   );
   assert.deepEqual(missed.incomplete, ["G2: not_in_channel"]);
   assert.deepEqual(waits, [7, 3000, 3000, 7]);
+});
+
+test("missed messages come oldest first, also those of one millisecond", async () => {
+  // Slack returns the newest first, and counts in microseconds.
+  const history = [
+    { ts: ts(NOW - MINUTE, 300), user: OWNER, text: "third" },
+    { ts: ts(NOW - MINUTE, 20), user: OWNER, text: "second" },
+    { ts: ts(NOW - MINUTE, 3), user: OWNER, text: "first" },
+    { ts: ts(NOW - 2 * MINUTE, 900), user: OWNER, text: "before" },
+  ];
+  const missed = await findMissedMessages({
+    call: async (method): Promise<SlackApiResponse> => {
+      if (method === "users.conversations") return { ok: true, channels: [{ id: "C1" }] };
+      if (method === "conversations.history") return { ok: true, messages: history };
+      return { ok: false, error: "not_in_channel" };
+    },
+    since: NOW - HOUR,
+    paceMs: 0,
+    pause: async () => {},
+  });
+  assert.deepEqual(
+    missed.messages.map((m) => m.event.text),
+    ["before", "first", "second", "third"],
+  );
+  assert.ok(compareTs("1796665800.000002", "1796665800.00001") < 0);
+  assert.ok(compareTs("1796665801", "1796665800.999999") > 0);
+  assert.equal(compareTs("1796665800.5", "1796665800.500000"), 0);
 });
 
 test("a conversation that is gone does not hold the time, and a failure that passes does", () => {

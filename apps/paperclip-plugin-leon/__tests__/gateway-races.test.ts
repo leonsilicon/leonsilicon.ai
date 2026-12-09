@@ -79,6 +79,13 @@ function world(t: TestContext) {
   };
   /** The messages Slack took, as `[channel, text]`. */
   const taken: [string, string][] = [];
+  // Each post gets a `ts` of its own, as in Slack, also when two are taken in one millisecond:
+  // the gateway knows a post by its channel and `ts`.
+  let lastMicros = 0;
+  const stamp = (): string => {
+    lastMicros = Math.max(lastMicros + 1, Math.round(Date.now() * 1000));
+    return `${Math.floor(lastMicros / 1_000_000)}.${String(lastMicros % 1_000_000).padStart(6, "0")}`;
+  };
   const gates: {
     match: (what: string, body: Record<string, unknown>) => boolean;
     opened: boolean;
@@ -159,7 +166,7 @@ function world(t: TestContext) {
     if (refused) return Response.json(refused);
     if (method === "chat.postMessage") {
       taken.push([String(body.channel), String(body.text)]);
-      const at = (Date.now() / 1000).toFixed(6);
+      const at = stamp();
       if (state.keepPosts) {
         conversations.get(String(body.channel))?.messages.push({
           ts: at,

@@ -63,6 +63,19 @@ type Pause = (ms: number) => Promise<void>;
 /** A Slack timestamp in milliseconds. */
 export const tsMs = (ts: unknown): number => Math.round(Number(ts) * 1000) || 0;
 
+/**
+ * The order two Slack timestamps were given in. Slack counts in microseconds, so two messages of
+ * one millisecond still have an order, which `tsMs` cannot tell.
+ */
+export function compareTs(a: string, b: string): number {
+  const [aSeconds = "", aRest = ""] = a.split(".");
+  const [bSeconds = "", bRest = ""] = b.split(".");
+  return (
+    (Number(aSeconds) || 0) - (Number(bSeconds) || 0) ||
+    (Number(aRest.padEnd(6, "0")) || 0) - (Number(bRest.padEnd(6, "0")) || 0)
+  );
+}
+
 const slackTs = (ms: number): string => (ms / 1000).toFixed(6);
 
 /** Why a conversation was not read in full, when reading it again would end the same way. */
@@ -195,7 +208,8 @@ export async function findMissedMessages(opts: {
       messages.push(missedMessage(channel, type, message));
     }
   }
-  messages.sort((a, b) => tsMs(a.ts) - tsMs(b.ts));
+  // Slack returns the newest first, and the gateway takes them in as they stand here.
+  messages.sort((a, b) => compareTs(a.ts, b.ts));
   return { messages, conversations: conversations.length, incomplete };
 }
 

@@ -10,6 +10,7 @@ import type { LeonPluginConfig } from "#config";
 import {
   markdownToSlack,
   mayHaveTaken,
+  passing,
   type SlackApiResponse,
   SlackWebClient,
   splitSlackMrkdwn,
@@ -41,6 +42,11 @@ function slackError(res: SlackApiResponse): string {
   return res.error ?? (res.requestFailed ? "request_failed" : "unknown_error");
 }
 
+/** Whose post a channel's card is, by when it was put on record as being opened (seconds). */
+function cardOwner(channel: string, since: number): string {
+  return `card:${channel}:${since}`;
+}
+
 /** How far this machine's clock may be ahead of Slack's, in seconds, when Slack is asked for a card. */
 const CARD_CLOCK_SECONDS = 30;
 
@@ -49,20 +55,6 @@ const CARD_CLOCK_SECONDS = 30;
  * record as being opened, a card is opened all the same.
  */
 const CARD_ASKS = 3;
-
-/** Whether the same call may work a little later: Slack was busy or out of reach. */
-function passing(res: SlackApiResponse): boolean {
-  return (
-    Boolean(res.requestFailed) ||
-    [
-      "ratelimited",
-      "internal_error",
-      "fatal_error",
-      "service_unavailable",
-      "request_timeout",
-    ].includes(res.error ?? "")
-  );
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -550,6 +542,7 @@ elif action == "file":
           channel: turn.chat_id,
           since: since - CARD_CLOCK_SECONDS,
           text: rendered.text,
+          as: cardOwner(turn.chat_id, since),
         });
       let cardTs: string | undefined;
       // Slack cannot say whether it has the card: none is opened on top, and this turn has none.
@@ -568,11 +561,10 @@ elif action == "file":
         this.db
           .prepare("INSERT OR REPLACE INTO task_progress_opening(channel, since) VALUES (?, ?)")
           .run(turn.chat_id, since);
-        const res = await this.slack.postMessage({
-          channel: turn.chat_id,
-          text: rendered.text,
-          blocks: rendered.blocks,
-        });
+        const res = await this.slack.postMessage(
+          { channel: turn.chat_id, text: rendered.text, blocks: rendered.blocks },
+          { as: cardOwner(turn.chat_id, since) },
+        );
         if (res.ok && typeof res.ts === "string") cardTs = res.ts;
         else if (mayHaveTaken(res)) {
           const found = await posted(since);
@@ -661,9 +653,12 @@ elif action == "file":
    * or clear it with null. Resolves to whether the card is showing the notice.
    */
   async onTaskTurnNotice(turn: SlackTurnContext, notice: string | null): Promise<boolean> {
-    const card = this.db
-      .prepare("SELECT answer, notice FROM task_progress WHERE channel = ?")
-      .get(turn.chat_id) as { answer: string; notice: string } | undefined;
+    const read = (): { answer: string; notice: string } | undefined =>
+      this.db
+        .prepare("SELECT answer, notice FROM task_progress WHERE channel = ?")
+        .get(turn.chat_id) as { answer: string; notice: string } | undefined;
+    // A card Slack took without saying so is taken up for the notice as it is for the answer.
+    const card = read() ?? ((await this.takeUpOpenedCard(turn)) ? read() : undefined);
     if (!card) return false;
     const next = notice ?? "";
     const shown = Boolean(next) && !card.answer;
@@ -688,9 +683,10 @@ elif action == "file":
     opts: { since?: number } = {},
   ): Promise<{ handled: boolean; postedTs?: string; failed?: string; unsure?: boolean }> {
     if (!paperclip22muse.publishTaskAnswer(finalText)) return { handled: false };
-    const card = this.db
-      .prepare("SELECT * FROM task_progress WHERE channel = ?")
-      .get(turn.chat_id) as { root_ts: string; revision: number } | undefined;
+    const card =
+      (this.db.prepare("SELECT * FROM task_progress WHERE channel = ?").get(turn.chat_id) as
+        | { root_ts: string; revision: number }
+        | undefined) ?? (await this.takeUpOpenedCard(turn));
     if (!card) return { handled: false };
 
     // Top-level follow-up messages post a fresh channel message (Leon's rule, 2026-11-26)
@@ -699,18 +695,21 @@ elif action == "file":
     // Answers mentioning Leon MUST go out as a new channel message so Slack notifies him (2026-11-27)
     if (paperclip22muse.pingsOwner(finalText, this.config.slackOwnerUserId)) {
       const text = markdownToSlack(finalText);
+      // Whose post the answer is: the one answer to this message.
+      const as = `answer:${turn.chat_id}:${turn.message_id}`;
       let postedTs: string | undefined;
       if (opts.since !== undefined) {
         const found = await this.slack.findOwnPost({
           channel: turn.chat_id,
           since: opts.since,
           text,
+          as,
         });
         if (found === undefined) return { handled: false, failed: "no_answer", unsure: true };
         postedTs = found ?? undefined;
       }
       if (!postedTs) {
-        const res = await this.slack.postMessage({ channel: turn.chat_id, text });
+        const res = await this.slack.postMessage({ channel: turn.chat_id, text }, { as });
         // Not taken: the gateway posts the answer itself, later when Slack was only busy.
         if (!res.ok) {
           return {
@@ -742,6 +741,51 @@ elif action == "file":
     if (refused)
       return { handled: false, ...(passing(refused) && { failed: slackError(refused) }) };
     return { handled: true, postedTs: card.root_ts };
+  }
+
+  /**
+   * The card of a channel that is on record as being opened and nowhere else: Slack took it, its
+   * answer was lost, and Slack could not say so when it was asked right after. It is looked for
+   * once more now that the turn has an answer, and taken up, so it does not go on saying
+   * "Thinking…" under an answer posted as a message. Nothing when Slack has no such card, or
+   * still cannot say, which leaves it to the channel's next turn.
+   */
+  private async takeUpOpenedCard(
+    turn: SlackTurnContext,
+  ): Promise<{ root_ts: string; revision: number } | undefined> {
+    const opening = this.db
+      .prepare("SELECT since FROM task_progress_opening WHERE channel = ?")
+      .get(turn.chat_id) as { since: number } | undefined;
+    if (!opening) return undefined;
+    const rendered = paperclip22muse.progressMessage(turn.chat_id, null, "", [], "", "", 1) as {
+      text: string;
+    };
+    const found = await this.slack.findOwnPost({
+      channel: turn.chat_id,
+      since: opening.since - CARD_CLOCK_SECONDS,
+      text: rendered.text,
+      as: cardOwner(turn.chat_id, opening.since),
+    });
+    if (found === undefined) return undefined;
+    if (found === null) {
+      this.db.prepare("DELETE FROM task_progress_opening WHERE channel = ?").run(turn.chat_id);
+      return undefined;
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO task_progress(channel, root_ts, request_ts, quick_answer, summary, reports_json, answer, revision) VALUES (?, ?, ?, '', '', '[]', '', 1)",
+        )
+        .run(turn.chat_id, found, turn.message_id);
+      this.db.prepare("DELETE FROM task_progress_opening WHERE channel = ?").run(turn.chat_id);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.cardAsks.delete(turn.chat_id);
+    return { root_ts: found, revision: 1 };
   }
 
   /** Draw the card from what is recorded. Resolves to Slack's answer when it did not take it. */
