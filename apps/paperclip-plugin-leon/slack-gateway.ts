@@ -670,6 +670,8 @@ export class SlackGateway {
   private readonly recallDueAt = new Map<string, number>();
   /** The turns whose run this worker asked Paperclip to stop for the owner's newer message. */
   private readonly ownRedirects = new Set<string>();
+  /** The followed runs this worker asked Paperclip to stop for a newer message, as `turn:run`. */
+  private readonly followedStops = new Set<string>();
   /** The held messages a handler of this worker failed on, which this worker handles again. */
   private readonly ownFailed = new Set<string>();
   /** The taking in of each channel's messages, which goes one message at a time. */
@@ -2714,15 +2716,35 @@ export class SlackGateway {
     }
     for (const row of followed) {
       this.setTurn(row.turn_id, { redirect_asked: nowSeconds(), next_check_at: nowSeconds() });
-      if (row.run_id) void this.stopFollowedRun(row.turn_id, row.run_id, convKey);
+      if (!row.run_id) continue;
+      // Asked once by this worker: a second message that follows at once finds the run already
+      // being stopped, and a second request would only be refused. What the last worker asked
+      // is asked again, in case Paperclip never got it.
+      const stop = `${row.turn_id}:${row.run_id}`;
+      if (this.followedStops.has(stop)) continue;
+      this.followedStops.add(stop);
+      void this.stopFollowedRun(row.turn_id, row.run_id, convKey).catch((err: unknown) => {
+        this.followedStops.delete(stop);
+        this.log("warn", `slack-gateway: redirect in ${convKey} failed: ${errorText(err)}`);
+      });
     }
   }
 
   private async stopFollowedRun(turnId: string, runId: string, convKey: string): Promise<void> {
     const answer = await this.api.cancelRun(runId);
     if (this.stopped) return;
+    // Refused, it can be asked again for a later message.
+    if (answer === null) this.followedStops.delete(`${turnId}:${runId}`);
     if (answer === null) {
-      // Refused: the run goes on, and the newer message is sent when it has ended.
+      // Refused. A run that has ended is refused too, also one an earlier request stopped: the
+      // follower sees how it ended, and the turn keeps the record that it was asked to stop.
+      const run = await this.api.getRun(runId);
+      if (this.stopped) return;
+      if (run?.terminal) {
+        void this.followDueTurns();
+        return;
+      }
+      // The run goes on, and the newer message is sent when it has ended.
       const row = this.getTurn(turnId);
       if (row?.status === "following" && row.run_id === runId) {
         this.setTurn(turnId, { redirect_asked: 0 });

@@ -652,6 +652,61 @@ test("when Paperclip refuses to stop a followed run, the newer message is held b
   assert.equal(h.gateway.status().consecutiveFailures, 0);
 });
 
+test("two newer messages one after the other have a followed run asked to stop once, and both go out with its message when it has stopped", async (t) => {
+  const w = world(t);
+  // Paperclip takes the first request and refuses a second one for a run that is being stopped.
+  const taken = w.state.cancel;
+  w.state.cancel = (runId) =>
+    w.cancels.length > 1 ? Response.json({ error: "conflict" }, { status: 409 }) : taken(runId);
+  const h = worker(t, w, { timing: { inTurnCapMs: 40 } });
+
+  await h.say("100.000001", "draft the email");
+  assert.deepEqual(statuses(h), ["following"]);
+  const running = h.turns()[0]?.run_id ?? "";
+
+  w.state.answer = (n) => (n === 2 ? "Short and to Ana." : undefined);
+  const second = h.say("100.000002", "make it shorter");
+  const third = h.say("100.000003", "and send it to Ana");
+  await until(() => w.cancels.length >= 1, "Paperclip was asked to stop the run");
+  await h.passes(4);
+  assert.deepEqual(w.cancels, [running], "asked once");
+  assert.ok((h.turns()[0]?.redirect_asked ?? 0) > 0, "the request to stop is on record");
+
+  w.stop(running);
+  await Promise.all([second, third]);
+  await h.follow(() => statuses(h).join() === "redirected,done");
+
+  assert.equal(w.sends.length, 2, "one message to Paperclip after the stop");
+  const joined = w.sends[1]?.prompt ?? "";
+  assert.match(joined, /draft the email/);
+  assert.match(joined, /make it shorter/);
+  assert.match(joined, /and send it to Ana$/);
+  assert.deepEqual(w.posts(), ["Short and to Ana."]);
+});
+
+test("a request to stop that Paperclip refuses because the run has ended does not take back that the run was to stop", async (t) => {
+  const w = world(t);
+  // The run is stopped by the time Paperclip answers, and Paperclip answers with a conflict.
+  w.state.cancel = (runId) => {
+    w.stop(runId);
+    return Response.json({ error: "conflict" }, { status: 409 });
+  };
+  const h = worker(t, w, { timing: { inTurnCapMs: 40 } });
+
+  await h.say("100.000001", "draft the email");
+  assert.deepEqual(statuses(h), ["following"]);
+
+  w.state.answer = (n) => (n === 2 ? "Shorter." : undefined);
+  await h.say("100.000002", "make it shorter");
+  await h.follow(() => statuses(h).join() === "redirected,done");
+
+  const joined = w.sends[1]?.prompt ?? "";
+  assert.match(joined, /draft the email/);
+  assert.match(joined, /make it shorter$/);
+  assert.deepEqual(w.posts(), ["Shorter."]);
+  assert.equal(h.gateway.status().consecutiveFailures, 0);
+});
+
 // ── 5. A stop that Paperclip answers as pending ──────────────────────────────────────────────
 
 test("a stop Paperclip answers with a conflict that says the stop is pending ends the turn redirected, and the next turn answers both", async (t) => {
