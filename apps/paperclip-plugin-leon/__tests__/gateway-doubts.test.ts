@@ -382,6 +382,11 @@ function worker(
       read<{ message_key: string }>(
         "SELECT message_key FROM unsettled_messages ORDER BY message_key",
       ).map((row) => row.message_key),
+    /** The held messages that have their turn's request kept with them: those that wait for a turn. */
+    waiting: (): string[] =>
+      read<{ message_key: string }>(
+        "SELECT message_key FROM unsettled_messages WHERE request IS NOT NULL ORDER BY message_key",
+      ).map((row) => row.message_key),
     turns: () =>
       read<{
         status: string;
@@ -509,7 +514,7 @@ async function waitedBehindATurnNeverStarted(
   void before.gateway
     .handleSlackMessage(inChannel("CISSUE", second, "stop, do not send it yet"), "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second message waits for the first turn");
+  await until(() => before.waiting().length === 1, "the second message waits for the first turn");
   // The worker ends here. Paperclip never got to the request: there is no run.
   if (how.ended === "killed") before.kill();
   else await before.gateway.stop(20);

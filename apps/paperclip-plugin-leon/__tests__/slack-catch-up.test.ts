@@ -190,6 +190,21 @@ function gatewayFor(
     seen: keys("seen_messages"),
     /** The messages received whose turn is not on record yet. */
     unsettled: keys("unsettled_messages"),
+    /** The held messages that have their turn's request kept with them: those that wait for a turn. */
+    waiting: (): string[] => {
+      const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"), { readOnly: true });
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT message_key FROM unsettled_messages WHERE request IS NOT NULL ORDER BY message_key",
+            )
+            .all() as { message_key: string }[]
+        ).map((row) => row.message_key);
+      } finally {
+        db.close();
+      }
+    },
     catchUp,
     /** Let the oldest waiting run end. */
     release: () => held.shift()?.(),
@@ -566,7 +581,7 @@ test("a message that waited for a running turn when the worker ended is answered
   void before.gateway
     .handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second message waits");
+  await until(() => before.waiting().length === 1, "the second message waits");
   // The first has its turn on record, so only the second is held.
   assert.deepEqual(before.unsettled(), [`CISSUE:${second}`]);
   // A routine read while it waits covers the time it was sent in.
@@ -617,7 +632,7 @@ test("the messages one turn answers together are on record with it, and none is 
   ] as const) {
     void before.gateway.handleSlackMessage(inIssue(at, text), "TTEST").catch(() => {});
   }
-  await until(() => before.unsettled().length === 2, "two messages wait");
+  await until(() => before.waiting().length === 2, "two messages wait");
 
   // The first turn ends, and the two that waited start as one turn.
   before.release();
@@ -795,7 +810,7 @@ test("a worker that is stopping starts no turn, and the next worker reads what w
     .catch((err: unknown) => {
       failure = err;
     });
-  await until(() => before.unsettled().length === 1, "the second message waits");
+  await until(() => before.waiting().length === 1, "the second message waits");
 
   before.gateway.stop();
   before.release();
@@ -862,7 +877,7 @@ test("a second delivery of a message that waits does not let it go", async (t) =
   void g.gateway
     .handleSlackMessage(inIssue(second, "and what about tomorrow?"), "TTEST")
     .catch(() => {});
-  await until(() => g.unsettled().length === 1, "the second message waits");
+  await until(() => g.waiting().length === 1, "the second message waits");
 
   // Slack delivers it again, later than the gateway remembers a delivery in memory.
   const clock = Date.now;
@@ -901,7 +916,7 @@ test("a message the gateway let go, and one whose turn has ended, are not read a
   assert.deepEqual(after.prompts, []);
 });
 
-test("a message that arrives as the worker stops is left for the next worker to find", async (t) => {
+test("a message that arrives as the worker stops is on record with its event, and the next worker answers it once", async (t) => {
   const slack = slackWorkspace(t);
   const dataDir = sharedDir(t);
   const sent = ts(NOW - 10 * MINUTE);
@@ -922,14 +937,25 @@ test("a message that arrives as the worker stops is left for the next worker to 
   await handling;
   assert.equal(failure, undefined);
 
-  // Nothing was recorded, so the read after the start takes it as a message that never arrived.
+  // The message was received before the handler asked Slack anything: seen, and held with the
+  // event Slack sent.
+  assert.deepEqual(before.seen(), [`DOWNER:${sent}`]);
+  assert.deepEqual(before.unsettled(), [`DOWNER:${sent}`]);
+  const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"), { readOnly: true });
+  const held = db.prepare("SELECT event FROM unsettled_messages").all() as { event: string }[];
+  db.close();
+  assert.equal((JSON.parse(held[0]?.event ?? "null") as { text?: string }).text, "draft the reply");
+
+  // The next worker handles it from that record, and the read of the history that returns it as
+  // well finds it seen.
   const after = gatewayFor(t, { dataDir });
-  assert.deepEqual(after.seen(), []);
-  assert.deepEqual(after.unsettled(), []);
   after.gateway.start();
   await after.catchUp(NOW);
   await after.gateway.settled();
+  await after.catchUp(NOW + 30 * MINUTE);
+  await after.gateway.settled();
   assert.equal(mentioning(after.prompts, "draft the reply"), 1);
+  assert.deepEqual(after.unsettled(), []);
 });
 
 test("a message let go after the worker stopped stays held, and nothing fails on the closed database", async (t) => {

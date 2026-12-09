@@ -20,7 +20,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AgentSessionEvent, PluginContext } from "@-/com.npmjs.paperclipai__plugin-sdk";
 import type { LeonPluginConfig } from "#config";
 import { API, config, OWNER } from "#fixtures";
-import { SlackGateway, type SlackGatewayHooks, type SlackGatewayTiming } from "#slack-gateway";
+import {
+  joinTurns,
+  SlackGateway,
+  type SlackGatewayHooks,
+  type SlackGatewayTiming,
+  type SlackTurnRequest,
+} from "#slack-gateway";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -681,6 +687,40 @@ test("2b: nor when the worker was killed", async (t) => {
   });
 });
 
+test("2c: a worker that is stopped while the list is on its way waits for Slack's answer and clears the record", async (t) => {
+  const w = world(t);
+  w.state.keepPosts = true;
+  const dataDir = sharedDir(t);
+  w.add("DOWNER", { is_im: true });
+  w.add("CISSUE", { name: "leon-702" });
+  const only = worker(t, { dataDir, send: answering(w.runs, () => "Done.") });
+  await only.catchUp(NOW - 4 * HOUR);
+  w.add("CISSUE", { name: "leon-702" }, [
+    { ts: ts(NOW - 3 * HOUR), user: OWNER, text: "cancel the order" },
+  ]);
+  const posting = w.gate(
+    (what, body) =>
+      what === "chat.postMessage" && String(body.text).includes("Slack messages I missed"),
+  );
+  const reading = only.catchUp(NOW);
+  await until(() => posting.waiting() === 1, "the list is on its way to Slack");
+  const record = () =>
+    recorded<{ value: string }>(
+      dataDir,
+      "SELECT value FROM gateway_state WHERE key = 'missed_list'",
+    ).length;
+  assert.equal(record(), 1, "the list is on record before it is posted");
+  // Slack answers a moment after the worker is told to stop.
+  setTimeout(() => posting.open(), 50);
+  await only.gateway.stop();
+  await reading;
+  assert.equal(
+    w.shown("DOWNER").filter((text) => text.includes("Slack messages I missed")).length,
+    1,
+  );
+  assert.equal(record(), 0, "the record is cleared once Slack has answered");
+});
+
 // ── 3. An earlier message whose handling fails again when it is taken up before a newer one ───
 // The README: "Before a new message is taken in, the held ones of its channel that nobody has in
 // hand are taken up first, so an earlier message whose handling failed is not answered after a
@@ -890,4 +930,112 @@ test("5: a missed message on a list in doubt is not listed a second time when th
     timesTheOtherWasListed: 1,
     givenToTheAgent: 0,
   });
+});
+
+// ── 6. Two sources of missed messages with a list each, one of them in doubt ──────────────────
+// The read of the history and the recall of held messages both list what is too old for the
+// owner, and each list that Slack may have taken without saying so is kept to be asked about
+// first. With one record for both, the recall posting its own list asked about, and dropped, the
+// history's list; the read after it, finding no record, posted the history's list again. Here the
+// history's list is in doubt, one held message is too old, and the next read comes after the
+// recall: each message is on exactly one list.
+
+test("6: a list of the history's missed messages in doubt is not posted again after a list of held messages", async (t) => {
+  const w = world(t);
+  w.state.keepPosts = true;
+  w.add("DOWNER", { is_im: true });
+  w.add("CISSUE", { name: "leon-702" });
+  w.add("COTHER", { name: "leon-703" });
+  const dataDir = sharedDir(t);
+  const only = worker(t, { dataDir, send: answering(w.runs, () => "Done.") });
+  await only.catchUp(NOW - 4 * HOUR);
+  w.add("CISSUE", { name: "leon-702" }, [
+    { ts: ts(NOW - 3 * HOUR), user: OWNER, text: "cancel the order" },
+  ]);
+  // Slack takes the history's list without answering, and does not show the DM for a while.
+  let dmDark = false;
+  let lost = 0;
+  w.state.lost = (method, body) => {
+    if (
+      method !== "chat.postMessage" ||
+      !String(body.text).includes("Slack messages I missed") ||
+      lost++ > 0
+    ) {
+      return false;
+    }
+    dmDark = true;
+    return true;
+  };
+  w.state.unreadable = (method, channel) =>
+    method === "conversations.history" && dmDark && channel === "DOWNER";
+  await only.catchUp(NOW);
+  dmDark = false;
+  // A message the last worker received and never gave a turn, too old to act on.
+  const heldAt = ts(NOW - 170 * MINUTE);
+  const db = new DatabaseSync(path.join(dataDir, "slack-gateway.db"));
+  db.prepare(
+    "INSERT INTO unsettled_messages(message_key, seen_at, event, team) VALUES (?, ?, ?, ?)",
+  ).run(
+    `COTHER:${heldAt}`,
+    Math.floor(NOW / 1000),
+    JSON.stringify({
+      type: "message",
+      channel: "COTHER",
+      channel_type: "channel",
+      ts: heldAt,
+      user: OWNER,
+      text: "and tell the hotel",
+    }),
+    "TTEST",
+  );
+  db.close();
+  await only.catchUp(NOW + 30 * MINUTE);
+  await only.catchUp(NOW + 60 * MINUTE);
+  await only.gateway.settled();
+  const lists = w.shown("DOWNER").filter((text) => text.includes("Slack messages I missed"));
+  const listed = (words: string) => lists.filter((text) => text.includes(words)).length;
+  assert.deepEqual(
+    {
+      first: listed("cancel the order"),
+      held: listed("and tell the hotel"),
+      agent: only.sent.length,
+    },
+    { first: 1, held: 1, agent: 0 },
+  );
+});
+
+// ── 7. A joined turn that was put back, joined with an older message ──────────────────────────
+// A request that answers several messages carries the earlier ones (`earlier`). Joined with an
+// older request, as when a message the history read found late waits beside it, the newest
+// request's own earlier messages were replaced by the older request, and were marked done
+// without the agent being given them.
+
+test("7: joining an older request with the newest, which carries earlier messages, keeps every message once, oldest first", () => {
+  const request = (at: string, text: string, earlier?: SlackTurnRequest["earlier"]) =>
+    ({
+      convKey: "CISSUE:main",
+      turnContext: { message_id: at },
+      event: { text },
+      initialFiles: [],
+      autolinearPrefix: "",
+      replyFlat: false,
+      reportRoute: "existing",
+      trackReaction: false,
+      unsettled: [`CISSUE:${at}`],
+      ...(earlier && { earlier }),
+    }) as unknown as SlackTurnRequest;
+  const first = { ts: "100.000001", text: "first", trackReaction: false, interrupted: true };
+  const late = request("150.000001", "late");
+  const newest = request("200.000001", "newest", [first]);
+  const joined = joinTurns([newest, late, request("100.000001", "first")]);
+  assert.deepEqual(
+    joined.earlier?.map((message) => message.ts),
+    ["100.000001", "150.000001"],
+  );
+  assert.equal(joined.earlier?.[0]?.interrupted, true);
+  assert.deepEqual(joined.unsettled?.toSorted(), [
+    "CISSUE:100.000001",
+    "CISSUE:150.000001",
+    "CISSUE:200.000001",
+  ]);
 });

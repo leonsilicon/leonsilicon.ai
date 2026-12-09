@@ -185,7 +185,7 @@ const DEFAULT_TIMING: SlackGatewayTiming = {
 };
 
 /** Everything a Slack turn needs to run, and to deliver its reply after a restart. */
-interface SlackTurnRequest {
+export interface SlackTurnRequest {
   convKey: string;
   turnContext: SlackTurnContext;
   fileReplyThread?: SlackReplyThread;
@@ -215,7 +215,7 @@ interface SlackTurnRequest {
 }
 
 /** A message that waited for a turn and is answered by the turn of a later one. */
-interface EarlierMessage {
+export interface EarlierMessage {
   ts: string;
   text: string;
   trackReaction: boolean;
@@ -269,6 +269,11 @@ interface TurnRow {
    * while it is not on record whether Slack took it. Slack is asked before it is posted again.
    */
   post_began_at: number | null;
+  /**
+   * When the turn's reply began to move to the owner's DM, after Slack refused it in its channel.
+   * A try that finds this asks Slack about each part there before it posts it.
+   */
+  dm_began_at: number | null;
   updated_at: number | null;
 }
 
@@ -281,7 +286,7 @@ const NOTICED_CARD = 4;
 const HOST_PROBE_SESSION_ID = "00000000-0000-4000-8000-000000000000";
 
 const TURN_COLUMNS =
-  "turn_id, conv_key, channel, ts, started_at, status, run_id, payload, attempts, noticed, failure_kind, last_error, redirect_asked, reply, delivered, start_asked_at, post_began_at, updated_at";
+  "turn_id, conv_key, channel, ts, started_at, status, run_id, payload, attempts, noticed, failure_kind, last_error, redirect_asked, reply, delivered, start_asked_at, post_began_at, dm_began_at, updated_at";
 
 /** A failure notice as a turn's row keeps it in `reply` until Slack has taken it. */
 interface OwedNotice {
@@ -508,22 +513,32 @@ function messageText(event: Record<string, unknown>): string {
  * One turn for messages that waited in the same conversation, oldest first: the turn of the
  * newest, which also carries the others' text, files and reactions.
  */
-function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
+export function joinTurns(waited: SlackTurnRequest[]): SlackTurnRequest {
   const ordered = waited.toSorted((a, b) =>
     a.turnContext.message_id.localeCompare(b.turnContext.message_id, "en", { numeric: true }),
   );
   const newest = ordered.at(-1);
   if (!newest) throw new Error("joinTurns needs at least one turn");
   if (ordered.length === 1) return newest;
-  const earlier = ordered.slice(0, -1).flatMap((request) => [
-    ...(request.earlier ?? []),
-    {
+  // Every message of every request, the newest's own earlier ones too, each once, oldest first.
+  const all = new Map<string, EarlierMessage>();
+  const add = (message: EarlierMessage): void => {
+    const known = all.get(message.ts);
+    all.set(message.ts, known?.interrupted || !message.interrupted ? (known ?? message) : message);
+  };
+  for (const request of ordered) {
+    for (const message of request.earlier ?? []) add(message);
+    if (request === newest) continue;
+    add({
       ts: request.turnContext.message_id,
       text: messageText(request.event),
       trackReaction: request.trackReaction,
       ...(request.interrupted && { interrupted: true }),
-    },
-  ]);
+    });
+  }
+  const earlier = [...all.values()].toSorted((a, b) =>
+    a.ts.localeCompare(b.ts, "en", { numeric: true }),
+  );
   const joined: SlackTurnRequest = {
     ...newest,
     initialFiles: ordered.flatMap((request) => request.initialFiles),
@@ -760,6 +775,7 @@ export class SlackGateway {
       ["delivered", "INTEGER NOT NULL DEFAULT 0"],
       ["start_asked_at", "INTEGER"],
       ["post_began_at", "INTEGER"],
+      ["dm_began_at", "INTEGER"],
     ] as const) {
       if (!turnColumns.has(name)) {
         this.db.exec(`ALTER TABLE active_turns ADD COLUMN ${name} ${definition}`);
@@ -1634,7 +1650,14 @@ export class SlackGateway {
         `slack-gateway: of ${rows.length} held message(s) nobody was handling: handling ${recalled} again, listing ${oldKeys.length} as too old, leaving ${unrecorded.length} to the read of Slack's history`,
       );
       // Listed once. Until the notice is posted they stay held, and the next recall lists them.
-      if (old.length && (await this.reportMissed(old)) && !this.stopped) this.settle(oldKeys);
+      // A list Slack has is told at once, also by a gateway stopped since: its database is open
+      // for that long, and the next worker would list the same messages again.
+      const told = (keys: string[]): void => {
+        if (!this.dbClosed) this.settle(keys);
+      };
+      if (old.length && (await this.reportMissed(old, "held", told)) && !this.dbClosed) {
+        this.settle(oldKeys);
+      }
     } finally {
       this.recallBusy = false;
     }
@@ -1778,9 +1801,13 @@ export class SlackGateway {
       }
       let unreported = false;
       if (old.length) {
-        if (await this.reportMissed(old)) {
+        const told = (keys: string[]): void => {
+          if (this.dbClosed) return;
+          for (const key of keys) this.firstSighting(key);
+        };
+        if (await this.reportMissed(old, "history", told)) {
           // Listed once: a later read finds them recorded and leaves them alone.
-          for (const message of old) this.firstSighting(`${message.channel}:${message.ts}`);
+          told(old.map((message) => `${message.channel}:${message.ts}`));
         } else {
           unreported = true;
         }
@@ -1836,34 +1863,77 @@ export class SlackGateway {
     return slackAsLeonGuard.prefilter(message.event, message.event).action !== "drop";
   }
 
-  /** Tell the owner which missed messages were too old to act on. False when Slack refused. */
-  private async reportMissed(old: MissedMessage[]): Promise<boolean> {
+  /**
+   * Tell the owner which missed messages were too old to act on. False when Slack refused. Each
+   * source of such messages (`history` and `held`) keeps its own record of the list it is
+   * posting: its text, the messages on it, when the post began and the name it is posted under.
+   * The record is written before the post and cleared once Slack has answered, so a worker that
+   * ends in between leaves it, and whoever finds it asks Slack before posting. `told` is given
+   * the messages of a list that Slack turns out to have, which are not listed again.
+   */
+  private async reportMissed(
+    old: MissedMessage[],
+    source: "history" | "held",
+    told: (keys: string[]) => void,
+  ): Promise<boolean> {
     if (!this.config.slackOwnerUserId) return true;
     const dm = await this.ownerDm();
     if (!dm) return false;
-    const listed = old.slice(-CATCH_UP.maxListed);
-    const text = missedNotice(listed, old.length - listed.length);
+    const stateKey = source === "history" ? "missed_list" : "missed_list_held";
+    const asking =
+      source === "history" ? "the list of missed messages" : "the list of held messages";
+    const keyOf = (message: MissedMessage): string => `${message.channel}:${message.ts}`;
+    const noticeOf = (messages: MissedMessage[]): string => {
+      const shown = messages.slice(-CATCH_UP.maxListed);
+      return missedNotice(shown, messages.length - shown.length);
+    };
+    let rest = old;
     // A list Slack may have taken at an earlier try, without saying so, is asked about before
     // one is posted again: the owner is not sent the same list every half hour.
-    const doubt = this.getState("missed_list");
+    const doubt = this.getState(stateKey);
     if (doubt && typeof doubt.since === "number" && typeof doubt.text === "string") {
       const found = await this.slack.findOwnPost({
         channel: dm,
         since: doubt.since - POST_CLOCK_SECONDS,
         text: doubt.text,
-        as: `missed:${doubt.since}`,
+        as: typeof doubt.as === "string" ? doubt.as : `missed:${doubt.since}`,
       });
-      if (found === undefined && !this.askedInVain("the list of missed messages")) return false;
-      this.unansweredAsks.delete("the list of missed messages");
-      if (this.stopped) return false;
-      this.setState("missed_list", null);
-      if (typeof found === "string" && doubt.text === text) return true;
+      if (found === undefined && !this.askedInVain(asking)) return false;
+      this.unansweredAsks.delete(asking);
+      if (this.stopped || this.dbClosed) return false;
+      if (typeof found === "string") {
+        if (Array.isArray(doubt.keys)) {
+          // The messages on that list are told, and only the others are listed now. They are
+          // told before the record goes: a worker that ends in between asks Slack again.
+          const listed = new Set(doubt.keys.filter((key) => typeof key === "string"));
+          told([...listed]);
+          rest = old.filter((message) => !listed.has(keyOf(message)));
+        } else if (doubt.text === noticeOf(old)) {
+          rest = [];
+        }
+      }
+      this.setState(stateKey, null);
+      if (!rest.length) return true;
     }
     const began = nowSeconds();
-    const posted = await this.post({ channel: dm, text }, `missed:${began}`);
-    if (!posted.error) return true;
-    if (posted.unsure && !this.stopped) this.setState("missed_list", { since: began, text });
-    return false;
+    const as = `${source === "history" ? "missed" : "held"}:${began}`;
+    const text = noticeOf(rest);
+    const keys = rest.map(keyOf);
+    if (this.dbClosed) return false;
+    this.setState(stateKey, { since: began, text, keys, as });
+    // A gateway stopped now keeps its database open until Slack has answered and the answer is
+    // on record: the messages of a list Slack took are told first, and then the record goes.
+    return this.track(
+      (async () => {
+        const posted = await this.post({ channel: dm, text }, as);
+        // Closed all the same, after the grace of a stop: the record stays, and Slack is asked.
+        if (this.dbClosed) return false;
+        if (!posted.error) told(keys);
+        // Kept when the post may have been taken: the next try asks Slack before posting again.
+        if (!posted.error || !posted.unsure) this.setState(stateKey, null);
+        return !posted.error;
+      })(),
+    );
   }
 
   /** Run a turn after the turns already waiting in its conversation. */
@@ -3428,15 +3498,6 @@ export class SlackGateway {
     return true;
   }
 
-  /** Post in Slack, trying again for a short while. Null when posted, else what Slack said. */
-  private async postReliably(params: {
-    channel: string;
-    text: string;
-    thread_ts?: string;
-  }): Promise<string | null> {
-    return (await this.post(params)).error;
-  }
-
   /** Where a turn's reply goes: the request's thread, or the channel for flat replies. */
   private replyThread(request: SlackTurnRequest): string | undefined {
     const { message_id: ts, thread_id: threadTs } = request.turnContext;
@@ -3462,6 +3523,7 @@ export class SlackGateway {
       attempts: 0,
       next_check_at: null,
       post_began_at: null,
+      dm_began_at: null,
     });
     await this.postRecordedReply(turnId, request, runId, finalText, { from: 0, tries: 0 });
   }
@@ -3595,10 +3657,28 @@ export class SlackGateway {
     }
     const turn = request.turnContext;
     const where = turn.is_dm ? "our DM" : `<#${turn.chat_id}>`;
-    const told = await this.tellOwner([
-      `:x: I couldn't post my reply in ${where}: Slack said \`${error}\`. Here it is:`,
-      ...splitSlackMrkdwn(markdownToSlack(reply.trim())),
-    ]);
+    if (this.dbClosed) return;
+    // On record before the first post to the DM: a worker that ends in between leaves it, and
+    // the next one asks Slack about each part before it posts it.
+    const began = this.getTurn(turnId)?.dm_began_at ?? null;
+    if (began === null) this.setTurn(turnId, { dm_began_at: nowSeconds() });
+    const outcome = await this.tellOwner(
+      turnId,
+      [
+        `:x: I couldn't post my reply in ${where}: Slack said \`${error}\`. Here it is:`,
+        ...splitSlackMrkdwn(markdownToSlack(reply.trim())),
+      ],
+      began,
+    );
+    if (outcome === "asking") {
+      // Slack could not say whether it has a part there: nothing is posted on top, and the next
+      // try asks again.
+      if (!this.dbClosed) {
+        this.setTurn(turnId, { next_check_at: nowSeconds() + deliveryDelaySeconds(tries) });
+      }
+      return;
+    }
+    const told = outcome === "told";
     const noticed = this.getTurn(turnId)?.noticed ?? 0;
     this.unansweredAsks.delete(turnId);
     if (runId) this.activeTurnsByRun.delete(runId);
@@ -3637,14 +3717,35 @@ export class SlackGateway {
     return dm;
   }
 
-  /** Post in the owner's DM with this bot. False when any part was not posted. */
-  private async tellOwner(texts: string[]): Promise<boolean> {
+  /**
+   * Post a turn's reply in the owner's DM with this bot, part by part, each under a name of its
+   * own that the turn's next try finds again. "failed" when a part was not posted. When `began`
+   * says an earlier try may have posted, Slack is asked about each part first, and "asking"
+   * means it could not say, so nothing was posted.
+   */
+  private async tellOwner(
+    turnId: string,
+    texts: string[],
+    began: number | null,
+  ): Promise<"told" | "failed" | "asking"> {
     const dm = await this.ownerDm();
-    if (!dm) return false;
-    for (const text of texts) {
-      if (await this.postReliably({ channel: dm, text })) return false;
+    if (!dm) return "failed";
+    for (const [part, text] of texts.entries()) {
+      const as = `dm:${turnId}:${part}`;
+      if (began !== null) {
+        const found = await this.slack.findOwnPost({
+          channel: dm,
+          since: began - POST_CLOCK_SECONDS,
+          text,
+          as,
+        });
+        if (found === undefined && !this.askedInVain(turnId)) return "asking";
+        if (found !== undefined) this.unansweredAsks.delete(turnId);
+        if (typeof found === "string") continue;
+      }
+      if ((await this.post({ channel: dm, text }, as)).error) return "failed";
     }
-    return true;
+    return "told";
   }
 
   /**

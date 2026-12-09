@@ -337,6 +337,11 @@ function worker(
     sent,
     seen: keys("seen_messages"),
     unsettled: keys("unsettled_messages"),
+    /** The held messages that have their turn's request kept with them: those that wait for a turn. */
+    waiting: (): string[] =>
+      read<{ message_key: string }>(
+        "SELECT message_key FROM unsettled_messages WHERE request IS NOT NULL ORDER BY message_key",
+      ).map((row) => row.message_key),
     turns: () =>
       read<{
         status: string;
@@ -459,7 +464,7 @@ async function replyThatWaited(t: TestContext, threadStarted: number) {
   void before.gateway
     .handleSlackMessage(inIssue(second, "and what about tomorrow?", root), "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second reply waits");
+  await until(() => before.waiting().length === 1, "the second reply waits");
   assert.deepEqual(before.unsettled(), [`CISSUE:${second}`]);
 
   // The worker ends here without notice, and the next one starts in its place.
@@ -1554,7 +1559,7 @@ test("a waiting message whose turn failed to start is started by the worker's ne
   void before.gateway
     .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second message waits");
+  await until(() => before.waiting().length === 1, "the second message waits");
   await before.gateway.stop();
 
   const after = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Not yet.") });
@@ -1601,7 +1606,7 @@ test("messages of the owner and of someone else that waited each get their turn 
   void before.gateway
     .handleSlackMessage({ ...inIssue(third, "is it ready?"), user: "UFRIEND1" }, "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 2, "two messages wait");
+  await until(() => before.waiting().length === 2, "two messages wait");
 
   let runs = 0;
   const after = worker(t, {
@@ -1635,7 +1640,7 @@ test("a message that waited for a turn for more than two hours is listed for the
   void before.gateway
     .handleSlackMessage(inIssue(second, "cancel the order"), "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second message waits");
+  await until(() => before.waiting().length === 1, "the second message waits");
 
   // The next worker starts three hours later.
   const after = worker(t, { dataDir, send: answers(w.runs, RUN.two, "Done.") });
@@ -1872,7 +1877,7 @@ test("a waiting message whose turn failed to start is started again soon", async
   void only.gateway
     .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
     .catch(() => {});
-  await until(() => only.unsettled().length === 1, "the second message waits");
+  await until(() => only.waiting().length === 1, "the second message waits");
   const internals = only.gateway as unknown as {
     executePaperclipTurn(...args: unknown[]): Promise<void>;
   };
@@ -2007,7 +2012,7 @@ test("a held message that outlived its limit is a problem, and a worker that sta
   void before.gateway
     .handleSlackMessage({ ...inIssue(second, "is it ready?"), user: "UFRIEND1" }, "TTEST")
     .catch(() => {});
-  await until(() => before.unsettled().length === 1, "the second message waits");
+  await until(() => before.waiting().length === 1, "the second message waits");
 
   // A message that waits for the turns ahead of it may do so for six hours.
   rewrite(dataDir, "UPDATE unsettled_messages SET seen_at = ?", secondsAgo(6 * 60 + 5));
