@@ -5,7 +5,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout } from "node:timers/promises";
 import type { CloudflareConfig, ConfigContext, WorkerConfig } from "cf/config";
 import { listenLocal, offlineFetch } from "#fake-http";
-import { WORKERD_SERVER_OPTIONS, type WorkerdServerOptions } from "#workerd-server";
+import {
+  WORKERD_LISTENING,
+  WORKERD_SERVER_OPTIONS,
+  type WorkerdServerOptions,
+} from "#workerd-server";
 
 const workspace = fileURLToPath(new URL("../../../../../", import.meta.url));
 const testState = resolve(workspace, ".cloudflare", "beeper-tests");
@@ -76,12 +80,28 @@ export async function reserveInspector(worker: Pick<WorkerConfig, "name">) {
   return { port: Number(port), url: new URL(`/${worker.name}`, probe.origin) };
 }
 
+/** A loopback origin whose port was free a moment ago. Nothing holds it afterwards. */
+async function freeLocalOrigin(): Promise<string> {
+  const probe = await listenLocal(() => new Response(null, { status: 204 }));
+  await probe.close();
+  return probe.origin;
+}
+
+const portTaken = /Port \d+ is already in use|EADDRINUSE/;
+const startAttempts = 4;
+
 /**
  * Runs Workers locally in workerd through the Cloudflare Vite plugin, as `cf dev` does, with no live
  * credentials. Each start is a process of its own (`workerd-server.ts`) with a private home and dev
  * registry, so two harnesses running Workers of the same name never reach each other.
  */
-export async function createWorkerdHarness(): Promise<WorkerdHarness> {
+export async function createWorkerdHarness(
+  harnessOptions: {
+    /** A loopback origin whose port is free. Tests of the harness itself pass one that is not. */
+    freeOrigin?: () => Promise<string>;
+  } = {},
+): Promise<WorkerdHarness> {
+  const freeOrigin = harnessOptions.freeOrigin ?? freeLocalOrigin;
   await mkdir(testState, { recursive: true });
   const state = await mkdtemp(resolve(testState, "workerd-"));
   let running: WorkerdInstance | null = null;
@@ -99,11 +119,9 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
       if (closed || running || starting || !workers.length)
         throw new Error("workerd harness is busy or closed");
       starting = true;
-      try {
-        const probe = await listenLocal(() => new Response(null, { status: 204 }));
-        const origin = probe.origin;
+      const launch = async (): Promise<WorkerdInstance> => {
+        const origin = await freeOrigin();
         const { port } = new URL(origin);
-        await probe.close();
         const options: WorkerdServerOptions = {
           workers: [...workers],
           vars: { ...vars },
@@ -126,8 +144,11 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
           stdio: ["ignore", "pipe", "pipe"],
         });
         let output = "";
+        let listening = false;
         const capture = (chunk: Buffer) => {
-          output = (output + chunk.toString()).slice(-4_096);
+          output += chunk.toString();
+          listening ||= output.includes(WORKERD_LISTENING);
+          output = output.slice(-4_096);
         };
         child.stdout.on("data", capture);
         child.stderr.on("data", capture);
@@ -164,7 +185,8 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
             if (health instanceof Error) throw health;
             if (health) {
               await health.body?.cancel();
-              if (health.ok) return instance;
+              // Until the child holds the port, whatever answers on it is some other server.
+              if (health.ok && listening) return instance;
             }
             await setTimeout(50);
           }
@@ -172,6 +194,23 @@ export async function createWorkerdHarness(): Promise<WorkerdHarness> {
         } catch (error) {
           await instance.stop();
           throw new Error(`workerd failed to start\n${output}`, { cause: error });
+        }
+      };
+      try {
+        // The port was free when it was asked for, and the child takes it only after its build,
+        // seconds later. A test running beside this one can be given it in between. That start is
+        // made again on another port.
+        for (let attempt = 1; ; attempt++) {
+          try {
+            return await launch();
+          } catch (error) {
+            if (
+              attempt >= startAttempts ||
+              !(error instanceof Error) ||
+              !portTaken.test(error.message)
+            )
+              throw error;
+          }
         }
       } finally {
         starting = false;

@@ -7,6 +7,8 @@ import { createBuilder, preview, type InlineConfig } from "vite-plus";
 
 /** The variable the harness passes a server's options in, as JSON. */
 export const WORKERD_SERVER_OPTIONS = "WORKERD_SERVER_OPTIONS";
+/** Printed once the server holds its port: an answer on that port before this line is another server's. */
+export const WORKERD_LISTENING = "workerd-server: listening";
 
 export interface WorkerdServerOptions {
   /** The first serves the port; the others run beside it. */
@@ -84,6 +86,7 @@ export async function serveWorkers(options: WorkerdServerOptions) {
     preview: { host: "127.0.0.1", port: options.port, strictPort: true },
     plugins: [cloudflare(plugin)],
   });
+  console.log(WORKERD_LISTENING);
   for (const signal of ["SIGTERM", "SIGINT"] as const)
     process.once(signal, () => {
       void server.close().finally(() => process.exit(0));
