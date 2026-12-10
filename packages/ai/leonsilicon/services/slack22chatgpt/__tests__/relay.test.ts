@@ -73,66 +73,75 @@ test(
     const attempts: CodexFollowUpRequest[] = [];
     let initialReads = 0;
     let pageReads = 0;
-    const server = await listenLocal((req) =>
-      faults.dispatch(req, async (request) => {
-        const path = new URL(request.url).pathname;
-        const input = await readFakeObject(request);
-        switch (path) {
-          case "/fixture/policy":
-            return Response.json({ allowed: input.roomId === params.roomId, generation: 1 });
-          case "/fixture/receipt":
-            initialReads++;
-            return Response.json(initial.get(String(input.idempotencyKey)) ?? null);
-          case "/fixture/slack-thread": {
-            const thread = input.thread;
-            if (
-              !isRecord(thread) ||
-              thread.channel !== channel.id ||
-              thread.root !== root.ts ||
-              thread.team !== params.team
-            )
-              return new Response(null, { status: 403 });
-            const after = typeof input.after === "string" ? input.after : undefined;
-            const replies =
-              after === undefined
-                ? []
-                : fake.slack.messages
-                    .filter((message) => message.thread_ts === root.ts && message.ts > after)
-                    .reverse()
-                    .map((message) => ({
-                      ts: message.ts,
-                      actor: "UOTHER",
-                      principal: message.metadata === "owner" ? "owner" : "participant",
-                      text: message.text,
-                      files: message.metadata === "file" ? ["https://files.invalid/item"] : [],
-                    }));
-            if (after !== undefined) pageReads++;
-            return Response.json({
-              channel: channel.id,
-              dedicated: true,
-              archived: false,
-              more: false,
-              cursor: replies[0]?.ts ?? after ?? root.ts,
-              replies,
-            });
+    // The worker after the restart gets an address of its own, so each send is counted for the
+    // worker that made it, also one that was under way when its worker was stopped.
+    const sentBy: ("before" | "after")[] = [];
+    const upstream =
+      (worker: "before" | "after"): Parameters<typeof listenLocal>[0] =>
+      (req) =>
+        faults.dispatch(req, async (request) => {
+          const path = new URL(request.url).pathname;
+          const input = await readFakeObject(request);
+          switch (path) {
+            case "/fixture/policy":
+              return Response.json({ allowed: input.roomId === params.roomId, generation: 1 });
+            case "/fixture/receipt":
+              initialReads++;
+              return Response.json(initial.get(String(input.idempotencyKey)) ?? null);
+            case "/fixture/slack-thread": {
+              const thread = input.thread;
+              if (
+                !isRecord(thread) ||
+                thread.channel !== channel.id ||
+                thread.root !== root.ts ||
+                thread.team !== params.team
+              )
+                return new Response(null, { status: 403 });
+              const after = typeof input.after === "string" ? input.after : undefined;
+              const replies =
+                after === undefined
+                  ? []
+                  : fake.slack.messages
+                      .filter((message) => message.thread_ts === root.ts && message.ts > after)
+                      .reverse()
+                      .map((message) => ({
+                        ts: message.ts,
+                        actor: "UOTHER",
+                        principal: message.metadata === "owner" ? "owner" : "participant",
+                        text: message.text,
+                        files: message.metadata === "file" ? ["https://files.invalid/item"] : [],
+                      }));
+              if (after !== undefined) pageReads++;
+              return Response.json({
+                channel: channel.id,
+                dedicated: true,
+                archived: false,
+                more: false,
+                cursor: replies[0]?.ts ?? after ?? root.ts,
+                replies,
+              });
+            }
+            case "/fixture/send": {
+              const call = input as unknown as CodexFollowUpRequest;
+              attempts.push(call);
+              sentBy.push(worker);
+              const stored = effects.get(call.idempotencyKey);
+              const result = stored ?? receipt(call, `$follow-${effects.size + 1}`);
+              effects.set(call.idempotencyKey, result);
+              return Response.json({ ok: true, value: result });
+            }
+            default:
+              return new Response(null, { status: 404 });
           }
-          case "/fixture/send": {
-            const call = input as unknown as CodexFollowUpRequest;
-            attempts.push(call);
-            const stored = effects.get(call.idempotencyKey);
-            const result = stored ?? receipt(call, `$follow-${effects.size + 1}`);
-            effects.set(call.idempotencyKey, result);
-            return Response.json({ ok: true, value: result });
-          }
-          default:
-            return new Response(null, { status: 404 });
-        }
-      }),
-    );
+        });
+    const server = await listenLocal(upstream("before"));
+    const afterRestart = await listenLocal(upstream("after"));
     t.after(() => server.close());
+    t.after(() => afterRestart.close());
     const harness = await createWorkerdHarness();
     t.after(() => harness.close());
-    const start = () => harness.start({ workers: [config], vars: { UPSTREAM: server.origin } });
+    const start = (origin = server.origin) =>
+      harness.start({ workers: [config], vars: { UPSTREAM: origin } });
     const first = await start();
     const awaiting = await read(first, "/reserve", params);
     assert.ok(isRecord(awaiting) && awaiting.ok && isRecord(awaiting.value));
@@ -156,9 +165,17 @@ test(
     const dispatch = formatCodexDispatch("fix it", params);
     assert.equal(dispatch.text, `fix it\n\n${codexHandoffBlock(params)}`);
     initial.set(params.idempotencyKey, receipt(params, "$initial"));
-    faults.inject((req) => new URL(req.url).pathname === "/fixture/send", dropReply, {
-      phase: "after",
-    });
+    // Every answer to a send is lost while this worker lives. Its alarm and the advance below race:
+    // when the send goes out before the clock moves, the retry is due at once and the same worker
+    // sends a second time. With one lost answer only, that second send could deliver the reply
+    // here, and nothing would be left to retry after the restart.
+    let receiptsLost = true;
+    faults.inject(
+      (req) => receiptsLost && new URL(req.url).pathname === "/fixture/send",
+      dropReply,
+      { phase: "after", times: 1_000 },
+    );
+    const firstKey = "ac6f6c3b-050f-5a7b-b6e8-64e2a8fedde4";
     const restarted = await start();
     await read(restarted, "/advance", 31_000);
     await eventually(async () => {
@@ -173,22 +190,32 @@ test(
         typeof state.alarm === "number"
       );
     });
-    assert.equal(attempts.length, 1);
-    assert.equal(attempts[0]?.idempotencyKey, "ac6f6c3b-050f-5a7b-b6e8-64e2a8fedde4");
+    assert.ok([1, 2].includes(attempts.length));
+    assert.ok(attempts.every((attempt) => attempt.idempotencyKey === firstKey));
     const ready = await read(restarted, "/reserve", params);
     assert.ok(isRecord(ready) && ready.ok && isRecord(ready.value));
     assert.equal(ready.value.routeId, awaiting.value.routeId);
     assert.equal(ready.value.state, "ready");
     await restarted.stop();
+    receiptsLost = false;
 
-    const final = await start();
+    const final = await start(afterRestart.origin);
     await read(final, "/wake", { eventId: "EvEarly", thread: params, ts: earliest.ts });
     await read(final, "/wake", { eventId: "EvLater", thread: params, ts: next.ts });
     await read(final, "/advance", 31_000);
     await eventually(() => effects.size === 2);
-    assert.equal(attempts.length, 3);
-    const [send, retry, second] = attempts;
+    // The worker before the restart sent the first reply once or twice and got no answer. The
+    // worker after it sends it once more, as the very same request, and then the second reply once.
+    const [send] = attempts;
+    const before = attempts.filter((_, index) => sentBy[index] === "before");
+    const after = attempts.filter((_, index) => sentBy[index] === "after");
+    assert.ok([1, 2].includes(before.length));
+    for (const attempt of before) assert.deepEqual(attempt, send);
+    assert.equal(after.length, 2);
+    const [retry, second] = after;
     assert.deepEqual(retry, send);
+    assert.notEqual(second?.idempotencyKey, firstKey);
+    assert.deepEqual([...effects.keys()], [firstKey, second?.idempotencyKey]);
     assert.match(
       send?.text ?? "",
       new RegExp(
