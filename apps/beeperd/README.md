@@ -76,6 +76,14 @@ The build needs Go and a C compiler that links against musl (SQLite is C): `x86_
 
 A new binary goes on the host only as part of Leon's Beeper rollout ([runbook](SERVERLESS-RUNBOOK.md)).
 
+Once so far outside it: on 2026-12-10 Leon had the host's daemon rebuilt from `c8a2478`, so that it runs this repository's current code. Nothing of the rollout was started by that: there is no writer fence, and the three Beeper Workers are still held. Three things on the host differ from a fresh install since then:
+
+- The host's Grok box was set up under earlier names and was left where it is. The keeper's settings file names it with `GROK_BOX_HOME`, `GROK_BOX_MIRROR`, `GROK_BOX_SOURCE_PATH` and `GROK_BOX_SOURCE` ([the Grok box](../grok-box-browser/README.md#the-grok-box)). Moving the box's home and making the `grok-box-source` checkout are still to do; remove the four settings then, not before.
+- The Grok relay's settings file holds `SLACK_PAPERCLIP_USER_ID` beside the same key under its earlier name, and `slack22grokbot/state/paperclip-sent.json` began as a copy of the earlier file. The earlier ones are unused and can go.
+- The unit still passes the home under its earlier variable name, which the daemon no longer reads: `PAPERCLIP_HOME` defaults to `/paperclip`, which is the same place.
+
+The binaries and settings from before are in `/paperclip/beeperd/backup-20261210-rebuild`.
+
 1. Copy `dist/beeperd.tgz` into the container's `/paperclip/beeperd/releases/` and compare the sha256.
 2. In the container, as `node`:
 
