@@ -538,29 +538,6 @@ function watchForSpin(gateway: SlackGateway) {
   return seen;
 }
 
-const listOfRunsFails = (w: World) => {
-  w.state.apiDown = (what) => (what.startsWith("GET /api/companies/") ? 503 : 0);
-};
-
-/**
- * Paperclip retries a run that has failed: a new run made of the failed run's stored context,
- * which holds the newest message folded into it, with a wake reason of the retry's own. It waits
- * to be tried, and has no time of a start.
- */
-function retryOf(w: World, failed: string, retry: string, dueInMs = 60_000): FakeRun {
-  const earlier = w.runs.get(failed);
-  assert.ok(earlier, `no run ${failed}`);
-  return w.add({
-    id: retry,
-    status: "scheduled_retry",
-    taskKey: earlier.taskKey,
-    retryOfRunId: failed,
-    wakeReason: "retry_failed_run",
-    prompt: earlier.prompt,
-    scheduledRetryAt: new Date(Date.now() + dueInMs).toISOString(),
-  });
-}
-
 /** Paperclip takes a run that waited up to work: it notes the start, and the run reads its message. */
 function takeUp(w: World, id: string): FakeRun {
   const run = w.runs.get(id);
@@ -577,10 +554,6 @@ function takeUp(w: World, id: string): FakeRun {
 const MISSED_NOTICE =
   ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
-/** How many runs acted on the newer message: were taken up with it in their context. */
-const actedOnTheNewer = (w: World) =>
-  [...w.runs.values()].filter((run) => run.read?.includes(NEWER)).length;
-
 /** Paperclip's API as the gateway asks it, so a test can hold an answer back or act before one. */
 interface GatewayApi {
   getRun: (id: string) => Promise<unknown>;
@@ -592,8 +565,6 @@ const apiOf = (h: ReturnType<typeof worker>): GatewayApi =>
 const DB_ERROR = 'Failed query: insert into "agent_wakeup_requests" ("id") values ($1)';
 const ANSWER = "The draft went to the whole team.";
 const TO_THE_NEWER = "I have not sent it.";
-const MAY_HAVE_ACTED = "It may have done some of the work";
-
 /** How many runs acted on the older message: were taken up with it in their context. */
 const actedOnTheOlder = (w: World) =>
   [...w.runs.values()].filter((run) => run.read?.includes(OLDER)).length;

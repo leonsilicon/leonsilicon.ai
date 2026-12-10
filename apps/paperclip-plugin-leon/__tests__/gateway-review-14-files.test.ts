@@ -35,8 +35,6 @@ const CONV_KEY = "CISSUE:top";
 const TASK_KEY = `plugin:${PLUGIN_ID}:session:slack:${CONV_KEY}`;
 
 const idOf = (n: number): string => `22222222-2222-4222-8222-${String(n).padStart(12, "0")}`;
-const RETRY = idOf(901);
-
 /** Slack timestamps of now, in the order of `n`: a held message this recent is still acted on. */
 const BASE_SECONDS = Math.floor(Date.now() / 1000) - 5;
 const at = (n: number): string => `${BASE_SECONDS}.${String(n).padStart(6, "0")}`;
@@ -504,25 +502,8 @@ async function until(holds: () => boolean, what: string, steps = 2_000): Promise
   assert.ok(holds(), `never happened: ${what}`);
 }
 
-const statuses = (h: ReturnType<typeof worker>) => h.turns().map((turn) => turn.status);
-
 const OLDER = "email the draft to the whole team";
 const NEWER = "stop, do not send it yet";
-const NEWEST = "send it to Ana only";
-const ASIDE = "is the plan ready?";
-
-/** Which of the messages each prompt gave the agent, in the order the prompts were sent. */
-const given = (w: World) =>
-  w.sends.map(({ prompt }) =>
-    [
-      prompt.includes(OLDER) ? "older" : "",
-      prompt.includes(NEWER) ? "newer" : "",
-      prompt.includes(NEWEST) ? "newest" : "",
-      prompt.includes(ASIDE) ? "aside" : "",
-    ]
-      .filter(Boolean)
-      .join("+"),
-  );
 
 /**
  * Counts how often a conversation's queue asks for its next turn without anything else getting
@@ -634,7 +615,7 @@ async function aJoinedTurn(t: TestContext, newerHadATurn: boolean) {
 
 for (const newerHadATurn of [false, true]) {
   test(`J1${newerHadATurn ? "b" : "a"}: a turn that answers two messages gives the agent each picture once, not the older one again as an earlier message's${newerHadATurn ? " (the newer message had a turn of its own)" : ""}`, async (t) => {
-    const { prompt, w } = await aJoinedTurn(t, newerHadATurn);
+    const { prompt } = await aJoinedTurn(t, newerHadATurn);
     assert.deepEqual(picturesGiven(prompt), { "the first picture": 1, "the second picture": 1 });
   });
 }
