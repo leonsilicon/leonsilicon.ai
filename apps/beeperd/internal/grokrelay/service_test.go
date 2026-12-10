@@ -534,7 +534,7 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 		defer running.Stop()
 
 		mustCall(t, running, "grok_bot_send", task(map[string]any{"bot": "Task Bot", "text": "export the report", "wait_seconds": 0.0}))
-		setup := setupCommand(release{commit: boxCommit, up: sha("up.sh"), broker: sha("broker.mjs")}, "tok", "")
+		setup := setupCommand(defaultPlace, release{commit: boxCommit, up: sha("up.sh"), broker: sha("broker.mjs")}, "tok", "")
 		mustEqual(t, h.sends()[0]["text"], any(upkeepBlock(setup)+"\n\nexport the report\n\n"+taskBlock))
 
 		// Older Paperclip workers write requestedAt. The relay still sends the setup to the parent
@@ -553,7 +553,7 @@ func TestWhileTheBoxIsDownTheServicePutsTheSetupBeforeATaskAndRepairsOnRequest(t
 			t.Fatalf("got %d sends, want the task send and the standalone repair send", len(sends))
 		}
 		mustEqual(t, sends[1]["room_id"], any("!parent:beeper.local"))
-		mustEqual(t, sends[1]["text"], any(repairMessage(setup)))
+		mustEqual(t, sends[1]["text"], any(repairMessage(boxHome, setup)))
 		mustMatch(t, sends[1]["idempotency_key"].(string), `^direct-`)
 		var status map[string]any
 		data, err := os.ReadFile(filepath.Join(shared, "repair-status.json"))

@@ -86,10 +86,10 @@ func TestTheRelaysTextIsByteIdenticalToTheTypeScriptRelays(t *testing.T) {
 	}
 
 	pinned := release{commit: golden.Box.Release.Commit, up: golden.Box.Release.Up, broker: golden.Box.Release.Broker}
-	mustEqual(t, setupCommand(pinned, "tok-123", ""), golden.Box.Setup, "setup")
-	mustEqual(t, setupCommand(pinned, "tok-123", "tskey-auth-abc"), golden.Box.SetupWithKey, "setup with a join key")
+	mustEqual(t, setupCommand(defaultPlace, pinned, "tok-123", ""), golden.Box.Setup, "setup")
+	mustEqual(t, setupCommand(defaultPlace, pinned, "tok-123", "tskey-auth-abc"), golden.Box.SetupWithKey, "setup with a join key")
 	mustEqual(t, upkeepBlock(golden.Box.Setup), golden.Box.Upkeep, "upkeep block")
-	mustEqual(t, repairMessage(golden.Box.SetupWithKey), golden.Box.Repair, "repair message")
+	mustEqual(t, repairMessage(boxHome, golden.Box.SetupWithKey), golden.Box.Repair, "repair message")
 
 	var state budgetState
 	for i := range int64(hourlyBudget) {

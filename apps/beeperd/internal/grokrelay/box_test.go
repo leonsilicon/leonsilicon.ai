@@ -98,6 +98,7 @@ func newBoxWorld(t *testing.T) *boxWorld {
 			oauthID:     "cid",
 			oauthSecret: "csecret",
 			sourceDir:   "/paperclip/grok-box-source",
+			place:       defaultPlace,
 			shared:      filepath.Join(home, "shared"),
 		},
 	}
@@ -231,7 +232,7 @@ func mustContain(t *testing.T, text, part string) {
 
 func TestTheSetupPinsTheSourceCommitAndChecksumsWithAJoinKeyOnlyWhenNeeded(t *testing.T) {
 	pinned := release{commit: boxCommit, up: sha("up"), broker: sha("broker")}
-	plainSetup := setupCommand(pinned, "tok", "")
+	plainSetup := setupCommand(defaultPlace, pinned, "tok", "")
 	mustMatch(t, plainSetup, `^bash -euo pipefail <<'SETUP'\n`)
 	mustContain(t, plainSetup, "/leonsilicon/leonsilicon.ai/"+boxCommit+"/apps/grok-box-browser/box")
 	mustContain(t, plainSetup, sha("up")+" "+sha("broker")+" | sha256sum -c -")
@@ -239,7 +240,7 @@ func TestTheSetupPinsTheSourceCommitAndChecksumsWithAJoinKeyOnlyWhenNeeded(t *te
 	if strings.Contains(plainSetup, "tailscale-authkey") {
 		t.Error("a setup with no join key writes one")
 	}
-	mustContain(t, setupCommand(pinned, "tok", "tskey-1"), "printf %s 'tskey-1' > ../tailscale-authkey")
+	mustContain(t, setupCommand(defaultPlace, pinned, "tok", "tskey-1"), "printf %s 'tskey-1' > ../tailscale-authkey")
 }
 
 func TestSettingsComeFromPaperclipsEnvAndNothingHappensWithoutTheToken(t *testing.T) {
@@ -515,6 +516,7 @@ func TestTheBoxSettingsComeFromTheEnvFileWithTheirDefaults(t *testing.T) {
 		oauthID:     "cid",
 		oauthSecret: "csecret",
 		sourceDir:   "/paperclip/grok-box-source",
+		place:       defaultPlace,
 		shared:      "/paperclip/grok-box-browser",
 	}
 	if got := loadBoxSettings(onlyEnvFile); !reflect.DeepEqual(got, want) {
@@ -530,10 +532,114 @@ func TestTheBoxSettingsComeFromTheEnvFileWithTheirDefaults(t *testing.T) {
 		tailscale: "/paperclip/orca-device/tailscale/bin/tailscale",
 		socket:    "/paperclip/orca-device/tailscale/tailscaled.sock",
 		sourceDir: "/paperclip/grok-box-source",
+		place:     defaultPlace,
 		shared:    "/paperclip/grok-box-browser",
 	}
 	if got := loadBoxSettings(onlyEnvFile); !reflect.DeepEqual(got, want) {
 		t.Errorf("default settings = %+v, want %+v", got, want)
+	}
+}
+
+func TestABoxSetUpUnderOtherNamesIsKeptWhereItIs(t *testing.T) {
+	// The settings name the box's home, its mirror, the path of the box files and the checkout.
+	home := t.TempDir()
+	envFile := filepath.Join(home, "env")
+	source := filepath.Join(home, "earlier-source")
+	onlyEnvFile := func(key string) string {
+		if key == "GROK_BOX_ENV_FILE" {
+			return envFile
+		}
+		return ""
+	}
+	write := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(envFile, []byte("GROK_BOX_BROWSER_TOKEN=tok\n"+strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("GROK_BOX_HOME=/workspace/earlier-browsers", "GROK_BOX_MIRROR=https://raw.githubusercontent.com/someone/earlier-mirror",
+		"GROK_BOX_SOURCE_PATH=box_browser/box", "GROK_BOX_SOURCE="+source)
+	settings := loadBoxSettings(onlyEnvFile)
+	if settings == nil {
+		t.Fatal("no settings")
+	}
+	mustEqual(t, settings.place, boxPlace{home: "/workspace/earlier-browsers", mirror: "https://raw.githubusercontent.com/someone/earlier-mirror", path: "box_browser/box"})
+	mustEqual(t, settings.sourceDir, source)
+
+	// The keeper reads the installed release from that checkout and path. A box that runs it is sent
+	// nothing.
+	installed := "export const VERSION = \"1.9.2\";\njson(response, 200, { ok: true, build: BUILD });\n"
+	box := filepath.Join(source, "box_browser", "box")
+	if err := os.MkdirAll(box, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"up.sh": "up", "broker.mjs": installed} {
+		if err := os.WriteFile(filepath.Join(box, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := sha256.Sum256([]byte(installed))
+	running := hex.EncodeToString(sum[:])[:12]
+	w := newBoxWorld(t)
+	ctx := context.Background()
+	var sent []string
+	send := func(_ context.Context, bot, text string) error {
+		sent = append(sent, bot+": "+text)
+		return nil
+	}
+	tick := func() {
+		t.Helper()
+		if err := w.keeper.tick(ctx, send); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.set(func() {
+		w.settings.place, w.settings.sourceDir = settings.place, settings.sourceDir
+		w.healthy, w.build = true, running
+	})
+	tick()
+	mustEqual(t, len(sent), 0)
+	mustEqual(t, w.logs.has("grok_box_upkeep_error"), false)
+
+	// A box that runs another broker is sent the setup for its own home, from its own mirror: the
+	// default place is named nowhere in it, so no second box is set up beside the first.
+	w.set(func() { w.build = "000000000000" })
+	w.advance(11 * time.Minute)
+	tick()
+	mustEqual(t, len(sent), 1)
+	mustContain(t, sent[0], "It updates my browser service in /workspace/earlier-browsers to its current version.")
+	mustContain(t, sent[0], "\nexport GBB_HOME=/workspace/earlier-browsers\nmkdir -p /workspace/earlier-browsers/box && cd /workspace/earlier-browsers/box\n"+
+		"base=https://raw.githubusercontent.com/someone/earlier-mirror/"+boxCommit+"/box_browser/box\n")
+	mustContain(t, sent[0], sha("up")+" "+hex.EncodeToString(sum[:])+" | sha256sum -c -\n")
+	mustContain(t, repairMessage(settings.place.home, "x"), "It restarts my browser service in /workspace/earlier-browsers.")
+	for _, name := range []string{boxHome, boxMirror, boxPath} {
+		if strings.Contains(sent[0], name) {
+			t.Errorf("the setup names %s", name)
+		}
+	}
+
+	// A place that could not stand in a command a bot runs leaves no settings at all.
+	for _, line := range []string{
+		"GROK_BOX_HOME=/workspace/a b",
+		"GROK_BOX_HOME=/workspace/$(id)",
+		"GROK_BOX_HOME=/workspace/a;id",
+		"GROK_BOX_HOME=workspace/relative",
+		"GROK_BOX_HOME=/workspace/../etc",
+		"GROK_BOX_MIRROR=http://example.com/mirror",
+		"GROK_BOX_MIRROR=https://example.com/mirror;id",
+		"GROK_BOX_MIRROR=https://example.com/a/../b",
+		"GROK_BOX_SOURCE_PATH=/absolute/box",
+		"GROK_BOX_SOURCE_PATH=box/../..",
+		"GROK_BOX_SOURCE_PATH=box;id",
+	} {
+		write(line)
+		if loadBoxSettings(onlyEnvFile) != nil {
+			t.Errorf("%s: there are settings", line)
+		}
+	}
+	write()
+	if got := loadBoxSettings(onlyEnvFile); got == nil || got.place != defaultPlace {
+		t.Errorf("with none of them set: %+v", got)
 	}
 }
 

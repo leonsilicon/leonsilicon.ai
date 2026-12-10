@@ -60,7 +60,9 @@ const (
 	// commandTimeout bounds one git or tailscale command, and one call to the Tailscale API.
 	commandTimeout = 20 * time.Second
 	commandOutput  = 4 << 20
-	boxMirror      = "https://raw.githubusercontent.com/leonsilicon/leonsilicon.ai"
+	// boxHome, boxMirror and boxPath are the box's place unless the settings name another one.
+	boxHome   = "/workspace/paperclip-browsers"
+	boxMirror = "https://raw.githubusercontent.com/leonsilicon/leonsilicon.ai"
 	// boxPath is where the box files are, in this repository and in the box source checkout.
 	boxPath       = "apps/grok-box-browser/box"
 	repairBot     = "Grok Bot"
@@ -75,7 +77,31 @@ var (
 	healthyStatus = regexp.MustCompile(`^HTTP/1\.[01] 200`)
 	healthBuild   = regexp.MustCompile(`"build":"([0-9a-f]{12})"`)
 	fullCommit    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// plainPath and plainURL are what may stand in the setup a bot runs: nothing a shell reads.
+	plainPath = regexp.MustCompile(`^/?[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)
+	plainURL  = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)
 )
+
+// boxPlace is where the box's files are: the home in the cloud computer that up.sh and the broker
+// keep everything in, the mirror that serves the box source by commit, and the path of the box files
+// in that source. A host whose box was set up under other names says so in its settings, so that a
+// new daemon keeps the box it finds instead of setting up a second one beside it.
+type boxPlace struct {
+	home   string
+	mirror string
+	path   string
+}
+
+var defaultPlace = boxPlace{home: boxHome, mirror: boxMirror, path: boxPath}
+
+// plain reports whether the place can stand in the setup as it is. Its three parts are put into a
+// command that a bot runs, so the home is an absolute path, the path a relative one, and none of them
+// holds anything a shell reads.
+func (p boxPlace) plain() bool {
+	return strings.HasPrefix(p.home, "/") && plainPath.MatchString(p.home) &&
+		plainURL.MatchString(p.mirror) &&
+		!strings.HasPrefix(p.path, "/") && plainPath.MatchString(p.path)
+}
 
 type boxSettings struct {
 	token string
@@ -88,12 +114,16 @@ type boxSettings struct {
 	oauthSecret string
 	// sourceDir is the sparse checkout of this repository whose box files the setup pins.
 	sourceDir string
+	// place is where the box keeps its files and where the setup downloads them from.
+	place boxPlace
 	// shared is where the plugin and the keeper leave each other the repair request and status.
 	shared string
 }
 
 // loadBoxSettings reads the settings from $GROK_BOX_ENV_FILE, else $PAPERCLIP_HOME/.env (the plugin
 // reads the same keys), or returns nil when they are unset. getenv is the daemon's environment.
+// GROK_BOX_HOME, GROK_BOX_MIRROR, GROK_BOX_SOURCE_PATH and GROK_BOX_SOURCE name a box that was set up
+// somewhere else than the defaults; with one of the first three not plain, there are no settings.
 func loadBoxSettings(getenv func(string) string) *boxSettings {
 	paperclipHome := getenv("PAPERCLIP_HOME")
 	if paperclipHome == "" {
@@ -122,6 +152,14 @@ func loadBoxSettings(getenv func(string) string) *boxSettings {
 	if port == "" {
 		port = "9400"
 	}
+	place := boxPlace{
+		home:   setting("GROK_BOX_HOME", boxHome),
+		mirror: setting("GROK_BOX_MIRROR", boxMirror),
+		path:   setting("GROK_BOX_SOURCE_PATH", boxPath),
+	}
+	if !place.plain() {
+		return nil
+	}
 	return &boxSettings{
 		token:       token,
 		host:        setting("GROK_BOX_BROWSER_HOST", "grok-box"),
@@ -130,7 +168,8 @@ func loadBoxSettings(getenv func(string) string) *boxSettings {
 		socket:      setting("GROK_BOX_TAILSCALE_SOCKET", filepath.Join(paperclipHome, "orca-device/tailscale/tailscaled.sock")),
 		oauthID:     setting("GROK_BOX_TS_OAUTH_CLIENT_ID", ""),
 		oauthSecret: setting("GROK_BOX_TS_OAUTH_CLIENT_SECRET", ""),
-		sourceDir:   filepath.Join(paperclipHome, "grok-box-source"),
+		sourceDir:   setting("GROK_BOX_SOURCE", filepath.Join(paperclipHome, "grok-box-source")),
+		place:       place,
 		shared:      filepath.Join(paperclipHome, "grok-box-browser"),
 	}
 }
@@ -147,16 +186,16 @@ type release struct {
 // setupCommand is the setup a bot runs in its terminal: download the pinned box files, check them,
 // run up.sh. GBB_HOME names the box's home for up.sh and the broker. joinKey is empty unless the box
 // has to join the tailnet again.
-func setupCommand(pinned release, token, joinKey string) string {
+func setupCommand(place boxPlace, pinned release, token, joinKey string) string {
 	key := ""
 	if joinKey != "" {
 		key = "; printf %s '" + joinKey + "' > ../tailscale-authkey"
 	}
 	return strings.Join([]string{
 		"bash -euo pipefail <<'SETUP'",
-		"export GBB_HOME=/workspace/paperclip-browsers",
-		"mkdir -p /workspace/paperclip-browsers/box && cd /workspace/paperclip-browsers/box",
-		"base=" + boxMirror + "/" + pinned.commit + "/" + boxPath,
+		"export GBB_HOME=" + place.home,
+		"mkdir -p " + place.home + "/box && cd " + place.home + "/box",
+		"base=" + place.mirror + "/" + pinned.commit + "/" + place.path,
 		`curl -fsSLO "$base/up.sh"; curl -fsSLO "$base/broker.mjs"`,
 		`printf '%s  up.sh\n%s  broker.mjs\n' ` + pinned.up + " " + pinned.broker + " | sha256sum -c -",
 		"umask 077; printf %s '" + token + "' > ../token" + key,
@@ -166,9 +205,9 @@ func setupCommand(pinned release, token, joinKey string) string {
 }
 
 // upgradeMessage is the parent bot's message when the box runs another broker than the installed one.
-func upgradeMessage(command string) string {
+func upgradeMessage(home, command string) string {
 	return strings.Join([]string{
-		"Run this in your own cloud computer's terminal and reply with only its last five lines. It updates my browser service in /workspace/paperclip-browsers to its current version. Don't print the token or key files.",
+		"Run this in your own cloud computer's terminal and reply with only its last five lines. It updates my browser service in " + home + " to its current version. Don't print the token or key files.",
 		"```bash",
 		command,
 		"```",
@@ -186,9 +225,9 @@ func upkeepBlock(command string) string {
 }
 
 // repairMessage is the parent bot's message when only the repair is needed.
-func repairMessage(command string) string {
+func repairMessage(home, command string) string {
 	return strings.Join([]string{
-		"Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in /workspace/paperclip-browsers. Don't print the token or key files.",
+		"Run this in your own cloud computer's terminal and reply with only its last five lines. It restarts my browser service in " + home + ". Don't print the token or key files.",
 		"```bash",
 		command,
 		"```",
@@ -376,7 +415,7 @@ func installedRelease(ctx context.Context, settings *boxSettings, deps boxDeps) 
 		name string
 		sum  *string
 	}{{"up.sh", &pinned.up}, {"broker.mjs", &pinned.broker}} {
-		data, err := deps.readFile(filepath.Join(settings.sourceDir, boxPath, file.name))
+		data, err := deps.readFile(filepath.Join(settings.sourceDir, settings.place.path, file.name))
 		if err != nil {
 			return release{}, err
 		}
@@ -598,7 +637,7 @@ func (k *boxKeeper) command(ctx context.Context, settings *boxSettings) (string,
 			k.log("grok_box_key_error", map[string]any{"message": err.Error()})
 		}
 	}
-	return setupCommand(pinned, settings.token, key), nil
+	return setupCommand(settings.place, pinned, settings.token, key), nil
 }
 
 // upkeep returns the text to put before an outgoing Grok message: empty unless the box needs its
@@ -721,7 +760,7 @@ func (k *boxKeeper) repairOnRequest(ctx context.Context, settings *boxSettings, 
 	}
 	command, err := k.command(ctx, settings)
 	if err == nil {
-		err = send(ctx, repairBot, repairMessage(command))
+		err = send(ctx, repairBot, repairMessage(settings.place.home, command))
 	}
 	k.mu.Lock()
 	if err == nil {
@@ -785,7 +824,7 @@ func (k *boxKeeper) upgrade(ctx context.Context, settings *boxSettings, send fun
 	}
 	command, err := k.command(ctx, settings)
 	if err == nil {
-		err = send(ctx, repairBot, upgradeMessage(command))
+		err = send(ctx, repairBot, upgradeMessage(settings.place.home, command))
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
