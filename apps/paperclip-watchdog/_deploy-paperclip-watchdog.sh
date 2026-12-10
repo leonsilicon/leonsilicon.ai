@@ -34,7 +34,8 @@ done
 c=$PAPERCLIP_CONTAINER
 app=/opt/paperclip-watchdog
 etc=/etc/paperclip-watchdog
-vps() { ssh "${ssh_opts[@]}" "$PAPERCLIP_SSH" "$@"; }
+# Written so that an empty list is no error under `set -u` in the bash that macOS ships (3.2).
+vps() { ssh ${ssh_opts[@]+"${ssh_opts[@]}"} "$PAPERCLIP_SSH" "$@"; }
 
 echo "code → $app"
 for file in watchdog.py backup.py; do
