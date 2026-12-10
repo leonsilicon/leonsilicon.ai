@@ -404,13 +404,12 @@ function given(app: string): Record<string, string> {
   return settings;
 }
 
-test("until slack22linear's deploy is released, a Watcher's case opens in a status the running sync wakes Paperclip for", () => {
-  // The build that runs (2026-12-02) mentions Paperclip in a new issue's channel for Awaiting Start
-  // and for a status under a name Linear no longer has. A case opened in Awaiting Paperclip would
-  // get its channel and wake nobody. Delete this test together with the PAPERCLIP_STATE line in
-  // .env.schema once slack22linear has been deployed.
-  assert.equal(given("feedwaker").PAPERCLIP_STATE, "Awaiting Start");
-  // The names the two Workers behind the same monitor must agree on are untouched by it.
-  assert.equal(given("slack22linear").PAPERCLIP_STATE, undefined);
-  assert.equal(given("autolinear").PAPERCLIP_STATE, undefined);
+test("a Watcher's case opens in a status the sync wakes Paperclip for", () => {
+  // FeedWaker opens the case in PAPERCLIP_STATE, by default Awaiting Paperclip. slack22linear gives
+  // the new issue its channel and mentions Paperclip there only for the statuses in
+  // PING_PAPERCLIP_STATES. From 2026-12-08 to 2026-12-10 the sync that ran was older than the
+  // status's name, and a case opened under it would have woken nobody.
+  const opensIn = given("feedwaker").PAPERCLIP_STATE ?? "Awaiting Paperclip";
+  const wakes = (given("slack22linear").PING_PAPERCLIP_STATES ?? "").split(",");
+  assert.ok(wakes.includes(opensIn), `${opensIn} is not among ${wakes.join(", ")}`);
 });
