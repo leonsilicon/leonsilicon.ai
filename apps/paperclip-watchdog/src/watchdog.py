@@ -141,6 +141,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # such issue was parked there with nobody told. `linearTeam` is the team looked in.
     "parkedStatus": "Awaiting Leon",
     "parkedDays": 7,
+    # How often, in hours, the watchdog leaves the keeper a request to check the Grok box, so an
+    # idle box is checked too (`box_check_next`). 2026-12-10: the box was down for five hours with
+    # nobody using it. 0 turns it off.
+    "boxCheckHours": 3,
     # The machines on the tailnet that are meant to be on at all times, by the name Tailscale
     # shows for each. Set on the server: the repository names none, and none is watched then.
     "watchPeers": [],
@@ -542,9 +546,16 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             continue
         for part, why in sorted((parts or {}).items()):
             if why:
+                # A stuck feed is mended by a restart, but one that ends a look that hangs may have to
+                # kill it, and a post it was making could then go out twice: Leon decides.
+                after = (
+                    " I do not restart it myself: a look that hangs may have to be killed, and a post"
+                    " it was making could then be sent twice."
+                    if FEED_STUCK_CURE in why
+                    else " A restart does not mend that, so I restart nothing for it."
+                )
                 problems[f"service:{name}/{part}"] = (
-                    f"The host daemon `{name}` runs, but its {part} does not work: {why}. A restart"
-                    " does not mend that, so I restart nothing for it."
+                    f"The host daemon `{name}` runs, but its {part} does not work: {why}.{after}"
                 )
 
     disk = obs.get("diskPercent")
@@ -818,9 +829,14 @@ def beeperd_parts(status: Any, now: float, stale: float, expected: list[str]) ->
     work, where no restart mends it, or "" when nothing is wrong with it. One that could not be
     judged is left out, and is then neither broken nor mended.
 
-    A feed is judged by `failed` alone. It looks only when the journal changes or a retry comes due
-    (`apps/beeperd/internal/feeds/feed.go`), so the age of its last look says nothing: in a quiet
-    hour it is an hour old. The issue publisher asks every 10 seconds, so how long ago it last
+    A feed is judged by `failed`, and by its last look against the other feeds'. It looks only when
+    the journal changes or a retry comes due (`apps/beeperd/internal/feeds/feed.go`), so the age of
+    its last look says nothing by itself: in a quiet hour it is an hour old. But every journal
+    change wakes every feed (`Subscribe` in `internal/journal`), so the feeds look together, and one
+    whose last look is `FEED_STUCK` behind the newest of the others' missed a change it was woken
+    for: it is inside one look that does not end, posts nothing, and `failed` stays false. In a
+    quiet hour they all fall behind together, so the verdict needs no window of its own, and it
+    holds until the stuck feed looks again. The issue publisher asks every 10 seconds, so how long ago it last
     worked does say something. A service that fails to start is left out of the status
     (`internal/daemon/daemon.go`), so each expected one has to be there, unless the daemon's home
     is fenced: then it runs none of them on purpose.
@@ -836,6 +852,16 @@ def beeperd_parts(status: Any, now: float, stale: float, expected: list[str]) ->
     settled = booted is not None and (now - booted) / 60 >= stale
     fenced = bool(status.get("writer_fence"))
     looked: dict[str, str] = {}
+    ticks = [
+        at
+        for at in (
+            iso_time(extension.get("last_tick_at"))
+            for extension in extensions.values()
+            if isinstance(extension, dict) and extension.get("running") is True and extension.get("failed") is False
+        )
+        if at is not None
+    ]
+    newest_tick = max(ticks) if ticks else None
     for name in expected:
         if name not in extensions and settled:
             looked[f"service {name}"] = "" if fenced else "it did not start (the daemon's log says why)"
@@ -872,6 +898,18 @@ def beeperd_parts(status: Any, now: float, stale: float, expected: list[str]) ->
             whys.append(f"it has not worked since the daemon started{why}")
         else:
             looked_at = iso_time(extension.get("last_tick_at"))
+            # Not since its last look, or since the daemon started when it has made none.
+            since = looked_at if looked_at is not None else booted if "last_tick_at" in extension else None
+            if (
+                since is not None
+                and newest_tick is not None
+                and newest_tick - since >= FEED_STUCK
+            ):
+                whys.append(
+                    f"it has not finished a look since {slack_time(since)}, while the other feeds"
+                    f" looked as late as {slack_time(newest_tick)}, so it is most likely stuck inside"
+                    f" one and posts nothing; {FEED_STUCK_CURE}"
+                )
             proven = worked is not None or (
                 extension.get("failed") is False
                 and looked_at is not None
@@ -884,6 +922,11 @@ def beeperd_parts(status: Any, now: float, stale: float, expected: list[str]) ->
         elif (settled or proven) and box_repairs_failing(extension.get("grokBox"), now) is not None:
             looked[f"service {name}"] = ""
     return looked
+
+
+# A feed is stuck when its last look is this far behind the newest of the others'.
+FEED_STUCK = 30 * MINUTE
+FEED_STUCK_CURE = "a restart of the daemon ends it (`systemctl restart beeperd` on the host)"
 
 
 # The keeper repairs the Grok box at most once an hour and judges the repair five minutes later
@@ -912,6 +955,75 @@ def box_repairs_failing(box: Any, now: float) -> bool | None:
     repaired = box.get("repairAt")
     at = repaired / 1000 if isinstance(repaired, (int, float)) and not isinstance(repaired, bool) else None
     return True if finite(at) and 0 <= now - at < BOX_VERDICT_FRESH else None
+
+
+# What the request the watchdog leaves the keeper says it is for.
+BOX_CHECK_DETAIL = "the host watchdog's check of an idle box"
+BOX_ASK_RETRY = 10 * MINUTE
+BOX_RETRY_AFTER_FAILURE = 65 * MINUTE
+BOX_AFTER_FAILURES = 24 * 60 * MINUTE
+
+
+def box_check_next(box: Any, asked: Any, hours: Any, now: float) -> float | None:
+    """When the keeper is next to be asked to check the Grok box, in seconds since 1970, from
+    when it was last asked (`asked`, None or unreadable: now). None when it is not to be asked:
+    the rule is off (`hours` is not a positive number), or the daemon does not run the keeper.
+
+    Three hours after the last request, or an hour and five minutes after it when the keeper's
+    last repair failed after that request: the keeper repairs at most once an hour, so a failed
+    repair gets a second try, and two failures in a row are what `box_repairs_failing` tells.
+    After those two it asks once a day: each repair is a message to Grok Bot in Leon's chat, and
+    more of them would only repeat what he has been told. Not never: the keeper keeps a failed
+    verdict until a repair of its own works, also when the box was mended some other way, and a
+    request that finds the box answering sends nothing."""
+    if not finite(hours) or hours <= 0:
+        return None
+    if not isinstance(box, dict) or box.get("configured") is not True:
+        return None
+    if not finite(asked) or asked < 0:
+        return now
+    asked = min(float(asked), now)
+    failures = box.get("failures")
+    if box.get("result") == "failed" and finite(failures) and failures >= 2:
+        return asked + BOX_AFTER_FAILURES
+    due = asked + hours * 3600
+    repaired = box.get("repairAt")
+    # In milliseconds, so not a number `finite` accepts.
+    stamped = isinstance(repaired, (int, float)) and not isinstance(repaired, bool) and math.isfinite(repaired)
+    if box.get("result") == "failed" and stamped and repaired / 1000 >= asked:
+        due = min(due, asked + BOX_RETRY_AFTER_FAILURE)
+    return due
+
+
+def box_check(
+    args: argparse.Namespace, config: dict[str, Any], host: Any, state: dict[str, Any], obs: dict[str, Any], now: float
+) -> dict[str, Any]:
+    """The idle Grok box rule: the state it keeps ({"boxAsked", "boxAskFailedAt"}, as far as it
+    has them), and what `--status` shows in `obs["boxCheck"]`. Writes the request unless
+    `--status`."""
+    asked, failed = state.get("boxAsked"), state.get("boxAskFailedAt")
+    asked = min(float(asked), now) if finite(asked) and asked >= 0 else None
+    failed = min(float(failed), now) if finite(failed) else None
+    due = box_check_next(obs.get("grokBox"), asked, config.get("boxCheckHours"), now)
+    shown = {"asked": None if asked is None else iso_of(asked), "next": None if due is None else iso_of(due)}
+    if due is not None and now >= due and not args.status and (failed is None or now - failed >= BOX_ASK_RETRY):
+        if host.ask_box_check(int(now * 1000)):
+            asked, failed = now, None
+            shown["asked"] = iso_of(now)
+        else:
+            failed = now
+            print("could not leave the keeper a request to check the Grok box; will retry", file=sys.stderr, flush=True)
+    obs["boxCheck"] = shown
+    kept = {}
+    if asked is not None:
+        kept["boxAsked"] = asked
+    if failed is not None:
+        kept["boxAskFailedAt"] = failed
+    return kept
+
+
+def iso_of(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def relay_trouble(extension: dict[str, Any], now: float) -> list[str]:
@@ -1912,10 +2024,13 @@ def evaluate(
 # --------------------------------------------------------------------------------------------
 
 
-def run(cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None) -> tuple[int, str]:
+def run(
+    cmd: list[str], timeout: int = 30, env: dict[str, str] | None = None, stdin: str | None = None
+) -> tuple[int, str]:
     try:
         done = subprocess.run(
             cmd,
+            input=stdin,
             capture_output=True,
             text=True,
             errors="replace",
@@ -1984,6 +2099,8 @@ class Host:
         self.container = str(config["container"])
         # The daemons that have lost their pairing, as `daemons` last found them. None: not read.
         self.unpaired: list[str] | None = None
+        # The Grok box's status in the daemon's answer, as `daemons` last read it. None: not read.
+        self.grok_box: dict[str, Any] | None = None
         # Those of them whose log said so within the time restarts are counted over. None: the
         # log was not read.
         self.unpaired_lately: list[str] | None = None
@@ -2125,6 +2242,7 @@ class Host:
         running = {name for name, state in units.items() if state == "active"}
         asked: dict[str, str | None] = {}
         parts: dict[str, dict[str, str]] = {}
+        self.grok_box = None
 
         home = str(config.get("beeperdHome") or "")
         if home and "beeperd" in running:
@@ -2138,6 +2256,10 @@ class Host:
             except ValueError:
                 status = None
             asked["beeperd"] = beeperd_trouble(status, now, stale)
+            extensions = status.get("extensions") if isinstance(status, dict) else None
+            relay = extensions.get("slack22grokbot") if isinstance(extensions, dict) else None
+            box = relay.get("grokBox") if isinstance(relay, dict) else None
+            self.grok_box = box if isinstance(box, dict) else None
             # A daemon that does not sync says nothing about its services: they are not asked then.
             if isinstance(status, dict) and status.get("healthy") is True:
                 expected = [str(name) for name in config.get("beeperdServices") or []]
@@ -2279,6 +2401,21 @@ class Host:
             {"Authorization": key, "Content-Type": "application/json"},
         )
         return parked_answer(body, status, now) if http == 200 else None
+
+    def ask_box_check(self, at_ms: int) -> bool:
+        """Leaves the keeper the request the plugin leaves when the agent's browser fails, so it
+        checks the Grok box and repairs it if it is silent. Written inside the container as the
+        plugin's user, to a temporary file in the same folder and renamed, as the plugin does.
+        Whether it was written."""
+        request = json.dumps({"at": at_ms, "detail": BOX_CHECK_DETAIL})
+        script = (
+            "umask 077; d=/paperclip/leon-plugin/grok-box-browser; t=\"$d/repair-request.watchdog.$$.tmp\";"
+            ' cat > "$t" && mv -f "$t" "$d/repair-request.json"'
+        )
+        code, _ = run(
+            ["docker", "exec", "-i", "-u", "node", self.container, "sh", "-c", script], stdin=request
+        )
+        return code == 0
 
     def far_end(self, name: str) -> str | None:
         """What is behind one of the agent's tools, asked through the tool's server from inside the
@@ -2523,6 +2660,8 @@ class Host:
         if status != "running":
             return obs
         obs["daemons"], obs["daemonParts"] = self.daemons(units)
+        if self.grok_box is not None:
+            obs["grokBox"] = self.grok_box
         if self.unpaired is not None:
             obs["unpaired"] = self.unpaired
         if self.unpaired_lately is not None:
@@ -3111,6 +3250,12 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     if isinstance(parked.get("issues"), dict):
         obs["parked"] = dict(parked["issues"])
 
+    # The keeper only looks at the Grok box when the agent's browser fails, so an idle box that
+    # went silent is not found. Every few hours the keeper is left the request the plugin leaves.
+    box_state = attempt(lambda: box_check(args, config, host, state, obs, now), None)
+    if not isinstance(box_state, dict):
+        box_state = {key: state[key] for key in ("boxAsked", "boxAskFailedAt") if finite(state.get(key))}
+
     # Tailscale is asked at every check which of the machines that are meant to be on are
     # connected. It answers from the server itself, so the question costs nothing. With no machine
     # to watch there is nothing to ask, and a machine that was told about is over.
@@ -3189,6 +3334,9 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     new_state["credentials"] = credentials
     new_state["waiting"] = waiting
     new_state["parked"] = parked
+    for key in ("boxAsked", "boxAskFailedAt"):
+        new_state.pop(key, None)
+    new_state.update(box_state)
     new_state["peers"] = peers
     new_state["farEnds"] = far_ends
     new_state["outsideMonitor"] = outside
