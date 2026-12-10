@@ -186,6 +186,10 @@ export class ClaudeTerminal implements Subagent {
     this.#transcript = new ClaudeTranscript(options.update);
   }
 
+  get label(): string {
+    return this.choice.label;
+  }
+
   #settings(): string {
     const events = shellQuote(join(this.#dir, "events.jsonl"));
     const append = { type: "command", command: `cat >> ${events}; echo >> ${events}` };

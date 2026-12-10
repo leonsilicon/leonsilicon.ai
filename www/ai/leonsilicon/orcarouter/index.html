@@ -62,9 +62,10 @@
           <p>
             Orca Router takes the place of the GitHub Copilot agent in Orca. When you give its chat
             a task, it asks Copilot Fusion which model suits it, then stops Copilot before that
-            model runs, so no Copilot credits are used. It reads how much of each plan you have used
-            (Claude, ChatGPT through Codex, and Antigravity’s two pools) and starts the agent that
-            has that model on a plan with room. If that plan is used up, it falls back to the next.
+            model runs, so no Copilot credits are used (unless you ask for Copilot itself with
+            <code>@copilot</code>). It reads how much of each plan you have used (Claude, ChatGPT
+            through Codex, and Antigravity’s two pools) and starts the agent that has that model on
+            a plan with room. If that plan is used up, it falls back to the next.
           </p>
           <p>
             The agent works inside the same chat rather than in a new tab: its messages, tool calls
@@ -166,6 +167,12 @@
               <code>@claude</code>, <code>@codex</code>, <code>@gemini</code> or
               <code>@antigravity</code> before a task chooses the agent; the router still chooses
               the model.
+            </li>
+            <li>
+              <code>@copilot</code> before a task runs GitHub Copilot itself in the chat, on Copilot
+              Fusion at the tier set with <code>copilot config fusionTier</code>, instead of routing
+              it. This one does use Copilot credits. Follow-ups go to Copilot until
+              <code>/new</code>.
             </li>
             <li>
               <code>/dry &lt;task&gt;</code> shows where a task would go, and why, without starting

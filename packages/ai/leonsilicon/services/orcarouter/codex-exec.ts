@@ -159,6 +159,10 @@ export class CodexExec implements Subagent {
     this.#events = new CodexEvents(options.update);
   }
 
+  get label(): string {
+    return this.choice.label;
+  }
+
   #args(): string[] {
     // `codex exec` can't ask for approval, so Manual and Assisted get the workspace-write sandbox.
     const access =

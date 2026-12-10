@@ -1,6 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type { AllowAll, SessionUpdate, StopReason } from "#acp";
-import type { Candidate } from "#candidates";
 import { TOOL_OUTPUT_LIMIT } from "#config";
 import { dig, parseJson, text } from "#processes";
 
@@ -15,11 +14,13 @@ export interface SubagentOptions {
 }
 
 /**
- * The agent the router chose, working inside the router's chat instead of a tab of its own. Its
- * turn is the router's turn, so the chat shows it running until the agent finishes.
+ * The agent the router chose (or `@copilot` asked for), working inside the router's chat instead
+ * of a tab of its own. Its turn is the router's turn, so the chat shows it running until the agent
+ * finishes.
  */
 export interface Subagent {
-  readonly choice: Candidate;
+  /** What runs, for the chat: the agent, and its model and effort when the router chose them. */
+  readonly label: string;
   /** Runs one turn, the first or a follow-up, until the agent finishes or the signal aborts. */
   run: (task: string, signal: AbortSignal) => Promise<StopReason>;
   close: () => void;

@@ -5,7 +5,8 @@ import type { Candidate, Rating } from "#candidates";
 import { type Checked, choose } from "#choosing";
 import { ClaudeTerminal } from "#claude-terminal";
 import { CodexExec } from "#codex-exec";
-import { CLI_AGENTS, FORCE_PREFIXES, type Pool, POOL_CLIS, VERSION } from "#config";
+import { CLI_AGENTS, COPILOT_PREFIX, FORCE_PREFIXES, type Pool, POOL_CLIS, VERSION } from "#config";
+import { CopilotAcp, copilotFusionTier, copilotLabel } from "#copilot-acp";
 import { decisionText, limitsTable } from "#explain";
 import { fusionHook } from "#fusion";
 import { readLimits } from "#limits";
@@ -136,16 +137,20 @@ export function startSubagent(choice: Candidate, options: SubagentOptions): Suba
 export interface RouterParts {
   decide: (task: string, forced?: readonly Pool[]) => Promise<Decision>;
   start: (choice: Candidate, options: SubagentOptions) => Subagent;
+  /** GitHub Copilot itself, for `@copilot`. */
+  startCopilot: (options: SubagentOptions) => Subagent;
   limits: () => Promise<string>;
 }
 
 /**
  * The router's chat: the first task is routed and its agent runs inside this chat as a subagent;
- * later messages go to the same agent. `/new <task>` or an `@agent` prefix routes afresh.
+ * later messages go to the same agent. `/new <task>` or an `@agent` prefix routes afresh, and
+ * `@copilot` runs GitHub Copilot itself instead of routing.
  */
 export function createRouter(parts: Partial<RouterParts> = {}) {
   const decideTask = parts.decide ?? decide;
   const start = parts.start ?? startSubagent;
+  const startCopilot = parts.startCopilot ?? ((options) => new CopilotAcp(options));
   const limits = parts.limits ?? (async () => limitsTable(await readLimits(availablePools())));
   const subagents = new Map<string, Subagent>();
 
@@ -155,8 +160,9 @@ export function createRouter(parts: Partial<RouterParts> = {}) {
     if (!task) {
       context.say(
         current
-          ? `Send ${current.choice.label} a message, or \`/new <task>\` to route a new task.`
-          : "Send a task and I'll run it here with the agent whose plan has room for it.",
+          ? `Send ${current.label} a message, or \`/new <task>\` to route a new task.`
+          : "Send a task and I'll run it here with the agent whose plan has room for it, " +
+              `or \`${COPILOT_PREFIX} <task>\` to run GitHub Copilot itself.`,
       );
       return "end_turn";
     }
@@ -177,14 +183,44 @@ export function createRouter(parts: Partial<RouterParts> = {}) {
     }
     const first = (task.split(/\s+/, 1)[0] ?? "").toLowerCase();
     const forced = FORCE_PREFIXES[first];
-    if (forced) task = task.slice(first.length).trim();
+    const copilot = first === COPILOT_PREFIX;
+    if (forced || copilot) task = task.slice(first.length).trim();
     const note = skipped
       ? `\n\n_The message had ${skipped} attachment(s) the router can't pass on._`
       : "";
 
-    if (current && !dry && !fresh && !forced) {
+    if (current && !dry && !fresh && !forced && !copilot) {
       if (note) context.say(`${note.trim()}\n\n`);
       return current.run(task, context.signal);
+    }
+
+    /** Ends the chat's agent, if any, and runs the task with this one instead. */
+    const handOver = (subagent: Subagent, why: string): Promise<StopReason> => {
+      current?.close();
+      subagents.set(context.sessionId, subagent);
+      context.say(`**→ ${subagent.label}**, working here.${note}\n\n${why}\n\n---\n\n`);
+      return subagent.run(task, context.signal);
+    };
+
+    if (copilot) {
+      const billing = "Copilot itself does the work, on your Copilot plan's credits.";
+      if (!task) {
+        context.say(`Usage: \`${COPILOT_PREFIX} <task>\``);
+        return "end_turn";
+      }
+      if (dry) {
+        context.say(`**Would run: ${copilotLabel(copilotFusionTier())}**\n\n${billing}`);
+        return "end_turn";
+      }
+      return handOver(
+        startCopilot({
+          cwd: context.cwd,
+          allowAll: context.allowAll,
+          update: context.update,
+          requestPermission: context.requestPermission,
+        }),
+        `${billing} Later messages go to it; \`/new <task>\` routes a task again.`,
+      );
     }
 
     context.say("Reading your plans and asking Copilot Fusion which model fits…\n\n");
@@ -203,16 +239,15 @@ export function createRouter(parts: Partial<RouterParts> = {}) {
       context.say(`**Would run: ${choice.label}**\n\n${explanation}`);
       return "end_turn";
     }
-    current?.close();
-    const subagent = start(choice, {
-      cwd: context.cwd,
-      allowAll: context.allowAll,
-      update: context.update,
-      requestPermission: context.requestPermission,
-    });
-    subagents.set(context.sessionId, subagent);
-    context.say(`**→ ${choice.label}**, working here.${note}\n\n${explanation}\n\n---\n\n`);
-    return subagent.run(task, context.signal);
+    return handOver(
+      start(choice, {
+        cwd: context.cwd,
+        allowAll: context.allowAll,
+        update: context.update,
+        requestPermission: context.requestPermission,
+      }),
+      explanation,
+    );
   }
 
   function closeSession(sessionId: string): void {
@@ -296,6 +331,11 @@ export async function orcarouter(options: OrcarouterOptions): Promise<number> {
       return 0;
     }
     case "acp":
+      // Started as `copilot` by the router itself (for `@copilot`): routing again would loop.
+      if (process.env.ORCAROUTER_PASSTHROUGH === "1") {
+        process.stderr.write("orcarouter: found itself as copilot; set ORCAROUTER_REAL_COPILOT\n");
+        return 1;
+      }
       return serveOrca(options);
     case "check": {
       const report = await check();

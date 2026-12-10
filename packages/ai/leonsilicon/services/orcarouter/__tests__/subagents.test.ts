@@ -56,7 +56,7 @@ test("the first task starts a subagent in the chat; later messages go to it", as
       const record = { choice, options, tasks: [] as string[], closed: false };
       started.push(record);
       return {
-        choice,
+        label: choice.label,
         run: async (task): Promise<StopReason> => {
           record.tasks.push(task);
           return "end_turn";

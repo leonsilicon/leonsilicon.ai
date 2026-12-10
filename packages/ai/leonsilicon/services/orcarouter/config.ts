@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const VERSION = "2.1.0";
+export const VERSION = "2.2.0";
 
 /** Points a weekly limit may run ahead of the share of the week that has passed. */
 export const PACE_MARGIN = 15;
@@ -170,6 +170,12 @@ export const FORCE_PREFIXES: Record<string, readonly Pool[]> = {
   "@antigravity": ["agy-claude", "agy-gemini"],
   "@agy": ["agy-claude", "agy-gemini"],
 };
+
+/**
+ * The word at the start of a task that runs GitHub Copilot itself (on Fusion, billed to the
+ * Copilot plan) instead of routing the task to one of the plans above.
+ */
+export const COPILOT_PREFIX = "@copilot";
 
 /** Where the agent CLIs live when Orca's PATH lacks them. */
 export const EXTRA_PATH: readonly string[] = [
