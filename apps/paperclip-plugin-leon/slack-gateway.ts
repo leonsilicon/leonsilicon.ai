@@ -1865,7 +1865,7 @@ export class SlackGateway {
       this.log("warn", `slack-gateway: could not recall the held messages: ${errorText(err)}`);
     });
     this.forgetOldPosts();
-    void this.sweepAttachments(false);
+    void this.sweepAttachments({ now: false, wait: false });
     if (this.stopped || this.catchUpBusy || this.isDisabled("slack_catch_up")) return;
     const through = Number(this.getState("catch_up")?.through ?? 0);
     if (!through) {
@@ -3358,7 +3358,12 @@ export class SlackGateway {
         }
       }
       // Room is made first, so no earlier file is named that this very turn makes room of.
-      await this.sweepAttachments(fetched);
+      // What the turn hands over as its message's own is not what room is made of.
+      await this.sweepAttachments({
+        now: fetched,
+        wait: true,
+        spare: new Set([...images, ...files]),
+      });
       // What earlier turns of this conversation kept. The agent's session remembers that it
       // saw an image or read a file, and a new run has to open it again. Not what this turn
       // hands over as its own: a turn that answers two messages has the older one's files too.
@@ -3963,16 +3968,23 @@ export class SlackGateway {
 
   /**
    * Remove the kept attachments that are past their time, and the oldest while the store is
-   * over its size. After a turn kept one (`now`), it is waited for, a few seconds at most, so
-   * the turn names no earlier file that this removes. Otherwise it runs beside whatever asked,
-   * every six hours at most: a store nobody adds to keeps its two weeks as well.
+   * over its size: at once after a turn kept one (`now`), and every six hours otherwise, so a
+   * store nobody adds to keeps its two weeks as well. A turn waits for it (`wait`), 5 seconds
+   * at most, before it lists the earlier files, so it names none that this removes; a store
+   * so large that it takes longer can still lose one that was just named. So can a turn of
+   * another conversation that makes room meanwhile, and any turn while the agent works: the
+   * oldest files of a full store go, whoever was told of them.
    */
-  private async sweepAttachments(now: boolean): Promise<void> {
+  private async sweepAttachments(opts: {
+    now: boolean;
+    wait: boolean;
+    spare?: ReadonlySet<string>;
+  }): Promise<void> {
     const at = Date.now();
-    if (!now && at - this.attachmentsSweptAt < ATTACHMENT_SWEEP_MS) return;
+    if (!opts.now && at - this.attachmentsSweptAt < ATTACHMENT_SWEEP_MS) return;
     this.attachmentsSweptAt = at;
-    const swept = this.images.forgetOld().catch(() => {});
-    if (!now) return;
+    const swept = this.images.forgetOld(opts.spare).catch(() => {});
+    if (!opts.wait) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       swept,

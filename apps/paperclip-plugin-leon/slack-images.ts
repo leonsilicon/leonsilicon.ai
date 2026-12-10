@@ -21,7 +21,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const SLACK_IMAGES_DIR = "slack-images";
@@ -124,6 +124,25 @@ export function safeFileName(name: string): string {
   };
   while (stem.length > 1 && !fits()) stem.pop();
   return `${stem.join("")}${extension}`.replace(/^[._]+/, "") || "attachment";
+}
+
+/** Whether a file of the store holds the very bytes of one of the others. Never throws. */
+async function sameBytes(file: string, others: string[]): Promise<boolean> {
+  if (others.length === 0) return false;
+  try {
+    const info = await lstat(file);
+    if (!info.isFile()) return false;
+    let bytes: Buffer | undefined;
+    for (const other of others) {
+      const its = await lstat(other).catch(() => null);
+      if (!its?.isFile() || its.size !== info.size) continue;
+      bytes ??= await readFile(file);
+      if (bytes.equals(await readFile(other))) return true;
+    }
+  } catch {
+    // Not known to be the same: it is listed.
+  }
+  return false;
 }
 
 /**
@@ -290,8 +309,8 @@ export class SlackImages {
    *
    * Left out as well: a file whose Slack ID is among `handed` (the turn hands that one over as
    * its own: a turn that answers two messages has the older one's files among its own), and a
-   * file the build before this one kept without an ID when the same one is there with its ID
-   * (the message was answered again since). What a message NEWER than `ts` kept is listed: a
+   * file the build before this one kept without an ID when the very same file (kind, number
+   * and bytes) is there with its ID (the message was answered again since). What a message NEWER than `ts` kept is listed: a
    * turn is put together again after a failure, and Slack can deliver an older message after a
    * newer one, and the agent's session has by then seen that file. Leaving it out could hide a
    * file the conversation refers to; listing it costs a line that calls it "earlier".
@@ -317,14 +336,19 @@ export class SlackImages {
           const found = kept(name);
           if (found) here.push({ name, found });
         }
-        const withId = new Set(
-          here.filter(({ found }) => found.id).map(({ found }) => `${found.kind}:${found.index}`),
-        );
         for (const { name, found } of here) {
-          if (found.id ? handed.has(found.id) : withId.has(`${found.kind}:${found.index}`)) {
-            continue;
-          }
           const file = path.join(dir, name);
+          if (found.id) {
+            if (handed.has(found.id)) continue;
+          } else {
+            // Kept by the build before this one. The same number does not make it the same
+            // file (a turn that answers two messages numbers the files of both): the bytes do.
+            const twins = here
+              .filter((other) => other.found.id && other.found.kind === found.kind)
+              .filter((other) => other.found.index === found.index)
+              .map((other) => path.join(dir, other.name));
+            if (await sameBytes(file, twins)) continue;
+          }
           const info = await lstat(file).catch(() => null);
           if (!info?.isFile()) continue;
           if (info.mtimeMs < before) {
@@ -359,15 +383,26 @@ export class SlackImages {
    * Remove every conversation's images and files that are past their time, then the oldest of
    * the rest while all together are over the size limit. Nothing depends on it: the next turn
    * that keeps one tries again. One runs at a time: a call during one joins it.
+   *
+   * `spare` names files the size limit does not take in this run: what a turn has just handed
+   * over as its message's own. The one under way knows nothing of them, so a call with some
+   * waits for it and runs its own. A file past its time goes all the same.
    */
-  async forgetOld(): Promise<void> {
-    this.forgetting ??= this.forget().finally(() => {
+  async forgetOld(spare?: ReadonlySet<string>): Promise<void> {
+    if (!spare?.size) {
+      this.forgetting ??= this.forget(new Set()).finally(() => {
+        this.forgetting = null;
+      });
+      return this.forgetting;
+    }
+    while (this.forgetting) await this.forgetting;
+    this.forgetting = this.forget(spare).finally(() => {
       this.forgetting = null;
     });
     return this.forgetting;
   }
 
-  private async forget(): Promise<void> {
+  private async forget(spare: ReadonlySet<string>): Promise<void> {
     try {
       const before = Date.now() - this.keptMs;
       const files: KeptFile[] = [];
@@ -394,6 +429,7 @@ export class SlackImages {
       files.sort((a, b) => a.modified - b.modified);
       for (const file of files) {
         if (total <= this.maxBytes) break;
+        if (spare.has(file.path)) continue;
         if (await remove(file.path)) total -= file.size;
       }
       // Directories left empty go. `rmdir` refuses one that got an image meanwhile.
