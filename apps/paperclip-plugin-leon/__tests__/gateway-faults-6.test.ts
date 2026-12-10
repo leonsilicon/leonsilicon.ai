@@ -766,8 +766,8 @@ test("a worker that ran for hours leaves a turn under way that the next worker s
   });
   after.gateway.start();
   await after.gateway.followDueTurns({ all: true });
-  await delay(30);
-  assert.equal(after.sent.length, 1, "the message is sent at once");
+  // The send runs detached from the follower's pass; the hour-long follower tick is what "at once" is told apart from.
+  await until(() => after.sent.length === 1, "the message is sent at once");
   await until(() => after.turns().every((turn) => turn.status === "done"), "the turn ended");
   await after.gateway.settled();
   assert.deepEqual(w.texts(), ["Done."]);

@@ -1686,7 +1686,10 @@ async function turnLeftWithoutARun(t: TestContext, how: { byABuildWithoutMarkers
   });
   after.gateway.start();
   await after.gateway.followDueTurns({ all: true });
-  await delay(30);
+  // Where the send is expected at once it runs detached from the follower's pass, so it is waited
+  // for; where it is not, a short while shows that nothing was sent.
+  if (how.byABuildWithoutMarkers) await delay(30);
+  else await until(() => after.sent.length === 1, "the message is sent at once");
   const sentAtOnce = after.sent.length;
   for (let look = 0; look < 6; look++) {
     await after.gateway.followDueTurns({ all: true });
