@@ -1708,8 +1708,11 @@ test("T8 (six messages with a file each, in six conversations, one of them waiti
   const own = /^\/\S+\/slack-images\/\S+\/file-1\.F0REPORT1-Report\.pdf$/m.exec(prompt)?.[0] ?? "";
   assert.ok(own.includes(`/${at(7)}/`), `its own file is in its own directory: ${own}`);
   assert.ok(readFileSync(own).equals(REPORT));
+  // The earlier message's copy is the same Slack file, which this turn hands over as its own:
+  // it is not named a second time as an earlier one (the fourteenth reading's J1; before that,
+  // this test expected it listed).
   assert.ok(
-    prompt.includes(`/${at(2)}/file-1.F0REPORT1-Report.pdf (Slack message ts=${at(2)})`),
-    "the earlier message's copy is listed as the earlier one",
+    !prompt.includes(`/${at(2)}/file-1.F0REPORT1-Report.pdf`),
+    "the earlier message's copy of the same Slack file is not named a second time",
   );
 });

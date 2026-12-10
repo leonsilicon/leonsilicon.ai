@@ -669,6 +669,8 @@ const MAX_SLACK_FILE_BYTES = 25 * 1024 * 1024;
  * rest: Slack can hold each download for its full time limit, and the message has waited by then.
  */
 const ATTACHMENTS_WITHIN_MS = 90_000;
+/** How often the kept attachments are looked through for ones past their time, with no turn keeping a new one. */
+const ATTACHMENT_SWEEP_MS = 6 * 3_600_000;
 const FILE_SHARE_WAIT_MS = 5_000; // Keep the first response inside the Tool Gateway timeout.
 const LOST_TURN_NOTE =
   "[Notice: The previous Slack turn in this conversation was interrupted by a gateway restart. " +
@@ -776,6 +778,7 @@ export class SlackGateway {
   private readonly startedAt = Date.now();
   private catchUpTimer: ReturnType<typeof setInterval> | null = null;
   private catchUpBusy = false;
+  private attachmentsSweptAt = 0;
   /** The missed messages being handled, each until its turn ends. */
   private readonly catchUpHandling = new Set<Promise<void>>();
   private lastCatchUp: Record<string, unknown> | null = null;
@@ -1862,6 +1865,7 @@ export class SlackGateway {
       this.log("warn", `slack-gateway: could not recall the held messages: ${errorText(err)}`);
     });
     this.forgetOldPosts();
+    void this.sweepAttachments(false);
     if (this.stopped || this.catchUpBusy || this.isDisabled("slack_catch_up")) return;
     const through = Number(this.getState("catch_up")?.through ?? 0);
     if (!through) {
@@ -3271,9 +3275,6 @@ export class SlackGateway {
       let imageBytesLeft = MAX_SLACK_IMAGE_BYTES;
       let fileBytesLeft = MAX_SLACK_FILE_BYTES;
       const attachmentsUntil = Date.now() + ATTACHMENTS_WITHIN_MS;
-      // What earlier turns of this conversation kept. The agent's session remembers that it
-      // saw an image or read a file, and a new run has to open it again.
-      const earlier = await this.images.earlier(convKey, ts);
       // What this message's turn kept when it was taken up before, by Slack's file ID. A turn
       // that waits behind a run is taken up again every few seconds, by this worker or the next,
       // and fetches nothing a second time. What it has counts first against what it may load.
@@ -3356,7 +3357,16 @@ export class SlackGateway {
           );
         }
       }
-      if (fetched) void this.images.forgetOld();
+      // Room is made first, so no earlier file is named that this very turn makes room of.
+      await this.sweepAttachments(fetched);
+      // What earlier turns of this conversation kept. The agent's session remembers that it
+      // saw an image or read a file, and a new run has to open it again. Not what this turn
+      // hands over as its own: a turn that answers two messages has the older one's files too.
+      const handed = new Set([
+        ...fetchedNow,
+        ...[...reused].filter(([, had]) => had).map(([id]) => id),
+      ]);
+      const earlier = await this.images.earlier(convKey, ts, handed);
       if (images.length) {
         contextBlocks.push(
           [
@@ -3949,6 +3959,28 @@ export class SlackGateway {
   private replyThread(request: SlackTurnRequest): string | undefined {
     const { message_id: ts, thread_id: threadTs } = request.turnContext;
     return request.replyFlat ? undefined : (threadTs ?? ts);
+  }
+
+  /**
+   * Remove the kept attachments that are past their time, and the oldest while the store is
+   * over its size. After a turn kept one (`now`), it is waited for, a few seconds at most, so
+   * the turn names no earlier file that this removes. Otherwise it runs beside whatever asked,
+   * every six hours at most: a store nobody adds to keeps its two weeks as well.
+   */
+  private async sweepAttachments(now: boolean): Promise<void> {
+    const at = Date.now();
+    if (!now && at - this.attachmentsSweptAt < ATTACHMENT_SWEEP_MS) return;
+    this.attachmentsSweptAt = at;
+    const swept = this.images.forgetOld().catch(() => {});
+    if (!now) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      swept,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 5_000);
+      }),
+    ]);
+    clearTimeout(timer);
   }
 
   /**
@@ -5211,11 +5243,15 @@ export class SlackGateway {
       }
       this.blindLooks.delete(row.turn_id);
       // Paperclip answered the request, with an error nobody has classified. A run it made
-      // before that is on its list by now: one look that finds none is enough.
+      // before that is on its list by now, or shows there a moment later: one look that finds
+      // none is enough when the message is then sent again, because that send looks at the
+      // list once more before anything is sent. The last send has no send after it, so its
+      // run is looked for as often as that of a start that got no answer.
       const answered = row.start_failed_at !== null && !unanswered;
+      const last = answered && row.attempts > UNCLASSIFIED_RESENDS;
       const looks = (this.runLooks.get(row.turn_id) ?? 0) + 1;
       const waitSeconds = START_LOOK_SECONDS[looks];
-      if (!answered && canAsk && started === null && waitSeconds !== undefined) {
+      if ((!answered || last) && canAsk && started === null && waitSeconds !== undefined) {
         this.runLooks.set(row.turn_id, looks);
         wait(waitSeconds);
         return;
@@ -5237,8 +5273,8 @@ export class SlackGateway {
       if (answered && started === null) {
         this.setTurn(row.turn_id, { start_asked_at: null });
         if (row.attempts > UNCLASSIFIED_RESENDS) {
-          // It had been sent as often as a message is, and this was the look for a run of the
-          // last send. There is none: it is given up.
+          // It had been sent as often as a message is, and these were the looks for a run of
+          // the last send. There is none: it is given up.
           await this.failTurn(
             row.turn_id,
             request,

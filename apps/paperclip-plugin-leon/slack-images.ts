@@ -104,11 +104,13 @@ export function safeFileName(name: string): string {
     whole.length > 4 * FILE_NAME_LENGTH
       ? `${whole.slice(0, 4 * FILE_NAME_LENGTH - ending.length)}${ending}`
       : whole;
-  const cleaned = last
-    .normalize("NFKC")
-    .replaceAll(/[^\p{L}\p{N}._-]+/gu, "_")
-    .replace(/^[._]+/, "")
-    .replace(/[._]+$/, "");
+  const replaced = last.normalize("NFKC").replaceAll(/[^\p{L}\p{N}._-]+/gu, "_");
+  // A name of which only the extension is left once the rest is replaced (an emoji, a dash)
+  // keeps the extension, which says what the file is.
+  const onlyExtension = /^_+(\.[\p{L}\p{N}]{1,10})$/u.exec(replaced)?.[1];
+  const cleaned = onlyExtension
+    ? `attachment${onlyExtension}`
+    : replaced.replace(/^[._]+/, "").replace(/[._]+$/, "");
   if (!cleaned) return "attachment";
   const extension = /\.[\p{L}\p{N}]{1,10}$/u.exec(cleaned)?.[0] ?? "";
   // By code point, so no character is cut in two.
@@ -285,8 +287,20 @@ export class SlackImages {
    * What earlier turns of a conversation kept, oldest first: all but what the turn at `ts` has,
    * and at most the newest `EARLIER_IMAGES_TOLD`. One that is past its time is removed. Never
    * throws: a turn is answered without them when they cannot be listed.
+   *
+   * Left out as well: a file whose Slack ID is among `handed` (the turn hands that one over as
+   * its own: a turn that answers two messages has the older one's files among its own), and a
+   * file the build before this one kept without an ID when the same one is there with its ID
+   * (the message was answered again since). What a message NEWER than `ts` kept is listed: a
+   * turn is put together again after a failure, and Slack can deliver an older message after a
+   * newer one, and the agent's session has by then seen that file. Leaving it out could hide a
+   * file the conversation refers to; listing it costs a line that calls it "earlier".
    */
-  async earlier(convKey: string, ts: string): Promise<KeptImage[]> {
+  async earlier(
+    convKey: string,
+    ts: string,
+    handed: ReadonlySet<string> = new Set(),
+  ): Promise<KeptImage[]> {
     try {
       const conversation = this.dirOf(convKey);
       // A link in the conversation's place is not read through, like any other in the store.
@@ -296,10 +310,20 @@ export class SlackImages {
       const earlier: (KeptImage & { order: number; index: number })[] = [];
       for (const turn of await names(conversation, true)) {
         if (turn === own) continue;
+        const order = Number.parseFloat(turn) || 0;
         const dir = path.join(conversation, turn);
+        const here: { name: string; found: NonNullable<ReturnType<typeof kept>> }[] = [];
         for (const name of await names(dir, false)) {
           const found = kept(name);
-          if (!found) continue;
+          if (found) here.push({ name, found });
+        }
+        const withId = new Set(
+          here.filter(({ found }) => found.id).map(({ found }) => `${found.kind}:${found.index}`),
+        );
+        for (const { name, found } of here) {
+          if (found.id ? handed.has(found.id) : withId.has(`${found.kind}:${found.index}`)) {
+            continue;
+          }
           const file = path.join(dir, name);
           const info = await lstat(file).catch(() => null);
           if (!info?.isFile()) continue;
@@ -311,7 +335,7 @@ export class SlackImages {
             path: file,
             ts: turn,
             kind: found.kind,
-            order: Number.parseFloat(turn) || 0,
+            order,
             index: found.index,
           });
         }
