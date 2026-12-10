@@ -100,6 +100,12 @@ Every ten minutes the watchdog asks Linear, with the plugin's `LINEAR_API_KEY`, 
 
 The names are the sync's (`PING_PAPERCLIP_STATES`; a test compares them). A name Linear does not have is told after three checks, since an issue left in the status under another name would otherwise go unreported. `"pickUpStatuses": []` in `/etc/paperclip-watchdog/config.json` turns the question off, and what was told is then called over.
 
+### Issues the sync's timer parked
+
+Since 2026-12-10. The Linear sync moves an issue out of Executing when nothing has worked on it for 15 minutes, to Awaiting Leon, and leaves a comment that opens with "nothing is working on this any more". For two days an older build of the sync could not read the agent's move command in some replies, so each such issue was parked there by the timer and nobody was told: to every program nothing had failed. This makes it visible whatever the cause: a command the sync did not read, an agent that gave none, a dropped turn.
+
+Every ten minutes, with the same read-only request and key as above, the watchdog asks Linear for the team's comments that open that way in the last `parkedDays` days (default 7). An issue is reported when its status is still `parkedStatus` (default `"Awaiting Leon"`) and it has not changed since the comment (a change more than two minutes after it means someone dealt with it); of several comments on one issue the newest decides. Leon is told at once, one message for each issue, which issue, since when, and that a message from him in its channel starts the agent on it again, or `/autolinear move <status>` there puts it elsewhere. It is repeated weekly, and it is over when Linear answers and no longer lists the issue; while Linear does not answer, nothing is called over. The comment's opening is `PARKED_OPENS` in `watchdog.py`, and a test reads `sync.ts` and fails when the two differ. With no `linearTeam` or no `parkedStatus` the question is off.
+
 ### Machines that are meant to be on
 
 The agent reaches other machines through the server's Tailscale: Orca on a Mac, and the Mac that the KVM shows. One that is off, asleep or without a network showed only as a tool that failed when it was next used. The server's own Tailscale knows which machines are connected (`tailscale status --json`, `Online`), so the watchdog asks it at every check about the machines named in `watchPeers` and tells Leon when one has not been connected for `peerOfflineMinutes` (30) at a stretch, once and then weekly, and again when it is back.

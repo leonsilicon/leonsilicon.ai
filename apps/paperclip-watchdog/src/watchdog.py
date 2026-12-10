@@ -33,7 +33,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +135,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "linearTeam": "LEON",
     "pickUpStatuses": ["Awaiting Start", "Awaiting Paperclip"],
     "pickUpWaitMinutes": 60,
+    # The status the Linear sync's 15-minute timer parks an issue in when nothing works on it any
+    # more, and how many days back its comments are looked for (`parked_answer`). 2026-12-10: for
+    # two days an older sync could not read the agent's "move" command in some replies, and each
+    # such issue was parked there with nobody told. `linearTeam` is the team looked in.
+    "parkedStatus": "Awaiting Leon",
+    "parkedDays": 7,
     # The machines on the tailnet that are meant to be on at all times, by the name Tailscale
     # shows for each. Set on the server: the repository names none, and none is watched then.
     "watchPeers": [],
@@ -151,6 +157,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 MINUTE = 60
+
+# What the Linear sync's `onLeaseEnded` (packages/ai/leonsilicon/services/slack22linear/sync.ts)
+# opens its comment with when it moves an issue out of Executing. It must stay equal to what the
+# sync writes: a test reads sync.ts and fails when the two differ.
+PARKED_OPENS = "**slack22linear:** nothing is working on this any more"
+# How long after the comment an issue may change and still count as untouched: the sync moves the
+# issue and writes the comment within a second or two.
+PARKED_GRACE = 120
 
 # How many checks in a row a problem must be seen before it is repaired or reported, and the
 # least time between two repairs of it. Checks are a minute apart.
@@ -212,6 +226,8 @@ RULES: dict[str, dict[str, int]] = {
     "peer_offline": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "far_end": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "waiting_status": {"alert": 3, "remind": 7 * 24 * 60 * MINUTE},
+    # An issue the sync's timer parked with nobody told. Leon may leave one there, so weekly.
+    "parked": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     # A refusal counts once a second answer has confirmed it (`credential_answers`).
     "credential": {"alert": 2, "remind": 7 * 24 * 60 * MINUTE},
 }
@@ -614,6 +630,20 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
             " and were not taken up. If it was renamed, an issue left in it under its new name is"
             " not reported. Set `pickUpStatuses` in `/etc/paperclip-watchdog/config.json` to the"
             " names Linear has now."
+        )
+
+    parked = obs.get("parked")
+    for issue, park in sorted(parked.items() if isinstance(parked, dict) else []):
+        if not isinstance(park, dict) or not finite(park.get("since")):
+            continue
+        problems[f"parked:{issue}"] = (
+            f"{issue} was moved out of *Executing* by the sync's 15-minute timer"
+            f" ({slack_time(park['since'])}), and nothing has touched it since. The agent's turn"
+            " there ended without a"
+            " command that moved the issue: it gave none, the sync did not read it, or the turn"
+            f" was dropped. It is *{park.get('status')}* and nobody is working on it. A message"
+            " from you in its channel starts the agent on it again; `/autolinear move <status>`"
+            " there puts it where it belongs."
         )
 
     far_ends = obs.get("farEnds")
@@ -1061,6 +1091,43 @@ def waiting_answer(body: Any, statuses: list[str]) -> dict[str, Any] | None:
     return {"issues": issues, "missing": [name for name in statuses if name not in names]}
 
 
+def parked_answer(body: Any, status: str, now: float) -> dict[str, dict[str, Any]] | None:
+    """Linear's answer about the comments the sync's timer left (`PARKED_OPENS`), as
+    identifier -> {"since": when the comment was written, "status"} for the issues still parked
+    and untouched: in `status` now, and not changed later than `PARKED_GRACE` seconds after the
+    comment. Of several comments on an issue the newest decides. None when the answer is not one,
+    and when it is only a part: Linear gives one page, and an issue whose comment is on the next
+    would read as no longer parked."""
+    data = body.get("data") if isinstance(body, dict) and not body.get("errors") else None
+    try:
+        nodes = data["comments"]["nodes"]
+        whole = data["comments"]["pageInfo"]["hasNextPage"] is False
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(nodes, list) or not whole:
+        return None
+    newest: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        issue = node.get("issue") if isinstance(node, dict) else None
+        state = issue.get("state") if isinstance(issue, dict) else None
+        name = state.get("name") if isinstance(state, dict) else None
+        identifier = issue.get("identifier") if isinstance(issue, dict) else None
+        wrote = iso_time(node.get("createdAt")) if isinstance(node, dict) else None
+        if not isinstance(identifier, str) or not isinstance(name, str) or wrote is None:
+            return None
+        key = identifier[:40]
+        if key not in newest or wrote > newest[key]["since"]:
+            changed = iso_time(issue.get("updatedAt"))
+            newest[key] = {"since": wrote, "status": name, "changedAt": changed}
+    return {
+        key: {"since": min(park["since"], now), "status": park["status"]}
+        for key, park in newest.items()
+        if park["status"] == status
+        and park["changedAt"] is not None
+        and park["changedAt"] <= park["since"] + PARKED_GRACE
+    }
+
+
 def waiting_since(before: Any, issues: dict[str, dict[str, Any]], now: float) -> dict[str, Any]:
     """Since when each issue has waited at the latest: identifier -> {"status", "since", "changedAt"}.
 
@@ -1324,6 +1391,9 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
     if key.startswith(("waiting:", "waiting_status:")):
         # Over when Linear has answered and the issue is no longer there, not when it was not asked.
         return isinstance(obs.get("waiting"), dict)
+    if key.startswith("parked:"):
+        # Over when Linear has answered and the issue is no longer in it, not when it was not asked.
+        return isinstance(obs.get("parked"), dict)
     if key.startswith("far_end:"):
         # Over only by an answer: a far end whose server did not answer keeps what it said last.
         return isinstance(obs.get("farEnds"), dict)
@@ -1487,7 +1557,7 @@ def peers_since(was: Any, connected: dict[str, bool], now: float) -> dict[str, d
 def rule_for(key: str) -> dict[str, int]:
     for family in (
         "unit", "connection", "daemon", "service", "pairing", "credential", "crashing", "usage_high",
-        "waiting", "waiting_status", "peer_offline", "far_end",
+        "waiting", "waiting_status", "parked", "peer_offline", "far_end",
     ):  # fmt: skip
         if key.startswith(family + ":"):
             return RULES[family]
@@ -2174,6 +2244,42 @@ class Host:
         )
         return waiting_answer(body, statuses) if status == 200 else None
 
+    def parked_issues(self) -> dict[str, dict[str, Any]] | None:
+        """The issues the sync's 15-minute timer parked in `parkedStatus` that nothing has touched
+        since (`parked_answer`), asked of Linear with the plugin's key. None when not known. It
+        reads, and changes nothing."""
+        team = str(self.config.get("linearTeam") or "")
+        status = str(self.config.get("parkedStatus") or "")
+        days = self.config.get("parkedDays")
+        days = days if finite(days) and days > 0 else 7
+        if not team or not status:
+            return {}
+        key = self.plugin_env().get("LINEAR_API_KEY")
+        if not key:
+            return None
+        now = time.time()
+        query = (
+            "query($team: String!, $since: DateTimeOrDuration!, $opens: String!) {"
+            " comments(first: 250, filter: { createdAt: { gte: $since }, body: { startsWith: $opens },"
+            " issue: { team: { key: { eq: $team } } } }) {"
+            " pageInfo { hasNextPage }"
+            " nodes { createdAt issue { identifier updatedAt state { name } } } } }"
+        )
+        since = datetime.fromtimestamp(now - days * 24 * 60 * MINUTE, timezone.utc)
+        http, body = self.form(
+            "https://api.linear.app/graphql",
+            {
+                "query": query,
+                "variables": {
+                    "team": team,
+                    "since": since.isoformat().replace("+00:00", "Z"),
+                    "opens": PARKED_OPENS,
+                },
+            },
+            {"Authorization": key, "Content-Type": "application/json"},
+        )
+        return parked_answer(body, status, now) if http == 200 else None
+
     def far_end(self, name: str) -> str | None:
         """What is behind one of the agent's tools, asked through the tool's server from inside the
         container: "" when it works, why when it does not, None when the server gave no answer or
@@ -2833,6 +2939,15 @@ def sound_answer(key: str, record: dict[str, Any]) -> bool:
                 for entry in value.values()
             ),
         )
+    if key == "parked":
+        return absent_or(
+            "issues",
+            lambda value: isinstance(value, dict)
+            and all(
+                isinstance(entry, dict) and isinstance(entry.get("status"), str) and finite(entry.get("since"))
+                for entry in value.values()
+            ),
+        )
     if key == "usage":
         return absent_or(
             "windows",
@@ -2851,7 +2966,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
     would else not be asked about again until the clock got there."""
     shapes: dict[str, type] = {
         "problems": dict, "repairs": dict, "seen": dict, "slackAuth": dict, "connections": dict,
-        "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict, "waiting": dict,
+        "tailscale": dict, "credentials": dict, "usage": dict, "restarts": dict, "waiting": dict, "parked": dict,
         "peers": dict, "farEnds": dict, "pendingAlerts": list,
     }  # fmt: skip
     kept = {key: value for key, value in state.items() if isinstance(value, shapes.get(key, object))}
@@ -2864,7 +2979,7 @@ def sound(state: dict[str, Any], now: float) -> dict[str, Any]:
             and all(finite(entry[field]) for field in numbers if field in entry)
             and (key == "repairs" or "since" in entry)
         }
-    for key in ("slackAuth", "connections", "tailscale", "credentials", "usage", "waiting"):
+    for key in ("slackAuth", "connections", "tailscale", "credentials", "usage", "waiting", "parked"):
         record = kept.get(key)
         if not isinstance(record, dict):
             continue
@@ -2986,6 +3101,16 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
         obs["waitingLimit"] = config["pickUpWaitMinutes"]
         obs["waitingStatusesMissing"] = [str(name) for name in waiting.get("missing") or []]
 
+    # Linear is asked on the same cadence which issues the sync's timer parked and nothing has
+    # touched since. The last answer is kept, and an issue is over only by a newer one.
+    parked = dict(state.get("parked") or {})
+    if args.status or now - asked_at(parked, now) >= 10 * MINUTE:
+        found = attempt(host.parked_issues, None)
+        if found is not None:
+            parked = {"at": now, "issues": found}
+    if isinstance(parked.get("issues"), dict):
+        obs["parked"] = dict(parked["issues"])
+
     # Tailscale is asked at every check which of the machines that are meant to be on are
     # connected. It answers from the server itself, so the question costs nothing. With no machine
     # to watch there is nothing to ask, and a machine that was told about is over.
@@ -3063,6 +3188,7 @@ def check(args: argparse.Namespace, config: dict[str, Any], host: Host) -> int:
     new_state["usage"] = usage
     new_state["credentials"] = credentials
     new_state["waiting"] = waiting
+    new_state["parked"] = parked
     new_state["peers"] = peers
     new_state["farEnds"] = far_ends
     new_state["outsideMonitor"] = outside
