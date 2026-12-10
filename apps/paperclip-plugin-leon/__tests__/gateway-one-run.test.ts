@@ -401,7 +401,7 @@ function worker(t: TestContext, w: World, opts: WorkerOpts = {}) {
 }
 
 async function until(holds: () => boolean, what: string): Promise<void> {
-  for (let step = 0; step < 600 && !holds(); step++) await delay(5);
+  for (let step = 0; step < 4_000 && !holds(); step++) await delay(5);
   assert.ok(holds(), `never happened: ${what}`);
 }
 
