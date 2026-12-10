@@ -59,11 +59,13 @@ if (args.includes("--all") || only === "all") {
     reason = `${changed.length} file(s) changed since ${base?.slice(0, 12)}`;
   }
 }
+// The three new Workers wait for the connected release. slack22linear is not held: until the Slack
+// receiver is released too, its cloudflare.config.ts uploads it without the relay's bindings.
 const held = workers.filter(
   (app) =>
+    app !== "slack22linear" &&
     connectedBeeperApps.has(app) &&
-    (process.env.BEEPER_CONNECTED_RELEASE !== "enabled" ||
-      (app === "slack22linear" && process.env.BEEPER_SLACK_INGRESS_RELEASE !== "enabled")),
+    process.env.BEEPER_CONNECTED_RELEASE !== "enabled",
 );
 if (held.length) {
   console.error(`deploy-targets: held for Beeper rollout: ${held.join(", ")}`);

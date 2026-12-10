@@ -35,7 +35,10 @@ export const ROOT_INPUTS = [
   ".github/workflows/deploy.yml",
 ];
 
-/** Connected configs are held until all three new service-binding targets exist. */
+/**
+ * The Workers of the Beeper rollout. The three new ones are held until all three exist. slack22linear
+ * is never held: its config leaves its bindings to them out until the Slack receiver is released.
+ */
 export const connectedBeeperApps = new Set([
   "beeper-inbox",
   "beeper-to-slack",

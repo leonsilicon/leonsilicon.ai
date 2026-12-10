@@ -1,7 +1,16 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 import { varlockBindings } from "@-/ai.leonsilicon.configs.varlock-cf";
 
-export default defineConfig({
+/**
+ * The relay's two Workers exist only once the Beeper rollout has uploaded them, and a binding to a
+ * Worker that does not exist fails the upload. Until both release variables say so, the sync is
+ * uploaded without them: `relayWorkspace()` in worker.ts then finds no relay, and Slack and Linear
+ * are handled as before the relay was written.
+ */
+export const relayReleased = (env: Record<string, string | undefined> = process.env): boolean =>
+  env.BEEPER_CONNECTED_RELEASE === "enabled" && env.BEEPER_SLACK_INGRESS_RELEASE === "enabled";
+
+export default defineConfig(() => ({
   worker: {
     // Deploy to the existing script so SyncObject keeps its queue and mappings.
     name: "linear-slack-sync",
@@ -20,11 +29,18 @@ export default defineConfig({
     assets: { runWorkerFirst: true, htmlHandling: "none", notFoundHandling: "none" },
     env: {
       ASSETS: bindings.assets(),
-      SLACK22GROKBOT: bindings.worker({ worker: "slack22grokbot", exportName: "GrokService" }),
-      BEEPER_SLACK_EVENTS: bindings.worker({
-        worker: "beeper-inbox",
-        exportName: "BeeperSlackEvents",
-      }),
+      ...(relayReleased()
+        ? {
+            SLACK22GROKBOT: bindings.worker({
+              worker: "slack22grokbot",
+              exportName: "GrokService",
+            }),
+            BEEPER_SLACK_EVENTS: bindings.worker({
+              worker: "beeper-inbox",
+              exportName: "BeeperSlackEvents",
+            }),
+          }
+        : {}),
       SYNC: bindings.durableObject({ worker: "linear-slack-sync", exportName: "SyncObject" }),
       WAKER: bindings.durableObject({ worker: "linear-slack-sync", exportName: "WakerObject" }),
       // Every var and secret comes from the root .env.schema (#slack22linear, values in Infisical),
@@ -40,4 +56,4 @@ export default defineConfig({
     },
     observability: { enabled: true, headSamplingRate: 1 },
   },
-});
+}));

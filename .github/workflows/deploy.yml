@@ -58,8 +58,9 @@ jobs:
           sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      # Hold the new scripts through bootstrap and the existing receiver through shadow.
-      # Pushes and manual dispatches use the same gates.
+      # Hold the new scripts through bootstrap. The existing receiver (slack22linear) deploys
+      # without its relay until both variables are "enabled". Pushes and manual dispatches use the
+      # same gates.
       - name: Choose the Workers
         id: plan
         env:
@@ -92,6 +93,9 @@ jobs:
       cancel-in-progress: false
     env:
       WORKER: ${{ matrix.worker }}
+      # apps/slack22linear/cloudflare.config.ts binds the relay's Workers only when both say "enabled".
+      BEEPER_CONNECTED_RELEASE: ${{ vars.BEEPER_CONNECTED_RELEASE }}
+      BEEPER_SLACK_INGRESS_RELEASE: ${{ vars.BEEPER_SLACK_INGRESS_RELEASE }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}

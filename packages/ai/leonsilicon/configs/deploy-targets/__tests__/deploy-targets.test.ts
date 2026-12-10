@@ -171,10 +171,11 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
 
 const planner = fileURLToPath(new URL("../_deploy-targets.ts", import.meta.url));
 
-test("CI holds connected Workers until bootstrap and the Slack receiver through shadow", () => {
+test("CI holds the three new Workers until bootstrap and never the Slack receiver", () => {
   const all = workspace.workers.map(({ app }) => app);
   const released = [...connectedBeeperApps];
-  const before = all.filter((app) => !connectedBeeperApps.has(app));
+  const fresh = released.filter((app) => app !== "slack22linear");
+  const before = all.filter((app) => !fresh.includes(app));
   const plan = (args: string[], release = "", ingress = "") =>
     spawnSync(process.execPath, [planner, ...args], {
       encoding: "utf8",
@@ -184,24 +185,35 @@ test("CI holds connected Workers until bootstrap and the Slack receiver through 
         BEEPER_SLACK_INGRESS_RELEASE: ingress,
       },
     });
+  assert.ok(before.includes("slack22linear"));
   for (const args of [["--all"], ["--only", "all"], ["--base", "0"]]) {
     const result = plan(args);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), before);
+    // The receiver's release alone lets none of the new Workers through.
+    assert.deepEqual(JSON.parse(plan(args, "", "enabled").stdout), before);
   }
   const push = plan(["--base", "HEAD", "--head", "HEAD"]);
   assert.equal(push.status, 0, push.stderr);
-  assert.ok(JSON.parse(push.stdout).every((app: string) => !connectedBeeperApps.has(app)));
+  assert.ok(JSON.parse(push.stdout).every((app: string) => !fresh.includes(app)));
+  // Asked for by name, the receiver goes whatever the variables say.
+  for (const [release, ingress] of [
+    ["", ""],
+    ["enabled", ""],
+    ["", "enabled"],
+    ["enabled", "enabled"],
+  ]) {
+    const alone = plan(["--only", "slack22linear"], release, ingress);
+    assert.equal(alone.status, 0, alone.stderr);
+    assert.deepEqual(JSON.parse(alone.stdout), ["slack22linear"]);
+  }
   const request = ["--only", released.join(",")];
   assert.equal(plan(request).status, 2);
-  assert.equal(plan(request, "enabled").status, 2);
   assert.equal(plan(request, "", "enabled").status, 2);
-  const shadow = released.filter((app) => app !== "slack22linear");
-  assert.deepEqual(JSON.parse(plan(["--only", shadow.join(",")], "enabled").stdout), shadow);
-  assert.deepEqual(
-    JSON.parse(plan(["--all"], "enabled").stdout),
-    all.filter((app) => app !== "slack22linear"),
-  );
+  assert.equal(plan(["--only", fresh.join(",")]).status, 2);
+  assert.deepEqual(JSON.parse(plan(["--only", fresh.join(",")], "enabled").stdout), fresh);
+  assert.deepEqual(JSON.parse(plan(request, "enabled").stdout), released);
+  assert.deepEqual(JSON.parse(plan(["--all"], "enabled").stdout), all);
   assert.deepEqual(JSON.parse(plan(request, "enabled", "enabled").stdout), released);
   assert.deepEqual(JSON.parse(plan(["--all"], "enabled", "enabled").stdout), all);
 });
@@ -236,6 +248,62 @@ async function profile(app: string, mode = "production"): Promise<Profile> {
   return typeof project.worker === "function" ? project.worker(context) : project.worker;
 }
 
+/** Runs `body` with the two release variables set as given, and puts back what was there. */
+async function released<T>(connected: string, ingress: string, body: () => Promise<T>): Promise<T> {
+  const keep = [process.env.BEEPER_CONNECTED_RELEASE, process.env.BEEPER_SLACK_INGRESS_RELEASE];
+  process.env.BEEPER_CONNECTED_RELEASE = connected;
+  process.env.BEEPER_SLACK_INGRESS_RELEASE = ingress;
+  try {
+    return await body();
+  } finally {
+    for (const [index, name] of (
+      ["BEEPER_CONNECTED_RELEASE", "BEEPER_SLACK_INGRESS_RELEASE"] as const
+    ).entries()) {
+      const value = keep[index];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+test("the Slack receiver is uploaded without the relay's Workers until both are released", async () => {
+  const connected = await released("enabled", "enabled", () => profile("slack22linear"));
+  const relays = Object.entries(connected.env ?? {}).filter(
+    ([, binding]) => binding.type === "worker",
+  );
+  assert.deepEqual(
+    relays.map(([name, binding]) => [name, binding.worker, binding.exportName]),
+    [
+      ["SLACK22GROKBOT", "slack22grokbot", "GrokService"],
+      ["BEEPER_SLACK_EVENTS", "beeper-inbox", "BeeperSlackEvents"],
+    ],
+  );
+  for (const [release, ingress] of [
+    ["", ""],
+    ["enabled", ""],
+    ["", "enabled"],
+    ["true", "true"],
+  ] as const) {
+    const alone = await released(release, ingress, () => profile("slack22linear"));
+    // Nothing that has to exist somewhere else, and everything else as in the connected upload.
+    assert.deepEqual(
+      Object.values(alone.env ?? {}).filter((binding) => binding.type === "worker"),
+      [],
+      `${release}/${ingress}`,
+    );
+    const { SLACK22GROKBOT: _grok, BEEPER_SLACK_EVENTS: _events, ...rest } = connected.env ?? {};
+    assert.deepEqual(alone.env, rest, `${release}/${ingress}`);
+    assert.deepEqual({ ...alone, env: undefined }, { ...connected, env: undefined });
+    assert.deepEqual(
+      [alone.env?.SYNC, alone.env?.WAKER],
+      [
+        { type: "durable-object", worker: "linear-slack-sync", exportName: "SyncObject" },
+        { type: "durable-object", worker: "linear-slack-sync", exportName: "WakerObject" },
+      ],
+    );
+  }
+});
+
 test("first uploads register real entrypoints and SQLite classes without external dependencies", async () => {
   const available = new Map([
     ["slack-as-leon", "slack-as-leon"],
@@ -265,7 +333,9 @@ test("first uploads register real entrypoints and SQLite classes without externa
     available.set(inert.name, app);
   }
   for (const app of connectedBeeperApps)
-    for (const binding of Object.values((await profile(app)).env ?? {})) {
+    for (const binding of Object.values(
+      (await released("enabled", "enabled", () => profile(app))).env ?? {},
+    )) {
       if (binding.type !== "worker" || !binding.worker) continue;
       const target = available.get(binding.worker);
       assert.ok(target, `${app} binds unavailable ${binding.worker}`);
