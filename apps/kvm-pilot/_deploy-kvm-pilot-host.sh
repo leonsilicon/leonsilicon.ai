@@ -27,7 +27,8 @@ done
 c=$PAPERCLIP_CONTAINER
 app=/paperclip/kvm-pilot
 uv=${PAPERCLIP_UV:-/paperclip/.local/bin/uv}
-vps() { ssh "${ssh_opts[@]}" "$PAPERCLIP_SSH" "$@"; }
+# An empty list is an unbound variable to the bash a Mac ships (3.2) under `set -u`.
+vps() { ssh ${ssh_opts[@]+"${ssh_opts[@]}"} "$PAPERCLIP_SSH" "$@"; }
 # Runs a shell command in the container as node (Paperclip's user). Reads stdin.
 in_container() { vps "docker exec -i -u node $c sh -c $(printf '%q' "$1")"; }
 
