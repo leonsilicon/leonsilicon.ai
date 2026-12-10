@@ -92,12 +92,12 @@ export class PaperclipApi {
     return Boolean(this.baseUrl && this.apiKey);
   }
 
-  private async get(pathname: string): Promise<unknown> {
+  private async get(pathname: string, timeoutMs = 15_000): Promise<unknown> {
     if (!this.available()) return null;
     try {
       const res = await fetch(`${this.baseUrl}${pathname}`, {
         headers: { Authorization: `Bearer ${this.apiKey}` },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
@@ -143,6 +143,30 @@ export class PaperclipApi {
   async getRun(runId: string): Promise<RunInfo | null> {
     if (!/^[0-9a-f-]{36}$/i.test(runId)) return null;
     return toRunInfo(await this.get(`/api/heartbeat-runs/${runId}`));
+  }
+
+  /**
+   * The wake reasons a run was started with. Paperclip records once, when it hands a run to the
+   * agent (`adapter.invoke`, among the run's first events), the context the run begins with. That
+   * record is not changed by a message folded into the run later, unlike the context a run is
+   * listed with. Null when the API can't say, or has no such record of the run.
+   */
+  async startReasons(runId: string): Promise<string[] | null> {
+    if (!/^[0-9a-f-]{36}$/i.test(runId)) return null;
+    const events = await this.get(`/api/heartbeat-runs/${runId}/events?limit=100`, 5_000);
+    if (!Array.isArray(events)) return null;
+    const reasons: string[] = [];
+    for (const event of events as unknown[]) {
+      if (typeof event !== "object" || event === null) continue;
+      const { eventType, payload } = event as Record<string, unknown>;
+      if (eventType !== "adapter.invoke" || typeof payload !== "object" || payload === null)
+        continue;
+      const { context } = payload as Record<string, unknown>;
+      if (typeof context !== "object" || context === null) continue;
+      const reason = text((context as Record<string, unknown>).wakeReason);
+      if (reason) reasons.push(reason);
+    }
+    return reasons.length > 0 ? reasons : null;
   }
 
   /** The agent's most recent runs, newest first. Null when the API can't say. */

@@ -131,6 +131,27 @@ function world(t: TestContext) {
         const run = state.cancel(cancel[1] ?? "");
         return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
       }
+      // What a run was started with, among its first events. A run here is made up already
+      // working, with the context it was started with, and that context is never changed.
+      const events = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+      if (events) {
+        const run = runs.get(events[1] ?? "");
+        if (!run) return Response.json({ error: "not found" }, { status: 404 });
+        const started = run.contextSnapshot;
+        return Response.json(
+          started === undefined
+            ? []
+            : [
+                {
+                  seq: 15,
+                  eventType: "adapter.invoke",
+                  payload: {
+                    context: { taskKey: started.taskKey, wakeReason: started.wakeReason },
+                  },
+                },
+              ],
+        );
+      }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
         const run = runs.get(one[1] ?? "");

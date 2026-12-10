@@ -135,6 +135,27 @@ function world(t: TestContext) {
         const run = state.cancel(cancel[1] ?? "");
         return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
       }
+      // What a run was started with, among its first events. A run here is made up already
+      // working, with the context it was started with, and that context is never changed.
+      const events = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+      if (events) {
+        const run = runs.get(events[1] ?? "");
+        if (!run) return Response.json({ error: "not found" }, { status: 404 });
+        const started = run.contextSnapshot;
+        return Response.json(
+          started === undefined
+            ? []
+            : [
+                {
+                  seq: 15,
+                  eventType: "adapter.invoke",
+                  payload: {
+                    context: { taskKey: started.taskKey, wakeReason: started.wakeReason },
+                  },
+                },
+              ],
+        );
+      }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
         const run = runs.get(one[1] ?? "");
@@ -956,6 +977,11 @@ interface FakeRun {
   taskKey: string;
   wakeReason: string;
   prompt: string;
+  /**
+   * The reason in the stored context when the run was taken up: what Paperclip records the run
+   * was started with. Set once, when a run is made up already working; a run that waits has none.
+   */
+  startedWith?: string;
   createdAt: string;
   finishedAt?: string;
   error?: string;
@@ -1035,6 +1061,23 @@ function runWorld(t: TestContext) {
       if (cancel && init?.method === "POST") {
         cancels.push(cancel[1] ?? "");
         return state.cancel(cancel[1] ?? "", cancels.length);
+      }
+      // What a run was started with, among its first events: recorded once, when it is taken up.
+      const events = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+      if (events) {
+        const run = runs.get(events[1] ?? "");
+        if (!run) return Response.json({ error: "no run" }, { status: 404 });
+        return Response.json(
+          run.startedWith === undefined
+            ? []
+            : [
+                {
+                  seq: 15,
+                  eventType: "adapter.invoke",
+                  payload: { context: { taskKey: run.taskKey, wakeReason: run.startedWith } },
+                },
+              ],
+        );
       }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
@@ -1125,6 +1168,9 @@ function runWorld(t: TestContext) {
       createdAt: new Date().toISOString(),
       ...run,
     };
+    // A run that works has been taken up, and was started with the reason it holds. One that
+    // waits has not.
+    if (made.status === "running") made.startedWith ??= made.wakeReason;
     runs.set(made.id, made);
     return made;
   };

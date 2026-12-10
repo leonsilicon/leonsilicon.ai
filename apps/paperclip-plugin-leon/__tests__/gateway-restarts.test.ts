@@ -73,6 +73,11 @@ function world(t: TestContext) {
   const conversations = new Map<string, { info: Record<string, unknown>; messages: Posted[] }>();
   const calls: { method: string; body: Record<string, unknown> }[] = [];
   const runs = new Map<string, StoredRun>();
+  /**
+   * The reason each run was started with, as Paperclip records it once among the run's events:
+   * the reason of the message the run reads. Empty in the tests that do not say.
+   */
+  const startReasons = new Map<string, string>();
   const cancels: string[] = [];
   const state = {
     /** Paperclip's answer to a request to stop a run; null refuses it. */
@@ -115,6 +120,21 @@ function world(t: TestContext) {
         const run = state.cancel(cancel[1] ?? "");
         if (run instanceof Response) return run;
         return run ? Response.json(run) : Response.json({ error: "conflict" }, { status: 409 });
+      }
+      const events = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+      if (events) {
+        const reason = startReasons.get(events[1] ?? "");
+        return Response.json(
+          reason === undefined
+            ? []
+            : [
+                {
+                  seq: 15,
+                  eventType: "adapter.invoke",
+                  payload: { context: { wakeReason: reason } },
+                },
+              ],
+        );
       }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
@@ -211,6 +231,7 @@ function world(t: TestContext) {
       conversations.set(id, { info: { id, ...info }, messages }),
     calls,
     runs,
+    startReasons,
     cancels,
     intakes,
     state,
@@ -2400,6 +2421,9 @@ async function randomSequence(
     taskOf.set(retryId, taskOf.get(runId) ?? "");
     const prompt = promptOf.get(runId);
     if (prompt !== undefined) promptOf.set(retryId, prompt);
+    // The retry reads what the failed run read, and is recorded as started with the same.
+    const startedWith = w.startReasons.get(runId);
+    if (startedWith !== undefined) w.startReasons.set(retryId, startedWith);
     const mine = emitters.get(runId);
     if (mine) emitters.set(retryId, mine);
     const retryRecord = { ...record, createdAt: new Date().toISOString() };
@@ -2430,7 +2454,10 @@ async function randomSequence(
         ...messages.filter((message) => prompt.includes(message.text)).map((m) => m.text),
       );
       // A run that waits runs the newer prompt, and one that works never reads it.
-      if (statusOf(ahead) === "queued") promptOf.set(ahead, withFile(prompt.slice(0, 12_000)));
+      if (statusOf(ahead) === "queued") {
+        promptOf.set(ahead, withFile(prompt.slice(0, 12_000)));
+        w.startReasons.set(ahead, context.wakeReason);
+      }
       await delay(between(0, 12));
       return { runId: ahead };
     }
@@ -2463,6 +2490,7 @@ async function randomSequence(
     }
     emitters.set(runId, emit);
     promptOf.set(runId, withFile(prompt.slice(0, 12_000)));
+    w.startReasons.set(runId, context.wakeReason);
     const loseEvent = next() < 0.2;
     setTimeout(() => endRun(runId, record, 0, loseEvent), appearsIn + queuedFor + between(10, 90));
     // The answer with the run's ID can take a moment.

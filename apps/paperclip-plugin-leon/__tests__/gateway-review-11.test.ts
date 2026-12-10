@@ -46,6 +46,8 @@ interface FakeRun {
   prompt: string;
   /** The message the run's process acts on: what the context held when the run was taken up. */
   read?: string;
+  /** The reason in that context then: what Paperclip records the run was started with. */
+  startedWith?: string;
   createdAt: string;
   /** Set when Paperclip takes the run up to work; absent while it waits. */
   startedAt?: string;
@@ -128,6 +130,23 @@ function world(t: TestContext) {
       if (cancel && init?.method === "POST") {
         cancels.push(cancel[1] ?? "");
         return state.cancel(cancel[1] ?? "", cancels.length);
+      }
+      // What a run was started with, among its first events: recorded once, when it is taken up.
+      const events = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+      if (events) {
+        const run = runs.get(events[1] ?? "");
+        if (!run) return Response.json({ error: "no run" }, { status: 404 });
+        return Response.json(
+          run.startedWith === undefined
+            ? []
+            : [
+                {
+                  seq: 15,
+                  eventType: "adapter.invoke",
+                  payload: { context: { taskKey: run.taskKey, wakeReason: run.startedWith } },
+                },
+              ],
+        );
       }
       const one = url.pathname.match(/^\/api\/heartbeat-runs\/([^/]+)$/);
       if (one) {
@@ -230,6 +249,7 @@ function world(t: TestContext) {
     // that waits has neither.
     if (made.status === "running" && !made.startedAt) made.startedAt = made.createdAt;
     if (made.status === "running") made.read ??= made.prompt;
+    if (made.status === "running") made.startedWith ??= made.wakeReason;
     runs.set(made.id, made);
     return made;
   };
@@ -580,7 +600,12 @@ function retryOf(w: World, failed: string, retry: string, dueInMs = 60_000): Fak
 function takeUp(w: World, id: string): FakeRun {
   const run = w.runs.get(id);
   assert.ok(run, `no run ${id}`);
-  Object.assign(run, { status: "running", startedAt: new Date().toISOString(), read: run.prompt });
+  Object.assign(run, {
+    status: "running",
+    startedAt: new Date().toISOString(),
+    read: run.prompt,
+    startedWith: run.wakeReason,
+  });
   return run;
 }
 
