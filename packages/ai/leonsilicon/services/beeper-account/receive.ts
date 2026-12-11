@@ -108,11 +108,19 @@ export class Receive {
   private readonly storage: AccountStorage;
   private readonly directory: Directory;
   private readonly events: Events;
+  private readonly log?: (record: {
+    reason: string;
+    attempts: number;
+    status: number | null;
+    error: string;
+    aborted: boolean;
+  }) => void;
 
-  constructor(storage: AccountStorage, directory: Directory, events: Events) {
+  constructor(storage: AccountStorage, directory: Directory, events: Events, log?: Receive["log"]) {
     this.storage = storage;
     this.directory = directory;
     this.events = events;
+    this.log = log;
   }
 
   #loseGap(roundId: number, roomId: string, reason: string) {
@@ -719,6 +727,14 @@ export class Receive {
       const matrix = error instanceof MatrixError ? error : undefined;
       if (matrix?.status !== undefined && [400, 403, 404].includes(matrix.status))
         return { kind: "blocked", reason: "history_unavailable", events: [] } as const;
+      // Deferred without a job failure, so say why: nothing else records it.
+      this.log?.({
+        reason: "history_deferred",
+        attempts: gap.pages,
+        status: matrix?.status ?? null,
+        error: error instanceof Error ? error.name : typeof error,
+        aborted: ctx.signal.aborted,
+      });
       const due = boundedRetryAt({
         now: ctx.now(),
         fallbackMs: 2_000,

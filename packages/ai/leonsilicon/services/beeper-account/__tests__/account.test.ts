@@ -111,10 +111,12 @@ function setup() {
     },
   };
   const wakes: JournalWake[] = [];
+  const logs: { job: string; reason: string }[] = [];
   let dropWake = false;
   const reopen = () =>
     new BeeperAccount(storage, {
       clock,
+      log: (record) => logs.push(record),
       loadDevice: async () => ({ ...server.session, client, crypto }),
       async enqueue(wake) {
         wakes.push(wake);
@@ -151,6 +153,7 @@ function setup() {
     history,
     crypto,
     wakes,
+    logs,
     run,
     cursor,
     say,
@@ -857,6 +860,7 @@ void test("a single history 503 is retried after restart without operator action
     response: () => Response.json({ errcode: "M_UNAVAILABLE" }, { status: 503 }),
   });
   await f.account.requestSync({ reason: "tool" });
+  assert.ok(f.logs.some((log) => log.job === "gap" && log.reason === "history_deferred"));
   f.restart();
   for (let i = 0; i < 4; i++) {
     f.clock.advance(30_000);

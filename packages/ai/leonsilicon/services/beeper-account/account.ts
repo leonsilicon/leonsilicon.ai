@@ -79,7 +79,14 @@ export interface AccountOptions {
   cadence?: Partial<SweepCadence>;
   redactText?: (text: string) => string;
   maintain?: () => Promise<void>;
-  log?: (record: { job: JobKind; reason: string; attempts: number }) => void;
+  log?: (record: {
+    job: JobKind;
+    reason: string;
+    attempts: number;
+    status?: number | null;
+    error?: string;
+    aborted?: boolean;
+  }) => void;
 }
 
 type State = {
@@ -180,7 +187,9 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     this.#journal = new Journal(storage, options.redactText);
     this.#directory = new Directory(storage);
     this.#events = new Events(storage, this.#journal, this.#directory);
-    this.#receive = new Receive(storage, this.#directory, this.#events);
+    this.#receive = new Receive(storage, this.#directory, this.#events, (record) =>
+      this.options.log?.({ job: "gap", ...record }),
+    );
   }
 
   /** Reserve the identity after the authenticated setup path has durably saved the wrapped session. */
