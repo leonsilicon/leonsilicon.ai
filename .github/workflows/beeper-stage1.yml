@@ -10,8 +10,10 @@ name: Beeper Stage 1
 # that exists is left alone, so a second run cannot turn a running shadow inbox back into an inert one.
 #
 # shadow uploads beeper-inbox's shadow profile (`--mode shadow` in its cloudflare.config.ts): its
-# domain, minute cron, Durable Objects and push rate limit, BEEPER_SHADOW_ONLY=1, and the three secrets
-# from Infisical (#beeper-inbox, through _varlock-cf). It binds no other Worker and posts nothing.
+# domain, minute cron, Durable Objects and push rate limit, BEEPER_SHADOW_ONLY=1, and its secrets from
+# Infisical (#beeper-inbox, through _varlock-cf). _varlock-cf uploads every #beeper-inbox secret that
+# has a value, not only the three the profile names: on 2026-12-11 that added the shared read-only
+# LINEAR_ISSUE_METADATA_TOKEN, which shadow mode never reads. It binds no other Worker and posts nothing.
 
 on:
   workflow_dispatch:

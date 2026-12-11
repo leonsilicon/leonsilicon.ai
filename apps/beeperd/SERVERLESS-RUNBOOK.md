@@ -19,6 +19,18 @@ node --test apps/beeper-to-slack/__tests__/workerd.test.ts apps/slack22grokbot/_
 
 The fixtures run the Workers locally through the Cloudflare Vite plugin, with fake Matrix, Slack, Grok and Linear, and temporary SQLite, Queue and R2 stores. Rehearse the clean-account bootstrap graph, signed events, deadlines, promotion and reverse comparison before the release. Check [the plan's live-only list](SERVERLESS.md#live-only-observations-ordered-by-risk) for operations requiring authorization and account-side readback.
 
+## Stage 1 on main
+
+The Stage 1 runbook was written for the `beeper-shadow/` workspace and Wrangler configs of the Stage 1 branch, which `main` no longer has and which was never pushed, so its link below leads nowhere. On `main`, Stage 1 is:
+
+1. `beeper-inbox`'s `cloudflare.config.ts` `--mode shadow` (its domain and minute cron, Durable Objects, push rate limit, the two origins, `BEEPER_INBOX_ADMIN_TOKEN`, `BEEPER_INBOX_SESSION_WRAP_KEY`, `BEEPER_INBOX_PUSH_KEY`, and `BEEPER_SHADOW_ONLY=1`). `__tests__/shadow-profile.test.ts` checks that it binds nothing outside the Worker, and CI dry-runs it.
+2. The three secrets in Infisical under `/beeper-inbox`, distinct, the wrap key 32 random bytes in base64. Stage 2's deploy reads the same items, so the wrap and push keys carry over.
+3. Actions → Beeper Stage 1 (`.github/workflows/beeper-stage1.yml`), run on `main` with Deploy's credentials and refused once `BEEPER_CONNECTED_RELEASE` is set: `bootstrap` registers each of the three Workers that does not exist yet, inert; `shadow` uploads the inbox's shadow profile. Check afterwards that `GET /admin/setup/preflight` answers `{"ready":true}` with the admin bearer and 401 without it, that `/mcp` is 404, and that `status` shows mode `off`, generation 0, device `empty` and no pusher.
+4. The sign-in in a terminal with `XDG_CONFIG_HOME` set to an owner-only directory outside backups that holds the CLI's owner-only `config.json` (`url`, `adminToken`): `login start --email …`, `login finish` (the code from Beeper's email), `verify` (the recovery key), `status` (device `verified`).
+5. From here the Stage 1 branch's steps apply unchanged: `mode shadow`, `pusher on`, seven days of comparison, retention checks, and its shadow-only abort.
+
+Done on 2026-12-11: steps 1 to 3 (bootstrap and shadow uploads). The sign-in waits for Leon.
+
 ## Stage 2 merge and connect
 
 1. Complete and review the [Stage 1 shadow comparison](https://github.com/leonsilicon/leonsilicon.ai/blob/leonsilicon/beeper-stage1-shadow/beeper-shadow/apps/beeperd/SERVERLESS-RUNBOOK.md). Keep the inbox in shadow and the Go daemon as the sole writer. Record the Stage 1 inbox version and the exact shadow generation, device and pusher identities. Keep both GitHub release variables `BEEPER_CONNECTED_RELEASE` and `BEEPER_SLACK_INGRESS_RELEASE` absent.
