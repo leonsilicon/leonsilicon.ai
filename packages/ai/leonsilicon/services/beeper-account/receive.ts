@@ -677,13 +677,20 @@ export class Receive {
         const cutoff = gap.cutoff;
         // Keep origin-time eligibility per event even when the server sends an old event
         // after a recent one. The page start must still bind to this request.
-        if (assessed.kind === "blocked" && assessed.reason !== "missing_boundary") return assessed;
-        if (
+        // The start of the room's history: a short page bound to this request with no `end`,
+        // or with an `end` equal to its own start, which is how a server can say there is
+        // nothing older (seen 2026-12-11 on the first shadow sync). A full page that repeats
+        // its cursor, or a cursor seen pages ago, is still a cycle and stays blocked.
+        const historyStart =
           assessed.kind === "blocked" &&
-          result.end === undefined &&
+          (assessed.reason === "missing_boundary" ||
+            (assessed.reason === "repeated_cursor" && result.end === request.from)) &&
+          (result.end === undefined || result.end === request.from) &&
           result.start === request.from &&
-          result.events.length < request.limit
-        )
+          result.events.length < request.limit;
+        if (assessed.kind === "blocked" && assessed.reason !== "missing_boundary" && !historyStart)
+          return assessed;
+        if (historyStart)
           return {
             kind: "complete",
             boundary: "anchor",

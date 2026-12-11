@@ -733,6 +733,33 @@ void test("bootstrap can cross an old-timestamp history page before a newer even
   );
 });
 
+void test("bootstrap completes a room whose oldest history page repeats its own cursor", async (t) => {
+  // Seen on the first shadow sync of 2026-12-11: at the start of a room's history the server
+  // answered a short page whose `end` was its own `from`, which blocked the room for good.
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    f.clock.advance(1);
+    f.say("$first", "placeholder");
+    f.say("$last", "placeholder");
+  });
+  let from: string | null = null;
+  f.server.injectFault(
+    (request) => {
+      const url = new URL(request.url);
+      if (!url.pathname.endsWith("/messages")) return false;
+      from = url.searchParams.get("from");
+      return true;
+    },
+    { kind: "reply", response: () => Response.json({ chunk: [], start: from, end: from }) },
+  );
+  await f.open("shadow");
+  f.restart();
+  assert.equal(f.account.coverage().state, "covered");
+  assert.equal(f.account.coverage().oldestGap ?? null, null);
+});
+
 void test("a single history 503 is retried after restart without operator action", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
