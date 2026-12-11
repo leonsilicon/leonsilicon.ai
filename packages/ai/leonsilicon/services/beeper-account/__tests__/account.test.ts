@@ -638,6 +638,7 @@ void test("stale cursor recovers against an established room anchor and repeated
     });
     await f.account.requestSync({ reason: "tool" });
     assert.equal(f.account.coverage().oldestGap?.reason, "missing_boundary");
+    assert.equal(f.account.coverage().gaps.blocked, 1);
     assert.equal(f.cursor(), before);
     await assert.rejects(f.account.changes({ after: 4 }), /coverage_gap/);
     assert.equal(await f.account.retryBlockedCoverage(), true);
@@ -758,6 +759,8 @@ void test("bootstrap completes a room whose oldest history page repeats its own 
   f.restart();
   assert.equal(f.account.coverage().state, "covered");
   assert.equal(f.account.coverage().oldestGap ?? null, null);
+  const { open, blocked } = f.account.coverage().gaps;
+  assert.deepEqual({ open, blocked }, { open: 0, blocked: 0 });
 });
 
 void test("a single history 503 is retried after restart without operator action", async (t) => {

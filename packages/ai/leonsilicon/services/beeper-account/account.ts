@@ -130,6 +130,8 @@ export type CoverageReport = {
     openedAt: number;
     reason: string | null;
   } | null;
+  /** Rooms with history still to page, by state; `oldestGap` names only one of them. */
+  gaps: { open: number; blocked: number; closed: number; pages: number };
   waitingForKeys: number;
   exhaustedKeys: number;
   backupMisses: number;
@@ -651,6 +653,12 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         "SELECT COUNT(*) AS waiting, COALESCE(SUM(attempts>=5),0) AS exhausted FROM pending_key",
       ),
     );
+    const gaps = selectOne(
+      this.storage.sql.exec<{ open: number; blocked: number; closed: number; pages: number }>(
+        `SELECT COALESCE(SUM(state='open'),0) AS open, COALESCE(SUM(state='blocked'),0) AS blocked,
+          COALESCE(SUM(state='closed'),0) AS closed, COALESCE(SUM(pages),0) AS pages FROM room_gap`,
+      ),
+    );
     return {
       state: status,
       coveredSince: state.coverage_anchor ?? 0,
@@ -668,6 +676,12 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
             reason: gap.reason,
           }
         : null,
+      gaps: {
+        open: gaps?.open ?? 0,
+        blocked: gaps?.blocked ?? 0,
+        closed: gaps?.closed ?? 0,
+        pages: gaps?.pages ?? 0,
+      },
       waitingForKeys: pending?.waiting ?? 0,
       exhaustedKeys: pending?.exhausted ?? 0,
       backupMisses: this.#journal.position("backup_miss"),
