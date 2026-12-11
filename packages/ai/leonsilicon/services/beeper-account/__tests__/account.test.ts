@@ -803,6 +803,56 @@ void test("a bootstrap room whose history page echoes the cursor with more compo
   assert.equal(f.account.coverage().gaps.blocked, 0);
 });
 
+void test("an incremental gap whose short page has no end but names the cursor is complete", async (t) => {
+  // Seen on the shadow sync of 2026-12-11: two rooms' incremental gaps answered with no `end`,
+  // which the spec uses for "no further events" before the `to` token sent.
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open();
+  f.say("$anchor", "already covered");
+  await f.account.requestSync({ reason: "tool" });
+  const before = f.cursor();
+  for (let n = 0; n < 60; n++) f.say("$gap" + n, "placeholder");
+  let from: string | null = null;
+  f.server.injectFault(
+    (request) => {
+      const url = new URL(request.url);
+      if (!url.pathname.endsWith("/messages")) return false;
+      from = url.searchParams.get("from");
+      return url.searchParams.has("to");
+    },
+    { kind: "reply", response: () => Response.json({ chunk: [], start: from }) },
+  );
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.account.coverage().gaps.blocked, 0);
+  assert.equal(f.account.coverage().gaps.open, 0);
+  assert.notEqual(f.cursor(), before);
+});
+
+void test("an incremental page that blocks logs how its tokens relate to the cursor, not their values", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open();
+  f.say("$anchor", "already covered");
+  await f.account.requestSync({ reason: "tool" });
+  for (let n = 0; n < 60; n++) f.say("$gap" + n, "placeholder");
+  f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+    kind: "reply",
+    response: () => Response.json({ chunk: [] }),
+  });
+  await f.account.requestSync({ reason: "tool" });
+  assert.deepEqual(f.account.coverage().gaps.blockedBy, { missing_boundary: 1 });
+  const blocked = f.logs.find((log) => log.reason === "history_blocked") as
+    | { error?: string }
+    | undefined;
+  assert.match(
+    blocked?.error ?? "",
+    /^missing_boundary incremental from=\d+ start=absent prefix=0 extra=none decoded=differs end=absent events=0$/,
+  );
+});
+
 void test("a bootstrap page that blocks logs how its tokens relate to the cursor, not their values", async (t) => {
   const f = setup();
   t.after(() => f.database.close());

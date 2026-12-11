@@ -26,7 +26,13 @@ export type GapPage = {
 } & (
   | { kind: "complete"; boundary: "token" | "anchor" }
   | { kind: "continue"; from: string }
-  | { kind: "blocked"; reason: "missing_boundary" | "repeated_cursor" | "start_mismatch" }
+  | {
+      kind: "blocked";
+      reason: "missing_boundary" | "repeated_cursor" | "start_mismatch";
+      /** The page's own tokens, so a caller can say how they relate to the cursor. */
+      start?: string;
+      end?: string;
+    }
 );
 
 /**
@@ -41,16 +47,25 @@ export function sameCursor(start: string, from: string): boolean {
 }
 
 export function assessGapPage(page: HistoryPage, gap: GapRequest): GapPage {
-  if (page.start !== undefined && !sameCursor(page.start, gap.from))
-    return { kind: "blocked", reason: "start_mismatch", events: [] };
+  const { start, end } = page;
+  if (start !== undefined && !sameCursor(start, gap.from))
+    return { kind: "blocked", reason: "start_mismatch", events: [], start, end };
   const events = page.events;
   const anchor = gap.anchorEventId
     ? events.findIndex(({ eventId }) => eventId === gap.anchorEventId)
     : -1;
   if (anchor >= 0) return { kind: "complete", boundary: "anchor", events: events.slice(0, anchor) };
   if (page.end === gap.to) return { kind: "complete", boundary: "token", events };
-  if (!page.end) return { kind: "blocked", reason: "missing_boundary", events };
+  if (!page.end) {
+    // The spec leaves out `end` when no further events are available, and a request bounded by
+    // `to` asks only for what lies after that sync token: a short page bound to this cursor
+    // with no `end` has reached it, or the room's first event. A full page, or one without
+    // `start`, says nothing either way and stays blocked (seen 2026-12-11 on two rooms).
+    if (gap.to && start !== undefined && events.length < (gap.limit ?? 30))
+      return { kind: "complete", boundary: "token", events };
+    return { kind: "blocked", reason: "missing_boundary", events, start, end };
+  }
   if (page.end === gap.from || gap.seen?.has(page.end))
-    return { kind: "blocked", reason: "repeated_cursor", events };
+    return { kind: "blocked", reason: "repeated_cursor", events, start, end };
   return { kind: "continue", from: page.end, events };
 }

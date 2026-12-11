@@ -811,7 +811,14 @@ export class Receive {
         reason: "history_blocked",
         attempts: gap.pages,
         status: null,
-        error: page.reason + " incremental" + (gap.to_token ? "" : " no-to"),
+        error: [
+          page.reason,
+          "incremental" + (gap.to_token ? "" : " no-to"),
+          "start" in page ? tokenShape(request.from, page.start, page.end) : "",
+          `events=${page.events.length}`,
+        ]
+          .filter(Boolean)
+          .join(" "),
         aborted: false,
       });
     if (this.#expireGap(gap, ctx.now())) return true;
