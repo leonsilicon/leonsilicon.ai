@@ -847,6 +847,47 @@ void test("coverage names open gaps that sit behind an older blocked gap of the 
   assert.equal(JSON.stringify(f.database.prepare("SELECT pages FROM room_gap").all()), before);
 });
 
+void test("a closed gap whose replay keeps failing does not starve the open detached gaps", async (t) => {
+  // Live: the gap job takes the gap with the fewest pages, closed ones included, so a closed
+  // gap whose replay makes no progress held back every open gap and kept the job busy.
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    for (let i = 0; i < 1500; i++) {
+      f.clock.advance(1);
+      f.say("$old-" + i, "placeholder");
+    }
+  });
+  await f.open("shadow");
+  f.restart();
+  const detached = () =>
+    f.database.prepare("SELECT 1 FROM coverage_gap_job WHERE detached=1").all().length > 0;
+  for (let i = 0; i < 60 && !detached(); i++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  const round = (f.database.prepare("SELECT round_id FROM room_gap").get() as { round_id: number })
+    .round_id;
+  // A closed gap with fewer pages whose stored event cannot be applied.
+  f.database.exec(`INSERT INTO room_gap(room_id,from_token,state,round_id,opened_at,pages)
+    VALUES ('${other}','bootstrap:x','closed',${round},${f.clock.now()},3);
+    INSERT INTO coverage_gap_job(round_id,room_id,detached) VALUES (${round},'${other}',1);
+    INSERT INTO gap_event VALUES (${round},'${other}',1,'{',${f.clock.now()},1)`);
+  const pages = () =>
+    (
+      f.database.prepare("SELECT pages FROM room_gap WHERE room_id=?").get(room) as
+        | { pages: number }
+        | undefined
+    )?.pages;
+  const before = pages();
+  for (let i = 0; i < 6; i++) {
+    f.clock.advance(10_000);
+    await f.run();
+  }
+  assert.notEqual(pages(), before);
+});
+
 void test("a single history 503 is retried after restart without operator action", async (t) => {
   const f = setup();
   t.after(() => f.database.close());

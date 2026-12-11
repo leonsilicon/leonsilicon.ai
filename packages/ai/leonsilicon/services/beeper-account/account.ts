@@ -1065,7 +1065,20 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
           }
           if (job.kind === "sync") attempts++;
           if (activation.signal.aborted) return;
-          await this.#execute(job, state, ctx);
+          const started = Date.now();
+          try {
+            await this.#execute(job, state, ctx);
+          } finally {
+            // Wall clock on purpose: the injected clock may be frozen. Names the job that eats the budget.
+            const seconds = Math.round((Date.now() - started) / 1000);
+            if (seconds >= 10 || signal.aborted)
+              this.options.log?.({
+                job: job.kind,
+                reason: "slow",
+                attempts: seconds,
+                aborted: signal.aborted,
+              });
+          }
         } catch (error) {
           if (activation.signal.aborted) return;
           this.#recoverJob(job, error, state);

@@ -1019,10 +1019,43 @@ export class Receive {
     );
     if (!gap) return;
     if (this.#expireGap(gap, ctx.now())) return;
+    const progress = () =>
+      JSON.stringify(
+        selectOne(
+          this.storage.sql.exec(
+            `SELECT g.state,g.pages,g.page_token,(SELECT COUNT(*) FROM gap_event e WHERE e.round_id=g.round_id AND e.room_id=g.room_id) AS events
+             FROM room_gap g WHERE g.round_id=? AND g.room_id=?`,
+            gap.round_id,
+            gap.room_id,
+          ),
+        ) ?? null,
+      );
+    const before = progress();
+    const budget = ctx.requests < 16 && !ctx.signal.aborted;
+    try {
+      await this.#repair(gap, ctx);
+    } finally {
+      // The gap with the fewest pages is picked first. One that made no progress, or threw,
+      // must give way for a while so the others get their turn.
+      if (budget && progress() === before) this.#postpone(gap, ctx.now() + 60_000);
+    }
+  }
+
+  #postpone(gap: Pick<Gap, "round_id" | "room_id">, dueAt: number) {
+    this.storage.sql.exec(
+      "UPDATE coverage_gap_job SET due_at=? WHERE round_id=? AND room_id=?",
+      dueAt,
+      gap.round_id,
+      gap.room_id,
+    );
+  }
+
+  async #repair(gap: Gap, ctx: RunContext): Promise<void> {
     if (gap.state === "open") {
       await this.#gapStep(gap, ctx, true);
       return;
     }
+    let previous: number | undefined;
     for (let i = 0; i < 100 && ctx.requests < 16 && !ctx.signal.aborted; i++) {
       const row = selectOne(
         this.storage.sql.exec<{ ordinal: number; payload: string; received_at: number }>(
@@ -1031,6 +1064,19 @@ export class Receive {
           gap.room_id,
         ),
       );
+      if (row && row.ordinal === previous) {
+        // apply() answered without finishing this row; do not apply it again.
+        this.log?.({
+          reason: "replay_stalled",
+          attempts: row.ordinal,
+          status: null,
+          error: "",
+          aborted: ctx.signal.aborted,
+        });
+        this.#postpone(gap, ctx.now() + 60_000);
+        return;
+      }
+      previous = row?.ordinal;
       if (!row) {
         this.storage.transactionSync(() => {
           for (const table of ["gap_cursor", "room_gap", "coverage_gap_job"])
