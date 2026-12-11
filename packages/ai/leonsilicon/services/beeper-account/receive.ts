@@ -56,6 +56,12 @@ const stageByteLimit = 4 * 1024 * 1024;
 const roomGapByteLimit = 8 * 1024 * 1024;
 const accountGapByteLimit = 32 * 1024 * 1024;
 const maxStageItems = 3400;
+/**
+ * A bootstrap gap has no anchor to stop at, so it would page a room's whole history. It stops
+ * once a page holds events and all of them are older than the cutoff by this much, which still
+ * tolerates a server that sends an old event after a recent one within a day.
+ */
+const bootstrapHistoryMarginMs = 86_400_000;
 const recordEncoder = new TextEncoder();
 const gapLoss = new Set(["gap_payload_expired", "sync_payload_expired", "gap_payload_limit"]);
 
@@ -704,6 +710,12 @@ export class Receive {
             boundary: "anchor",
             events: result.events.filter((event) => event.originServerTs >= cutoff),
           } as const;
+        if (
+          assessed.kind === "continue" &&
+          assessed.events.length > 0 &&
+          assessed.events.every((event) => event.originServerTs < cutoff - bootstrapHistoryMarginMs)
+        )
+          return { kind: "complete", boundary: "anchor", events: [] } as const;
         return {
           ...assessed,
           events: assessed.events.filter((event) => event.originServerTs >= cutoff),
@@ -964,7 +976,11 @@ export class Receive {
     const jobs = [
       ...this.storage.sql.exec<{ round_id: number; room_id: string; initial_token: string }>(
         `SELECT j.* FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
-       WHERE g.state='blocked' AND j.initial_token IS NOT NULL AND ` + where,
+       WHERE (g.state='blocked' ` +
+          // Gaps that paged deep before a stop rule or a fix existed restart from their first page.
+          (kind === "sync" ? "OR (g.state='open' AND j.detached=1)" : "") +
+          `) AND j.initial_token IS NOT NULL AND ` +
+          where,
         round?.id ?? -1,
       ),
     ];

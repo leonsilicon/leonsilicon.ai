@@ -888,6 +888,110 @@ void test("a closed gap whose replay keeps failing does not starve the open deta
   assert.notEqual(pages(), before);
 });
 
+function seedHistory(f: ReturnType<typeof setup>, spec: (cutoff: number) => number[]) {
+  // Timestamps are given relative to the bootstrap cutoff, the time the account was opened.
+  const cutoff = f.clock.now();
+  f.beforeNextSync(() => {
+    spec(cutoff).forEach((ts, i) =>
+      f.server.injectTimelineEvent(room, {
+        type: "m.room.message",
+        event_id: "$h-" + i,
+        sender,
+        content: { msgtype: "m.text", body: "placeholder" },
+        origin_server_ts: ts,
+      }),
+    );
+  });
+}
+
+void test("a bootstrap gap stops paging once a whole page is a day older than the cutoff", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  const day = 86_400_000;
+  // 1,500 events from 30 to 8 days before the cutoff, then 5 inside the window.
+  seedHistory(f, (cutoff) => [
+    ...Array.from({ length: 1500 }, (_, i) => cutoff - 30 * day + i * 1000),
+    ...Array.from({ length: 5 }, (_, i) => cutoff + day + i * 1000),
+  ]);
+  await f.open("shadow");
+  f.restart();
+  for (let i = 0; i < 10 && f.account.coverage().state !== "covered"; i++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  assert.equal(f.account.coverage().state, "covered");
+  assert.ok(f.history.requests <= 3, "history requests: " + f.history.requests);
+  assert.deepEqual(
+    (await f.account.changes({ after: 0, limit: 100 })).entries.map((entry) => entry.eventId),
+    Array.from({ length: 5 }, (_, i) => "$h-" + (1500 + i)),
+  );
+});
+
+void test("a bootstrap gap keeps a recent event that arrives out of order among old ones", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  const day = 86_400_000;
+  // The newest page mixes a recent event with events older than the margin.
+  seedHistory(f, (cutoff) => [
+    ...Array.from({ length: 200 }, (_, i) => cutoff - 30 * day + i),
+    cutoff + day,
+    ...Array.from({ length: 5 }, (_, i) => cutoff - 20 * day + i),
+  ]);
+  await f.open("shadow");
+  f.restart();
+  for (let i = 0; i < 10 && f.account.coverage().state !== "covered"; i++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  assert.equal(f.account.coverage().state, "covered");
+  assert.deepEqual(
+    (await f.account.changes({ after: 0, limit: 100 })).entries.map((entry) => entry.eventId),
+    ["$h-200"],
+  );
+});
+
+void test("a coverage retry restarts detached open gaps from their first page", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  // 1,000 events inside the window: 25 pages, so the gap detaches after 15.
+  seedHistory(f, (cutoff) => Array.from({ length: 1000 }, (_, i) => cutoff + i));
+  let faulty = true;
+  f.server.injectFault(
+    (request) =>
+      faulty && new URL(request.url).pathname.endsWith("/messages") && f.history.requests > 16,
+    { kind: "server_error" },
+    1_000,
+  );
+  await f.open("shadow");
+  f.restart();
+  for (let i = 0; i < 6; i++) {
+    f.clock.advance(5_000);
+    await f.run();
+  }
+  const gap = () =>
+    f.database.prepare("SELECT state,pages FROM room_gap").get() as
+      | { state: string; pages: number }
+      | undefined;
+  assert.equal(gap()?.state, "open");
+  assert.ok((gap()?.pages ?? 0) >= 15);
+  assert.equal(
+    f.database.prepare("SELECT 1 FROM coverage_gap_job WHERE detached=1").all().length,
+    1,
+  );
+  faulty = false;
+  assert.equal(await f.account.retryBlockedCoverage(), true);
+  assert.deepEqual({ ...gap() }, { state: "open", pages: 0 });
+  for (let i = 0; i < 12 && f.account.coverage().state !== "covered"; i++) {
+    f.clock.advance(5_000);
+    await f.run();
+  }
+  assert.equal(f.account.coverage().state, "covered");
+  assert.equal((await f.account.changes({ after: 0, limit: 1500 })).entries.length, 1000);
+});
+
 void test("a single history 503 is retried after restart without operator action", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
