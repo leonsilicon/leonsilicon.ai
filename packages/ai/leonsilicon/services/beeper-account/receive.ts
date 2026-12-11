@@ -12,6 +12,7 @@ import {
   MatrixError,
   MatrixUnknownTokenError,
   syncFilterVersion,
+  type HistoryPage,
   type SyncRecord,
 } from "@-/ai.leonsilicon.services.beeper-matrix";
 import type { Directory } from "#directory";
@@ -717,6 +718,7 @@ export class Receive {
         signal: ctx.signal,
       });
     };
+    let raw: HistoryPage | undefined;
     const page = await (async () => {
       if (gap.cutoff != null) {
         const result = await history();
@@ -765,7 +767,12 @@ export class Receive {
       }
       ctx.requests++;
       try {
-        return await ctx.client.gapPage(request);
+        raw = await ctx.client.messages(gap.room_id, {
+          from: request.from,
+          to: request.to,
+          limit: request.limit,
+          signal: ctx.signal,
+        });
       } catch (error) {
         if (
           !recovering ||
@@ -774,8 +781,21 @@ export class Receive {
           ctx.requests >= 16
         )
           throw error;
-        return assessGapPage(await history(), request);
+        raw = await history();
       }
+      const assessed = assessGapPage(raw, request);
+      // The spec leaves out `end` when no further events are available, and this request is
+      // bounded by `to`: a short page bound to the cursor with no `end` has reached that token
+      // or the room's first event (seen 2026-12-11 on two rooms' incremental gaps). A full page,
+      // or one without `start`, says nothing either way and stays blocked.
+      if (
+        assessed.kind === "blocked" &&
+        assessed.reason === "missing_boundary" &&
+        raw.start !== undefined &&
+        raw.events.length < request.limit
+      )
+        return { kind: "complete", boundary: "token", events: assessed.events } as const;
+      return assessed;
     })().catch((error: unknown) => {
       if (error instanceof MatrixUnknownTokenError) throw error;
       const matrix = error instanceof MatrixError ? error : undefined;
@@ -814,8 +834,8 @@ export class Receive {
         error: [
           page.reason,
           "incremental" + (gap.to_token ? "" : " no-to"),
-          "start" in page ? tokenShape(request.from, page.start, page.end) : "",
-          `events=${page.events.length}`,
+          raw ? tokenShape(request.from, raw.start, raw.end) : "",
+          raw ? `events=${raw.events.length}` : "",
         ]
           .filter(Boolean)
           .join(" "),
