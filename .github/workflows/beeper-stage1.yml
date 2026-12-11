@@ -1,0 +1,78 @@
+name: Beeper Stage 1
+
+# Stage 1 of the Beeper move (apps/beeperd/SERVERLESS-RUNBOOK.md), run only by hand (Actions → Beeper
+# Stage 1 → Run workflow). Deploy (deploy.yml) holds beeper-inbox, beeper-to-slack and slack22grokbot
+# back until BEEPER_CONNECTED_RELEASE is enabled, which is Stage 2, and it has no way to upload a
+# profile; this uploads the two profiles that write nothing, with the same credentials.
+#
+# bootstrap registers each of the three Workers that does not exist yet, with its SQLite classes and
+# nothing else (`--mode bootstrap`: no domain, schedule, queue, bucket, service or secret). A Worker
+# that exists is left alone, so a second run cannot turn a running shadow inbox back into an inert one.
+#
+# shadow uploads beeper-inbox's shadow profile (`--mode shadow` in its cloudflare.config.ts): its
+# domain, minute cron, Durable Objects and push rate limit, BEEPER_SHADOW_ONLY=1, and the three secrets
+# from Infisical (#beeper-inbox, through _varlock-cf). It binds no other Worker and posts nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "bootstrap (register the three Workers, inert) or shadow (beeper-inbox in shadow)"
+        required: true
+        type: choice
+        options:
+          - bootstrap
+          - shadow
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beeper-stage1
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      STEP: ${{ inputs.step }}
+      CONNECTED: ${{ vars.BEEPER_CONNECTED_RELEASE }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+      INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Check the gate and credentials
+        run: |
+          if [ -n "$CONNECTED" ]; then
+            echo "::error title=Not uploaded::BEEPER_CONNECTED_RELEASE is set; Stage 1 uploads only before Stage 2."
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error title=Not uploaded::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to the production environment."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+      - name: Register the Workers that do not exist yet, inert
+        if: inputs.step == 'bootstrap'
+        run: |
+          for app in beeper-inbox beeper-to-slack slack22grokbot; do
+            code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+              --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$app/settings")
+            case $code in
+              200) echo "$app exists; left alone" ;;
+              404) (cd "apps/$app" && node_modules/.bin/cf deploy --mode bootstrap) || exit ;;
+              *) echo "::error title=Not uploaded::Cloudflare answered $code for $app"; exit 1 ;;
+            esac
+          done
+      - name: Upload beeper-inbox in shadow
+        if: inputs.step == 'shadow'
+        run: cd apps/beeper-inbox && node_modules/.bin/_varlock-cf deploy --mode shadow

@@ -57,6 +57,13 @@ jobs:
           for app in beeper-inbox beeper-to-slack slack22grokbot; do
             (cd "apps/$app" && node_modules/.bin/cf deploy --dry-run --mode bootstrap) || exit
           done
+      # Stage 1's shadow upload of the inbox (.github/workflows/beeper-stage1.yml).
+      - name: Build and check the Beeper shadow upload offline
+        env:
+          CF_SEND_TELEMETRY: "false"
+        run: |
+          node --test apps/beeper-inbox/__tests__/shadow-profile.test.ts
+          cd apps/beeper-inbox && node_modules/.bin/cf deploy --dry-run --mode shadow
 
   # Pushes to main deploy the Cloudflare Workers they changed, once the checks above pass.
   deploy:
