@@ -992,6 +992,55 @@ void test("a coverage retry restarts detached open gaps from their first page", 
   assert.equal((await f.account.changes({ after: 0, limit: 1500 })).entries.length, 1000);
 });
 
+void test("a coverage retry aborts the running activation instead of being refused", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  seedHistory(f, (cutoff) => Array.from({ length: 1000 }, (_, i) => cutoff + i));
+  let mode: "fail" | "hang" | "off" = "fail";
+  f.server.injectFault(
+    (request) =>
+      mode !== "off" &&
+      new URL(request.url).pathname.endsWith("/messages") &&
+      f.history.requests > 16,
+    { kind: "server_error" },
+    1_000,
+  );
+  await f.open("shadow");
+  f.restart();
+  for (let i = 0; i < 6; i++) {
+    f.clock.advance(5_000);
+    await f.run();
+  }
+  const repair = f.account.coverage().gapRepair;
+  assert.deepEqual(
+    { retryable: repair.retryable, none: repair.noInitialToken },
+    { retryable: 1, none: 0 },
+  );
+  // The next history request hangs, which keeps the activation running mid-job.
+  mode = "off";
+  f.server.injectFault(
+    (request) => new URL(request.url).pathname.endsWith("/messages"),
+    { kind: "hang" },
+    1,
+  );
+  f.clock.advance(300_000);
+  const running = f.run();
+  const seen = f.history.requests;
+  for (let i = 0; i < 100 && f.history.requests === seen; i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(f.history.requests > seen, "an activation is waiting on history");
+  assert.equal(await f.account.retryBlockedCoverage(), true);
+  await running;
+  const gap = f.database.prepare("SELECT state,pages FROM room_gap").get() as { pages: number };
+  assert.ok(gap.pages <= 1);
+  for (let i = 0; i < 12 && f.account.coverage().state !== "covered"; i++) {
+    f.clock.advance(5_000);
+    await f.run();
+  }
+  assert.equal(f.account.coverage().state, "covered");
+});
+
 void test("a single history 503 is retried after restart without operator action", async (t) => {
   const f = setup();
   t.after(() => f.database.close());

@@ -970,10 +970,10 @@ export class Receive {
     });
   }
 
-  retryBlockedRound(kind: RoundKind): boolean {
+  #retryable(kind: RoundKind) {
     const round = this.round(kind);
     const where = kind === "sync" ? "(j.detached=1 OR g.round_id=?)" : "g.round_id=?";
-    const jobs = [
+    return [
       ...this.storage.sql.exec<{ round_id: number; room_id: string; initial_token: string }>(
         `SELECT j.* FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
        WHERE (g.state='blocked' ` +
@@ -984,6 +984,14 @@ export class Receive {
         round?.id ?? -1,
       ),
     ];
+  }
+
+  retryableGaps(kind: RoundKind): number {
+    return this.#retryable(kind).length;
+  }
+
+  retryBlockedRound(kind: RoundKind): boolean {
+    const jobs = this.#retryable(kind);
     for (const job of jobs) {
       this.storage.sql.exec(
         "DELETE FROM gap_cursor WHERE round_id=? AND room_id=?",

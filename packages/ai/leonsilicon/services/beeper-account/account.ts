@@ -154,6 +154,9 @@ export type CoverageReport = {
     dueLater: number;
     /** Open or closed gaps the repair query cannot see: no job row, not detached, or behind an older gap. */
     unreachable: number;
+    /** Gaps the "sync" coverage retry would restart, and open or blocked gaps it cannot (no first page token). */
+    retryable: number;
+    noInitialToken: number;
   };
   waitingForKeys: number;
   exhaustedKeys: number;
@@ -381,9 +384,23 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     return this.#events.receipt(roomId, eventId);
   }
 
+  /**
+   * Activations can run back to back, so an operator action cannot wait for an idle moment.
+   * Abort the running one, which yields at its next await, and wait for it to finish.
+   */
+  async #interrupt(): Promise<boolean> {
+    for (let waited = 0; this.#running; waited += 50) {
+      if (waited >= 10_000) return false;
+      this.#activation?.abort();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return true;
+  }
+
   async retryBlockedCoverage(kind: "sync" | "directory" = "sync"): Promise<boolean> {
+    if (!(await this.#interrupt())) return false;
     const state = this.#state();
-    if (state.mode === "off" || state.signed_out || this.#running) return false;
+    if (state.mode === "off" || state.signed_out) return false;
     const reserved = this.storage.transactionSync(() => {
       if (!this.#receive.retryBlockedRound(kind)) return false;
       this.#setJob(kind, this.#clock.now(), 0);
@@ -394,8 +411,9 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
   }
 
   async reopenVerification(roomId: string, eventId: string): Promise<boolean> {
+    if (!(await this.#interrupt())) return false;
     const state = this.#state();
-    if (state.mode === "off" || state.signed_out || this.#running) return false;
+    if (state.mode === "off" || state.signed_out) return false;
     const now = this.#clock.now();
     const reopened = this.storage.transactionSync(() => {
       if (!this.#events.reopenVerification(roomId, eventId, now)) return false;
@@ -745,6 +763,14 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         dueNow: repair?.due_now ?? 0,
         dueLater: repair?.due_later ?? 0,
         unreachable: Math.max(0, (live?.n ?? 0) - (repair?.reachable ?? 0)),
+        retryable: this.#receive.retryableGaps("sync"),
+        noInitialToken:
+          selectOne(
+            this.storage.sql.exec<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
+               WHERE g.state IN ('open','blocked') AND j.initial_token IS NULL`,
+            ),
+          )?.n ?? 0,
       },
       waitingForKeys: pending?.waiting ?? 0,
       exhaustedKeys: pending?.exhausted ?? 0,
