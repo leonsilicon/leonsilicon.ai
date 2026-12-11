@@ -767,6 +767,31 @@ void test("bootstrap completes a room whose oldest history page repeats its own 
   assert.deepEqual({ open, blocked }, { open: 0, blocked: 0 });
 });
 
+void test("a bootstrap page that blocks logs how its tokens relate to the cursor, not their values", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    f.clock.advance(1);
+    f.say("$first", "placeholder");
+    f.say("$last", "placeholder");
+  });
+  f.server.injectFault((request) => new URL(request.url).pathname.endsWith("/messages"), {
+    kind: "reply",
+    response: () => Response.json({ chunk: [], start: "elsewhere", end: "older" }),
+  });
+  await f.open("shadow");
+  assert.deepEqual(f.account.coverage().gaps.blockedBy, { start_mismatch: 1 });
+  const blocked = f.logs.find((log) => log.reason === "history_blocked") as
+    | { error?: string }
+    | undefined;
+  assert.match(
+    blocked?.error ?? "",
+    /^start_mismatch from=\d+ start=9 prefix=\d+ decoded=differs end=other$/,
+  );
+  assert.ok(!(blocked?.error ?? "").includes("elsewhere"));
+});
+
 void test("a detached gap resumes after a reset killed the gap job mid-activation", async (t) => {
   // Live: a code update reset the Durable Object, leaving the gap job leased. The gap must
   // still be repaired once the lease runs out, and coverage() shows the job that drives it.

@@ -62,6 +62,32 @@ const maxStageItems = 3400;
  * tolerates a server that sends an old event after a recent one within a day.
  */
 const bootstrapHistoryMarginMs = 86_400_000;
+
+/** How a page's tokens relate to the cursor sent, without their values: for a page that blocked. */
+function tokenShape(from: string, start: string | undefined, end: string | undefined): string {
+  const decode = (token: string) => {
+    try {
+      return decodeURIComponent(token);
+    } catch {
+      return token;
+    }
+  };
+  let prefix = 0;
+  if (start !== undefined) while (prefix < from.length && from[prefix] === start[prefix]) prefix++;
+  return [
+    `from=${from.length}`,
+    start === undefined ? "start=absent" : `start=${start.length}`,
+    `prefix=${prefix}`,
+    start !== undefined && decode(start) === decode(from) ? "decoded=equal" : "decoded=differs",
+    end === undefined
+      ? "end=absent"
+      : end === from
+        ? "end=from"
+        : end === start
+          ? "end=start"
+          : "end=other",
+  ].join(" ");
+}
 const recordEncoder = new TextEncoder();
 const gapLoss = new Set(["gap_payload_expired", "sync_payload_expired", "gap_payload_limit"]);
 
@@ -702,6 +728,14 @@ export class Receive {
           (result.end === undefined || result.end === request.from) &&
           result.start === request.from &&
           result.events.length < request.limit;
+        if (assessed.kind === "blocked" && !historyStart)
+          this.log?.({
+            reason: "history_blocked",
+            attempts: gap.pages,
+            status: null,
+            error: [assessed.reason, tokenShape(request.from, result.start, result.end)].join(" "),
+            aborted: false,
+          });
         if (assessed.kind === "blocked" && assessed.reason !== "missing_boundary" && !historyStart)
           return assessed;
         if (historyStart)
