@@ -639,6 +639,7 @@ void test("stale cursor recovers against an established room anchor and repeated
     await f.account.requestSync({ reason: "tool" });
     assert.equal(f.account.coverage().oldestGap?.reason, "missing_boundary");
     assert.equal(f.account.coverage().gaps.blocked, 1);
+    assert.deepEqual(f.account.coverage().gaps.blockedBy, { missing_boundary: 1 });
     assert.equal(f.cursor(), before);
     await assert.rejects(f.account.changes({ after: 4 }), /coverage_gap/);
     assert.equal(await f.account.retryBlockedCoverage(), true);
