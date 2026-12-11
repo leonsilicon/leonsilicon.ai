@@ -647,8 +647,9 @@ test("B: while Paperclip's list of runs fails, a turn whose run has failed is no
 // into it. The turn now stays followed for its day, and the owner is told once what it waits for.
 test("B, sooner: a turn whose run has failed tells the owner after a limited time that Paperclip does not say whether it tries again, stays followed, and ends as failed when the list shows no retry", async (t) => {
   const w = world(t);
-  // Ten minutes in production.
-  const h = worker(t, w, { timing: { retryListWaitMs: 80 } });
+  // Ten minutes in production. Long enough here that a slow runner still checks "nothing is
+  // said yet" inside the wait (80 ms failed on CI on 2026-12-11).
+  const h = worker(t, w, { timing: { retryListWaitMs: 400 } });
   const first = h.say(at(1), "what is due this week?");
   await until(() => h.turns()[0]?.run_id === idOf(1), "the first run started");
   w.state.apiDown = (what) => (what.startsWith("GET /api/companies/") ? 503 : 0);
@@ -658,7 +659,7 @@ test("B, sooner: a turn whose run has failed tells the owner after a limited tim
   assert.deepEqual(statuses(h), ["following"], "the list is waited for at first");
   assert.deepEqual(w.posts(), [], "and nothing is said yet");
 
-  await delay(100);
+  await delay(450);
   await h.tick(3);
   await h.tick(3);
   const told = w.posts().filter((text) => text.includes("isn't telling me whether it is trying"));
