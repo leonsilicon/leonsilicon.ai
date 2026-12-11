@@ -764,6 +764,86 @@ void test("bootstrap completes a room whose oldest history page repeats its own 
   assert.deepEqual({ open, blocked }, { open: 0, blocked: 0 });
 });
 
+void test("a detached gap resumes after a reset killed the gap job mid-activation", async (t) => {
+  // Live: a code update reset the Durable Object, leaving the gap job leased. The gap must
+  // still be repaired once the lease runs out, and coverage() shows the job that drives it.
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    for (let i = 0; i < 1500; i++) {
+      f.clock.advance(1);
+      f.say("$old-" + i, "placeholder");
+    }
+  });
+  await f.open("shadow");
+  f.restart();
+  const detached = () =>
+    f.database.prepare("SELECT 1 FROM coverage_gap_job WHERE detached=1").all().length > 0;
+  for (let i = 0; i < 60 && !detached(); i++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  assert.equal(f.database.prepare("SELECT 1 FROM sync_round").all().length, 0, "round committed");
+  const gapRows = () =>
+    JSON.stringify(f.database.prepare("SELECT state,pages FROM room_gap").all());
+  const before = gapRows();
+  const repair = f.account.coverage().gapRepair;
+  assert.ok(repair.job, "the gap job is scheduled");
+  assert.equal(repair.unreachable, 0);
+  assert.equal(repair.dueNow + repair.dueLater, 1);
+  // The reset: the activation leased the job, then died before it could reschedule it.
+  f.database.exec(
+    `UPDATE jobs SET lease_until=${f.clock.now() + 45_000}, due_at=${f.clock.now()} WHERE kind='gap'`,
+  );
+  f.restart();
+  assert.equal(f.account.coverage().gapRepair.job?.leaseInMs, 45_000);
+  for (let i = 0; i < 4; i++) {
+    f.clock.advance(15_000);
+    await f.account.wakeForPush(nudge);
+    await f.run();
+  }
+  assert.notEqual(gapRows(), before);
+});
+
+void test("coverage names open gaps that sit behind an older blocked gap of the same room", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    for (let i = 0; i < 1500; i++) {
+      f.clock.advance(1);
+      f.say("$old-" + i, "placeholder");
+    }
+  });
+  await f.open("shadow");
+  f.restart();
+  for (let i = 0; i < 60 && f.account.coverage().gapRepair.dueNow === 0; i++) {
+    f.clock.advance(1_000);
+    await f.run();
+  }
+  const open = f.database.prepare("SELECT room_id,round_id FROM room_gap").get() as {
+    room_id: string;
+    round_id: number;
+  };
+  assert.equal(f.account.coverage().gapRepair.unreachable, 0);
+  f.database.exec(`INSERT INTO room_gap(room_id,from_token,state,reason,round_id,opened_at)
+    VALUES ('${open.room_id}','old','blocked','sync_payload_expired',${open.round_id - 1},0)`);
+  f.database.exec("DELETE FROM jobs WHERE kind='gap'");
+  const before = JSON.stringify(f.database.prepare("SELECT pages FROM room_gap").all());
+  for (let i = 0; i < 3; i++) {
+    f.clock.advance(60_000);
+    await f.run();
+  }
+  const repair = f.account.coverage().gapRepair;
+  // The open gap is never repaired, the gap job is never scheduled, and nothing logs an error.
+  assert.deepEqual(
+    { job: repair.job, gapDueInMs: repair.gapDueInMs, unreachable: repair.unreachable },
+    { job: null, gapDueInMs: null, unreachable: 1 },
+  );
+  assert.equal(JSON.stringify(f.database.prepare("SELECT pages FROM room_gap").all()), before);
+});
+
 void test("a single history 503 is retried after restart without operator action", async (t) => {
   const f = setup();
   t.after(() => f.database.close());

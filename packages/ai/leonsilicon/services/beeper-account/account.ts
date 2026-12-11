@@ -138,6 +138,16 @@ export type CoverageReport = {
     pages: number;
     blockedBy: Record<string, number>;
   };
+  /** Read-only view of what drives the "gap" job; times are relative to now. */
+  gapRepair: {
+    job: { dueInMs: number; attempts: number; leaseInMs: number | null } | null;
+    gapDueInMs: number | null;
+    /** Detached jobs of open or closed gaps that the repair query can pick, due now or later. */
+    dueNow: number;
+    dueLater: number;
+    /** Open or closed gaps the repair query cannot see: no job row, not detached, or behind an older gap. */
+    unreachable: number;
+  };
   waitingForKeys: number;
   exhaustedKeys: number;
   backupMisses: number;
@@ -665,6 +675,25 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
           COALESCE(SUM(state='closed'),0) AS closed, COALESCE(SUM(pages),0) AS pages FROM room_gap`,
       ),
     );
+    const now = this.#clock.now();
+    const gapJob = this.#job("gap");
+    const gapDue = this.#receive.gapDueAt;
+    const repair = selectOne(
+      this.storage.sql.exec<{ due_now: number; due_later: number; reachable: number }>(
+        `SELECT COALESCE(SUM(j.due_at<=?),0) AS due_now, COALESCE(SUM(j.due_at>?),0) AS due_later,
+          COUNT(*) AS reachable FROM coverage_gap_job j JOIN room_gap g USING(round_id,room_id)
+         WHERE j.detached=1 AND g.state IN ('open','closed')
+         AND NOT EXISTS (SELECT 1 FROM sync_round r WHERE r.id=g.round_id)
+         AND NOT EXISTS (SELECT 1 FROM room_gap older WHERE older.room_id=g.room_id AND older.round_id<g.round_id)`,
+        now,
+        now,
+      ),
+    );
+    const live = selectOne(
+      this.storage.sql.exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM room_gap WHERE state IN ('open','closed')",
+      ),
+    );
     return {
       state: status,
       coveredSince: state.coverage_anchor ?? 0,
@@ -694,6 +723,19 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
             ),
           ].map((row) => [row.reason, row.n]),
         ),
+      },
+      gapRepair: {
+        job: gapJob
+          ? {
+              dueInMs: gapJob.due_at - now,
+              attempts: gapJob.attempts,
+              leaseInMs: gapJob.lease_until === null ? null : gapJob.lease_until - now,
+            }
+          : null,
+        gapDueInMs: gapDue === null ? null : gapDue - now,
+        dueNow: repair?.due_now ?? 0,
+        dueLater: repair?.due_later ?? 0,
+        unreachable: Math.max(0, (live?.n ?? 0) - (repair?.reachable ?? 0)),
       },
       waitingForKeys: pending?.waiting ?? 0,
       exhaustedKeys: pending?.exhausted ?? 0,
