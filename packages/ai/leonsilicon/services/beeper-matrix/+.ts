@@ -6,7 +6,7 @@ export {
   type MatrixClient,
 } from "#client";
 export { verifiedBridgeSender } from "#bridge";
-export { assessGapPage, type GapPage, type GapRequest, type HistoryPage } from "#gap";
+export { assessGapPage, sameCursor, type GapPage, type GapRequest, type HistoryPage } from "#gap";
 export {
   MatrixAbortError,
   MatrixError,

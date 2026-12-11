@@ -8,6 +8,7 @@ import {
 import {
   appendSyncCrypto,
   assessGapPage,
+  sameCursor,
   MatrixError,
   MatrixUnknownTokenError,
   syncFilterVersion,
@@ -78,6 +79,12 @@ function tokenShape(from: string, start: string | undefined, end: string | undef
     `from=${from.length}`,
     start === undefined ? "start=absent" : `start=${start.length}`,
     `prefix=${prefix}`,
+    start !== undefined && start.startsWith(from)
+      ? `extra=${start
+          .slice(from.length)
+          .replace(/[0-9]/g, "9")
+          .replace(/[A-Za-z]/g, "a")}`
+      : "extra=none",
     start !== undefined && decode(start) === decode(from) ? "decoded=equal" : "decoded=differs",
     end === undefined
       ? "end=absent"
@@ -726,7 +733,8 @@ export class Receive {
           (assessed.reason === "missing_boundary" ||
             (assessed.reason === "repeated_cursor" && result.end === request.from)) &&
           (result.end === undefined || result.end === request.from) &&
-          result.start === request.from &&
+          result.start !== undefined &&
+          sameCursor(result.start, request.from) &&
           result.events.length < request.limit;
         if (assessed.kind === "blocked" && !historyStart)
           this.log?.({
@@ -798,6 +806,14 @@ export class Receive {
       return null;
     });
     if (!page) return false;
+    if (page.kind === "blocked" && gap.cutoff == null)
+      this.log?.({
+        reason: "history_blocked",
+        attempts: gap.pages,
+        status: null,
+        error: page.reason + " incremental" + (gap.to_token ? "" : " no-to"),
+        aborted: false,
+      });
     if (this.#expireGap(gap, ctx.now())) return true;
     let blocked = false;
     this.storage.transactionSync(() => {

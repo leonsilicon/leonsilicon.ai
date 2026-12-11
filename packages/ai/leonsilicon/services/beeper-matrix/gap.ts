@@ -29,8 +29,19 @@ export type GapPage = {
   | { kind: "blocked"; reason: "missing_boundary" | "repeated_cursor" | "start_mismatch" }
 );
 
+/**
+ * Whether a page's `start` names the cursor that was sent. Beeper answers some rooms with the
+ * cursor itself plus more components (seen 2026-12-11: 30 characters sent, the same 30 and 8
+ * more back). An extension counts only after a separator, so `t12` never matches `t123`.
+ */
+export function sameCursor(start: string, from: string): boolean {
+  return (
+    start === from || (start.startsWith(from) && /^[^0-9A-Za-z]/.test(start.slice(from.length)))
+  );
+}
+
 export function assessGapPage(page: HistoryPage, gap: GapRequest): GapPage {
-  if (page.start !== undefined && page.start !== gap.from)
+  if (page.start !== undefined && !sameCursor(page.start, gap.from))
     return { kind: "blocked", reason: "start_mismatch", events: [] };
   const events = page.events;
   const anchor = gap.anchorEventId

@@ -12,6 +12,7 @@ import {
   createMatrixClient,
   createPushKeyCheck,
   matrixNotify,
+  sameCursor,
 } from "@-/ai.leonsilicon.services.beeper-matrix";
 import { ManualAlarm, ManualClock } from "@-/ai.leonsilicon.testing.beeper-integrations";
 import { createFakeHomeserver } from "@-/ai.leonsilicon.testing.matrix-homeserver";
@@ -767,6 +768,41 @@ void test("bootstrap completes a room whose oldest history page repeats its own 
   assert.deepEqual({ open, blocked }, { open: 0, blocked: 0 });
 });
 
+void test("a page whose start extends the cursor after a separator names the same cursor", () => {
+  assert.equal(sameCursor("t12-34", "t12-34"), true);
+  assert.equal(sameCursor("t12-34_0_0", "t12-34"), true);
+  assert.equal(sameCursor("t12-345", "t12-34"), false);
+  assert.equal(sameCursor("t12-34a", "t12-34"), false);
+  assert.equal(sameCursor("t12", "t12-34"), false);
+});
+
+void test("a bootstrap room whose history page echoes the cursor with more components completes", async (t) => {
+  // Seen on the shadow sync of 2026-12-11: four rooms' pages named the cursor sent plus 8 more
+  // characters, which blocked them as another position.
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  f.beforeNextSync(() => {
+    f.clock.advance(1);
+    f.say("$first", "placeholder");
+    f.say("$last", "placeholder");
+  });
+  let from: string | null = null;
+  f.server.injectFault(
+    (request) => {
+      const url = new URL(request.url);
+      if (!url.pathname.endsWith("/messages")) return false;
+      from = url.searchParams.get("from");
+      return true;
+    },
+    { kind: "reply", response: () => Response.json({ chunk: [], start: from + "_0_0_0" }) },
+  );
+  await f.open("shadow");
+  f.restart();
+  assert.equal(f.account.coverage().state, "covered");
+  assert.equal(f.account.coverage().gaps.blocked, 0);
+});
+
 void test("a bootstrap page that blocks logs how its tokens relate to the cursor, not their values", async (t) => {
   const f = setup();
   t.after(() => f.database.close());
@@ -787,7 +823,7 @@ void test("a bootstrap page that blocks logs how its tokens relate to the cursor
     | undefined;
   assert.match(
     blocked?.error ?? "",
-    /^start_mismatch from=\d+ start=9 prefix=\d+ decoded=differs end=other$/,
+    /^start_mismatch from=\d+ start=9 prefix=\d+ extra=none decoded=differs end=other$/,
   );
   assert.ok(!(blocked?.error ?? "").includes("elsewhere"));
 });
