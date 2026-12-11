@@ -46,10 +46,10 @@ On Leon's MacBook (2026-11-24), two things kept the iPhone from pairing. VRCode 
    apps/muse-gadget/@assets/pair-mac.sh check
    ```
 
-2. Stop VRCode Desktop's launch agent. Its `KeepAlive` is `SuccessfulExit=false`, so launchd does not start it again.
+2. Stop VRCode's three launch agents. Stopping only the Bluetooth one is not enough: on 2026-12-11 `dev.improve.vrcode.connect` started it and the updater again within 30 seconds, it took the advertising slot back, and Muse listed nothing until a fresh `pair` ran with all three stopped.
 
    ```sh
-   launchctl bootout gui/$(id -u)/dev.improve.vrcode.desktop.local
+   for agent in connect updater desktop.local; do launchctl bootout gui/$(id -u)/dev.improve.vrcode.$agent; done
    ```
 
 3. Start the pairing. It advertises for up to ten minutes (the SDK's setup window), writes `out/pairing.json` and exits, or exits without writing anything when the window closes or the helper fails. macOS may ask once to allow Bluetooth for the helper.
@@ -66,10 +66,10 @@ On Leon's MacBook (2026-11-24), two things kept the iPhone from pairing. VRCode 
 
 5. On the iPhone, in Muse: Settings → Devices, turn on Developer mode, tap Add Device, choose the device named `MuseGadget` plus the last six hex digits of the MAC in `identity.json` (the script prints the name), continue past the community-device notice and choose "Use current connection". The script ends with `PAIRED`.
 
-6. Start VRCode Desktop again, whether or not the pairing worked.
+6. Start the three VRCode agents again, whether or not the pairing worked.
 
    ```sh
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.improve.vrcode.desktop.local.plist
+   for agent in desktop.local updater connect; do launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.improve.vrcode.$agent.plist; done
    ```
 
 7. Copy `out/pairing.json` to `/paperclip/muse-gadget/state/pairing.json` in the container (owner 1000, mode 600, written to a temporary file and moved into place). `install` refuses when the host already has a `pairing.json`; `install --force` replaces it. The running launcher takes the file up within 30 seconds. If `identity.json` or `sdk_token` changed too, copy them as well and restart the unit.
@@ -87,3 +87,5 @@ On Leon's MacBook (2026-11-24), two things kept the iPhone from pairing. VRCode 
    ```
 
 The recipe was prepared on 2026-12-11. Its phone step has not been run with this script yet; the build, `check`, and the refusal of `install` without a `pairing.json` were tested without a phone. The VRCode label and plist path in steps 2 and 6 and the `rapportd` label in step 4 were checked read-only with `launchctl print` on that MacBook.
+
+On 2026-12-11 the phone step ran with Leon, and pairing did not complete. With all three VRCode agents stopped, Muse found the gadget, connected, and answered at once that it "needs a firmware update". The same answer came when the gadget offered a `gadget-` node id instead of the pinned SDK's default `homelink-` (`MUSEGADGET_GADGET_NODE_ID=1`; upstream's default since its commit `48a8db5`), and when it reported firmware version `1.0.0` instead of `0.1.0`. What the gadget sends on connect (`device_info`: model `hatch_link`, pairing protocol 5, auth `none`, policy `confirm_app`, version `0.1.0`) is the same in the pinned SDK and in upstream's newest (`83e5d88`, 2026-12-10), and nothing in upstream's code or issues names the check. The Nov 24 pairing, which worked, reported `0.1.0-macos`. Until the cause is known, pairing again needs a newer SDK or Muse app, or word from upstream.
