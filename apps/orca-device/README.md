@@ -1,6 +1,6 @@
 # Orca Device
 
-Runs the [Orca Device service](../../packages/ai/leonsilicon/services/orca-device/README.md) on the Paperclip host so the Paperclip agent can reach the paired Orca installations on Leon's Macs over Tailscale.
+Runs the [Orca Device service](../../packages/ai/leonsilicon/services/orca-device/README.md) on the Paperclip host so the Paperclip agent can reach the paired Orca installations on Leon's Macs over Tailscale. Beside it, the host runs [its own Orca server](#the-paperclip-machine-papercliporca-server), the `Paperclip` machine, where the agent can start coding agents when the MacBook is away.
 
 ## On the Paperclip host (`/paperclip/orca-device`)
 
@@ -19,12 +19,32 @@ Everything is in the Paperclip container's volume, under `$ORCA_DEVICE_HOME`, el
 
 How the bundle is put together: Orca's `orcad.js` refuses to start without `.version`, which must equal the digest its own preflight computes (`orcad-server.js --orcad-startup-preflight <uuid>` prints `artifactVersion`). The Paperclip agent only needs the CLI, but the stamp keeps the bundle startable as a server too.
 
-- **Tailnet.** Node `paperclip-host` (`tag:paperclip-host`), joined with a one-time pre-approved tagged key. Policy:
+- **Tailnet.** The policy below was written for node `paperclip-host` (`tag:paperclip-host`), joined with a one-time pre-approved tagged key. The device's Tailscale state is the old OrcaHermes node's: since then it has been node `hermes-cloud` (`tag:hermes-cloud`, `hermes-cloud.tail74a2fc.ts.net`), as checked on 2026-12-13, so the rules for `tag:hermes-cloud` are the ones that apply. Policy:
   - `tagOwners`: `"tag:paperclip-host": ["autogroup:admin"]`.
   - The catch-all grant's `src` is `["autogroup:member"]`, not `["*"]`, because `*` covers tagged nodes too.
   - `tag:paperclip-host` may reach only `tcp:6768` on the mini and the MacBook, and the Comet KVM's `tcp:443` ([kvm-pilot](../kvm-pilot/README.md)).
   - `tests` assert that: accept on both Macs' 6768, deny on 22 and on other devices, and Leon still reaches 22 and 6768.
-- **Pairings.** `Mac mini` (the default) and `MacBook`, both with desktop control.
+- **Pairings.** `Mac mini` (the default) and `MacBook`, both with desktop control, and `Paperclip` (`ws://127.0.0.1:16768`), the host's own Orca server below.
+
+## The Paperclip machine (`/paperclip/orca-server`)
+
+Since 2026-12-13 the host is also an Orca machine: an Orca server runs in the container, and Leon's Orca and the Paperclip agent both open workspaces on it. The agent's instructions tell it to start coding agents there when the MacBook is away, before Codex in the cloud through ChatGPT Dots.
+
+- **Server.** Orca's Linux server 1.4.308 (`orca-server-linux-x64.tar.gz` from the stablyai/orca release, checked against its published sha256) in `releases/`, with `current` and `bin/orca-ide` linking to it. The host's systemd unit `orca-server` ([`@assets/orca-server.service`](@assets/orca-server.service)) runs `orca-ide serve --bind 127.0.0.1 --port 16768 --refuse-public --supervise --no-pairing` as `node`, with `HOME=/paperclip/orca-server/home`.
+  - Before a start it ends only the supervisor and the server a last start may have left. Orca's terminal daemon (`daemon-entry.js`) is left alone: it keeps running agents alive across a restart of the server, and the new server takes them back.
+  - The server's state (`home/.config/orca`) and its worktrees (`home/orca/workspaces`) are in `home/`. Clones go in `workspaces/<repo>`.
+- **Reach.** Only over the tailnet: this device's Tailscale serves `https://hermes-cloud.tail74a2fc.ts.net:16768` (tailnet only) to `http://127.0.0.1:16768`. Leon's MacBook has it as the environment `Paperclip` (`wss://hermes-cloud.tail74a2fc.ts.net:16768`); this device's `bin/orca` has it as `Paperclip` at `ws://127.0.0.1:16768`.
+- **Accounts.** Codex is signed in with Leon's ChatGPT account (`home/.codex`), and `gh` as `leonsilicon` (`home/.config/gh`, with `gh auth setup-git`), git as Leon Si. The server also finds Claude Code, OpenCode, Gemini and Kimi installed, but none of them is signed in.
+- **Size.** The host has 1 CPU and 4 GB of memory, which Paperclip shares; the server takes about 500 MB. One agent at a time.
+
+To start a task there, as the agent does:
+
+```sh
+bin/orca repo add --environment Paperclip --path /paperclip/orca-server/workspaces/<repo>
+bin/orca worktree create --environment Paperclip --repo name:<repo> --name <task> --agent codex --surface terminal --prompt "<task>"
+```
+
+To update it, unpack the new `orca-server-linux-x64.tar.gz` under `releases/`, point `current` at it and restart the `orca-server` unit. Keep it at the Macs' Orca version. To turn it off, disable the unit, remove the `Paperclip` environment from the MacBook's Orca and from `bin/orca` (`orca environment rm`), and run `tailscale serve --https=16768 off` on this device.
 
 ## Updating
 
@@ -36,7 +56,7 @@ Rebuild after Orca updates on the Macs, so the host's CLI keeps their version:
 
 ## Turning it off
 
-kvm-pilot, the Paperclip plugin's Grok box browser and beeperd's box keeper reach the tailnet through this device's Tailscale, so they stop working too.
+kvm-pilot, the Paperclip plugin's Grok box browser, beeperd's box keeper and the Paperclip machine's Orca server reach the tailnet through this device's Tailscale, so they stop working too.
 
 1. Stop the `orca-device` unit, then run `node /paperclip/orca-device/app/orca-device.mjs stop` in the container.
 2. Remove the `paperclip-host` node in the tailnet admin console, and drop the `tag:paperclip-host` grants, its tag owner and its tests from the policy.

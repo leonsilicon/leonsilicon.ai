@@ -1,0 +1,15 @@
+# The Paperclip host's own Orca server: install as /etc/systemd/system/orca-server.service (apps/orca-device/README.md).
+[Unit]
+Description=Leon Orca server: the Paperclip host as an Orca machine (container /paperclip/orca-server, 127.0.0.1:16768, tailnet wss://hermes-cloud.tail74a2fc.ts.net:16768)
+After=docker.service network-online.target orca-device.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStartPre=-/opt/paperclip-watchdog/end-leftover 10 '^/paperclip/orca-server/[^ ]*/bin/node /paperclip/orca-server/[^ ]*/orcad/out/cli/index[.]js serve' '^/paperclip/orca-server/[^ ]*/bin/node /paperclip/orca-server/[^ ]*/orcad/orcad-server[.]js'
+ExecStart=/usr/bin/docker exec -u node -e HOME=/paperclip/orca-server/home -e ORCA_INSTANCE_ID=paperclip-host -w /paperclip/orca-server/workspaces paperclip-microvm-snda-paperclip-1 /paperclip/orca-server/bin/orca-ide serve --bind 127.0.0.1 --port 16768 --refuse-public --supervise --no-pairing
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
