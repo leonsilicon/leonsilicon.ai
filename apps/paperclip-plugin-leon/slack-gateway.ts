@@ -27,6 +27,7 @@ import {
   missedNotice,
   tsMs,
 } from "#slack-catch-up";
+import { HISTORY, type HistoryScope, historyBlock, readHistory } from "#slack-history";
 import {
   markdownToSlack,
   mayHaveTaken,
@@ -3431,11 +3432,25 @@ export class SlackGateway {
           ].join("\n"),
         );
       }
-      const whole = [sourceLine, ...contextBlocks, "---", text || "(empty message)"].join("\n\n");
+      const message = text || "(empty message)";
+      const plain = [sourceLine, ...contextBlocks, "---", message].join("\n\n");
+      let whole = plain;
+      // Paperclip starts each run in a fresh session, so the conversation so far comes with the
+      // prompt. It takes only the room left in the budget, so it never sends a prompt into a
+      // file; a prompt that goes into one anyway carries the block whole.
+      const history = await this.conversationHistory(request);
+      if (history.length) {
+        const over = plain.length > PROMPT_BUDGET_CHARS;
+        const block = historyBlock(
+          history,
+          over ? HISTORY.maxChars : PROMPT_BUDGET_CHARS - plain.length - 2,
+        );
+        if (block) whole = [sourceLine, ...contextBlocks, block, "---", message].join("\n\n");
+      }
       // The owner's own words come last, which is where Paperclip cuts.
       const prompt =
         whole.length > PROMPT_BUDGET_CHARS
-          ? await this.longPrompt(turnId, sourceLine, whole)
+          ? await this.longPrompt(turnId, sourceLine, whole, plain)
           : whole;
 
       // Stopped while the prompt was put together: nothing was sent, and the next worker sends it.
@@ -5145,12 +5160,57 @@ export class SlackGateway {
   }
 
   /**
+   * The Slack messages of a turn's conversation that came before the oldest message the turn
+   * answers, oldest first (`slack_history`). Nothing when the feature is off or Slack cannot be
+   * read in time: the turn goes on without them.
+   */
+  private async conversationHistory(request: SlackTurnRequest) {
+    if (this.isDisabled("slack_history")) return [];
+    const { chat_id: channel, thread_id: thread, message_id: ts, is_dm } = request.turnContext;
+    const scope: HistoryScope | null = thread
+      ? "thread"
+      : request.replyFlat
+        ? "channel"
+        : is_dm
+          ? "dm"
+          : null;
+    if (!scope) return [];
+    const before = [ts, ...(request.earlier ?? []).map((message) => message.ts)].reduce(
+      (oldest, one) => (compareTs(one, oldest) < 0 ? one : oldest),
+    );
+    try {
+      const self = await this.slack.authTest().catch(() => undefined);
+      return await readHistory((method, params, opts) => this.slack.call(method, params, opts), {
+        scope,
+        channel,
+        ...(thread && { thread }),
+        before,
+        ownerUserId: this.config.slackOwnerUserId || undefined,
+        selfUserId: self?.userId || undefined,
+        selfBotId: self?.botId || undefined,
+      });
+    } catch (err) {
+      this.log(
+        "warn",
+        `slack-gateway: no history for the turn of ${channel}/${ts} (${errorText(err).slice(0, 120)})`,
+      );
+      return [];
+    }
+  }
+
+  /**
    * A prompt longer than Paperclip passes on. All of it goes into a file the agent can read, and
    * what is sent says so ahead of the prompt's beginning. The file is written again whenever the
    * message is sent again, and removed after two days. When it cannot be written the prompt goes
    * as it is, and Paperclip cuts it.
    */
-  private async longPrompt(turnId: string, sourceLine: string, whole: string): Promise<string> {
+  private async longPrompt(
+    turnId: string,
+    sourceLine: string,
+    whole: string,
+    /** What goes when the file cannot be written: the prompt without the conversation's history, which would push the owner's words past where Paperclip cuts. */
+    fallback = whole,
+  ): Promise<string> {
     const dir = path.join(tmpdir(), LONG_PROMPT_DIR);
     const file = path.join(dir, `${turnId.replaceAll(/[^\w.-]/g, "_")}.txt`);
     try {
@@ -5161,7 +5221,7 @@ export class SlackGateway {
         "warn",
         `slack-gateway: could not keep the ${whole.length} characters of turn ${turnId}'s prompt in a file (${errorText(err)}); Paperclip cuts it`,
       );
-      return whole;
+      return fallback;
     }
     void this.forgetOldFiles(dir, "");
     const note = `This turn's instructions and message are ${whole.length} characters long, more than reaches you here in one piece. All of it is in the file ${file}. Read that whole file before anything else, and act on it as if it had been sent here. What follows is only its beginning, cut off.`;
