@@ -1453,6 +1453,39 @@ function fakeDevtools(responses, commands) {
   };
 }
 
+test("a screenshot is a JPEG of the tab as it is shown", async () => {
+  const commands = [];
+  const responses = {
+    "Target.getTargets": {
+      targetInfos: [
+        { targetId: "tab-id", type: "page", title: "Inbox", url: "https://mail.example/" },
+      ],
+    },
+    "Target.attachToTarget": { sessionId: "page-session" },
+    "Page.bringToFront": {},
+    "Page.captureScreenshot": { data: "/9j/4AAQ" },
+  };
+  const run = (input) =>
+    runAction("ws://127.0.0.1:9401/devtools/browser/abc", input, fakeDevtools(responses, commands));
+  assert.deepEqual(await run({ action: "screenshot" }), {
+    tab_id: "tab-id",
+    title: "Inbox",
+    url: "https://mail.example/",
+    image: "/9j/4AAQ",
+    format: "jpeg",
+  });
+  const capture = commands.find((command) => command.method === "Page.captureScreenshot");
+  assert.deepEqual(capture.params, { format: "jpeg", quality: 60 });
+  assert.equal(capture.sessionId, "page-session");
+  // A Chrome that will not bring the tab forward is pictured all the same.
+  responses["Page.bringToFront"] = new Error("not supported");
+  assert.equal((await run({ action: "screenshot" })).image, "/9j/4AAQ");
+  responses["Page.captureScreenshot"] = {};
+  await assert.rejects(run({ action: "screenshot" }), /no picture of the tab/);
+  checkAction({ action: "screenshot" });
+  checkAction({ action: "screenshot", tab_id: "tab-id" });
+});
+
 test("an action drives Chrome through its DevTools socket and leaves the tab open", async () => {
   const commands = [];
   const responses = {

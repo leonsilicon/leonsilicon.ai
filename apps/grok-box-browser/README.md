@@ -31,6 +31,10 @@ The agent asks Grok Bot with `grok_bot_send`, which has the primary Grok Bot cre
 
 The sign-in reaches the broker through Grok Bot's own machinery, read from the sandbox's scripts on 2026-12-14: `sand-session-sync.mjs` merges the cookies of all of Grok Bot's Chromes every 1.5 seconds, and `sand-cookie-persist.mjs` saves the primary Chrome's cookies to the seed file every 5 seconds. So a task bot's sign-in is in the seed within seconds. The broker's Chromes are outside the ports that sync reads and writes, so a login Grok Bot makes after a task's Chrome was seeded reaches it only through `logins`. That action reads the seed file as it is now and copies the cookies the browser would send to the site (the site's, those of hosts under it, and those of domains above it such as `.office.com` for `outlook.office.com`), or all of them without a site, into the task's open Chrome. It answers how many it copied and for which hosts, never a value, and refuses when the seed holds none for the site yet. It sends nothing to a site, so the broker carries it out again when the sandbox went back over it. Needs broker 1.10.0.
 
+## Screenshots
+
+The `screenshot` action (broker 1.11.0) answers a JPEG (quality 60) of what the tab shows in its 1920×1200 window, with the tab's ID, title and address. The Paperclip plugin posts it in Leon's Slack thread and never gives it to the agent. It changes nothing, so it is not carried out again after a pause.
+
 ## Security
 
 Anything that reaches a task's DevTools endpoint controls a browser holding Leon's logins. Layers:

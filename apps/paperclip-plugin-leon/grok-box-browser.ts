@@ -41,6 +41,11 @@ interface Job {
   sent: boolean;
   /** Calls waiting on it at this moment. */
   callers: number;
+  /**
+   * Taken by the plugin itself, not by a call of the agent (a screenshot for Slack): it is not
+   * a sign that the agent went on to something else, and the agent's calls do not end it.
+   */
+  background?: boolean;
 }
 
 // A hibernation takes its snapshot a few seconds before the sandbox stops, and the sandbox comes
@@ -56,6 +61,12 @@ interface Job {
 // snapshot is one it knows, or one that shows the same when taken again. A click or a key that
 // made the page send something other than a read (a form, a save) is answered with `sent`, and is
 // named with it: the box does not carry it out a second time, and tells the agent to check.
+/** Text as Slack shows it, never as markup: no mention, link or channel from `<…>`. */
+const slackText = (text: string) =>
+  text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+/** How long a screenshot waits for a paused box before it gives up. */
+const SCREENSHOT_PATIENCE_MS = 180_000;
 const CHANGING_ACTIONS = new Set([
   "navigate",
   "click",
@@ -496,15 +507,25 @@ export class GrokBoxBrowserService {
    * when it ran out of time. A call with another action means the agent has moved on, so what
    * nobody waits for any more is dropped (the box still finishes it, in order).
    */
-  private jobFor(task: string, input: BrowserAction): Job {
+  private jobFor(task: string, input: BrowserAction, background = false): Job {
     const now = Date.now();
     const key = JSON.stringify(input, Object.keys(input).sort());
     const open = (this.jobs.get(task) ?? []).filter((job) => now - job.at < ACTION_COLLECT_MS);
     // Two calls under way at once are two actions, even when alike: only a left one is picked up.
-    let job = open.find((candidate) => candidate.key === key && candidate.callers === 0);
-    const kept = job ? open : open.filter((candidate) => candidate.callers > 0);
+    let job = open.find(
+      (candidate) =>
+        candidate.key === key &&
+        candidate.callers === 0 &&
+        Boolean(candidate.background) === background,
+    );
+    // An agent's call for another action means it went on: what it left is dropped. The plugin's
+    // own actions say nothing of the agent, and are never dropped by it.
+    const kept =
+      job || background
+        ? open
+        : open.filter((candidate) => candidate.callers > 0 || candidate.background);
     if (!job) {
-      job = { id: randomUUID(), key, at: now, sent: false, callers: 0 };
+      job = { id: randomUUID(), key, at: now, sent: false, callers: 0, background };
       kept.push(job);
     }
     this.jobs.set(task, kept);
@@ -659,6 +680,12 @@ export class GrokBoxBrowserService {
     }
   }
 
+  /** Kept for the agent's next action on the task, after anything kept before it. */
+  private keepNotice(task: string, said: string): void {
+    const before = this.notices.get(task);
+    this.notices.set(task, before && before !== said ? `${before} ${said}` : said);
+  }
+
   private forget(task: string, job: Job): void {
     const left = (this.jobs.get(task) ?? []).filter((candidate) => candidate !== job);
     if (left.length) this.jobs.set(task, left);
@@ -671,7 +698,11 @@ export class GrokBoxBrowserService {
    * lose the action nor run it twice: every request is safe to send again. A call that runs out of
    * time answers `pending`, and the same call made again goes on where it stopped.
    */
-  async act(input: BrowserAction, scope: BrowserScope): Promise<Record<string, unknown>> {
+  async act(
+    input: BrowserAction,
+    scope: BrowserScope,
+    background = false,
+  ): Promise<Record<string, unknown>> {
     validateBrowserAction(input);
     const task = browserTaskKey(scope);
     const unavailable = this.unavailable();
@@ -679,7 +710,7 @@ export class GrokBoxBrowserService {
     const deadline = AbortSignal.timeout(this.callMs);
     const patience = AbortSignal.timeout(this.callMs - ACTION_REPLY_MS);
     this.inUse();
-    const job = this.jobFor(task, input);
+    const job = this.jobFor(task, input, background);
     job.callers++;
     const follows = this.followed(task, input);
     // After a request that got no answer, the next ones only ask whether the box is back.
@@ -723,6 +754,13 @@ export class GrokBoxBrowserService {
           // showed, and what a click made the page send.
           const { ok, sum: _sum, sent: _sent, ...rest } = body.outcome;
           if (ok === true) this.remember(task, job, input, body.epoch, body.outcome);
+          // What the box says is for the agent: the plugin's own action keeps it for the agent's
+          // next one, as the plugin's own question to the box does.
+          if (background) {
+            const said = rest.notice ?? (ok === true ? undefined : rest.error);
+            if (typeof said === "string" && said) this.keepNotice(task, said);
+            return { ok: ok === true, task, ...rest };
+          }
           const said = this.notices.get(task);
           if (said) {
             this.notices.delete(task);
@@ -751,6 +789,73 @@ export class GrokBoxBrowserService {
     } finally {
       job.callers--;
     }
+  }
+
+  /**
+   * A picture of a task's tab, as a file for the Slack thread of the request (`shareReplyFile`).
+   * The picture is taken once per key, however often the agent calls while the box is paused: the
+   * same action is collected until it answers, for three minutes at most. It never reaches the
+   * agent, which only learns whether it was posted.
+   */
+  screenshotFile(
+    input: { tab_id?: string; caption: string },
+    scope: BrowserScope,
+    stillWanted: () => boolean = () => true,
+  ): {
+    key: string;
+    read: () => Promise<{ filename: string; bytes: Buffer<ArrayBuffer>; comment: string }>;
+  } {
+    const caption = input.caption.trim();
+    if (!caption) throw new Error("Pass a caption that says what the screenshot shows.");
+    if (caption.length > 500) throw new Error("Pass a caption of at most 500 characters.");
+    const task = browserTaskKey(scope);
+    const action: BrowserAction = { action: "screenshot", tab_id: input.tab_id };
+    return {
+      key: `grok-box-screenshot:${task}:${input.tab_id ?? ""}:${caption}`,
+      read: async () => {
+        const started = Date.now();
+        let result: Record<string, unknown>;
+        for (;;) {
+          if (!stillWanted()) throw new Error("The Slack request ended. No screenshot was posted.");
+          result = await this.act(action, scope, true);
+          if (!result.pending) break;
+          if (Date.now() - started > SCREENSHOT_PATIENCE_MS)
+            throw new Error("The Grok box did not answer for 3 minutes. No screenshot was posted.");
+          await delay(1_000);
+        }
+        if (result.ok !== true)
+          throw new Error(
+            typeof result.error === "string" ? result.error : "The screenshot failed.",
+          );
+        // The tabs may be gone, or the page back where it was a few seconds earlier: the agent
+        // must hear it, and this picture may not show what the caption says.
+        if (typeof result.notice === "string")
+          throw new Error(
+            `${result.notice} No screenshot was posted: take it again once the page is right.`,
+          );
+        const image = typeof result.image === "string" ? result.image : "";
+        const bytes = Buffer.from(image, "base64");
+        if (!bytes.length) throw new Error("The Grok box sent no picture.");
+        const host =
+          URL.parse(typeof result.url === "string" ? result.url : "")?.hostname || "page";
+        const stamp = new Date().toISOString().slice(11, 19).replaceAll(":", "");
+        // A page names its own title: as plain text, it can neither mention nor link anyone.
+        const title =
+          typeof result.title === "string"
+            ? slackText(
+                result.title
+                  .replace(/[_*~`]/g, "")
+                  .trim()
+                  .slice(0, 150),
+              )
+            : "";
+        return {
+          filename: `browser-${host}-${stamp}.jpg`,
+          bytes,
+          comment: `${slackText(caption)}\n_${title ? `${title} · ` : ""}${host}_`,
+        };
+      },
+    };
   }
 
   private async openSession(

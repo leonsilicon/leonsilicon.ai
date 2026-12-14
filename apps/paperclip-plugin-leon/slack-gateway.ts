@@ -1067,7 +1067,11 @@ export class SlackGateway {
 
   async shareReplyFile(
     runId: string,
-    request: { key: string; read: () => Promise<{ filename: string; bytes: Buffer<ArrayBuffer> }> },
+    request: {
+      key: string;
+      read: () => Promise<{ filename: string; bytes: Buffer<ArrayBuffer>; comment?: string }>;
+    },
+    tool: string = TOOL_NAMES.gmailAttachToSlack,
   ) {
     const turn = this.activeTurnsByRun.get(runId);
     const thread = turn?.fileReplyThread;
@@ -1091,7 +1095,7 @@ export class SlackGateway {
           timer = setTimeout(() => {
             resolve({
               status: "pending",
-              note: `Call ${TOOL_NAMES.gmailAttachToSlack} again with the same arguments to check delivery.`,
+              note: `Call ${tool} again with the same arguments to check delivery.`,
             });
           }, FILE_SHARE_WAIT_MS);
         }),
@@ -3238,7 +3242,7 @@ export class SlackGateway {
 
       if (!this.isDisabled("grok_box_browser")) {
         contextBlocks.push(
-          `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. When a page needs a sign-in, ask Grok Bot with ${TOOL_NAMES.grokBotSend} to sign in to that site in its own browser; once it says it is signed in, call ${TOOL_NAMES.grokBoxAction} with action logins and the site, then open the page again. Keep the same task: its tabs stay.`,
+          `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. When a page needs a sign-in, ask Grok Bot with ${TOOL_NAMES.grokBotSend} to sign in to that site in its own browser; once it says it is signed in, call ${TOOL_NAMES.grokBoxAction} with action logins and the site, then open the page again. Keep the same task: its tabs stay. Show Leon the browser at key moments with action screenshot and a caption (it posts the picture in this thread): after a sign-in, before and after anything that submits or sends, when you are stuck, and when you finish. Not after every step.`,
         );
       }
 

@@ -371,7 +371,7 @@ export class SlackWebClient {
   async uploadThreadFile(
     channel: string,
     threadTs: string,
-    file: { filename: string; bytes: Buffer<ArrayBuffer> },
+    file: { filename: string; bytes: Buffer<ArrayBuffer>; comment?: string },
   ): Promise<SlackFileShare> {
     const { bytes } = file;
     if (!bytes.length) throw new Error("Cannot share an empty file in Slack");
@@ -403,7 +403,12 @@ export class SlackWebClient {
 
     const completed = await this.call(
       "files.completeUploadExternal",
-      { files: [{ id: fileId, title: filename }], channel_id: channel, thread_ts: threadTs },
+      {
+        files: [{ id: fileId, title: filename }],
+        channel_id: channel,
+        thread_ts: threadTs,
+        ...(file.comment ? { initial_comment: file.comment } : {}),
+      },
       { timeoutMs: 60_000 },
     );
     if (

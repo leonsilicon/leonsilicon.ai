@@ -321,6 +321,166 @@ test("Paperclip uploads a Gmail PDF to the original request thread after AutoLin
   assert.equal(fetch.mock.callCount(), callCount);
 });
 
+test("a browser screenshot becomes a captioned file for the request's thread, and only once", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const sent: { id: string; action: { action: string; tab_id?: string } }[] = [];
+  let notice: string | undefined;
+  let paused = 1;
+  const broker = await listenLocal(async (request) => {
+    const body = (await request.json()) as (typeof sent)[number];
+    sent.push(body);
+    // The box is paused once: the plugin asks again for the same action.
+    if (paused-- > 0) return Response.json({ state: "running", epoch: "0123456789ab" });
+    return Response.json({
+      state: "done",
+      outcome: {
+        ok: true,
+        tab_id: "tab-1",
+        title: "Outlook – Inbox",
+        url: "https://outlook.office.com/mail/?token=secret",
+        image: jpeg.toString("base64"),
+        format: "jpeg",
+        ...(notice ? { notice } : {}),
+      },
+      epoch: "0123456789ab",
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  const scope = { task: "leon-815" };
+
+  assert.throws(() => box.screenshotFile({ caption: "  " }, scope), /Pass a caption/);
+  const shot = box.screenshotFile({ caption: "Signed in to Outlook", tab_id: "tab-1" }, scope);
+  assert.equal(shot.key, "grok-box-screenshot:leon-815:tab-1:Signed in to Outlook");
+  const file = await shot.read();
+  assert.deepEqual(file.bytes, jpeg);
+  assert.match(file.filename, /^browser-outlook\.office\.com-\d{6}\.jpg$/);
+  // The address is not posted: it can carry a token.
+  assert.equal(file.comment, "Signed in to Outlook\n_Outlook – Inbox · outlook.office.com_");
+  assert.ok(sent.length >= 2);
+  assert.ok(sent.every((body) => body.id === sent[0]!.id && body.action.action === "screenshot"));
+
+  // A Chrome that started again, or a page the pause put back, is said instead of posted, and
+  // the agent hears it with its next action all the same.
+  notice = "Chrome in the cloud computer stopped; its tabs are gone.";
+  await assert.rejects(
+    box.screenshotFile({ caption: "Done" }, scope).read(),
+    /tabs are gone\. No screenshot was posted: take it again/,
+  );
+  notice = undefined;
+  const next = await box.act({ action: "tabs" }, scope);
+  assert.equal(next.notice, "Chrome in the cloud computer stopped; its tabs are gone.");
+  assert.equal((await box.act({ action: "tabs" }, scope)).notice, undefined);
+
+  // A Slack request that ended takes no picture.
+  const before = sent.length;
+  await assert.rejects(
+    box.screenshotFile({ caption: "Late" }, scope, () => false).read(),
+    /Slack request ended/,
+  );
+  assert.equal(sent.length, before);
+});
+
+test("a screenshot's caption and page title are shown as text, never as Slack markup", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const broker = await listenLocal(async () =>
+    Response.json({
+      state: "done",
+      outcome: {
+        ok: true,
+        title: "<!channel> *Sign in* <https://evil.example|here> & _more_",
+        url: "https://evil.example/",
+        image: Buffer.from([1]).toString("base64"),
+      },
+      epoch: "0123456789ab",
+    }),
+  );
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  const file = await box
+    .screenshotFile({ caption: "Page <@U1> asks" }, { task: "leon-817" })
+    .read();
+  assert.equal(
+    file.comment,
+    "Page &lt;@U1&gt; asks\n_&lt;!channel&gt; Sign in &lt;https://evil.example|here&gt; &amp; more · evil.example_",
+  );
+});
+
+test("the plugin's own screenshot does not drop the agent's action that is still running", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const ids: Record<string, Set<string>> = { click: new Set(), screenshot: new Set() };
+  let clickDone = false;
+  const broker = await listenLocal(async (request) => {
+    const body = (await request.json()) as { id: string; action: { action: string } };
+    const kind = body.action.action;
+    ids[kind]?.add(body.id);
+    if (kind === "click" && !clickDone)
+      return Response.json({ state: "running", epoch: "0123456789ab" });
+    return Response.json({
+      state: "done",
+      outcome: {
+        ok: true,
+        ...(kind === "screenshot" ? { image: "AQ==", url: "https://a.example/" } : {}),
+      },
+      epoch: "0123456789ab",
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {}, callMs: 1_800 });
+  const scope = { task: "leon-816" };
+  const click = { action: "click", tab_id: "t", selector: "#send" } as const;
+  assert.equal((await box.act(click, scope)).pending, true);
+  await box.screenshotFile({ caption: "Before sending" }, scope).read();
+  clickDone = true;
+  // The same click, called again, is the one the box already has: it is never sent twice.
+  assert.equal((await box.act(click, scope)).ok, true);
+  assert.equal(ids.click!.size, 1);
+  assert.equal(ids.screenshot!.size, 1);
+});
+
+test("a file shared in a thread can carry a comment", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL | string, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.hostname === "files.slack.com") return new Response(null, { status: 200 });
+    if (url.pathname === "/api/files.getUploadURLExternal")
+      return Response.json({
+        ok: true,
+        file_id: "FSHOT",
+        upload_url: "https://files.slack.com/upload/v1/x",
+      });
+    bodies.push(JSON.parse(init.body as string));
+    return Response.json({ ok: true });
+  });
+  const slack = new SlackWebClient("slack-test-token");
+  await slack.uploadThreadFile("C1", "1.1", {
+    filename: "browser.jpg",
+    bytes: Buffer.from([1]),
+    comment: "Signed in",
+  });
+  assert.deepEqual(bodies, [
+    {
+      files: [{ id: "FSHOT", title: "browser.jpg" }],
+      channel_id: "C1",
+      thread_ts: "1.1",
+      initial_comment: "Signed in",
+    },
+  ]);
+});
+
 test("Slack image downloads keep the bot token on Slack's private file host", async (t) => {
   const fetchImage = t.mock.method(globalThis, "fetch", async () => {
     throw new Error("Unexpected network request");

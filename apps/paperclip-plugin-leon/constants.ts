@@ -43,6 +43,7 @@ export const GROK_BOX_ACTIONS = [
   "new_tab",
   "close_tab",
   "logins",
+  "screenshot",
 ] as const;
 
 export const TOOL_NAMES = {

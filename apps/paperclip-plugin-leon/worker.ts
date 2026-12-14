@@ -345,8 +345,22 @@ function registerTools(ctx: PluginContext): void {
     const turn = runtime!.gateway.getActiveSlackTurn(runId, false);
     return { task: turn?.channel_name, channel_id: turn?.chat_id, run_id: runId };
   };
-  reg(TOOL_NAMES.grokBoxAction, null, (p, run) =>
-    runtime!.grokBox.act(
+  reg(TOOL_NAMES.grokBoxAction, null, (p, run) => {
+    // A screenshot is posted in the request's Slack thread for Leon, never handed to the agent.
+    if (p.action === "screenshot")
+      return runtime!.gateway.shareReplyFile(
+        run.runId,
+        runtime!.grokBox.screenshotFile(
+          {
+            tab_id: typeof p.tab_id === "string" ? p.tab_id : undefined,
+            caption: typeof p.caption === "string" ? p.caption : "",
+          },
+          browserScope(p, run.runId),
+          () => runtime!.gateway.getActiveSlackTurn(run.runId, false) !== undefined,
+        ),
+        TOOL_NAMES.grokBoxAction,
+      );
+    return runtime!.grokBox.act(
       {
         action: typeof p.action === "string" ? p.action : "",
         tab_id: typeof p.tab_id === "string" ? p.tab_id : undefined,
@@ -359,8 +373,8 @@ function registerTools(ctx: PluginContext): void {
         site: typeof p.site === "string" ? p.site.trim() : undefined,
       },
       browserScope(p, run.runId),
-    ),
-  );
+    );
+  });
   reg(TOOL_NAMES.grokBoxSession, null, (p, run) =>
     runtime!.grokBox.ensureSession(browserScope(p, run.runId)),
   );
