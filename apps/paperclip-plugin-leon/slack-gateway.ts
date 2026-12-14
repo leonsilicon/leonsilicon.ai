@@ -1218,7 +1218,7 @@ export class SlackGateway {
       const drain = async () => {
         // Recording a run can lead to nothing more; a reply's last part can.
         while (this.finishing.size && !this.dbClosed) {
-          await Promise.allSettled([...this.finishing]);
+          await Promise.allSettled(this.finishing);
         }
       };
       void drain().then(() => {
@@ -3238,7 +3238,7 @@ export class SlackGateway {
 
       if (!this.isDisabled("grok_box_browser")) {
         contextBlocks.push(
-          `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. Use ${TOOL_NAMES.grokBotSend} for a dedicated Grok task bot when sign-in assistance is needed. After Grok Bot saves the login, use a fresh task name such as paperclip-leon-532-after-sign-in on each browser call to use the new profile.`,
+          `For browser work, use ${TOOL_NAMES.grokBoxAction} to drive Chrome on Grok Bot's cloud computer. Omit task and channel_id to use this Slack task's browser profile. Start with navigate or tabs, then snapshot for page content. When a page needs a sign-in, ask Grok Bot with ${TOOL_NAMES.grokBotSend} to sign in to that site in its own browser; once it says it is signed in, call ${TOOL_NAMES.grokBoxAction} with action logins and the site, then open the page again. Keep the same task: its tabs stay.`,
         );
       }
 

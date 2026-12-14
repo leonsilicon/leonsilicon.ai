@@ -356,6 +356,7 @@ function registerTools(ctx: PluginContext): void {
         text: typeof p.text === "string" ? p.text : undefined,
         key: typeof p.key === "string" ? p.key : undefined,
         offset: typeof p.offset === "number" ? p.offset : undefined,
+        site: typeof p.site === "string" ? p.site.trim() : undefined,
       },
       browserScope(p, run.runId),
     ),

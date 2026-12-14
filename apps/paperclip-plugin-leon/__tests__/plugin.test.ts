@@ -684,6 +684,46 @@ test("every browser action names the task's last answered ones, for a box that c
   assert.equal(sent[7]!.from, undefined);
 });
 
+test("logins is checked before it is sent, and named to the box afterwards as a change", async (t) => {
+  const dataDir = makeTempDir();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  type Sent = { id: string; action: { action: string; site?: string }; after?: unknown[] };
+  const sent: Sent[] = [];
+  const broker = await listenLocal(async (request) => {
+    const body = (await request.json()) as Sent;
+    sent.push(body);
+    return Response.json({
+      state: "done",
+      outcome:
+        body.action.action === "logins"
+          ? { ok: true, logins: 2, sites: ["utoronto.ca"] }
+          : { ok: true, tabs: [] },
+      epoch: "0123456789ab",
+    });
+  });
+  t.after(() => broker.close());
+  const cfg = baseConfig(dataDir);
+  cfg.grokBoxToken = "broker-token";
+  cfg.grokBoxLocalPort = Number(new URL(broker.origin).port);
+  const box = new GrokBoxBrowserService({ config: cfg, log() {} });
+  const scope = { task: "leon-814" };
+  await assert.rejects(
+    box.act({ action: "logins", site: "https://utoronto.ca/" }, scope),
+    /site as a host name/,
+  );
+  assert.equal(sent.length, 0);
+  const logins = { action: "logins", site: "utoronto.ca" } as const;
+  assert.deepEqual(await box.act(logins, scope), {
+    ok: true,
+    task: "leon-814",
+    logins: 2,
+    sites: ["utoronto.ca"],
+  });
+  await box.act({ action: "tabs" }, scope);
+  // The box carries it out again if the computer goes back over it: it sends nothing to a site.
+  assert.deepEqual(sent[1]!.after, [{ id: sent[0]!.id, action: logins }]);
+});
+
 test("a task's last action is confirmed by the plugin itself, and what the box says then reaches the agent", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));

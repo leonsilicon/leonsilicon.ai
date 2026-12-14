@@ -56,7 +56,15 @@ interface Job {
 // snapshot is one it knows, or one that shows the same when taken again. A click or a key that
 // made the page send something other than a read (a form, a save) is answered with `sent`, and is
 // named with it: the box does not carry it out a second time, and tells the agent to check.
-const CHANGING_ACTIONS = new Set(["navigate", "click", "type", "press", "new_tab", "close_tab"]);
+const CHANGING_ACTIONS = new Set([
+  "navigate",
+  "click",
+  "type",
+  "press",
+  "new_tab",
+  "close_tab",
+  "logins",
+]);
 /** How many of a task's last answered actions are named, and how many snapshots' refs are kept. */
 const ANSWERED_MAX = 16;
 const SNAPSHOTS_MAX = 6;

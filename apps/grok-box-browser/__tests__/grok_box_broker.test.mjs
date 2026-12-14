@@ -12,6 +12,7 @@ import {
   chromeLauncher,
   CLICK_REPEATED,
   clickMissing,
+  cookieOfSite,
   cookieParam,
   createBroker,
   forwardProxy,
@@ -63,6 +64,11 @@ let base;
 /** What the broker does for a browser action, and the waits its callers asked the keeper for. */
 let act;
 let holds;
+/** Grok Bot's seed file as `logins` reads it, and the cookies `logins` gave a Chrome. */
+let seedText;
+let applied;
+/** How many cookies the Chrome takes, when not all of them. */
+let takes;
 
 async function start(overrides = {}) {
   const config = { ...settings({ GBB_HOME: home }), max: 2, ...overrides };
@@ -78,6 +84,11 @@ async function start(overrides = {}) {
     seed: async (wsUrl) => {
       seeds.push(wsUrl);
       return 3;
+    },
+    readSeed: () => seedText,
+    applyCookies: async (wsUrl, cookies) => {
+      applied.push({ wsUrl, cookies });
+      return takes ?? cookies.length;
     },
     witness: () => ({ memAvailableMb: 512 }),
     launch: async ({ task, slot, profile }) => {
@@ -124,6 +135,9 @@ beforeEach(() => {
   seeds = [];
   act = async () => ({});
   holds = [];
+  seedText = JSON.stringify({ cookies: [] });
+  applied = [];
+  takes = null;
 });
 
 afterEach(async () => {
@@ -207,6 +221,20 @@ test("Grok Bot's seed cookies become setCookies params", () => {
     },
   ]);
   assert.equal(cookieParam(null), null);
+});
+
+test("a cookie is a site's when the browser sends it there", () => {
+  const of = (domain) => cookieOfSite({ domain }, "outlook.office.com");
+  assert.equal(of("outlook.office.com"), true);
+  assert.equal(of(".outlook.office.com"), true);
+  assert.equal(of("a.outlook.office.com"), true);
+  assert.equal(of(".office.com"), true);
+  assert.equal(of(".Office.com"), true);
+  // A host-only cookie of a domain above the site is not sent to the site.
+  assert.equal(of("office.com"), false);
+  assert.equal(of("office365.com"), false);
+  assert.equal(of("evil-outlook.office.com.example"), false);
+  assert.equal(of("xoffice.com"), false);
 });
 
 test("discovery answers and headers are rewritten for the tunnel", () => {
@@ -478,6 +506,96 @@ async function recording(fail = () => null, shows = () => SAME) {
     (await api("POST", "/v1/sessions/leon-7/actions", { wait_ms: 5_000, ...body })).body;
   return { ran, send };
 }
+
+test("logins copies Grok Bot's sign-ins for a site into the task's open Chrome, and says no value", async () => {
+  await start();
+  const ran = [];
+  act = async (_wsUrl, input) => {
+    ran.push(input.action);
+    return { tab_id: "tab-1" };
+  };
+  const send = async (body) =>
+    (await api("POST", "/v1/sessions/leon-7/actions", { wait_ms: 5_000, ...body })).body;
+  // The task's Chrome is open and was seeded before Grok Bot signed in anywhere.
+  assert.equal((await send({ id: "action-0001", action: { action: "tabs" } })).outcome.ok, true);
+  const empty = await send({
+    id: "action-0002",
+    action: { action: "logins", site: "utoronto.ca" },
+  });
+  assert.equal(empty.outcome.ok, false);
+  assert.match(empty.outcome.error, /holds no sign-in for utoronto\.ca yet\. Ask Grok Bot/);
+  assert.equal(applied.length, 0);
+
+  // Grok Bot signs in: its browser saves the cookies to the seed file.
+  const now = clock / 1000;
+  seedText = JSON.stringify({
+    cookies: [
+      { name: "sso", value: "secret-1", domain: ".utoronto.ca", path: "/", expires: now + 3600 },
+      {
+        name: "idp",
+        value: "secret-2",
+        domain: "idpz.utorauth.utoronto.ca",
+        path: "/",
+        session: true,
+      },
+      { name: "old", value: "secret-3", domain: "utoronto.ca", path: "/", expires: now - 1 },
+      { name: "x", value: "secret-4", domain: ".x.com", path: "/", expires: now + 3600 },
+    ],
+  });
+  const site = await send({ id: "action-0003", action: { action: "logins", site: "UToronto.ca" } });
+  assert.deepEqual(site.outcome, {
+    ok: true,
+    logins: 2,
+    sites: ["idpz.utorauth.utoronto.ca", "utoronto.ca"],
+  });
+  assert.doesNotMatch(JSON.stringify(site), /secret/);
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].wsUrl, `ws://127.0.0.1:${chromes[0].port}/devtools/browser/abc`);
+  assert.deepEqual(
+    applied[0].cookies.map((cookie) => cookie.name),
+    ["sso", "idp"],
+  );
+  // The same Chrome, its tabs kept: no new profile, no second seeding.
+  assert.equal(chromes.length, 1);
+  assert.equal(seeds.length, 1);
+
+  // Without a site, every sign-in Grok Bot's browser holds.
+  const all = await send({ id: "action-0004", action: { action: "logins" } });
+  assert.deepEqual(all.outcome, {
+    ok: true,
+    logins: 3,
+    sites: ["idpz.utorauth.utoronto.ca", "utoronto.ca", "x.com"],
+  });
+  assert.deepEqual(ran, ["tabs"]);
+
+  // A cookie file caught half written is not quoted back, and a Chrome that took nothing fails.
+  const good = seedText;
+  seedText = '{"cookies": [{"name": "sso", "value": "secret-5';
+  const torn = await send({ id: "action-0006", action: { action: "logins" } });
+  assert.match(torn.outcome.error, /^Grok Bot's cookie file could not be read/);
+  assert.doesNotMatch(JSON.stringify(torn), /secret/);
+  seedText = good;
+  takes = 0;
+  const refused = await send({ id: "action-0007", action: { action: "logins", site: "x.com" } });
+  assert.match(refused.outcome.error, /^Chrome took none of Grok Bot's sign-in cookies/);
+  takes = null;
+
+  // It sends nothing to a site, so the computer going back carries it out again.
+  const again = await send({
+    id: "action-0005",
+    action: { action: "snapshot" },
+    after: [{ id: "action-0099", action: { action: "logins", site: "x.com" } }],
+    epoch: all.epoch,
+  });
+  assert.match(
+    again.outcome.notice,
+    /before your last action \(logins\)\. It has been carried out again/,
+  );
+  assert.deepEqual(
+    applied.at(-1).cookies.map((cookie) => cookie.name),
+    ["x"],
+  );
+});
 
 test("an action answered before the computer went back is carried out again before the next one", async () => {
   const { ran, send } = await recording();
@@ -1610,12 +1728,17 @@ test("an action Chrome must not be given is refused before it reaches one", () =
   refused({ action: "type", tab_id: "t", ref: 4, text: 7 }, /text as text/);
   refused({ action: "press", key: "F13" }, /Choose a key/);
   refused({ action: "close_tab" }, /tab_id to close/);
+  refused({ action: "logins", site: "localhost" }, /site as a host name/);
+  refused({ action: "logins", site: "https://x.com/" }, /site as a host name/);
+  refused({ action: "logins", site: 7 }, /site as text/);
   for (const input of [
     { action: "tabs" },
     { action: "new_tab" },
     { action: "navigate", url: "https://example.com/" },
     { action: "click", tab_id: "t", selector: "#go" },
     { action: "press", key: "Enter" },
+    { action: "logins" },
+    { action: "logins", site: "Outlook.Office.com" },
   ])
     checkAction(input);
 });

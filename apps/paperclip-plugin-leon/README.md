@@ -112,7 +112,7 @@ Enable `gmail_attach_to_slack` for the primary agent in the Tool Gateway and gra
 
 Paperclip agents use `grok_box_browser_action` to navigate, inspect, and interact with Chrome on Grok Bot's cloud computer. Start with `navigate` or `tabs`, take a `snapshot`, and pass its `tab_id` and a fresh `ref` to `click` or `type`. When a page opens a new tab, use `tabs` for its ID. Slack runs use the current Linear issue or Slack conversation profile by default. Other runs can pass a stable `task` to keep using the same profile across runs.
 
-Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Once Grok Bot saves the login, pass a fresh task name such as `paperclip-leon-532-after-sign-in` on subsequent browser calls so the new profile can pick up the saved cookies. `grok_box_browser_session` supplies a loopback CDP URL for clients on the Paperclip host.
+Use `grok_bot_send` for sign-in assistance in a dedicated Grok task thread. Grok Bot signs in in its own browser, not in the task's Chrome. Once it says it is signed in, call `grok_box_browser_action` with `action: "logins"` and the site (such as `utoronto.ca`) to copy that sign-in into the task's open Chrome, then open the page again; the task keeps its tabs ([grok-box-browser](../grok-box-browser/README.md#sign-in-to-a-new-site)). `grok_box_browser_session` supplies a loopback CDP URL for clients on the Paperclip host.
 
 Set `GROK_BOX_BROWSER_TOKEN` to the broker bearer token. The plugin uses the Orca device's userspace Tailscale at `/paperclip/orca-device/tailscale` by default. Set `GROK_BOX_TAILSCALE` and `GROK_BOX_TAILSCALE_SOCKET` for a different binary or socket. Use `grok_box_browser_status` to check broker connectivity and repair status.
 
