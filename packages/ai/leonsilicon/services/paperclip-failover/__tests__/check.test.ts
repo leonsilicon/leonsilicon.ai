@@ -95,6 +95,7 @@ test("two checks of a used-up allowance move the agent to Claude, wake it and re
   assert.equal(world.agents[0]!.adapterType, "codex_local");
   await host.check(world, NOW + 120);
   assert.equal(world.agents[0]!.adapterType, "claude_local");
+  assert.equal((world.agents[0]!.adapterConfig as Json).model, "claude-sonnet-5-5");
   assert.ok(world.calls.includes(`POST /api/agents/${String(CODEX_AGENT.id)}/heartbeat/invoke`));
   assert.equal(world.told.length, 1);
   assert.match(world.told[0]!, /not on API credits/);

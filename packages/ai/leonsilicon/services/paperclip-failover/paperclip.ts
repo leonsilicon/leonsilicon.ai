@@ -26,8 +26,9 @@ export const DEFAULT_CONFIG = {
   // OpenAI subscription, and the one Anthropic subscription connection.
   failoverPrimaryGrant: "",
   failoverClaudeGrant: "",
-  // How Claude runs the agent: its model ("" for the adapter's default) and effort (never "max").
-  failoverClaudeModel: "",
+  // How Claude runs the agent: its model (Sonnet 5.5, Leon's choice on 2026-12-15; "" for the
+  // adapter's default, which is Opus) and effort (never "max").
+  failoverClaudeModel: "claude-sonnet-5-5",
   failoverClaudeEffort: "high",
   // What is in use, for watchdog.py: "active" ("primary" or "backup") and "since" (unix seconds),
   // beside this check's own state.

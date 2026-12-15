@@ -9,7 +9,7 @@ The agent runs Codex (`codex_local`) on its responsible user's default OpenAI co
   - the adapter type;
   - a `shared` AI connection binding;
   - `dangerouslySkipPermissions`;
-  - effort `high`, never `max`;
+  - model `claude-sonnet-5-5` (Sonnet 5.5) and effort `high`, never `max`;
   - `IS_SANDBOX=1`, without which Claude Code refuses to skip permissions as root.
 
   Instructions, skills and env go along unchanged. Each run takes the agent's settings when it starts, so nothing restarts.
@@ -31,13 +31,13 @@ The agent runs Codex (`codex_local`) on its responsible user's default OpenAI co
 
 These are in the watchdog's `/etc/paperclip-watchdog/config.json`, beside its own:
 
-| Setting                                       | Default                                              | What                                                                       |
-| --------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------- |
-| `failover`                                    | `"on"`                                               | `"off"` leaves the agents and Leon's default alone                         |
-| `failoverPrimaryGrant`, `failoverClaudeGrant` | found                                                | for when there is more than one subscription of either                     |
-| `failoverClaudeModel`                         | `""`                                                 | the model Claude runs; empty for the adapter's default                     |
-| `failoverClaudeEffort`                        | `"high"`                                             | never `max`                                                                |
-| `failoverStateFile`                           | `/var/lib/paperclip-watchdog/provider-failover.json` | `active` (`primary` for Codex, `backup` for Claude), read by `watchdog.py` |
+| Setting                                       | Default                                              | What                                                                         |
+| --------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `failover`                                    | `"on"`                                               | `"off"` leaves the agents and Leon's default alone                           |
+| `failoverPrimaryGrant`, `failoverClaudeGrant` | found                                                | for when there is more than one subscription of either                       |
+| `failoverClaudeModel`                         | `"claude-sonnet-5-5"`                                | the model Claude runs (Leon's choice); empty for the adapter's default, Opus |
+| `failoverClaudeEffort`                        | `"high"`                                             | never `max`                                                                  |
+| `failoverStateFile`                           | `/var/lib/paperclip-watchdog/provider-failover.json` | `active` (`primary` for Codex, `backup` for Claude), read by `watchdog.py`   |
 
 It also does nothing while the watchdog is paused (`pauseFile`). It reads the watchdog's API token (`tokenFile`) and the plugin's env file for the company ID and the Slack bots.
 
