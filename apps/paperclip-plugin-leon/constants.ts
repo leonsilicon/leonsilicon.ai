@@ -6,6 +6,7 @@ export const FEATURES = [
   "autolinear",
   "dropbox_task_memory",
   "gmail",
+  "gmail_send",
   "grok_box_browser",
   "paperclip22muse",
   "slack_always_react",
@@ -58,6 +59,8 @@ export const TOOL_NAMES = {
   gmailGetMessage: "gmail_get_message",
   gmailDownloadAttachment: "gmail_download_attachment",
   gmailAttachToSlack: "gmail_attach_to_slack",
+  gmailSend: "gmail_send",
+  gmailCreateDraft: "gmail_create_draft",
 
   // slack_own_thread_reply
   slackReplyOwnThread: "slack_reply_own_thread",

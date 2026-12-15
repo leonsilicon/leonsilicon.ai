@@ -36,6 +36,8 @@ export interface LeonPluginConfig {
   dropboxRefreshToken: string;
   dropboxAppKey: string;
   gmail?: GmailCredentials;
+  /** A separate grant with `gmail.compose`, for gmail_send and gmail_create_draft. */
+  gmailSend?: GmailCredentials;
   museMcpUrl: string;
   museMcpSecret: string;
   slack22museBotToken: string;
@@ -235,6 +237,13 @@ export async function loadConfig(
     clientSecret: await secret("gmailClientSecret", "GMAIL_FEED_GOOGLE_CLIENT_SECRET"),
     refreshToken: await secret("gmailRefreshToken", "GMAIL_FEED_GOOGLE_REFRESH_TOKEN"),
   };
+  const gmailSend = {
+    clientId: (await secret("gmailSendClientId", "GMAIL_SEND_GOOGLE_CLIENT_ID")) || gmail.clientId,
+    clientSecret:
+      (await secret("gmailSendClientSecret", "GMAIL_SEND_GOOGLE_CLIENT_SECRET")) ||
+      gmail.clientSecret,
+    refreshToken: await secret("gmailSendRefreshToken", "GMAIL_SEND_GOOGLE_REFRESH_TOKEN"),
+  };
 
   return {
     companyId: pick("companyId", "LEON_PAPERCLIP_COMPANY_ID"),
@@ -268,6 +277,10 @@ export async function loadConfig(
     dropboxRefreshToken: await secret("dropboxRefreshToken", "DROPBOX_TASK_MEMORY_REFRESH_TOKEN"),
     dropboxAppKey: await secret("dropboxAppKey", "DROPBOX_TASK_MEMORY_APP_KEY"),
     gmail: gmail.clientId && gmail.clientSecret && gmail.refreshToken ? gmail : undefined,
+    gmailSend:
+      gmailSend.clientId && gmailSend.clientSecret && gmailSend.refreshToken
+        ? gmailSend
+        : undefined,
     museMcpUrl: pick("museMcpUrl", "PAPERCLIP22MUSE_MCP_URL") || DEFAULT_MUSE_MCP_URL,
     museMcpSecret: await secret("museMcpSecret", "PAPERCLIP22MUSE_MCP_SECRET"),
     slack22museBotToken: await secret("slack22museBotToken", "SLACK22MUSE_BOT_TOKEN"),

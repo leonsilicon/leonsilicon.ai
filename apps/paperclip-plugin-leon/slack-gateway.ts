@@ -1066,6 +1066,11 @@ export class SlackGateway {
     );
   }
 
+  /** Whether the run is answering a Slack request from Leon, including one AutoLinear moved. */
+  ownerRequestActive(runId: string): boolean {
+    return Boolean(this.activeTurnsByRun.get(runId)?.fileReplyThread);
+  }
+
   async shareReplyFile(
     runId: string,
     request: {

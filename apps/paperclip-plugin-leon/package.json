@@ -14,6 +14,7 @@
     "#constants": "./constants.ts",
     "#dropbox-task-memory": "./dropbox-task-memory.ts",
     "#fixtures": "./__tests__/fixtures.ts",
+    "#gmail-send": "./gmail-send.ts",
     "#gmail-tools": "./gmail-tools.ts",
     "#grok-box-browser": "./grok-box-browser.ts",
     "#grok-box-action": "./grok-box-action.ts",

@@ -13,6 +13,7 @@ import { BeeperAndGrokTools } from "#beeper-tools";
 import { loadConfig, type LeonPluginConfig } from "#config";
 import { API_ROUTE_KEYS, PLUGIN_ID, PLUGIN_VERSION, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
+import { GmailSender } from "#gmail-send";
 import { GmailTools } from "#gmail-tools";
 import { GrokBoxBrowserService } from "#grok-box-browser";
 import manifest from "#manifest";
@@ -27,6 +28,7 @@ interface Runtime {
   gateway: SlackGateway;
   dropbox: DropboxTaskMemoryService;
   gmail: GmailTools;
+  gmailSend: GmailSender;
   ownThread: OwnThreadReplyService;
   muse: MuseService;
   slack22orca: Slack22OrcaService;
@@ -107,6 +109,7 @@ async function startRuntime(
 
   const dropbox = new DropboxTaskMemoryService({ config, log });
   const gmail = new GmailTools(config);
+  const gmailSend = new GmailSender(config, (runId) => gateway.ownerRequestActive(runId));
   const ownThread = new OwnThreadReplyService({ slack: gateway.slack, config, log });
   const muse = new MuseService({
     config,
@@ -152,6 +155,7 @@ async function startRuntime(
     gateway,
     dropbox,
     gmail,
+    gmailSend,
     ownThread,
     muse,
     slack22orca,
@@ -209,6 +213,8 @@ function registerTools(ctx: PluginContext): void {
     const { gmail, gateway } = runtime!;
     return gateway.shareReplyFile(run.runId, gmail.attachmentRequest(p, run));
   });
+  reg(TOOL_NAMES.gmailSend, null, (p, run) => runtime!.gmailSend.send(p, run));
+  reg(TOOL_NAMES.gmailCreateDraft, null, (p, run) => runtime!.gmailSend.createDraft(p, run));
 
   // Dropbox Task Memory (4)
   reg(TOOL_NAMES.dropboxList, "List /Agents/Memory notes", () => runtime!.dropbox.list());
@@ -468,6 +474,7 @@ const plugin = definePlugin({
         gateway,
         dropboxConfigured: runtime.dropbox.available(),
         gmailConfigured: runtime.gmail.available(),
+        gmailSendConfigured: runtime.gmailSend.available(),
         disabledFeatures: [...runtime.config.disabledFeatures],
       },
     };
@@ -497,6 +504,7 @@ const plugin = definePlugin({
           gateway: runtime.gateway.status(),
           dropboxConfigured: runtime.dropbox.available(),
           gmailConfigured: runtime.gmail.available(),
+          gmailSendConfigured: runtime.gmailSend.available(),
           grokBox: await runtime.grokBox.status(),
           orca: await runtime.orca.guide(),
           disabledFeatures: [...runtime.config.disabledFeatures],

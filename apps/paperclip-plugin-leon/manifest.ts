@@ -209,6 +209,90 @@ const manifest: PaperclipPluginManifestV1 = {
         additionalProperties: false,
       },
     },
+    {
+      name: TOOL_NAMES.gmailSend,
+      displayName: "Gmail: Send",
+      description:
+        "Send a plain-text email from Leon's Gmail (leon@leonsilicon.com). Only send what Leon has approved in this conversation, with the recipients, subject and body he approved; otherwise use gmail_create_draft. Works only while answering a Slack request from Leon. If it returns pending, call it again with exactly the same arguments; it never sends the same email twice. Report the sent message's gmail_url.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          to: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          cc: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          bcc: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          subject: {
+            type: "string",
+            description:
+              "Required unless replying; a reply defaults to Re: and the original subject.",
+          },
+          body: { type: "string", description: "Plain-text body, exactly as it should read." },
+          reply_to_message_id: {
+            type: "string",
+            description:
+              "Gmail message ID (from gmail_search or gmail_get_message) to answer in its thread.",
+          },
+        },
+        required: ["to", "body"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: TOOL_NAMES.gmailCreateDraft,
+      displayName: "Gmail: Create Draft",
+      description:
+        "Save a plain-text email as a draft in Leon's Gmail for him to review and send. Use when Leon has not approved sending, or asks for a draft. Report the draft's gmail_url.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          to: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          cc: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          bcc: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 50,
+            description: "Addresses, as name@example.com or Name <name@example.com>.",
+          },
+          subject: {
+            type: "string",
+            description:
+              "Required unless replying; a reply defaults to Re: and the original subject.",
+          },
+          body: { type: "string", description: "Plain-text body, exactly as it should read." },
+          reply_to_message_id: {
+            type: "string",
+            description:
+              "Gmail message ID (from gmail_search or gmail_get_message) to answer in its thread.",
+          },
+        },
+        required: ["to", "body"],
+        additionalProperties: false,
+      },
+    },
     // ── Dropbox Task Memory (4) ──────────────────────────────────────────────
     {
       name: TOOL_NAMES.dropboxList,

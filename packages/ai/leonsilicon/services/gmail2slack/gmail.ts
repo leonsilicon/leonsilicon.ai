@@ -2,7 +2,8 @@ import type { GmailMessage } from "#mime";
 
 /**
  * Gmail's REST API with an OAuth refresh token, through `fetch` (no Google SDK, so it runs in a
- * Worker). Read-only: the feed needs only `gmail.readonly`.
+ * Worker). The feed needs only `gmail.readonly`; `send` and `createDraft` are for the Paperclip
+ * plugin, with a separate grant that has `gmail.compose`.
  */
 
 export class GmailError extends Error {
@@ -97,7 +98,8 @@ export class GmailClient implements GmailApi {
     what: string,
     path: string,
     params: Record<string, string | string[]> = {},
-    payload?: Record<string, string>,
+    payload?: Record<string, unknown>,
+    retry = true,
   ) {
     const url = new URL(`${API}${path}`);
     for (const [key, value] of Object.entries(params))
@@ -123,7 +125,8 @@ export class GmailClient implements GmailApi {
       // Gmail reports its per-user rate limits as 403 rateLimitExceeded / userRateLimitExceeded.
       const limited =
         response.status === 429 || (response.status === 403 && /ratelimit/i.test(reason));
-      if ((limited || response.status >= 500) && attempt < 2) {
+      // A failed send may still have gone out, so a write that is not to be repeated never retries.
+      if (retry && (limited || response.status >= 500) && attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
         continue;
       }
@@ -202,11 +205,37 @@ export class GmailClient implements GmailApi {
     };
   }
 
-  message(id: string, format: "full" | "metadata" = "full") {
+  message(
+    id: string,
+    format: "full" | "metadata" = "full",
+    metadataHeaders = ["From", "To", "Subject", "Date"],
+  ) {
     return this.#request<GmailMessage>("message", `/messages/${encodeURIComponent(id)}`, {
       format,
-      ...(format === "metadata" ? { metadataHeaders: ["From", "To", "Subject", "Date"] } : {}),
+      ...(format === "metadata" ? { metadataHeaders } : {}),
     });
+  }
+
+  /** Sends a raw RFC 2822 message (base64url). Never retried: a send that failed may have gone out. */
+  send(raw: string, threadId?: string) {
+    return this.#request<{ id: string; threadId: string; labelIds?: string[] }>(
+      "send",
+      "/messages/send",
+      {},
+      { raw, ...(threadId ? { threadId } : {}) },
+      false,
+    );
+  }
+
+  /** Saves a raw RFC 2822 message (base64url) as a draft. */
+  createDraft(raw: string, threadId?: string) {
+    return this.#request<{ id: string; message: { id: string; threadId: string } }>(
+      "draft",
+      "/drafts",
+      {},
+      { message: { raw, ...(threadId ? { threadId } : {}) } },
+      false,
+    );
   }
 
   thread(id: string, format: "full" | "metadata" = "metadata") {
