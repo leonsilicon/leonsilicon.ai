@@ -257,8 +257,13 @@
     },
     "apps/paperclip-watchdog": {
       "name": "@-apps/paperclip-watchdog",
+      "bin": {
+        "_paperclip-failover": "./_paperclip-failover.ts",
+      },
       "dependencies": {
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+        "@-/ai.leonsilicon.services.paperclip-failover": "workspace:*",
+        "@-/com.npmjs.citty-universal": "workspace:*",
       },
       "devDependencies": {
         "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
@@ -632,6 +637,13 @@
     },
     "packages/ai/leonsilicon/services/orcarouter": {
       "name": "@-/ai.leonsilicon.services.orcarouter",
+      "version": "0.1.0",
+      "dependencies": {
+        "@-/com.npmjs.citty-universal": "workspace:*",
+      },
+    },
+    "packages/ai/leonsilicon/services/paperclip-failover": {
+      "name": "@-/ai.leonsilicon.services.paperclip-failover",
       "version": "0.1.0",
       "dependencies": {
         "@-/com.npmjs.citty-universal": "workspace:*",
@@ -1021,6 +1033,8 @@
     "@-/ai.leonsilicon.services.orca-device": ["@-/ai.leonsilicon.services.orca-device@workspace:packages/ai/leonsilicon/services/orca-device"],
 
     "@-/ai.leonsilicon.services.orcarouter": ["@-/ai.leonsilicon.services.orcarouter@workspace:packages/ai/leonsilicon/services/orcarouter"],
+
+    "@-/ai.leonsilicon.services.paperclip-failover": ["@-/ai.leonsilicon.services.paperclip-failover@workspace:packages/ai/leonsilicon/services/paperclip-failover"],
 
     "@-/ai.leonsilicon.services.reddit2slack": ["@-/ai.leonsilicon.services.reddit2slack@workspace:packages/ai/leonsilicon/services/reddit2slack"],
 

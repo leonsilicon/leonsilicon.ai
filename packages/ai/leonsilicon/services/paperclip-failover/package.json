@@ -1,0 +1,16 @@
+{
+  "name": "@-/ai.leonsilicon.services.paperclip-failover",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Moves the Paperclip agent from Codex to Claude Code on Leon's Claude subscription while its ChatGPT allowance is used up, and back. Never onto API credits.",
+  "type": "module",
+  "imports": {
+    "#*": "./*.ts"
+  },
+  "exports": {
+    ".": "./+.ts"
+  },
+  "dependencies": {
+    "@-/com.npmjs.citty-universal": "workspace:*"
+  }
+}

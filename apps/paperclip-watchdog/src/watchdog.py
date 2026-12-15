@@ -74,8 +74,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "providerFailoverFile": "/var/lib/paperclip-watchdog/provider-failover.json",
     # The systemd timer and service that run it, by the name they share.
     "providerFailoverUnit": "paperclip-provider-failover",
-    # Leon is told when the backup provider has cost this much of its monthly limit, in percent.
-    "backupCostWarnPercent": 80,
     # What backup.py last did.
     "backupResultFile": "/var/lib/paperclip-watchdog/backup.json",
     # In the volume: where Paperclip writes its own database dumps, one every three hours.
@@ -215,8 +213,6 @@ RULES: dict[str, dict[str, int]] = {
     # The switch between the agent's two model providers runs every two minutes, and each check
     # reads how its last run ended. Five checks in a row are three runs that failed.
     "failover_failing": {"alert": 5},
-    # The backup provider's cost nearing its monthly limit is told once, like an allowance.
-    "backup_cost": {"alert": 1, "remind": 0},
     "backup_raw": {"alert": 1, "remind": 7 * 24 * 60 * MINUTE},
     "dump_stale": {"alert": 5},
     "dumps_large": {"alert": 1},
@@ -717,30 +713,13 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
         problems["failover_failing"] = (
             f"The switch between the agent's two model providers has stopped working ({stopped})."
             + (
-                " The agent stays on the backup key, which is paid for by use, also once the"
-                " allowance is back, and the key's monthly limit is not applied."
+                " The agent stays on Claude, also once the ChatGPT allowance is back."
                 if obs.get("providerFailover") == "backup"
                 else " Nothing takes over when the allowance runs out, and the agent then answers"
                 " nothing until it resets."
             )
             + " `journalctl -u paperclip-provider-failover -n 30` on the server says more."
         )
-
-    # The backup provider stops taking over at a monthly limit of its own. The switch says so when
-    # it gets there, which is when the agent stops answering: this is the warning before it.
-    cost = obs.get("backupCost")
-    if isinstance(cost, dict) and finite(cost.get("spentUsd")) and finite(cost.get("capUsd")):
-        spent, cap = float(cost["spentUsd"]), float(cost["capUsd"])
-        warn_at = obs.get("backupCostLimit")
-        warn_at = float(warn_at) if finite(warn_at) else 80.0
-        if cap > 0 and spent * 100 >= warn_at * cap:
-            problems["backup_cost"] = (
-                f"The backup OpenAI API key has cost ${spent:,.2f} this month (Paperclip's estimate), "
-                f"{min(spent * 100 / cap, 100):.0f}% of its monthly limit of ${cap:,.2f}. At the limit "
-                "it stops taking over: when the ChatGPT allowance is used up then, the agent answers "
-                "nothing until the allowance resets. To allow more, raise `failoverMonthlyCapUsd` in "
-                "`/etc/paperclip-watchdog/config.json` on the server."
-            )
 
     limit = provider_limit(obs.get("runs"))
     # Under the limit itself, the warning that it is coming has nothing left to say.
@@ -752,8 +731,8 @@ def find_problems(obs: dict[str, Any]) -> dict[str, str]:
         if takes_over == "primary" and switch.get("timer") == "disabled":
             takes_over = None
         then = {
-            "backup": " The backup provider answers meanwhile, paid for by use.",
-            "primary": " At 100% the backup provider takes over, paid for by use.",
+            "backup": " Claude answers meanwhile, on Leon's Claude subscription.",
+            "primary": " At 100% Claude takes over, on Leon's Claude subscription.",
         }.get(
             str(takes_over),
             " At 100% the provider refuses new work and the agent answers nothing until then."
@@ -1266,24 +1245,6 @@ def usage_key(window: dict[str, Any]) -> str:
     return f"usage_high:{window.get('account') or ''}/{window.get('label') or ''}"
 
 
-def backup_cost(record: Any, now: float) -> dict[str, float] | None:
-    """What the backup provider has cost this month and may cost, from the switch's record.
-
-    None when the record does not say, or last said more than a quarter of an hour ago. The switch
-    looks every two minutes, so an older figure is from a switch that has stopped, and says nothing
-    of what the key has cost since.
-    """
-    cost = record.get("cost") if isinstance(record, dict) else None
-    if not isinstance(cost, dict):
-        return None
-    spent, cap, at = cost.get("spentUsd"), cost.get("capUsd"), cost.get("at")
-    if not (finite(spent) and finite(cap) and finite(at)) or spent < 0 or cap <= 0:
-        return None
-    if not 0 <= now - at <= 15 * MINUTE:
-        return None
-    return {"spentUsd": float(spent), "capUsd": float(cap)}
-
-
 def usage_nearly_gone(obs: dict[str, Any]) -> list[dict[str, Any]]:
     """The allowances that are nearly gone and do not come back soon."""
     nearly: list[dict[str, Any]] = []
@@ -1554,7 +1515,6 @@ def observed(key: str, obs: dict[str, Any], current: dict[str, str] | None = Non
         return isinstance(obs.get("backup"), dict)
     fact = {
         "failover_failing": "providerFailoverUnit",
-        "backup_cost": "backupCost",
         "connections_stale": "connectionsCheckedHours",
         "plugin_files": "pluginFiles",
         "memory": "memoryAvailableMb",
@@ -2612,10 +2572,6 @@ class Host:
         failover = load_json(str(config.get("providerFailoverFile") or ""))
         if failover.get("active") in ("backup", "primary"):
             obs["providerFailover"] = failover["active"]
-        cost = backup_cost(failover, time.time())
-        if cost is not None:
-            obs["backupCost"] = cost
-        obs["backupCostLimit"] = config.get("backupCostWarnPercent")
         job = str(config.get("providerFailoverUnit") or "")
         if job:
             code, shown = run(

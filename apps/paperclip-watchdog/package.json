@@ -1,6 +1,9 @@
 {
   "name": "@-apps/paperclip-watchdog",
   "private": true,
+  "bin": {
+    "_paperclip-failover": "./_paperclip-failover.ts"
+  },
   "type": "module",
   "imports": {
     "#backup-store": "./backup-store.ts",
@@ -9,7 +12,9 @@
     "#worker": "./worker.ts"
   },
   "dependencies": {
-    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*"
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+    "@-/ai.leonsilicon.services.paperclip-failover": "workspace:*",
+    "@-/com.npmjs.citty-universal": "workspace:*"
   },
   "devDependencies": {
     "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",

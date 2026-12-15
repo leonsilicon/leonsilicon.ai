@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Installs the Paperclip watchdog (src/watchdog.py) on the Paperclip host and runs it every minute:
 # /opt/paperclip-watchdog/watchdog.py with the systemd units paperclip-watchdog.service and .timer.
-# Beside it goes the daily offsite backup (src/backup.py, paperclip-backup.service and .timer), which
-# sends its files to the outside monitor.
+# Beside it go the provider switch (paperclip-failover.mjs, run with Bun; paperclip-provider-failover
+# .service and .timer) and the daily offsite backup (src/backup.py, paperclip-backup.service and
+# .timer), which sends its files to the outside monitor.
 # With --start it also creates the watchdog's Paperclip API key when the host has none: a board key
 # of the instance admin, named "paperclip-host-watchdog", kept in /etc/paperclip-watchdog/token
 # (mode 600) and never printed. And it writes /etc/paperclip-watchdog/env (`vpx _env-file
@@ -257,27 +258,37 @@ systemctl enable -q --now apt-daily.timer apt-daily-upgrade.timer
 APT
 fi
 
-# The backup model provider (src/provider_failover.py; README, "Backup model provider"): its code
-# every time, its units with --start. It imports watchdog.py, copied above.
-echo "provider failover → $app/provider_failover.py"
-vps "umask 022 && cat > $app/provider_failover.py.new && python3 -m py_compile $app/provider_failover.py.new && mv $app/provider_failover.py.new $app/provider_failover.py && rm -rf $app/__pycache__" <"$here/src/provider_failover.py"
-if [ -n "$start" ]; then
-  vps "cat > /etc/systemd/system/paperclip-provider-failover.service" <<UNIT
+# The provider switch (packages/ai/leonsilicon/services/paperclip-failover; README, "Backup model
+# provider"): one file built here and run with Bun, which this installs on the host when it is
+# missing (`bun_version`, system-wide in /usr/local/bin). Its service every time, its timer with --start.
+bun_version=1.4.5
+echo "bun $bun_version"
+vps "set -e; if [ \"\$(/usr/local/bin/bun --version 2>/dev/null)\" != $bun_version ]; then
+  command -v unzip >/dev/null || { apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y unzip >/dev/null; }
+  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s bun-v$bun_version >/dev/null
+fi
+/usr/local/bin/bun --version"
+echo "provider switch → $app/paperclip-failover.mjs"
+(cd "$root" && vp build --config apps/paperclip-watchdog/failover.vite.config.ts)
+vps "umask 022 && cat > $app/paperclip-failover.mjs.new && mv $app/paperclip-failover.mjs.new $app/paperclip-failover.mjs && rm -f $app/provider_failover.py" <"$root/dist/paperclip-failover/paperclip-failover.mjs"
+vps "cat > /etc/systemd/system/paperclip-provider-failover.service" <<UNIT
 [Unit]
-Description=Paperclip provider failover: one check of the ChatGPT allowance, switching the agent to its backup OpenAI API key and back
+Description=Paperclip provider switch: one check of the ChatGPT allowance, moving the agent to Claude on Leon's Claude subscription and back
 After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 $app/provider_failover.py
+ExecStart=/usr/local/bin/bun $app/paperclip-failover.mjs
 TimeoutStartSec=180
-# It prints only when it switches or reports something. The start and finish of each run are not kept.
+# It prints only when it moves the agent or reports something. The start and finish of each run are not kept.
 SyslogLevel=notice
 LogLevelMax=notice
 UNIT
+vps "systemctl daemon-reload"
+if [ -n "$start" ]; then
   vps "cat > /etc/systemd/system/paperclip-provider-failover.timer" <<'UNIT'
 [Unit]
-Description=Paperclip provider failover, every two minutes
+Description=Paperclip provider switch, every two minutes
 
 [Timer]
 OnCalendar=*:0/2:45
@@ -288,7 +299,7 @@ WantedBy=timers.target
 UNIT
   vps "systemctl daemon-reload && systemctl enable -q --now paperclip-provider-failover.timer"
 fi
-vps "python3 $app/provider_failover.py --status >/dev/null && systemctl is-active paperclip-provider-failover.timer"
+vps "/usr/local/bin/bun $app/paperclip-failover.mjs --status >/dev/null && systemctl is-active paperclip-provider-failover.timer"
 
 echo "check"
 vps "python3 $app/watchdog.py --status && systemctl is-active paperclip-watchdog.timer paperclip-backup.timer"

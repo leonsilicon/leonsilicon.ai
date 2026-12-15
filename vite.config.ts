@@ -111,7 +111,7 @@ export default defineConfig({
         cache: false,
         command: "vp -C apps/paperclip-plugin-leon pack",
       },
-      // The watchdog is Python, as the Paperclip host has no Node: standard library only. Its
+      // The watchdog is Python, as the Paperclip host had no Node or Bun: standard library only. Its
       // Worker's tests are TypeScript and run with the rest.
       "test:paperclip-watchdog": {
         cache: false,

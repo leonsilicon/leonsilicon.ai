@@ -536,8 +536,8 @@ class Allowances(unittest.TestCase):
     def test_what_happens_at_the_limit_depends_on_whether_a_second_provider_is_set_up(self):
         text = lambda **more: find_problems(self.look(self.WEEK, **more))["usage_high:Subscription/Weekly limit"]
         self.assertIn("At 100% the provider refuses new work and the agent answers nothing until then", text())
-        self.assertIn("At 100% the backup provider takes over, paid for by use.", text(providerFailover="primary"))
-        self.assertIn("The backup provider answers meanwhile, paid for by use.", text(providerFailover="backup"))
+        self.assertIn("At 100% Claude takes over, on Leon's Claude subscription.", text(providerFailover="primary"))
+        self.assertIn("Claude answers meanwhile, on Leon's Claude subscription.", text(providerFailover="backup"))
         self.assertNotIn("answers nothing", text(providerFailover="backup"))
 
     def test_a_whole_check_warns_of_each_and_keeps_them_apart(self):
@@ -899,8 +899,7 @@ class TheProviderSwitch(unittest.TestCase):
         self.assertEqual(list(on_backup), ["failover_failing"])
         said = on_backup["failover_failing"]
         self.assertIn("has stopped working (its last runs failed)", said)
-        self.assertIn("stays on the backup key, which is paid for by use", said)
-        self.assertIn("the key's monthly limit is not applied", said)
+        self.assertIn("The agent stays on Claude, also once the ChatGPT allowance is back.", said)
         self.assertIn("journalctl -u paperclip-provider-failover", said)
         for timer in ("inactive", "failed"):
             stopped = {"timer": timer, "result": "success"}
@@ -908,7 +907,7 @@ class TheProviderSwitch(unittest.TestCase):
                 said = find_problems(healthy(providerFailoverUnit=stopped, **record))["failover_failing"]
                 self.assertIn("has stopped working (its timer is not running)", said)
                 self.assertIn("Nothing takes over when the allowance runs out", said)
-                self.assertNotIn("paid for by use", said)
+                self.assertNotIn("stays on Claude", said)
         # Any way a run can end but well is a run that failed.
         for result in ("timeout", "signal", "oom-kill", "start-limit-hit"):
             self.assertIn("failover_failing", find_problems(healthy(providerFailoverUnit={**self.RUNS, "result": result})))
@@ -997,8 +996,8 @@ class TheProviderSwitch(unittest.TestCase):
             iter(find_problems(healthy(usage=[{**week, "hoursToReset": 96.0}], usageLimit=80, usageMinHours=12, **more)).values())
         )
         off = {"timer": "disabled", "result": "success"}
-        self.assertIn("the backup provider takes over", nearly(providerFailover="primary", providerFailoverUnit=self.RUNS))
+        self.assertIn("Claude takes over", nearly(providerFailover="primary", providerFailoverUnit=self.RUNS))
         self.assertIn("answers nothing until then", nearly(providerFailover="primary", providerFailoverUnit=off))
-        # On the backup key it goes on answering, whoever turned the switch off.
-        self.assertIn("The backup provider answers meanwhile", nearly(providerFailover="backup", providerFailoverUnit=off))
+        # On Claude it goes on answering, whoever turned the switch off.
+        self.assertIn("Claude answers meanwhile", nearly(providerFailover="backup", providerFailoverUnit=off))
 
