@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { ProviderFailover, RETRY_UNKNOWN_MS, parseResetTime } from "#provider-failover";
+
+const LIMIT =
+  "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 21st, 2026 2:51 PM.";
+
+test("Codex's reset time is read in the agent's time zone", () => {
+  assert.equal(parseResetTime(LIMIT, "America/Toronto"), Date.UTC(2026, 11, 21, 19, 51));
+  assert.equal(
+    parseResetTime("try again at Jul 4th, 2026 9:05 AM", "America/Toronto"),
+    Date.UTC(2026, 6, 4, 13, 5),
+  );
+  assert.equal(
+    parseResetTime("try again at Jan 1st, 2027 12:30 AM", "UTC"),
+    Date.UTC(2027, 0, 1, 0, 30),
+  );
+  assert.equal(parseResetTime("You've hit your usage limit.", "America/Toronto"), null);
+});
+
+function setup(options: { backup?: string; busy?: boolean } = {}) {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "leon-failover-"));
+  let provider = "codex";
+  let now = Date.UTC(2026, 11, 18, 22, 40);
+  let busy = options.busy ?? false;
+  const moves: string[] = [];
+  const told: string[] = [];
+  const failover = new ProviderFailover({
+    agentGroupId: "ag-1",
+    backup: options.backup ?? "claude",
+    timeZone: "America/Toronto",
+    dataDir,
+    log: () => {},
+    setProvider: async (_id, next) => {
+      provider = next;
+      moves.push(next);
+    },
+    getProvider: async () => ({ provider }),
+    busy: () => busy,
+    notify: (text) => {
+      told.push(text);
+    },
+    now: () => now,
+  });
+  return {
+    failover,
+    moves,
+    told,
+    at: (when: number) => (now = when),
+    setBusy: (value: boolean) => (busy = value),
+    done: () => rmSync(dataDir, { recursive: true, force: true }),
+  };
+}
+
+test("a usage limit on Codex moves the agent to Claude until the limit resets", async () => {
+  const t = setup();
+  try {
+    await t.failover.runFailed({ errorCode: "agent_error", error: "something else" });
+    assert.deepEqual(t.moves, []);
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    assert.deepEqual(t.moves, ["claude"], "one move for two failures");
+    assert.equal(t.failover.state().active, "backup");
+    assert.equal(t.failover.state().retryAt, Date.UTC(2026, 11, 21, 19, 53));
+    assert.match(t.told[0]!, /on Claude until it resets, around Dec 21, 2026, 2:53/);
+
+    t.at(Date.UTC(2026, 11, 21, 19, 52));
+    await t.failover.check();
+    assert.deepEqual(t.moves, ["claude"], "not before the reset");
+
+    t.at(Date.UTC(2026, 11, 21, 20, 0));
+    t.setBusy(true);
+    await t.failover.check();
+    assert.deepEqual(t.moves, ["claude"], "not while a run is live");
+
+    t.setBusy(false);
+    await t.failover.check();
+    assert.deepEqual(t.moves, ["claude", "codex"]);
+    assert.equal(t.failover.state().active, "primary");
+    assert.match(t.told[1]!, /Codex again/);
+  } finally {
+    t.done();
+  }
+});
+
+test("without a reset time Codex is tried again after three hours; without a backup nothing moves", async () => {
+  const t = setup();
+  try {
+    await t.failover.runFailed({ errorCode: "provider_quota", error: "usage limit reached" });
+    assert.equal(t.failover.state().retryAt, Date.UTC(2026, 11, 18, 22, 40) + RETRY_UNKNOWN_MS);
+  } finally {
+    t.done();
+  }
+  const off = setup({ backup: "" });
+  try {
+    await off.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    assert.deepEqual(off.moves, []);
+  } finally {
+    off.done();
+  }
+});

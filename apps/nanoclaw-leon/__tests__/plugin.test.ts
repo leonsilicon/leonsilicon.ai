@@ -506,6 +506,8 @@ function baseConfig(dataDir: string): LeonPluginConfig {
   return {
     monitorUrl: "http://monitor.test",
     monitorToken: "",
+    failoverProvider: "",
+    timeZone: "America/Toronto",
     companyId: "company-1",
     agentId: "agent-1",
     dataDir,

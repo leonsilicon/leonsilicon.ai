@@ -20,6 +20,10 @@ export interface LeonPluginConfig {
   monitorUrl: string;
   /** Empty until Paperclip stops: the monitor watches one host. */
   monitorToken: string;
+  /** The provider the agent moves to on Codex's usage limit; empty keeps it on Codex. */
+  failoverProvider: string;
+  /** The agent's time zone, in which Codex says when its limit resets. */
+  timeZone: string;
   companyId: string;
   agentId: string;
   dataDir: string;
@@ -227,6 +231,8 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
     monitorUrl:
       pick("monitorUrl", "LEON_MONITOR_URL") || "https://paperclip-watchdog.leonsilicon.ai",
     monitorToken: pick("monitorToken", "LEON_MONITOR_TOKEN", "PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN"),
+    failoverProvider: pick("failoverProvider", "LEON_FAILOVER").replace(/^(off|none)$/i, ""),
+    timeZone: pick("timeZone", "LEON_TIMEZONE", "TZ") || "America/Toronto",
     companyId: pick("companyId", "LEON_COMPANY_ID") || "nanoclaw",
     agentId: pick("agentId", "LEON_AGENT_GROUP_ID", "LEON_PAPERCLIP_AGENT_ID"),
     dataDir,

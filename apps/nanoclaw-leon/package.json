@@ -23,6 +23,7 @@
     "#nanoclaw-host-api": "./nanoclaw-host-api.ts",
     "#nanoclaw-runs": "./nanoclaw-runs.ts",
     "#outside-monitor": "./outside-monitor.ts",
+    "#provider-failover": "./provider-failover.ts",
     "#orca-tools": "./orca-tools.ts",
     "#paperclip-api": "./paperclip-api.ts",
     "#runs-api": "./runs-api.ts",

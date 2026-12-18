@@ -11,6 +11,7 @@ import { GrokBoxBrowserService } from "#grok-box-browser";
 import { MuseService } from "#muse";
 import { HOST_API_VERSION, type NanoclawHostApi } from "#nanoclaw-host-api";
 import { OutsideMonitor } from "#outside-monitor";
+import { ProviderFailover } from "#provider-failover";
 import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
 import { OrcaToolsService } from "#orca-tools";
 import { SlackGateway } from "#slack-gateway";
@@ -113,6 +114,8 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     }
   };
 
+  // Assigned once the run layer exists; a run cannot fail before then.
+  let failover: ProviderFailover | null = null;
   const runs = new NanoclawRuns({
     host,
     agentGroupId: group.id,
@@ -120,6 +123,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     log,
     onStrayReply: postStray,
     onFiles: shareFiles,
+    onFailed: (run) => void failover?.runFailed(run),
     explainFailure: async (failed) => {
       // The archive is written as the turn ends; give it a moment.
       const dir = path.join(host.groupDir(group.id), "conversations");
@@ -207,6 +211,26 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
   if (!config.disabledFeatures.has("grok_box_browser")) services.grokBox.start();
 
+  // The provider switch: off until a backup provider is named (LEON_FAILOVER=claude).
+  if (config.failoverProvider) {
+    failover = new ProviderFailover({
+      agentGroupId: group.id,
+      backup: config.failoverProvider,
+      timeZone: config.timeZone,
+      dataDir: config.dataDir,
+      log,
+      setProvider: (id, provider) => host.setProvider(id, provider),
+      getProvider: (id) => host.getProvider(id),
+      busy: () => runs.liveCount() > 0,
+      notify: async (text) => {
+        const slack = gatewayRef?.slack;
+        if (!slack || !config.slackOwnerUserId) return;
+        await slack.postMessage({ channel: config.slackOwnerUserId, text });
+      },
+    });
+    failover.start();
+  }
+
   // What the Paperclip watchdog did for the outside monitor: off until the token is set at cutover.
   const monitor = config.monitorToken
     ? new OutsideMonitor({
@@ -229,6 +253,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     gmailConfigured: services.gmail.available(),
     gmailSendConfigured: services.gmailSend.available(),
     disabledFeatures: [...config.disabledFeatures],
+    failover: failover ? { backup: config.failoverProvider, ...failover.state() } : null,
     outsideMonitor: monitor
       ? { ...monitor.status(), lastBackup: await monitor.lastBackup() }
       : null,
@@ -264,9 +289,8 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     for await (const chunk of req) chunks.push(chunk as Buffer);
     let prompt = "";
     try {
-      prompt = String(
-        (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { prompt?: unknown }).prompt ?? "",
-      );
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { prompt?: unknown };
+      if (typeof body.prompt === "string") prompt = body.prompt;
     } catch {
       return answer(400, { error: "body is not JSON" });
     }
@@ -306,6 +330,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     status,
     async stop() {
       monitor?.stop();
+      failover?.stop();
       services.grokBox.stop();
       slack22orca.stop();
       await gateway.stop();

@@ -29,6 +29,8 @@ export interface NanoclawRunsOptions {
   pollMs?: number;
   /** How long a finished message's replies are waited for. */
   deliveryWaitMs?: number;
+  /** Called with each run that ends failed, after its error event (the provider switch). */
+  onFailed?: (run: { runId: string; error: string; errorCode: string }) => void;
   /** Files the agent attached, and replies that belong to no run (a task, a late reply). */
   onStrayReply?: (reply: DeliveredReply) => void | Promise<void>;
   onFiles?: (reply: DeliveredReply) => void | Promise<void>;
@@ -355,6 +357,11 @@ export class NanoclawRuns implements RunsApi {
     }
   }
 
+  /** How many runs are live now: sent and not yet ended. */
+  liveCount(): number {
+    return this.live.size;
+  }
+
   private finishRow(
     runId: string,
     status: string,
@@ -430,6 +437,7 @@ export class NanoclawRuns implements RunsApi {
         : "run_failed";
     this.finishRow(run.row.id, "failed", "", error, errorCode);
     this.emit(run, "error", error, { status: "failed", error, errorCode });
+    this.opts.onFailed?.({ runId: run.row.id, error, errorCode });
   }
 
   private runFor(platformId: string, threadId: string | null): LiveRun | undefined {
