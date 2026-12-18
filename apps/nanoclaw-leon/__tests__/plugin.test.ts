@@ -504,6 +504,8 @@ test("Slack image downloads keep the bot token on Slack's private file host", as
 
 function baseConfig(dataDir: string): LeonPluginConfig {
   return {
+    monitorUrl: "http://monitor.test",
+    monitorToken: "",
     companyId: "company-1",
     agentId: "agent-1",
     dataDir,

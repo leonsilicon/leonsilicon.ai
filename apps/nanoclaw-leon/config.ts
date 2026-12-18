@@ -16,6 +16,10 @@ import {
 } from "#constants";
 
 export interface LeonPluginConfig {
+  /** The outside monitor (apps/paperclip-watchdog): its origin, and the host's token for it. */
+  monitorUrl: string;
+  /** Empty until Paperclip stops: the monitor watches one host. */
+  monitorToken: string;
   companyId: string;
   agentId: string;
   dataDir: string;
@@ -220,6 +224,9 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
   };
 
   return {
+    monitorUrl:
+      pick("monitorUrl", "LEON_MONITOR_URL") || "https://paperclip-watchdog.leonsilicon.ai",
+    monitorToken: pick("monitorToken", "LEON_MONITOR_TOKEN", "PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN"),
     companyId: pick("companyId", "LEON_COMPANY_ID") || "nanoclaw",
     agentId: pick("agentId", "LEON_AGENT_GROUP_ID", "LEON_PAPERCLIP_AGENT_ID"),
     dataDir,

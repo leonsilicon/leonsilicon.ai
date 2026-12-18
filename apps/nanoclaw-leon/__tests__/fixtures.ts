@@ -9,6 +9,8 @@ export function config(
   overrides: Partial<LeonPluginConfig> = {},
 ): LeonPluginConfig {
   return {
+    monitorUrl: "http://monitor.test",
+    monitorToken: "",
     companyId: "company-1",
     agentId: "agent-1",
     dataDir,

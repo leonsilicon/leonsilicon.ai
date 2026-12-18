@@ -10,6 +10,7 @@ import { GmailTools } from "#gmail-tools";
 import { GrokBoxBrowserService } from "#grok-box-browser";
 import { MuseService } from "#muse";
 import { HOST_API_VERSION, type NanoclawHostApi } from "#nanoclaw-host-api";
+import { OutsideMonitor } from "#outside-monitor";
 import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
 import { OrcaToolsService } from "#orca-tools";
 import { SlackGateway } from "#slack-gateway";
@@ -206,6 +207,18 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
   if (!config.disabledFeatures.has("grok_box_browser")) services.grokBox.start();
 
+  // What the Paperclip watchdog did for the outside monitor: off until the token is set at cutover.
+  const monitor = config.monitorToken
+    ? new OutsideMonitor({
+        url: config.monitorUrl,
+        token: config.monitorToken,
+        dataDir: config.dataDir,
+        log,
+        problems: () => (gateway.status().healthy ? [] : ["slack-gateway"]),
+      })
+    : null;
+  monitor?.start();
+
   const status = async (): Promise<Record<string, unknown>> => ({
     module: "leon",
     version: PLUGIN_VERSION,
@@ -216,12 +229,26 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     gmailConfigured: services.gmail.available(),
     gmailSendConfigured: services.gmailSend.available(),
     disabledFeatures: [...config.disabledFeatures],
+    outsideMonitor: monitor
+      ? { ...monitor.status(), lastBackup: await monitor.lastBackup() }
+      : null,
   });
 
   // NanoClaw routes /webhook/<one segment>.
   host.registerWebhook("leon-status", async (_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(await status()));
+  });
+
+  // Sends a backup set now (POST), answering how it went.
+  host.registerWebhook("leon-backup", async (req, res) => {
+    const answer = (code: number, body: unknown) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method !== "POST") return answer(405, { error: "POST to send a backup set now" });
+    if (!monitor) return answer(409, { error: "LEON_MONITOR_TOKEN is not set" });
+    answer(200, await monitor.backup());
   });
 
   // A smoke test of the agent without Slack: one prompt through the same sessions and runs the
@@ -278,6 +305,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     runs,
     status,
     async stop() {
+      monitor?.stop();
       services.grokBox.stop();
       slack22orca.stop();
       await gateway.stop();
