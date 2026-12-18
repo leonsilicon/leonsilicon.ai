@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "leon",
+  "version": "1.0.0",
+  "description": "Leon's chief of staff: the tools the Paperclip plugin gave the agent (Gmail, Dropbox memory, Muse, Orca, Grok box, Beeper and Grok, Slack threads) and Leon's remote MCP servers.",
+  "author": { "name": "Leon Si" },
+  "extensions": {
+    "ai.nanoco.nanoclaw": { "agentName": "Leon" }
+  }
+}

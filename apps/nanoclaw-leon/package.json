@@ -1,0 +1,55 @@
+{
+  "name": "@-apps/nanoclaw-leon",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Leon's NanoClaw host module and agent plugin: the Slack gateway and its policies, Muse, Gmail, Dropbox, Grok box, Beeper and Orca tools, carried over from the Paperclip plugin.",
+  "type": "module",
+  "imports": {
+    "#agent-sessions": "./agent-sessions.ts",
+    "#agent-threads": "./agent-threads.ts",
+    "#beeper-remote": "./beeper-remote.ts",
+    "#beeper-tools": "./beeper-tools.ts",
+    "#child-env": "./child-env.ts",
+    "#config": "./config.ts",
+    "#constants": "./constants.ts",
+    "#dropbox-task-memory": "./dropbox-task-memory.ts",
+    "#fixtures": "./__tests__/fixtures.ts",
+    "#gmail-send": "./gmail-send.ts",
+    "#gmail-tools": "./gmail-tools.ts",
+    "#grok-box-action": "./grok-box-action.ts",
+    "#grok-box-browser": "./grok-box-browser.ts",
+    "#host": "./host.ts",
+    "#muse": "./muse.ts",
+    "#nanoclaw-host-api": "./nanoclaw-host-api.ts",
+    "#nanoclaw-runs": "./nanoclaw-runs.ts",
+    "#orca-tools": "./orca-tools.ts",
+    "#paperclip-api": "./paperclip-api.ts",
+    "#runs-api": "./runs-api.ts",
+    "#slack-catch-up": "./slack-catch-up.ts",
+    "#slack-client": "./slack-client.ts",
+    "#slack-gateway": "./slack-gateway.ts",
+    "#slack-history": "./slack-history.ts",
+    "#slack-images": "./slack-images.ts",
+    "#slack-own-thread-reply": "./slack-own-thread-reply.ts",
+    "#slack22orca": "./slack22orca.ts",
+    "#tool-server": "./tool-server.ts",
+    "#tools": "./tools.ts",
+    "#tools-manifest": "./tools-manifest.ts",
+    "#turn-failures": "./turn-failures.ts"
+  },
+  "exports": {},
+  "scripts": {
+    "build": "vp pack"
+  },
+  "dependencies": {
+    "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
+    "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",
+    "@-/ai.leonsilicon.services.gmail2slack": "workspace:*"
+  },
+  "devDependencies": {
+    "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
