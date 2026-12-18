@@ -40,7 +40,7 @@ export PATH=$HOME/.local/bin:$PATH
 cd ~/nanoclaw
 unit=$(systemctl --user list-unit-files "nanoclaw*" --no-legend | awk "{print \$1}" | head -1)
 port=$(grep -E "^WEBHOOK_PORT=" .env | cut -d= -f2 || true)
-status_url="http://127.0.0.1:${port:-3000}/webhook/leon/status"
+status_url="http://127.0.0.1:${port:-3000}/webhook/leon-status"
 group=$(grep -E "^LEON_AGENT_GROUP=" ~/leon/data/env 2>/dev/null | cut -d= -f2 || true)
 group=${group:-leon}
 healthy() {

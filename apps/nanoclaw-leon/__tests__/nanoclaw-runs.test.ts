@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentSessionEvent } from "#agent-sessions";
+import { archivedProviderError } from "#host";
 import type { NanoclawHostApi } from "#nanoclaw-host-api";
 import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
 
@@ -235,4 +236,91 @@ test("the channel is the leon-slack channel and threads", async () => {
     assert.equal(runs.adapter.channelType, LEON_CHANNEL);
     assert.equal(runs.adapter.supportsThreads, true);
   });
+});
+
+test("a failed run carries the provider's own words, and a usage limit is coded as one", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "nanoclaw-runs-"));
+  const fake = fakeHost();
+  const runs = new NanoclawRuns({
+    host: fake.host,
+    agentGroupId: "ag-1",
+    dataDir: dir,
+    log: () => {},
+    pollMs: 5,
+    deliveryWaitMs: 50,
+    explainFailure: async ({ platformId }) =>
+      platformId === "C4"
+        ? "You’ve hit your usage limit. Try again at Dec 21st, 2026 2:51 PM."
+        : undefined,
+  });
+  runs.start();
+  try {
+    const { sessionId } = await runs.sessions.create("ag-1", "nanoclaw", {
+      reason: "Slack conversation C4/top",
+    });
+    const events: AgentSessionEvent[] = [];
+    const { runId } = await runs.sessions.sendMessage(sessionId, "nanoclaw", {
+      prompt: "hi",
+      onEvent: (event) => events.push(event),
+    });
+    await runs.adapter.deliver("C4", "top", {
+      kind: "chat",
+      content: { text: "Sorry, something went wrong and I couldn't answer.", failureNotice: true },
+    });
+    fake.states.set(`leon-${runId}`, "completed");
+    await until(() => events.some((e) => e.eventType === "error"));
+    const failed = events.find((e) => e.eventType === "error")!;
+    assert.match(String(failed.payload?.error), /usage limit/);
+    assert.equal(failed.payload?.errorCode, "provider_quota");
+    assert.equal((await runs.getRun(runId))!.errorCode, "provider_quota");
+  } finally {
+    runs.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the provider's error is read from the newest archive of the conversation that ended in one", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "leon-archive-"));
+  try {
+    const archive = (platformId: string, status: string, reply: string) =>
+      [
+        "# Codex Conversation",
+        "",
+        "Provider: codex",
+        "",
+        "---",
+        "",
+        `Archived: 2026-12-18 17:40 · Status: ${status}`,
+        "",
+        `**User**: <message id="2" from="unknown:leon-slack:${platformId}" sender="Slack">hi</message>`,
+        "",
+        `**Assistant**: ${reply}`,
+        "",
+      ].join("\n");
+    writeFileSync(
+      path.join(dir, "a.md"),
+      archive(
+        "C1",
+        "error",
+        "Error: You’ve hit your usage limit. Try again at Dec 21st, 2026 2:51 PM.",
+      ),
+    );
+    writeFileSync(path.join(dir, "b.md"), archive("C2", "error", "Error: something else"));
+    writeFileSync(path.join(dir, "c.md"), archive("C3", "ok", "pong"));
+    const since = Date.now() - 60_000;
+    assert.equal(
+      await archivedProviderError(dir, { platformId: "C1", startedAt: since }),
+      "You’ve hit your usage limit. Try again at Dec 21st, 2026 2:51 PM.",
+    );
+    assert.equal(
+      await archivedProviderError(dir, { platformId: "C3", startedAt: since }),
+      undefined,
+    );
+    assert.equal(
+      await archivedProviderError(dir, { platformId: "C1", startedAt: Date.now() + 60_000 }),
+      undefined,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

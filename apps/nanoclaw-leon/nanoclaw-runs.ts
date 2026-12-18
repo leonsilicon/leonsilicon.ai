@@ -32,6 +32,16 @@ export interface NanoclawRunsOptions {
   /** Files the agent attached, and replies that belong to no run (a task, a late reply). */
   onStrayReply?: (reply: DeliveredReply) => void | Promise<void>;
   onFiles?: (reply: DeliveredReply) => void | Promise<void>;
+  /**
+   * The provider's own words for a failed run. NanoClaw's notice for a turn whose provider threw
+   * is generic; the words (a usage limit and when it resets) are in the group's conversation
+   * archive, and the gateway tells a usage limit from other failures by them.
+   */
+  explainFailure?: (failed: {
+    platformId: string;
+    threadId: string;
+    startedAt: number;
+  }) => Promise<string | undefined>;
 }
 
 interface RunRow {
@@ -68,6 +78,9 @@ interface LiveRun {
   /** When the agent's container was first seen done with the message. */
   doneSeenAt?: number;
 }
+
+/** How the gateway knows a usage limit (turn-failures.ts). */
+const PROVIDER_LIMIT = /usage limit|rate limit reached|quota (?:exceeded|exhausted)/i;
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 
@@ -402,15 +415,21 @@ export class NanoclawRuns implements RunsApi {
       this.emit(run, "done", finalText || null, { status: "succeeded" });
       return;
     }
-    const error = run.failureNotice || "The agent's run failed.";
-    this.finishRow(
-      run.row.id,
-      "failed",
-      "",
-      error,
-      run.failureNotice ? "agent_error" : "run_failed",
-    );
-    this.emit(run, "error", error, { status: "failed", errorCode: "run_failed" });
+    const explained = await this.opts
+      .explainFailure?.({
+        platformId: run.session.platform_id,
+        threadId: run.session.thread_id,
+        startedAt: run.row.created_at,
+      })
+      .catch(() => undefined);
+    const error = explained || run.failureNotice || "The agent's run failed.";
+    const errorCode = PROVIDER_LIMIT.test(error)
+      ? "provider_quota"
+      : run.failureNotice
+        ? "agent_error"
+        : "run_failed";
+    this.finishRow(run.row.id, "failed", "", error, errorCode);
+    this.emit(run, "error", error, { status: "failed", error, errorCode });
   }
 
   private runFor(platformId: string, threadId: string | null): LiveRun | undefined {
@@ -530,7 +549,11 @@ export class NanoclawRuns implements RunsApi {
       return undefined;
     }
     this.finishRow(runId, "cancelled", "", "stopped", "cancelled");
-    this.emit(run, "error", "Run cancelled", { status: "cancelled", errorCode: "cancelled" });
+    this.emit(run, "error", "Run cancelled", {
+      status: "cancelled",
+      error: "stopped",
+      errorCode: "cancelled",
+    });
     return this.getRun(runId);
   }
 }

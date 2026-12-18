@@ -1,5 +1,6 @@
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import type { PluginContext } from "#agent-sessions";
+import type { AgentSessionEvent, PluginContext } from "#agent-sessions";
 import { BeeperAndGrokTools } from "#beeper-tools";
 import { loadConfig, type LeonPluginConfig } from "#config";
 import { PLUGIN_VERSION } from "#constants";
@@ -9,7 +10,7 @@ import { GmailTools } from "#gmail-tools";
 import { GrokBoxBrowserService } from "#grok-box-browser";
 import { MuseService } from "#muse";
 import { HOST_API_VERSION, type NanoclawHostApi } from "#nanoclaw-host-api";
-import { NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
+import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
 import { OrcaToolsService } from "#orca-tools";
 import { SlackGateway } from "#slack-gateway";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
@@ -33,6 +34,37 @@ export interface LeonHost {
 /** A Slack thread key of the gateway ("top" for a channel's top level) as a `thread_ts`. */
 function threadTsOf(threadId: string | null): string | undefined {
   return threadId && /^\d+\.\d+$/.test(threadId) ? threadId : undefined;
+}
+
+/**
+ * The provider's error for a failed turn, from the group's conversation archive
+ * (`groups/<folder>/conversations/*.md`): the newest archive written since the run started whose
+ * last exchange is of this conversation and ended in an error. NanoClaw's own notice for such a
+ * turn is generic.
+ */
+export async function archivedProviderError(
+  conversationsDir: string,
+  failed: { platformId: string; startedAt: number },
+): Promise<string | undefined> {
+  const names = await readdir(conversationsDir).catch(() => [] as string[]);
+  const recent: { file: string; mtime: number }[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".md")) continue;
+    const file = path.join(conversationsDir, name);
+    const info = await stat(file).catch(() => null);
+    if (info && info.mtimeMs >= failed.startedAt - 2_000)
+      recent.push({ file, mtime: info.mtimeMs });
+  }
+  recent.sort((a, b) => b.mtime - a.mtime);
+  for (const { file } of recent.slice(0, 10)) {
+    const text = await readFile(file, "utf8").catch(() => "");
+    const last = text.slice(text.lastIndexOf("Archived: "));
+    if (!/Status: error/.test(last.split("\n", 1)[0] ?? "")) continue;
+    if (!last.includes(`:${LEON_CHANNEL}:${failed.platformId}"`)) continue;
+    const error = last.match(/\*\*Assistant\*\*: Error: ([^\n]+)/)?.[1]?.trim();
+    if (error) return error;
+  }
+  return undefined;
 }
 
 /**
@@ -87,6 +119,16 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     log,
     onStrayReply: postStray,
     onFiles: shareFiles,
+    explainFailure: async (failed) => {
+      // The archive is written as the turn ends; give it a moment.
+      const dir = path.join(host.groupDir(group.id), "conversations");
+      return (
+        (await archivedProviderError(dir, failed)) ??
+        (await new Promise((resolve) => setTimeout(resolve, 1_500)).then(() =>
+          archivedProviderError(dir, failed),
+        ))
+      );
+    },
   });
 
   const ctx: PluginContext = {
@@ -176,9 +218,52 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     disabledFeatures: [...config.disabledFeatures],
   });
 
-  host.registerWebhook("leon/status", async (_req, res) => {
+  // NanoClaw routes /webhook/<one segment>.
+  host.registerWebhook("leon-status", async (_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(await status()));
+  });
+
+  // A smoke test of the agent without Slack: one prompt through the same sessions and runs the
+  // gateway uses, answered with how the run ended. NanoClaw's webhook server listens on 127.0.0.1,
+  // which agent containers cannot reach.
+  host.registerWebhook("leon-turn", async (req, res) => {
+    const answer = (code: number, body: unknown) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method !== "POST") return answer(405, { error: "POST a JSON {prompt}" });
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    let prompt = "";
+    try {
+      prompt = String(
+        (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { prompt?: unknown }).prompt ?? "",
+      );
+    } catch {
+      return answer(400, { error: "body is not JSON" });
+    }
+    if (!prompt) return answer(400, { error: "no prompt" });
+    const turn = `smoke-${Date.now()}`;
+    const { sessionId } = await runs.sessions.create(group.id, config.companyId, {
+      taskKey: `leon:smoke:${turn}`,
+      reason: `Slack conversation leon-smoke/${turn}`,
+    });
+    const ended = new Promise<AgentSessionEvent>((resolve) => {
+      void runs.sessions.sendMessage(sessionId, config.companyId, {
+        prompt,
+        reason: `smoke test ${turn}`,
+        onEvent: (event) => {
+          if (event.eventType === "done" || event.eventType === "error") resolve(event);
+        },
+      });
+    });
+    const event = await Promise.race([
+      ended,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10 * 60_000).unref()),
+    ]);
+    if (!event) return answer(504, { sessionId, error: "no end within 10 minutes" });
+    answer(200, { sessionId, run: await runs.getRun(event.runId), event });
   });
 
   log(
