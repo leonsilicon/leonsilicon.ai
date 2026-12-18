@@ -86,11 +86,14 @@ test("a backup set reaches the store in parts and unpacks to the files and consi
     db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
     db.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('kept');");
     assert.ok(existsSync(path.join(home, "nanoclaw/data/v2.db-wal")));
+    // A database its owner holds locked goes in as it lies, rather than keeping the backup waiting.
+    const held = new DatabaseSync(path.join(home, "nanoclaw/groups/leon/held.db"));
+    held.exec("PRAGMA locking_mode=EXCLUSIVE; CREATE TABLE t (v); INSERT INTO t VALUES (1);");
 
     const plan: BackupPlan = {
       home,
       trees: ["nanoclaw/data", "nanoclaw/groups"],
-      exclude: ["**/node_modules", "nanoclaw/data/*.lock"],
+      exclude: ["**/node_modules", "**/*.lock"],
       hostPaths: [".onecli", ".ssh/authorized_keys"],
     };
     const store = fakeStore();
@@ -103,8 +106,12 @@ test("a backup set reaches the store in parts and unpacks to the files and consi
       store: { url: "https://monitor.test/backups/", token: "t0ken", fetch: store.fetcher },
     });
     db.close();
+    held.close();
 
     assert.equal(manifest.set, "2026-12-18T0920Z");
+    const facts = manifest.whole as Record<string, { sqliteRefused?: string[] }>;
+    assert.deepEqual(facts["databases.tar.gz"]!.sqliteRefused, ["nanoclaw/groups/leon/held.db"]);
+    assert.ok(facts["databases-raw.tar.gz"], "the locked database is sent as it lies");
     assert.ok(manifest.files.length > 3, "the files went in several parts");
     assert.equal(store.completed.length, 1);
     assert.deepEqual(

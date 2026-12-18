@@ -28,6 +28,10 @@ const PART_BYTES = 16 * 1024 * 1024;
 /** A set larger than this is not sent: something large and new is in what it holds. */
 const MAX_SET_BYTES = 600 * 1024 * 1024;
 const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "latin1");
+/** How long a database's read lock is waited for before it is copied as it lies. */
+const LOCK_WAIT_MS = 5_000;
+/** More pages than any database here has, so a backup is one step. */
+const ALL_PAGES = 1_000_000_000;
 
 /** What goes in a set, and from where. Paths are relative to `home`. */
 export interface BackupPlan {
@@ -45,7 +49,9 @@ export interface BackupPlan {
 export function defaultBackupPlan(home = os.homedir()): BackupPlan {
   return {
     home,
-    trees: ["nanoclaw/data", "nanoclaw/groups", "nanoclaw/templates", "nanoclaw/.env", "leon/data"],
+    // ~/leon holds Leon's data and the daemons moved from Paperclip (beeperd, muse-gadget,
+    // orca-device, kvm-pilot, cronometer), each with its state; /paperclip is a link to it.
+    trees: ["nanoclaw/data", "nanoclaw/groups", "nanoclaw/templates", "nanoclaw/.env", "leon"],
     exclude: [
       "**/node_modules",
       "**/.venv",
@@ -57,7 +63,27 @@ export function defaultBackupPlan(home = os.homedir()): BackupPlan {
       "**/.codex-shared/plugins",
       "**/.codex-shared/cache",
       "**/.codex-shared/models_cache.json",
-      "nanoclaw/data/*.lock",
+      // Lock files, which hold no state; some are SQLite databases their owner keeps locked.
+      "**/*.lock",
+      // The scratch files of a backup being made.
+      "leon/data/backup-work",
+      // Programs, downloads and logs the daemons' installs put back, as backup.py left them out.
+      "leon/.local",
+      "leon/beeperd/bin",
+      "leon/beeperd/releases",
+      "leon/beeperd/logs",
+      "leon/beeperd/downloads",
+      "leon/muse-gadget/sdk",
+      "leon/muse-gadget/muse-mcp",
+      "leon/muse-gadget/bin",
+      "leon/orca-device/runtimes",
+      "leon/orca-device/releases",
+      "leon/orca-device/bundle",
+      "leon/orca-device/bundle.prev",
+      "leon/orca-device/app",
+      "leon/orca-device/app.prev",
+      "leon/orca-device/logs",
+      "leon/orca-device/tailscale/bin",
     ],
     hostPaths: [".config/systemd/user", ".onecli", ".ssh/authorized_keys", ".gitconfig"],
     onecli: {
@@ -227,8 +253,11 @@ async function snapshotDatabases(
   target: string,
 ): Promise<string[]> {
   const { DatabaseSync, backup } = (await import("node:sqlite")) as unknown as {
-    DatabaseSync: new (file: string, options?: { readOnly?: boolean }) => { close(): void };
-    backup: (source: unknown, target: string) => Promise<number>;
+    DatabaseSync: new (
+      file: string,
+      options?: { readOnly?: boolean; timeout?: number },
+    ) => { close(): void; prepare(sql: string): { get(): unknown } };
+    backup: (source: unknown, target: string, options?: { rate?: number }) => Promise<number>;
   };
   const root = path.join(work, "databases");
   const refused: string[] = [];
@@ -236,10 +265,19 @@ async function snapshotDatabases(
   for (const relative of databases) {
     const copy = path.join(root, relative);
     await mkdir(path.dirname(copy), { recursive: true });
-    let source: { close(): void } | null = null;
+    let source: { close(): void; prepare(sql: string): { get(): unknown } } | null = null;
     try {
-      source = new DatabaseSync(path.join(plan.home, relative), { readOnly: true });
-      await backup(source, copy);
+      source = new DatabaseSync(path.join(plan.home, relative), {
+        readOnly: true,
+        timeout: LOCK_WAIT_MS,
+      });
+      // A database its owner holds locked (Orca Device's link.lock is one) would keep the backup
+      // waiting for ever: a read that cannot get its lock in time throws instead, and the file goes
+      // in as it lies.
+      source.prepare("SELECT count(*) FROM sqlite_master").get();
+      // All pages in one step, under one read lock. In steps, SQLite starts the copy over whenever
+      // another process writes, and beeperd writes while it syncs, so the copy never ended.
+      await backup(source, copy, { rate: ALL_PAGES });
       taken.push(relative);
     } catch {
       refused.push(relative);

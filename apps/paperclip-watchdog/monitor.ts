@@ -419,8 +419,8 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
       const quiet = `Its watchdog last reported ${at(next.lastBeatAt)}, ${span(now - next.lastBeatAt)} ago.`;
       messages.push(
         addressDown || !probe
-          ? `:rotating_light: The Paperclip server has gone silent. ${quiet}${address} The server is probably down or offline, and the agent cannot answer in Slack until it is back. Look at the VPS in Hostinger.`
-          : `:rotating_light: The Paperclip server's watchdog has gone silent. ${quiet}${address} So the server is up, but nothing checks or repairs it now. On the server, run \`systemctl status paperclip-watchdog.timer\` and \`journalctl -u paperclip-watchdog -n 20\`.`,
+          ? `:rotating_light: The Paperclip server has gone silent. ${quiet}${address} The server is probably down or offline, and the agent cannot answer in Slack until it is back. Look at the \`nanoclaw\` VM on exe.dev (\`ssh nanoclaw.exe.xyz\`).`
+          : `:rotating_light: The Paperclip server's watchdog has gone silent. ${quiet}${address} So the server is up, but nothing checks or repairs it now. Its reports come from NanoClaw's host module: on the server (\`ssh nanoclaw.exe.xyz\`), run \`systemctl --user status nanoclaw-v2-37e6d0ec\` and \`curl -s 127.0.0.1:3000/webhook/leon-status\`.`,
       );
     } else {
       if (addressDown) next.silence.unreachable = true;
@@ -460,7 +460,7 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
     if (due) {
       next.paused.reportedAt = now;
       messages.push(
-        `:warning: The Paperclip watchdog has been paused for ${span(now - next.paused.since)}. It repairs and reports nothing meanwhile. When the work on the server is done, remove \`/etc/paperclip-watchdog/paused\` there.`,
+        `:warning: The Paperclip watchdog has been paused for ${span(now - next.paused.since)}. It repairs and reports nothing meanwhile. When the work on the server is done, remove \`~/leon/data/paused\` there.`,
       );
     }
   }
@@ -484,7 +484,7 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
           ? "It is paused as well, so it repairs nothing either."
           : "It still checks and repairs, but what it finds does not reach you.";
       messages.push(
-        `:warning: The Paperclip server's watchdog has held ${held} for ${span(now - next.mute.since)}, because Slack does not take them from it. ${works}${seen(next.lastBeat)} It writes as the Paperclip bot, and as Muse's bot when that fails, so look at their tokens first. On the server, \`journalctl -u paperclip-watchdog -n 40\` shows what it could not say, and \`/opt/paperclip-watchdog/watchdog.py --test-alert\` tries to write to you.`,
+        `:warning: The Paperclip server's watchdog has held ${held} for ${span(now - next.mute.since)}, because Slack does not take them from it. ${works}${seen(next.lastBeat)} It writes as the Paperclip bot, and as Muse's bot when that fails, so look at their tokens first. On the server, \`journalctl --user -u nanoclaw-v2-37e6d0ec -n 40\` shows what it could not say.`,
       );
     }
   }
@@ -507,7 +507,7 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
     } else if (due) {
       next.failing.reportedAt = now;
       messages.push(
-        `:x: The Paperclip watchdog's check has kept failing for ${span(now - next.failing.since)} (\`${next.failing.detail}\`). It repairs nothing and reports nothing on the server until that is mended. On the server, \`journalctl -u paperclip-watchdog -n 40\` shows where it fails.`,
+        `:x: The Paperclip watchdog's check has kept failing for ${span(now - next.failing.since)} (\`${next.failing.detail}\`). It repairs nothing and reports nothing on the server until that is mended. On the server, \`journalctl --user -u nanoclaw-v2-37e6d0ec -n 40\` shows where it fails.`,
       );
     }
   }
@@ -521,7 +521,7 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
   ) {
     const last = next.backup ? `the last one came ${at(next.backup.at)}` : "none has ever come";
     messages.push(
-      `:warning: No backup of Paperclip has reached the offsite store for ${span(now - lastBackup)} (${last}). If the server were lost now, everything since would be lost with it. On the server, run \`systemctl status paperclip-backup.timer\` and \`journalctl -u paperclip-backup -n 30\`.`,
+      `:warning: No backup of Paperclip has reached the offsite store for ${span(now - lastBackup)} (${last}). If the server were lost now, everything since would be lost with it. On the server, \`curl -s 127.0.0.1:3000/webhook/leon-status\` shows how the last backup went, and \`curl -X POST 127.0.0.1:3000/webhook/leon-backup\` sends one now.`,
     );
     next.backupLateReportedAt = now;
   }

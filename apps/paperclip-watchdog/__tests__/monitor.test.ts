@@ -107,7 +107,7 @@ test("a host that stops reporting and whose address is dead is reported once, th
   );
   assert.match(alerts[0]?.text ?? "", /^:rotating_light: The Paperclip server has gone silent\./);
   assert.match(alerts[0]?.text ?? "", /web address does not answer either \(no answer in 15 s\)/);
-  assert.match(alerts[0]?.text ?? "", /Look at the VPS in Hostinger/);
+  assert.match(alerts[0]?.text ?? "", /Look at the `nanoclaw` VM on exe\.dev/);
   assert.match(
     alerts[0]?.text ?? "",
     /<!date\^\d+\^\{date_short_pretty\} at \{time\}\|2026-\d\d-\d\d \d\d:\d\d UTC>, 8 min ago/,
@@ -146,7 +146,7 @@ test("a watchdog that stops on a living host is told apart from a dead host", ()
     /^:rotating_light: The Paperclip server's watchdog has gone silent\./,
   );
   assert.match(said[1]?.text ?? "", /web address still answers\. So the server is up/);
-  assert.match(said[1]?.text ?? "", /systemctl status paperclip-watchdog\.timer/);
+  assert.match(said[1]?.text ?? "", /systemctl --user status nanoclaw-v2-37e6d0ec/);
   // Slack was never cut off, so nothing has to be sent again.
   assert.match(said[2]?.text ?? "", /reports again, after 21 min of silence\.$/);
 });
@@ -201,7 +201,7 @@ test("a watchdog left paused is reported after two hours, daily after that, and 
     paused[0]?.text ?? "",
     /^:warning: The Paperclip watchdog has been paused for 2 h\./,
   );
-  assert.match(paused[0]?.text ?? "", /remove `\/etc\/paperclip-watchdog\/paused`/);
+  assert.match(paused[0]?.text ?? "", /remove `~\/leon\/data\/paused`/);
 
   const resumed = beat(state, FINE, START + 28 * 60 * MINUTE);
   assert.deepEqual(resumed.messages, [
@@ -229,7 +229,7 @@ test("a host that cannot send its own messages is reported after ten minutes, da
     /^:warning: The Paperclip server's watchdog has held 3 messages for you for 12 min, because Slack does not take them from it\./,
   );
   assert.match(mute[0]?.text ?? "", /It reports no problem on the server at the moment\./);
-  assert.match(mute[0]?.text ?? "", /watchdog\.py --test-alert/);
+  assert.match(mute[0]?.text ?? "", /journalctl --user -u nanoclaw-v2-37e6d0ec/);
 
   const back = beat(state, FINE, START + 28 * 60 * MINUTE);
   assert.equal(back.messages.length, 1);
@@ -889,7 +889,7 @@ test("a reporting host whose backups stop coming is reported after a day and a h
     first.said[1]?.text ?? "",
     /^:warning: No backup of Paperclip has reached the offsite store for 36 h \(none has ever come\)\./,
   );
-  assert.match(first.said[1]?.text ?? "", /journalctl -u paperclip-backup -n 30/);
+  assert.match(first.said[1]?.text ?? "", /webhook\/leon-backup/);
 
   const arrived = backedUp(first.state, "2026-12-09T0920Z", 40_000_000, START + 61 * 60 * MINUTE);
   assert.deepEqual(arrived.messages, [

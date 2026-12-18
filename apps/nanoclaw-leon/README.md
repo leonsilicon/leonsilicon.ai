@@ -7,7 +7,7 @@ Everything Paperclip ran moves into one of two NanoClaw extension points, both b
 - **The `leon` host module**: what runs _in NanoClaw's host process_. That is the Slack gateway, the services behind the agent's tools, and the tool server they are called through. The code is this app, built to one bundle (`dist/leon-host.js`, `vpr -w build:nanoclaw-leon`). The fork's `add-leon` skill installs `src/modules/leon/index.ts`, the whole seam: it builds a [`NanoclawHostApi`](nanoclaw-host-api.ts) from NanoClaw's own functions, loads the bundle and calls [`startLeon`](host.ts).
 - **The `leon` plugin** ([`plugin/leon`](plugin/leon), an [Agent Plugin](https://agent-plugins.org) stamped onto the agent group): what runs _inside_ the agent's container. That is the MCP server [`server.ts`](plugin/leon/server.ts) (Bun, no dependencies), which lists the host module's tools and forwards each call, and the remote MCP servers. The persona, memory and personal skills are private and are not in this public repository: they are added to the plugin on the VM only (see [Deploying](#deploying)).
 
-Status: migration in progress (started 2026-12-18). The host module, the plugin and the run layer are built and tested; the heartbeat to the outside monitor, the offsite backup and the provider switch are built and wait for the cutover (and the switch for a Claude sign-in); the daemons are still to move, and Paperclip serves Slack until the cutover at the end of this page.
+Status: NanoClaw has run Leon's agent since 2026-12-18 23:27 UTC, with Paperclip's Slack app (the bot U0CEXQLFJSH, `@hermes`), so the Workers needed no change. Paperclip is stopped and its VPS volume kept until 2026-12-25. The provider switch waits for a Claude sign-in, and Muse waits for a new pairing (it was already unpaired on the VPS).
 
 ## How it fits together
 
@@ -62,7 +62,7 @@ Configuration is read from `~/leon/data/env` on the VM (`LEON_HOME` moves `~/leo
 
 ### Daemons that ran inside the Paperclip container (VPS)
 
-All of them are started by host systemd units with `docker exec` into the Paperclip container and keep their state under `/paperclip/<name>`. They move to the `nanoclaw` VM, supervised by the host module (it installs and watches their systemd user units, so they outlive a NanoClaw restart), with their state copied while stopped:
+On the VPS, host systemd units started them with `docker exec` into the Paperclip container, with their state under `/paperclip/<name>`. On 2026-12-18 each was stopped there and its folder copied to `~/leon/<name>` on the VM. `/paperclip` is a link to `~/leon` (`sudo ln -sfn /home/exedev/leon /paperclip`), so the paths in their settings and state hold. Their Python environments were rebuilt with `uv` on Python 3.13. Each runs as a systemd user unit, `leon-<name>.service` (`systemctl --user status 'leon-*'`), which outlives a NanoClaw restart:
 
 | Daemon                                                                         | Notes                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -76,7 +76,7 @@ All of them are started by host systemd units with `docker exec` into the Paperc
 
 ### Workers (no code calls Paperclip's API)
 
-They reach the agent through Slack and identify it by `SLACK_PAPERCLIP_USER_ID`. At cutover: set it (Infisical `/shared`) to the new bot's user id, clear `SLACK_PAPERCLIP_DM_ID` (`/autolinear`), redeploy the Workers that read it, and invite the new bot to the `leon-*`, `project-*`, `watcher-*`, `feed-*` channels and #feed-muse. NanoClaw gets the inbound tokens the plugin holds (`AUTOLINEAR_TOKEN`, `SLACK_AS_LEON_MCP_TOKEN`, `SLACK22GROKBOT_MCP_TOKEN`, `BEEPER_INBOX_MCP_TOKEN`).
+They reach the agent through Slack and identify it by `SLACK_PAPERCLIP_USER_ID`. NanoClaw kept Paperclip's Slack app and bot user, so that and `SLACK_PAPERCLIP_DM_ID` are unchanged, and the bot is in the channels it was in. The plugin's env file, with the inbound tokens the Workers send (`AUTOLINEAR_TOKEN`, `SLACK_AS_LEON_MCP_TOKEN`, `SLACK22GROKBOT_MCP_TOKEN`, `BEEPER_INBOX_MCP_TOKEN`), became `~/leon/data/env`.
 
 ## Deploying
 
@@ -89,13 +89,13 @@ The VM is not reached by the deploy workflow, so the module is deployed by hand:
 - Every two minutes it reports to `/beat`: the problems it sees, by key (`slack-gateway` when the gateway is not healthy, `backup` when the last backup failed), and whether `~/leon/data/paused` exists. The monitor tells Leon when the reports stop.
 - Every day at 09:20 UTC it sends a backup set to `/backups`, in parts of 16 MB with their SHA-256, and declares it complete. A set over 600 MB is not sent, and the next report names `backup`.
 
-| File                 | What it holds                                                                                                                                                                               |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `files.tar.gz`       | `~/nanoclaw/data`, `groups`, `templates` (the private persona, skills and tasks) and `.env`, and `~/leon/data`; without SQLite databases, programs, and Codex's caches and plugin downloads |
-| `databases.tar.gz`   | Every SQLite database in those, copied through SQLite, so each is consistent with its -wal. One SQLite will not copy goes in `databases-raw.tar.gz` as it lies, and the manifest names it   |
-| `host.tar.gz`        | `~/.config/systemd/user`, `~/.onecli` (OneCLI's compose file and its database password), `~/.ssh/authorized_keys`, `~/.gitconfig`                                                           |
-| `onecli.sql.gz`      | `pg_dump` of OneCLI's database: the credential vault, encrypted                                                                                                                             |
-| `onecli-data.tar.gz` | OneCLI's data volume, which holds the key to that encryption                                                                                                                                |
+| File                 | What it holds                                                                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `files.tar.gz`       | `~/nanoclaw/data`, `groups`, `templates` (the private persona, skills and tasks) and `.env`, and `~/leon` (Leon's data and the moved daemons' state); without SQLite databases, programs, and Codex's caches and plugin downloads |
+| `databases.tar.gz`   | Every SQLite database in those, copied through SQLite, so each is consistent with its -wal. One SQLite will not copy goes in `databases-raw.tar.gz` as it lies, and the manifest names it                                         |
+| `host.tar.gz`        | `~/.config/systemd/user`, `~/.onecli` (OneCLI's compose file and its database password), `~/.ssh/authorized_keys`, `~/.gitconfig`                                                                                                 |
+| `onecli.sql.gz`      | `pg_dump` of OneCLI's database: the credential vault, encrypted                                                                                                                                                                   |
+| `onecli-data.tar.gz` | OneCLI's data volume, which holds the key to that encryption                                                                                                                                                                      |
 
 A set was 1.2 MB on 2026-12-18 and took 3 seconds. Both stay off until `LEON_MONITOR_TOKEN` (the host's token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in the Worker) is in `~/leon/data/env`: the monitor watches one host, so it is set when Paperclip stops. `/webhook/leon-status` shows the last report and backup; `curl -X POST 127.0.0.1:3000/webhook/leon-backup` sends a set now.
 
@@ -111,10 +111,12 @@ It is off until `LEON_FAILOVER=claude` is in `~/leon/data/env`. Claude runs on t
 
 `__tests__` holds the Paperclip plugin's tests, unchanged but for their imports (the gateway's against a fake Paperclip session contract), and the new ones: [`nanoclaw-runs.test.ts`](__tests__/nanoclaw-runs.test.ts) runs the run layer against a fake NanoClaw, [`tool-server.test.ts`](__tests__/tool-server.test.ts) runs the plugin's MCP server under Bun against the tool server, [`outside-monitor.test.ts`](__tests__/outside-monitor.test.ts) sends a backup set to a fake store and unpacks what arrived, and [`provider-failover.test.ts`](__tests__/provider-failover.test.ts) moves a fake group between providers. They run with the rest (`vpr -w test`); the Muse app client's Python test runs in CI.
 
-## Cutover
+## Cutover (2026-12-18)
 
-1. Build and test everything against a test channel with the new Slack app.
-2. Stop each daemon on the VPS, copy its state, start it on `nanoclaw`.
-3. Point the Workers at the new bot (above) and invite it to the channels.
-4. Disable the Paperclip plugin, stop the Paperclip container and its host units, including the watchdog. Keep the VPS volume until NanoClaw has run a week.
-5. Put `LEON_MONITOR_TOKEN` in `~/leon/data/env` and restart NanoClaw, so the VM reports to the outside monitor and backs itself up. Point the monitor's public address check at the VM.
+1. On the VPS: paused the watchdog (`/etc/paperclip-watchdog/paused`), stopped its timer and the provider switch's, and disabled the plugin in Paperclip.
+2. Copied the plugin's state to `~/leon/data`: `slack-gateway.db` without its Paperclip sessions (the three turns that still followed Paperclip runs were closed as failed), `agent-threads`, `slack-auto-join`, `paperclip22muse`, `slack22orca` and `grok-bot-cards`. The env file came over without the Paperclip IDs and Hermes-era keys. NanoClaw's Socket Mode connection then took Slack.
+3. Stopped the daemons on the VPS, copied their folders and started them on the VM (above). Tailscale's node `hermes-cloud` kept its identity and address, and the tunnel `paperclip-host` its token, so the Workers' VPC services and the tailnet policy needed no change.
+4. Put the host's monitor token in `~/leon/data/env` (`LEON_MONITOR_TOKEN`): the VM reports to the outside monitor and sent its first backup set. The monitor no longer asks Paperclip's public address (`PAPERCLIP_WATCHDOG_PROBE_URL` is empty).
+5. Stopped the Paperclip container (`docker update --restart=no`, then `docker stop`) and disabled its host units and timers. The volume `paperclip-microvm-snda_data` stays until 2026-12-25; the VPS can go after that.
+
+To go back within that week: on the VPS, `docker start paperclip-microvm-snda-paperclip-1`, enable the units again, enable the plugin, and stop `nanoclaw-v2-37e6d0ec` and the `leon-*` units on the VM, since the tailnet node and the tunnel can only run in one place.
