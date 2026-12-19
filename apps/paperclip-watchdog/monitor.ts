@@ -401,6 +401,10 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
     next.probe.failures += 1;
     next.probe.since ??= now;
     next.probe.detail = probe.detail;
+  } else {
+    // No address to ask (PAPERCLIP_WATCHDOG_PROBE_URL is empty since NanoClaw): what an earlier one
+    // answered is forgotten, or its reminder would come every day.
+    next.probe = { failures: 0, since: null, detail: "", reportedAt: null };
   }
 
   // Until the host's watchdog has reported once, there is nothing to compare with.

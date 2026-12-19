@@ -177,6 +177,17 @@ test("a dead web address on a reporting host is reported after three checks, and
   );
 });
 
+test("once there is no address to ask, a dead one is forgotten and not reminded of", () => {
+  const { said, state } = run(26 * 60, {
+    probe: (minute) => (minute < 10 ? UP : minute < 20 ? { ok: false, detail: "HTTP 502" } : null),
+  });
+  assert.deepEqual(
+    said.map(({ minute }) => minute),
+    [0, 14],
+  );
+  assert.equal(state.probe.failures, 0);
+});
+
 test("one or two failed answers from the address are not reported", () => {
   const { said } = run(60, { probe: (minute) => (minute === 10 || minute === 12 ? DOWN : UP) });
   assert.equal(said.length, 1);
