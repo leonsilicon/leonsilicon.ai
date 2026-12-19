@@ -1,0 +1,19 @@
+# The NanoClaw VM's Orca server, the Orca machine "Paperclip": install as ~/.config/systemd/user/leon-orca-server.service (apps/orca-device/README.md).
+[Unit]
+Description=Orca server: this VM as the Orca machine "Paperclip" (127.0.0.1:16768, tailnet wss://hermes-cloud.tail74a2fc.ts.net:16768; moved from Paperclip)
+After=leon-orca-device.service
+
+[Service]
+# A restart ends only a supervisor and server a last start left. Orca's terminal daemon
+# (daemon-entry.js) keeps running agents alive across it, and the new server takes them back.
+ExecStartPre=-/usr/bin/pkill -TERM -f "orca-server/[^ ]*/orcad/(out/cli/index[.]js serve|orcad-server[.]js)"
+ExecStartPre=-/bin/sleep 2
+Environment=HOME=/paperclip/orca-server/home ORCA_INSTANCE_ID=paperclip-host PATH=/home/exedev/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/paperclip/orca-server/workspaces
+ExecStart=/paperclip/orca-server/bin/orca-ide serve --bind 127.0.0.1 --port 16768 --refuse-public --supervise --no-pairing
+KillMode=process
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

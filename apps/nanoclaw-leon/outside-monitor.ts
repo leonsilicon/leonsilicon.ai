@@ -50,7 +50,7 @@ export function defaultBackupPlan(home = os.homedir()): BackupPlan {
   return {
     home,
     // ~/leon holds Leon's data and the daemons moved from Paperclip (beeperd, muse-gadget,
-    // orca-device, kvm-pilot, cronometer), each with its state; /paperclip is a link to it.
+    // orca-device, orca-server, kvm-pilot, cronometer), each with its state; /paperclip is a link to it.
     trees: ["nanoclaw/data", "nanoclaw/groups", "nanoclaw/templates", "nanoclaw/.env", "leon"],
     exclude: [
       "**/node_modules",
@@ -63,6 +63,11 @@ export function defaultBackupPlan(home = os.homedir()): BackupPlan {
       "**/.codex-shared/plugins",
       "**/.codex-shared/cache",
       "**/.codex-shared/models_cache.json",
+      "**/.codex/tmp",
+      "**/.codex/.tmp",
+      "**/.codex/plugins",
+      "**/.codex/cache",
+      "**/.codex/models_cache.json",
       // Lock files, which hold no state; some are SQLite databases their owner keeps locked.
       "**/*.lock",
       // The scratch files of a backup being made.
@@ -84,8 +89,19 @@ export function defaultBackupPlan(home = os.homedir()): BackupPlan {
       "leon/orca-device/app.prev",
       "leon/orca-device/logs",
       "leon/orca-device/tailscale/bin",
+      "leon/orca-server/releases",
+      "leon/orca-server/current",
+      "leon/orca-server/bin",
+      "leon/orca-server/logs",
     ],
-    hostPaths: [".config/systemd/user", ".onecli", ".ssh/authorized_keys", ".gitconfig"],
+    // .config/orca is the agent's Orca CLI's pairings (Mac mini, MacBook, Paperclip).
+    hostPaths: [
+      ".config/systemd/user",
+      ".config/orca",
+      ".onecli",
+      ".ssh/authorized_keys",
+      ".gitconfig",
+    ],
     onecli: {
       postgresContainer: "onecli-postgres-1",
       user: "onecli",
