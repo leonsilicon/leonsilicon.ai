@@ -24,6 +24,7 @@ How the bundle is put together: Orca's `orcad.js` refuses to start without `.ver
   - The catch-all grant's `src` is `["autogroup:member"]`, not `["*"]`, because `*` covers tagged nodes too.
   - `tag:paperclip-host` may reach only `tcp:6768` on the mini and the MacBook, and the Comet KVM's `tcp:443` ([kvm-pilot](../kvm-pilot/README.md)).
   - `tests` assert that: accept on both Macs' 6768, deny on 22 and on other devices, and Leon still reaches 22 and 6768.
+- **The mini's two Tailscales.** The mini is on the tailnet through its standalone `tailscaled` (100.70.72.15, socket `/var/run/tailscaled.socket`; `ssh mini` is Tailscale SSH through it). Its Tailscale app (node 100.124.169.25) must stay stopped: while it runs, it routes the mini's replies to each peer out of its own interface, so nothing but Tailscale SSH reaches 100.70.72.15, Orca's 6768 included. It came back at a reboot on 2026-12-16 and cut off the MacBook's and this device's Orca until 2026-12-19, when it was set to stopped (`Tailscale down`) and not to start at login (`defaults write io.tailscale.ipn.macsys TailscaleStartOnLogin -bool false`). On the mini, a bare `tailscale` talks to the app; pass `--socket=/var/run/tailscaled.socket` for the standalone.
 - **Pairings.** `Mac mini` (the default) and `MacBook`, both with desktop control, and `Paperclip` (`ws://127.0.0.1:16768`), the host's own Orca server below.
 
 ## The Paperclip machine (`/paperclip/orca-server`)
