@@ -74,6 +74,10 @@ On the VPS, host systemd units started them with `docker exec` into the Papercli
 | Watchdog + failover (`apps/paperclip-watchdog`, `services/paperclip-failover`) | Rewritten in the host module: the heartbeat and the offsite backup, to the same outside-monitor Worker ([`outside-monitor.ts`](outside-monitor.ts)), and the provider switch ([`provider-failover.ts`](provider-failover.ts)); both below |
 | Backups                                                                        | Host module: daily NanoClaw state and daemon state to the offsite store                                                                                                                                                                   |
 
+### The OneCLI dashboard on the tailnet
+
+OneCLI's dashboard (connectors, credentials, which agent gets which) is at **https://nanoclaw.tail74a2fc.ts.net**, from the tailnet only. It has no login of its own, so it is never published beyond the tailnet. The VM is its own tailnet node, `nanoclaw` (100.110.69.37), added 2026-12-19: the system `tailscaled` in userspace mode (`FLAGS="--tun=userspace-networking"` in `/etc/default/tailscaled`, operator `exedev`), so it changes no routes on the VM and stays out of the way of `hermes-cloud`. `tailscale serve --bg --https=443 http://172.17.0.1:10254` proxies to OneCLI, which listens only on Docker's bridge. `APP_URL=https://nanoclaw.tail74a2fc.ts.net` in `~/.onecli/.env` makes the links OneCLI gives the agent point there (`docker compose up -d onecli` in `~/.onecli` after a change). Without the tailnet: `ssh -N -L 10254:172.17.0.1:10254 nanoclaw.exe.xyz`, then http://localhost:10254.
+
 ### Workers (no code calls Paperclip's API)
 
 They reach the agent through Slack and identify it by `SLACK_PAPERCLIP_USER_ID`. NanoClaw kept Paperclip's Slack app and bot user, so that and `SLACK_PAPERCLIP_DM_ID` are unchanged, and the bot is in the channels it was in. The plugin's env file, with the inbound tokens the Workers send (`AUTOLINEAR_TOKEN`, `SLACK_AS_LEON_MCP_TOKEN`, `SLACK22GROKBOT_MCP_TOKEN`, `BEEPER_INBOX_MCP_TOKEN`), became `~/leon/data/env`.
