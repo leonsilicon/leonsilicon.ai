@@ -14,6 +14,7 @@ import { OutsideMonitor } from "#outside-monitor";
 import { ProviderFailover } from "#provider-failover";
 import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
 import { OrcaToolsService } from "#orca-tools";
+import type { SlackApiResponse } from "#slack-client";
 import { SlackGateway } from "#slack-gateway";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
 import { Slack22OrcaService } from "#slack22orca";
@@ -67,6 +68,65 @@ export async function archivedProviderError(
     if (error) return error;
   }
   return undefined;
+}
+
+/**
+ * The Slack channel the agent posts its updates for Leon in (an email that woke it, a scheduled
+ * task's result), found or created, with Leon invited, and given to the agent as the destination
+ * named after the channel (`<message to="feed-nanoclaw">`). Without it the agent had only the
+ * destinations of the channels it had worked in, and posted such updates in one of those.
+ */
+export async function ensureFeedChannel(opts: {
+  slack: { call(method: string, params?: Record<string, unknown>): Promise<SlackApiResponse> };
+  host: Pick<NanoclawHostApi, "ensureConversation">;
+  agentGroupId: string;
+  name: string;
+  ownerUserId: string;
+}): Promise<string> {
+  const { slack, name } = opts;
+  let channel: { id: string; member: boolean } | null = null;
+  let cursor = "";
+  do {
+    const res = await slack.call("conversations.list", {
+      types: "public_channel,private_channel",
+      exclude_archived: true,
+      limit: 1000,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!res.ok) throw new Error(`conversations.list: ${String(res.error)}`);
+    const list = (res.channels ?? []) as { id: string; name: string; is_member?: boolean }[];
+    const found = list.find((c) => c.name === name);
+    if (found) channel = { id: found.id, member: Boolean(found.is_member) };
+    cursor = String(
+      (res.response_metadata as { next_cursor?: string } | undefined)?.next_cursor ?? "",
+    );
+  } while (!channel && cursor);
+
+  if (!channel) {
+    const res = await slack.call("conversations.create", { name });
+    const id = (res.channel as { id?: string } | undefined)?.id;
+    if (!res.ok || !id) throw new Error(`conversations.create #${name}: ${String(res.error)}`);
+    channel = { id, member: true };
+    if (opts.ownerUserId) {
+      const invited = await slack.call("conversations.invite", {
+        channel: id,
+        users: opts.ownerUserId,
+      });
+      if (!invited.ok) throw new Error(`conversations.invite #${name}: ${String(invited.error)}`);
+    }
+  } else if (!channel.member) {
+    const res = await slack.call("conversations.join", { channel: channel.id });
+    if (!res.ok) throw new Error(`conversations.join #${name}: ${String(res.error)}`);
+  }
+
+  await opts.host.ensureConversation({
+    channelType: LEON_CHANNEL,
+    platformId: channel.id,
+    name: `#${name}`,
+    agentGroupId: opts.agentGroupId,
+    localName: name,
+  });
+  return channel.id;
 }
 
 /**
@@ -207,6 +267,15 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
 
   runs.start();
   gateway.start();
+  if (config.slackBotToken) {
+    await ensureFeedChannel({
+      slack: gateway.slack,
+      host,
+      agentGroupId: group.id,
+      name: config.feedChannel,
+      ownerUserId: config.slackOwnerUserId,
+    }).catch((err) => log("error", `leon: the #${config.feedChannel} destination: ${String(err)}`));
+  }
   if (!config.disabledFeatures.has("paperclip22muse")) muse.start();
   if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
   if (!config.disabledFeatures.has("grok_box_browser")) services.grokBox.start();

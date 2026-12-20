@@ -517,6 +517,7 @@ function baseConfig(dataDir: string): LeonPluginConfig {
     slackAppToken: "",
     slackAllowedUsers: new Set(["UOWNER1"]),
     slackOwnerUserId: "UOWNER1",
+    feedChannel: "feed-nanoclaw",
     slackAutoJoinUserToken: "",
     slackAutoJoinIntervalSec: 60,
     slackOwnThreadMaxPerHour: 4,

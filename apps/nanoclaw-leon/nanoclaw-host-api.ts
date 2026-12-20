@@ -24,13 +24,15 @@ export interface NanoclawHostApi {
 
   /**
    * The messaging group for `platformId` on `channelType`, created when absent, and wired to the
-   * agent group with per-thread sessions. Returns its id.
+   * agent group with per-thread sessions, and an agent destination for it, named `localName`
+   * (default `slack-<platform id>`). Returns its id.
    */
   ensureConversation(opts: {
     channelType: string;
     platformId: string;
     name: string;
     agentGroupId: string;
+    localName?: string;
   }): Promise<string>;
 
   /** The session for one thread of a messaging group, created when absent. */

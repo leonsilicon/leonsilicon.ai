@@ -28,6 +28,7 @@ export function config(
     slackAppToken: "",
     slackAllowedUsers: new Set([OWNER, "UFRIEND1"]),
     slackOwnerUserId: OWNER,
+    feedChannel: "feed-nanoclaw",
     slackAutoJoinUserToken: "",
     slackAutoJoinIntervalSec: 60,
     slackOwnThreadMaxPerHour: 4,

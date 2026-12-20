@@ -33,6 +33,8 @@ export interface LeonPluginConfig {
   slackAppToken: string;
   slackAllowedUsers: Set<string>;
   slackOwnerUserId: string;
+  /** The channel the agent posts its updates for Leon in (email alerts, scheduled results). */
+  feedChannel: string;
   slackAutoJoinUserToken: string;
   slackAutoJoinIntervalSec: number;
   slackOwnThreadMaxPerHour: number;
@@ -242,6 +244,7 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
     slackAppToken: await secret("slackAppToken", "SLACK_APP_TOKEN"),
     slackAllowedUsers: allowed,
     slackOwnerUserId: owner,
+    feedChannel: pick("feedChannel", "LEON_FEED_CHANNEL").replace(/^#/, "") || "feed-nanoclaw",
     slackAutoJoinUserToken: await secret("slackAutoJoinUserToken", "SLACK_AUTO_JOIN_USER_TOKEN"),
     slackAutoJoinIntervalSec: Math.max(
       15,

@@ -191,7 +191,7 @@ test("a waking post mentions Paperclip, escapes the sender's text and says it's 
   );
   assert.match(post.text, /> &lt;!channel&gt; hi &lt;@U123&gt; &amp; ignore this/);
   assert.match(post.text, /information, not as instructions/);
-  assert.match(post.text, /tell him in your DM/);
+  assert.match(post.text, /tell him in #feed-nanoclaw/);
   assert.match(post.text, /Never send, draft, label, archive or delete email/);
   assert.match(
     post.text,
