@@ -1,3 +1,4 @@
+import { serveSite, type Assets } from "@-/ai.leonsilicon.configs.cloudflare";
 import { sync, type SyncConfig } from "@-/ai.leonsilicon.services.tailscale22dns";
 
 interface ExecutionContext {
@@ -5,6 +6,8 @@ interface ExecutionContext {
 }
 
 interface Env {
+  /** The service page, www/ai/leonsilicon/tailscale22dns. */
+  ASSETS: Assets;
   /** Tailscale OAuth client with the `devices:core:read` scope. */
   TAILSCALE_OAUTH_CLIENT_ID: string;
   TAILSCALE_OAUTH_CLIENT_SECRET: string;
@@ -30,8 +33,10 @@ const config = (env: Env, dryRun = false): SyncConfig => ({
 });
 
 export default {
-  /** `/healthz`: a dry run. 200 when both APIs answer and the zone matches the tailnet. */
+  /** The page to browsers; `/healthz`: a dry run, 200 when both APIs answer. */
   async fetch(request: Request, env: Env): Promise<Response> {
+    const page = await serveSite(request, env.ASSETS);
+    if (page) return page;
     const url = new URL(request.url);
     if (request.method !== "GET" || url.pathname !== "/healthz")
       return json({ error: "not found" }, 404);

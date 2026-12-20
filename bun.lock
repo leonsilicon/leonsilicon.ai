@@ -340,6 +340,7 @@
     "apps/tailscale22dns": {
       "name": "@-apps/tailscale22dns",
       "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
         "@-/ai.leonsilicon.services.tailscale22dns": "workspace:*",
       },
       "devDependencies": {
@@ -965,6 +966,12 @@
         "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
       },
     },
+    "www/ai/leonsilicon/tailscale22dns": {
+      "name": "@-apps/ai.leonsilicon.tailscale22dns",
+      "dependencies": {
+        "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
+      },
+    },
   },
   "patchedDependencies": {
     "fake-indexeddb@6.2.7": "patches.gen/fake-indexeddb@6.2.7.patch",
@@ -1149,6 +1156,8 @@
     "@-apps/ai.leonsilicon.slack-puppet": ["@-apps/ai.leonsilicon.slack-puppet@workspace:www/ai/leonsilicon/slack-puppet"],
 
     "@-apps/ai.leonsilicon.slack22grokbot": ["@-apps/ai.leonsilicon.slack22grokbot@workspace:www/ai/leonsilicon/slack22grokbot"],
+
+    "@-apps/ai.leonsilicon.tailscale22dns": ["@-apps/ai.leonsilicon.tailscale22dns@workspace:www/ai/leonsilicon/tailscale22dns"],
 
     "@-apps/autolinear": ["@-apps/autolinear@workspace:apps/autolinear"],
 

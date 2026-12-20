@@ -4,6 +4,7 @@
   "type": "module",
   "imports": {},
   "dependencies": {
+    "@-/ai.leonsilicon.configs.cloudflare": "workspace:*",
     "@-/ai.leonsilicon.services.tailscale22dns": "workspace:*"
   },
   "devDependencies": {

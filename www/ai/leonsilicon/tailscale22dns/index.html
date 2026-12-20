@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Keeps a leonsilicon.io name for every machine on Leon's tailnet."
+    />
+    <title>tailscale22dns · tailscale22dns.leonsilicon.ai</title>
+  </head>
+  <body>
+    <header class="shell site-header">
+      <a class="brand" href="https://leonsilicon.ai/">Leon's AI setup</a>
+    </header>
+    <main class="shell">
+      <div class="hero">
+        <div>
+          <p class="host">tailscale22dns.leonsilicon.ai</p>
+          <h1>tailscale22dns</h1>
+          <p class="summary">
+            Every five minutes, gives each machine on the tailnet a name in leonsilicon.io, so
+            laptop.leonsilicon.io reaches the machine Tailscale calls laptop.
+          </p>
+          <div class="hero-actions">
+            <a
+              class="primary"
+              href="https://github.com/leonsilicon/leonsilicon.ai/tree/main/apps/tailscale22dns"
+              >Runbook</a
+            >
+            <span class="health"
+              >Health check <span data-health role="status">Checking…</span></span
+            >
+          </div>
+        </div>
+        <ol class="flow" role="list" aria-label="tailscale22dns workflow">
+          <li><strong>Schedule</strong><small>Every five minutes</small></li>
+          <li>
+            <strong>Tailscale API</strong><small>The machines on the tailnet, read only</small>
+          </li>
+          <li>
+            <strong>Cloudflare DNS</strong
+            ><small>Creates, updates and removes its own leonsilicon.io records</small>
+          </li>
+        </ol>
+      </div>
+    </main>
+    <script type="module">
+      import { mountServicePage } from "@-/ai.leonsilicon.configs.cloudflare/client";
+
+      void mountServicePage();
+    </script>
+  </body>
+</html>
