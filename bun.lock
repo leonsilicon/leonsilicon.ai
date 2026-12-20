@@ -337,6 +337,19 @@
         "vite-plus": "catalog:",
       },
     },
+    "apps/tailscale22dns": {
+      "name": "@-apps/tailscale22dns",
+      "dependencies": {
+        "@-/ai.leonsilicon.services.tailscale22dns": "workspace:*",
+      },
+      "devDependencies": {
+        "@-/ai.leonsilicon.configs.varlock-cf": "workspace:*",
+        "@cloudflare/vite-plugin": "catalog:",
+        "cf": "catalog:",
+        "vite": "catalog:",
+        "vite-plus": "catalog:",
+      },
+    },
     "packages/ai/leonsilicon/configs/cloudflare": {
       "name": "@-/ai.leonsilicon.configs.cloudflare",
       "version": "1.0.0",
@@ -719,6 +732,10 @@
         "cf": "catalog:",
       },
     },
+    "packages/ai/leonsilicon/services/tailscale22dns": {
+      "name": "@-/ai.leonsilicon.services.tailscale22dns",
+      "version": "1.0.0",
+    },
     "packages/ai/leonsilicon/services/waker": {
       "name": "@-/ai.leonsilicon.services.waker",
       "dependencies": {
@@ -1061,6 +1078,8 @@
 
     "@-/ai.leonsilicon.services.slack22linear": ["@-/ai.leonsilicon.services.slack22linear@workspace:packages/ai/leonsilicon/services/slack22linear"],
 
+    "@-/ai.leonsilicon.services.tailscale22dns": ["@-/ai.leonsilicon.services.tailscale22dns@workspace:packages/ai/leonsilicon/services/tailscale22dns"],
+
     "@-/ai.leonsilicon.services.waker": ["@-/ai.leonsilicon.services.waker@workspace:packages/ai/leonsilicon/services/waker"],
 
     "@-/ai.leonsilicon.services.wechat2slack": ["@-/ai.leonsilicon.services.wechat2slack@workspace:packages/ai/leonsilicon/services/wechat2slack"],
@@ -1176,6 +1195,8 @@
     "@-apps/slack22grokbot": ["@-apps/slack22grokbot@workspace:apps/slack22grokbot"],
 
     "@-apps/slack22linear": ["@-apps/slack22linear@workspace:apps/slack22linear"],
+
+    "@-apps/tailscale22dns": ["@-apps/tailscale22dns@workspace:apps/tailscale22dns"],
 
     "@ai-sdk/gateway": ["@ai-sdk/gateway@4.0.136", "", { "dependencies": { "@ai-sdk/provider": "4.0.36", "@ai-sdk/provider-utils": "5.0.75", "@vercel/oidc": "3.2.0" }, "peerDependencies": { "zod": "^3.25.76 || ^4.1.8" } }, "sha512-P851NL80P85Ee6MhblRuuCzNlQdOYU5rKmdt/Wuo5dMtkzvIHhyVZY9wtfKG3wBJUUoxHxWKsI2aR6O75o8diA=="],
 

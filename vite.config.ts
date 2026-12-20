@@ -185,6 +185,12 @@ export default defineConfig({
         command:
           "tsc --noEmit && vp build && cd apps/dailylinear && node_modules/.bin/_varlock-cf deploy",
       },
+      "deploy:tailscale22dns": {
+        cache: false,
+        // Like deploy:slack-as-leon: _varlock-cf uploads the #tailscale22dns items.
+        command:
+          "tsc --noEmit && vp build && cd apps/tailscale22dns && node_modules/.bin/_varlock-cf deploy",
+      },
       "deploy:feedwaker": {
         cache: false,
         command:

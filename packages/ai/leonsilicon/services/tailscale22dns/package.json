@@ -1,0 +1,14 @@
+{
+  "name": "@-/ai.leonsilicon.services.tailscale22dns",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Keeps a DNS name in leonsilicon.io for every machine on Leon's tailnet, from Tailscale's machine list.",
+  "type": "module",
+  "imports": {
+    "#plan": "./plan.ts",
+    "#sync": "./sync.ts"
+  },
+  "exports": {
+    ".": "./+server.ts"
+  }
+}

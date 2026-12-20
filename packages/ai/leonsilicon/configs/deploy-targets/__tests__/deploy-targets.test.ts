@@ -28,6 +28,7 @@ test("the Workers are the apps with a cf config, each with a deploy task", () =>
     "slack-as-leon",
     "slack22grokbot",
     "slack22linear",
+    "tailscale22dns",
   ]);
   const config = readFileSync(`${root}vite.config.ts`, "utf8");
   for (const app of apps)
@@ -50,6 +51,9 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
   ]);
   assert.deepEqual(affected("beeper-sites.vite.config.mjs"), ["beeper-inbox", "slack22grokbot"]);
   assert.deepEqual(affected("apps/landing/cloudflare.config.ts"), ["landing"]);
+  assert.deepEqual(affected("packages/ai/leonsilicon/services/tailscale22dns/plan.ts"), [
+    "tailscale22dns",
+  ]);
   // The router's code is in the file the site offers for download.
   assert.deepEqual(affected("packages/ai/leonsilicon/services/orcarouter/fusion.ts"), [
     "orcarouter",
@@ -106,6 +110,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "slack-as-leon",
     "slack22grokbot",
     "slack22linear",
+    "tailscale22dns",
   ]);
   assert.deepEqual(affected("bun.lock"), [
     "autolinear",
@@ -124,6 +129,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "slack-as-leon",
     "slack22grokbot",
     "slack22linear",
+    "tailscale22dns",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/configs/cloudflare/page.ts"), [
     "autolinear",
@@ -142,6 +148,7 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "slack-as-leon",
     "slack22grokbot",
     "slack22linear",
+    "tailscale22dns",
   ]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/feed-common/decisions.ts"), [
     "beeper-to-slack",
