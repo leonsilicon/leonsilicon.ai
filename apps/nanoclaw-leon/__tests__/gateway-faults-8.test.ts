@@ -1458,9 +1458,9 @@ const stopsWhatIsGoing = (w: World) => (runId: string) => {
 };
 
 const LOST_TRACK =
-  ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: the run failed, and NanoClaw could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /**
  * The older message's run has failed, Paperclip's retry of it is at work on the older message
@@ -1653,10 +1653,10 @@ test("a run Paperclip started for a turn, by a clock two seconds behind the gate
 test("the notice that Paperclip does not say how a run goes, and the one that it does not say whether it tries again, are worded as the owner reads them", () => {
   assert.equal(
     unreadRunNotice(),
-    ":hourglass_flowing_sand: I hit a temporary problem: Paperclip isn't telling me how this run is going. I'm still watching, and I'll post the answer or the failure here.",
+    ":hourglass_flowing_sand: I hit a temporary problem: NanoClaw isn't telling me how this run is going. I'm still watching, and I'll post the answer or the failure here.",
   );
   assert.equal(
     unseenRetryNotice({ kind: "unknown", resend: false, detail: "the run failed" }),
-    ":hourglass_flowing_sand: I hit a temporary problem: the run failed, and Paperclip isn't telling me whether it is trying again. I'm still watching, and I'll post the answer or the failure here.",
+    ":hourglass_flowing_sand: I hit a temporary problem: the run failed, and NanoClaw isn't telling me whether it is trying again. I'm still watching, and I'll post the answer or the failure here.",
   );
 });

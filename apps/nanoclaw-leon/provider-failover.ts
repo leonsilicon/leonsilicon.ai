@@ -8,7 +8,7 @@
  * what OneCLI holds for it, so it is turned on (`LEON_FAILOVER=claude`) once Leon has signed in
  * to Claude with his subscription.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 type Log = (level: "info" | "warn" | "error", message: string) => void;
@@ -77,6 +77,8 @@ export interface FailoverState {
   retryAt?: number;
   /** What the provider said, the last time it moved the agent. */
   reason?: string;
+  /** Codex's model, which the backup does not know, to be set again on the way back. */
+  primaryModel?: string | null;
 }
 
 export interface FailoverOptions {
@@ -86,8 +88,9 @@ export interface FailoverOptions {
   timeZone: string;
   dataDir: string;
   log: Log;
-  setProvider: (agentGroupId: string, provider: string) => Promise<void>;
-  getProvider: (agentGroupId: string) => Promise<{ provider: string }>;
+  /** `model` null is the provider's default. */
+  setProvider: (agentGroupId: string, provider: string, model: string | null) => Promise<void>;
+  getProvider: (agentGroupId: string) => Promise<{ provider: string; model?: string | null }>;
   /** Whether a run is live now: a move back waits until none is. */
   busy: () => boolean;
   /** Tells Leon of a move. */
@@ -121,14 +124,16 @@ export class ProviderFailover {
   }
 
   private save(state: FailoverState): void {
-    writeFileSync(this.file, JSON.stringify(state, null, 1), { mode: 0o600 });
+    const part = `${this.file}.part`;
+    writeFileSync(part, JSON.stringify(state, null, 1), { mode: 0o600 });
+    renameSync(part, this.file);
   }
 
   /** Called with each run that ends failed. A usage limit on Codex moves the agent. */
   runFailed(run: { errorCode: string; error: string }): Promise<void> {
     if (!this.opts.backup || run.errorCode !== "provider_quota") return Promise.resolve();
     return this.serialize(async () => {
-      const { provider } = await this.opts.getProvider(this.opts.agentGroupId);
+      const { provider, model } = await this.opts.getProvider(this.opts.agentGroupId);
       const state = this.state();
       if (provider !== PRIMARY) {
         // Already off Codex: a limit there too is the gateway's to report, and the retry stands.
@@ -141,8 +146,21 @@ export class ProviderFailover {
       }
       const resets = parseResetTime(run.error, this.opts.timeZone);
       const retryAt = resets !== null ? resets + RESET_MARGIN_MS : this.now() + RETRY_UNKNOWN_MS;
-      await this.opts.setProvider(this.opts.agentGroupId, this.opts.backup);
-      this.save({ active: "backup", since: this.now(), retryAt, reason: run.error.slice(0, 300) });
+      // On record first: a process that ends between the two leaves a move that `check` takes
+      // back, and not an agent on the backup that nothing would ever move back.
+      this.save({
+        active: "backup",
+        since: this.now(),
+        retryAt,
+        reason: run.error.slice(0, 300),
+        primaryModel: model ?? null,
+      });
+      try {
+        await this.opts.setProvider(this.opts.agentGroupId, this.opts.backup, null);
+      } catch (err) {
+        this.save(state);
+        throw err;
+      }
       const back = new Date(retryAt).toLocaleString("en-US", {
         timeZone: this.opts.timeZone,
         dateStyle: "medium",
@@ -163,9 +181,12 @@ export class ProviderFailover {
     const state = this.state();
     if (state.active !== "backup" || this.now() < (state.retryAt ?? 0) || this.opts.busy())
       return Promise.resolve();
+    // One move at a time: a slow one is not queued behind again at every check.
+    if (this.moving) return this.moving;
     return this.serialize(async () => {
-      if (this.state().active !== "backup") return;
-      await this.opts.setProvider(this.opts.agentGroupId, PRIMARY);
+      const { active, primaryModel } = this.state();
+      if (active !== "backup") return;
+      await this.opts.setProvider(this.opts.agentGroupId, PRIMARY, primaryModel ?? null);
       this.save({ active: "primary", since: this.now() });
       this.opts.log("info", "failover: back on Codex");
       await this.tell("Codex's usage limit has reset, so I run on Codex again.");
@@ -184,9 +205,14 @@ export class ProviderFailover {
   }
 
   private serialize(step: () => Promise<void>): Promise<void> {
-    const next = (this.moving ?? Promise.resolve()).then(step).catch((err: unknown) => {
-      this.opts.log("error", `failover: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    const next = (this.moving ?? Promise.resolve())
+      .then(step)
+      .catch((err: unknown) => {
+        this.opts.log("error", `failover: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        if (this.moving === next) this.moving = null;
+      });
     this.moving = next;
     return next;
   }

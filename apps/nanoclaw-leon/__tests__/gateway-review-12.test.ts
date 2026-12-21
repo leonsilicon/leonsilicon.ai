@@ -606,7 +606,7 @@ function takeUp(w: World, id: string): FakeRun {
 }
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /** How many runs acted on the newer message: were taken up with it in their context. */
 const actedOnTheNewer = (w: World) =>
@@ -1108,14 +1108,14 @@ test("N1: the owner writes again while a run is in hand, the run hits the provid
   await until(() => w.cancels.length === 2, "the retry is asked to stop");
   assert.equal(w.cancels[1], RETRY);
   assert.deepEqual(
-    w.posts().filter((text) => text.includes("Paperclip will try again")),
+    w.posts().filter((text) => text.includes("NanoClaw will try again")),
     [],
     "nothing is said of the retry when it is found and asked to stop",
   );
   // The follower's next rounds, before Paperclip has stopped the retry.
   await h.tick(3);
   await delay(30);
-  const saidMeanwhile = w.posts().filter((text) => text.includes("Paperclip will try again"));
+  const saidMeanwhile = w.posts().filter((text) => text.includes("NanoClaw will try again"));
   stopTheRetry();
   await h.follow(() => h.ended());
   await delay(50);
@@ -1203,7 +1203,7 @@ test("O1: the owner writes again while a run is in hand, and the run hits the pr
       given: given(w),
       saidThatPaperclipWillTryAgain: w
         .posts()
-        .filter((text) => text.includes("Paperclip will try again")).length,
+        .filter((text) => text.includes("NanoClaw will try again")).length,
     },
     {
       askedToStop: [idOf(1), RETRY],

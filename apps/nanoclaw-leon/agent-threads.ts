@@ -287,7 +287,11 @@ interface PendingCodexReply {
   ts: string;
   text: string;
   room: string;
+  failures: number;
 }
+
+/** A reply Codex could not be given for this long is given up, and its thread is told. */
+const REPLY_GIVE_UP_SECONDS = 86_400;
 
 export class CodexRelay {
   private readonly db: DatabaseSync;
@@ -296,12 +300,15 @@ export class CodexRelay {
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = false;
+  private readonly notify?: (channel: string, root: string, text: string) => Promise<boolean>;
 
   constructor(opts: {
     dataDir: string;
     beeperBin: string;
     // Without it beeperd looks in its default home, /opt/data/beeperd, which doesn't exist here.
     beeperHome: string;
+    /** Post in a thread. False when it is to be tried again. */
+    notify?: (channel: string, root: string, text: string) => Promise<boolean>;
     log: (level: "info" | "warn" | "error", msg: string) => void;
   }) {
     const dir = path.join(opts.dataDir, "agent-threads");
@@ -327,8 +334,13 @@ export class CodexRelay {
         PRIMARY KEY (team, channel, root, ts)
       );
     `);
+    const columns = this.db.prepare("PRAGMA table_info(replies)").all() as { name: string }[];
+    if (!columns.some(({ name }) => name === "failures")) {
+      this.db.exec("ALTER TABLE replies ADD COLUMN failures INTEGER NOT NULL DEFAULT 0");
+    }
     this.beeperBin = opts.beeperBin;
     this.beeperHome = opts.beeperHome;
+    this.notify = opts.notify;
     this.log = opts.log;
   }
 
@@ -344,7 +356,7 @@ export class CodexRelay {
       clearInterval(this.timer);
       this.timer = null;
     }
-    this.db.close();
+    if (this.db.isOpen) this.db.close();
   }
 
   route(team: string, channel: string, root: string, room: string): boolean {
@@ -380,7 +392,7 @@ export class CodexRelay {
     const nowSec = Date.now() / 1000;
     return this.db
       .prepare(
-        `SELECT p.team, p.channel, p.root, p.ts, p.text, r.room
+        `SELECT p.team, p.channel, p.root, p.ts, p.text, p.failures, r.room
          FROM replies p
          JOIN routes r USING (team, channel, root)
          WHERE r.ready=1 AND p.text IS NOT NULL AND p.due<=?
@@ -401,8 +413,16 @@ export class CodexRelay {
         .run(row.team, row.channel, row.root, row.ts);
     } else {
       this.db
-        .prepare("UPDATE replies SET due=? WHERE team=? AND channel=? AND root=? AND ts=?")
-        .run(Date.now() / 1000 + 30, row.team, row.channel, row.root, row.ts);
+        .prepare(
+          "UPDATE replies SET due=?, failures=failures+1 WHERE team=? AND channel=? AND root=? AND ts=?",
+        )
+        .run(
+          Date.now() / 1000 + Math.min(900, 30 * 2 ** Math.min(row.failures, 5)),
+          row.team,
+          row.channel,
+          row.root,
+          row.ts,
+        );
     }
   }
 
@@ -438,18 +458,43 @@ export class CodexRelay {
       const rows = this.pending();
       await Promise.all(
         rows.map(async (row) => {
+          let problem = "";
           try {
-            const ok = await this.sendOne(row);
-            this.finish(row, ok);
+            if (!(await this.sendOne(row))) problem = "beeperd gave no matching receipt";
           } catch (err) {
-            this.finish(row, false);
+            // The error's own message holds the command, and with it what was written.
+            const { killed, code } = err as { killed?: boolean; code?: string | number };
+            problem = killed ? "beeperd timed out" : `beeperd failed (${code ?? "no answer"})`;
+          }
+          // Stopped meanwhile: the next process sends it again, under the same key.
+          if (!this.db.isOpen) return;
+          if (problem && Date.now() / 1000 - Number(row.ts) > REPLY_GIVE_UP_SECONDS) {
+            const told = await (this.notify?.(
+              row.channel,
+              row.root,
+              "Codex could not be reached for a day, so the reply above was not passed on. Write here again to send it.",
+            ) ?? Promise.resolve(true));
+            if (!this.db.isOpen) return;
+            this.finish(row, told);
+            this.log("error", `agent-threads: gave up on a reply to Codex (${problem})`);
+            return;
+          }
+          this.finish(row, !problem);
+          if (problem && !row.failures) {
             this.log(
               "warn",
-              `agent-threads: Codex reply delivery failed (${err instanceof Error ? err.message : String(err)})`,
+              `agent-threads: a reply did not reach Codex, trying again (${problem})`,
             );
           }
         }),
       );
+    } catch (err) {
+      if (this.db.isOpen) {
+        this.log(
+          "error",
+          `agent-threads: a pass failed (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
     } finally {
       this.busy = false;
     }

@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import path from "node:path";
 import type { ToolRunContext } from "#agent-sessions";
@@ -13,6 +13,8 @@ export interface ToolServerOptions {
   /** The run a session is working on, for tools that act in its Slack thread. */
   runOf: (sessionId: string) => string;
   agentGroupId: string;
+  /** Called with each tool a run called that did not end in an error. */
+  onCalled?: (tool: string, runId: string) => void;
   log: (level: "info" | "warn" | "error", message: string) => void;
 }
 
@@ -23,6 +25,15 @@ export interface HostFile {
 }
 
 const MAX_BODY = 4 * 1024 * 1024;
+const REBIND_FIRST_MS = 1_000;
+const REBIND_CAP_MS = 60_000;
+
+/** Write a file its readers see whole or not at all. */
+function writeWhole(file: string, text: string): void {
+  const part = `${file}.${process.pid}.part`;
+  writeFileSync(part, text, { mode: 0o600 });
+  renameSync(part, file);
+}
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -56,6 +67,9 @@ function asObj(value: unknown): Record<string, unknown> {
  */
 export class ToolServer {
   private server: Server | undefined;
+  private rebindTimer: ReturnType<typeof setTimeout> | undefined;
+  private rebindMs = REBIND_FIRST_MS;
+  private stopped = false;
   readonly token = randomBytes(32).toString("hex");
 
   private readonly opts: ToolServerOptions;
@@ -64,14 +78,37 @@ export class ToolServer {
     this.opts = opts;
   }
 
-  /** Write the address and token where the plugin's MCP server looks for them. */
+  get listening(): boolean {
+    return this.server?.listening ?? false;
+  }
+
+  /**
+   * Write the address and token where the plugin's MCP server looks for them, and the list of
+   * tools, which it gives an agent that starts while this server is away.
+   */
   writeHostFile(pluginDataDir: string): void {
     mkdirSync(pluginDataDir, { recursive: true });
     const file: HostFile = {
       url: `http://host.docker.internal:${this.opts.port}`,
       token: this.token,
     };
-    writeFileSync(path.join(pluginDataDir, "host.json"), JSON.stringify(file), { mode: 0o600 });
+    const tools = this.opts.tools();
+    if (tools) {
+      writeWhole(
+        path.join(pluginDataDir, "tools.json"),
+        JSON.stringify({ tools: this.listed(tools) }),
+      );
+    }
+    writeWhole(path.join(pluginDataDir, "host.json"), JSON.stringify(file));
+  }
+
+  private listed(tools: Map<string, RegisteredTool>): Record<string, unknown>[] {
+    return [...tools.values()].map(({ declaration }) => ({
+      name: declaration.name,
+      title: declaration.displayName,
+      description: declaration.description,
+      inputSchema: declaration.parametersSchema,
+    }));
   }
 
   private authorized(req: IncomingMessage): boolean {
@@ -81,9 +118,45 @@ export class ToolServer {
     return given.length === expected.length && timingSafeEqual(given, expected);
   }
 
+  /**
+   * Listen. The address is on Docker's bridge, which can come up after NanoClaw, and the port can
+   * still be held by the process before this one: the server is then bound as soon as it can be.
+   * Slack does not need it, so the module does not wait for it either.
+   */
   async start(): Promise<void> {
-    this.server = createServer((req, res) => {
+    const server = this.build();
+    this.server = server;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(this.opts.port, this.opts.host, () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+    } catch (err) {
+      server.close();
+      if (this.stopped) return;
+      const level = this.rebindMs === REBIND_FIRST_MS ? "error" : "warn";
+      this.opts.log(
+        level,
+        `leon tools: cannot listen on ${this.opts.host}:${this.opts.port} (${err instanceof Error ? err.message : String(err)}); trying again in ${this.rebindMs / 1000} s`,
+      );
+      this.rebindTimer = setTimeout(() => void this.start(), this.rebindMs);
+      this.rebindTimer.unref();
+      this.rebindMs = Math.min(this.rebindMs * 2, REBIND_CAP_MS);
+      return;
+    }
+    // An error with no listener ends the whole host.
+    server.on("error", (err) => this.opts.log("error", `leon tools: ${err.message}`));
+    this.rebindMs = REBIND_FIRST_MS;
+    this.opts.log("info", `leon tools: listening on ${this.opts.host}:${this.opts.port}`);
+  }
+
+  private build(): Server {
+    const server = createServer((req, res) => {
       const reply = (status: number, body: unknown) => {
+        if (res.destroyed || res.headersSent) return;
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(body));
       };
@@ -94,14 +167,7 @@ export class ToolServer {
           const tools = this.opts.tools();
           if (!tools) return reply(503, { error: "leon host module is starting" });
           if (req.url === "/tools/list") {
-            return reply(200, {
-              tools: [...tools.values()].map(({ declaration }) => ({
-                name: declaration.name,
-                title: declaration.displayName,
-                description: declaration.description,
-                inputSchema: declaration.parametersSchema,
-              })),
-            });
+            return reply(200, { tools: this.listed(tools) });
           }
           if (req.url === "/tools/call") {
             const name = typeof body.name === "string" ? body.name : "";
@@ -120,6 +186,7 @@ export class ToolServer {
               const result = await tool.handler(asObj(body.arguments), run);
               const isError =
                 Boolean(asObj(result).error) && Object.keys(asObj(result)).length === 1;
+              if (!isError && run.runId) this.opts.onCalled?.(name, run.runId);
               return reply(200, { isError, result: result ?? null });
             } catch (err) {
               return reply(200, {
@@ -131,23 +198,21 @@ export class ToolServer {
           return reply(404, { error: "not found" });
         } catch (err) {
           this.opts.log("warn", `leon tools: bad request: ${String(err)}`);
-          if (!res.headersSent) reply(400, { error: "bad request" });
+          reply(400, { error: "bad request" });
         }
       })();
     });
     // A tool can take minutes (a Muse handoff waits for its answer, Orca runs a CLI).
-    this.server.requestTimeout = 0;
-    this.server.headersTimeout = 30_000;
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(this.opts.port, this.opts.host, () => resolve());
-    });
-    this.opts.log("info", `leon tools: listening on ${this.opts.host}:${this.opts.port}`);
+    server.requestTimeout = 0;
+    server.headersTimeout = 30_000;
+    return server;
   }
 
   stop(): Promise<void> {
+    this.stopped = true;
+    clearTimeout(this.rebindTimer);
     return new Promise((resolve) => {
-      if (!this.server) return resolve();
+      if (!this.server?.listening) return resolve();
       this.server.close(() => resolve());
       this.server.closeAllConnections();
     });

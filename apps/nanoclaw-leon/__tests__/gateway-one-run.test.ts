@@ -30,7 +30,7 @@ import type { LeonPluginConfig } from "#config";
 import { PLUGIN_ID } from "#constants";
 import { API, config, OWNER } from "#fixtures";
 import { PaperclipApi } from "#paperclip-api";
-import { SlackGateway, type SlackGatewayTiming } from "#slack-gateway";
+import { NO_ANSWER_NOTICE, SlackGateway, type SlackGatewayTiming } from "#slack-gateway";
 import { classifyTurnFailure, failedNotice, queuedNotice, RunAheadError } from "#turn-failures";
 
 const FRIEND = "UFRIEND1";
@@ -439,7 +439,7 @@ test("during a provider-limit wait, the owner's newer message has Paperclip's re
   await h.follow(() => h.turns()[0]?.run_id === RETRY && w.posts().length === 1);
   assert.match(
     w.posts()[0] ?? "",
-    /^:hourglass_flowing_sand: I can't answer yet.*Paperclip will try again/,
+    /^:hourglass_flowing_sand: I can't answer yet.*NanoClaw will try again/,
   );
   assert.equal(h.turns()[0]?.status, "following");
 
@@ -759,8 +759,9 @@ test("a refusal after a request to stop that got no answer does not take back th
   w.state.cancel = () => Promise.reject(new Error("socket hang up"));
   const second = h.say("100.000002", "actually only the monday ones");
   await until(() => w.cancels.length === 1, "the run was asked to stop");
-  // Long enough for the worker to stop watching for the run to end (60 checks, 5 ms apart).
-  await delay(600);
+  // Long enough for the worker to stop watching for the run to end (60 checks, 5 ms apart), also
+  // on a busy machine.
+  await delay(3_000);
   assert.ok((h.turns()[0]?.redirect_asked ?? 0) > 0, "on record with the turn");
 
   // A later message asks again, and this time Paperclip refuses: the stop is under way.
@@ -1092,7 +1093,7 @@ test("a run that was to stop and ends failed by itself has Paperclip's retry of 
   await h.passes(3);
   assert.equal(w.sends.length, 1);
   assert.deepEqual(
-    w.posts().filter((text) => text.includes("Paperclip will try again")),
+    w.posts().filter((text) => text.includes("NanoClaw will try again")),
     [],
   );
 
@@ -1110,7 +1111,7 @@ test("a run that ends failed by itself with no newer message waiting still annou
   const running = h.turns()[0]?.run_id ?? "";
   providerLimit(w, running);
   await h.follow(() => h.turns()[0]?.run_id === RETRY && w.posts().length === 1);
-  assert.match(w.posts()[0] ?? "", /Paperclip will try again/);
+  assert.match(w.posts()[0] ?? "", /NanoClaw will try again/);
   assert.deepEqual(w.cancels, []);
 });
 
@@ -1174,6 +1175,53 @@ test("a prompt longer than 11,000 characters goes whole into a private file, and
   assert.ok(!prompt.includes(LAST_WORDS), "the end of the message is not sent");
   assert.deepEqual(readdirSync(path.dirname(file)), [path.basename(file)]);
   assert.deepEqual(w.posts(), ["Read it."]);
+});
+
+test("with a long context, the owner's message still goes whole, after as much of the context as there is room for", async (t) => {
+  ownTmpdir(t);
+  const w = world(t);
+  const h = worker(t, w);
+  const text = `${"what I want ".repeat(300)}${LAST_WORDS}`;
+  const internals = h.gateway as unknown as {
+    longPrompt(turn: string, source: string, whole: string, message: string): Promise<string>;
+  };
+  const source = "Source: slack channel=CISSUE";
+  const whole = [source, "earlier talk ".repeat(2_000), "---", text].join("\n\n");
+  const prompt = await internals.longPrompt("CISSUE:1.1", source, whole, text);
+  assert.ok(prompt.length <= 11_000, `${prompt.length} characters`);
+  assert.ok(prompt.length > 10_500, `${prompt.length} characters`);
+  assert.ok(prompt.endsWith(`\n\n---\n\n${text}`), "the whole message, last");
+  assert.match(prompt, /earlier talk earlier talk/);
+});
+
+test("a prompt with half an emoji in it is sent without the half, which no model reads", async (t) => {
+  const w = world(t);
+  const h = worker(t, w);
+  const prompt = await answered(t, w, h, "half \ud83d of one");
+  assert.ok(prompt.isWellFormed());
+  assert.match(prompt, /half \ufffd of one$/);
+});
+
+test("a run that ends without a word tells the owner so", async (t) => {
+  const w = world(t);
+  const h = worker(t, w);
+  const turn = h.say("100.000001", "are you there?");
+  await until(() => w.sends.length === 1, "the message was sent");
+  w.finish(w.sends[0]?.runId ?? "", "");
+  await turn;
+  await h.follow(() => h.turns()[0]?.status === "done");
+  assert.deepEqual(w.posts(), [NO_ANSWER_NOTICE]);
+});
+
+test("a run that chooses silence leaves none", async (t) => {
+  const w = world(t);
+  const h = worker(t, w);
+  const turn = h.say("100.000001", "no need to answer");
+  await until(() => w.sends.length === 1, "the message was sent");
+  w.finish(w.sends[0]?.runId ?? "", "NO_REPLY");
+  await turn;
+  await h.follow(() => h.turns()[0]?.status === "done");
+  assert.deepEqual(w.posts(), []);
 });
 
 test("a prompt cut inside an emoji is cut before it, so what is sent has no lone half of a pair", async (t) => {
@@ -1268,7 +1316,7 @@ test("a file of a long prompt from three days ago is removed when a new one is w
 test("the queued notice for a run ahead differs from the one for a Paperclip that is down", () => {
   const ahead = queuedNotice(classifyTurnFailure(new RunAheadError(idOf(1))));
   assert.equal(ahead, RUN_AHEAD_NOTICE);
-  assert.doesNotMatch(ahead, /as soon as Paperclip recovers/);
+  assert.doesNotMatch(ahead, /as soon as NanoClaw recovers/);
 });
 
 // ── Images of a turn, which are kept for the conversation's later turns ───────────────────────

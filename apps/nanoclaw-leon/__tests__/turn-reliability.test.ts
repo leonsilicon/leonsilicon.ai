@@ -270,11 +270,11 @@ test("a message Paperclip folded into a run that was already going is classified
     kind: "outcome_unknown",
     resend: false,
     detail:
-      "Paperclip put this message into a run that was already going, and that run may not read it",
+      "NanoClaw put this message into a run that was already going, and that run may not read it",
   });
   assert.equal(
     failedNotice(classifyTurnFailure(new RunMissedError("run-1"))),
-    ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.",
+    ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.",
   );
 });
 
@@ -328,7 +328,7 @@ test("a message Paperclip refuses while its plugin host is disposed is queued an
   assert.equal(h.posts().length, 1);
   assert.match(
     h.posts()[0] ?? "",
-    /couldn't start on this yet: Paperclip's plugin host was restarting\. Your message is queued/,
+    /couldn't start on this yet: NanoClaw was restarting\. Your message is queued/,
   );
   assert.deepEqual(h.reactions(), ["+eyes", "+hourglass_flowing_sand"]);
   assert.equal(h.gateway.status().healthy, false);
@@ -402,7 +402,7 @@ test("the answer from Paperclip's own retry after a usage limit reaches Slack, a
   assert.equal(h.turns()[0]?.status, "following");
   assert.match(
     h.posts()[0] ?? "",
-    /^:hourglass_flowing_sand: I can't answer yet: the model provider's usage limit was reached\. Paperclip will try again around <!date\^\d+\^\{time\}\|\d\d:\d\d UTC>, and I'll post the answer here\. The provider said: “You’ve hit your usage limit\..*Dec 12th, 2026 9:08 AM\.”$/,
+    /^:hourglass_flowing_sand: I can't answer yet: the model provider's usage limit was reached\. NanoClaw will try again around <!date\^\d+\^\{time\}\|\d\d:\d\d UTC>, and I'll post the answer here\. The provider said: “You’ve hit your usage limit\..*Dec 12th, 2026 9:08 AM\.”$/,
   );
   assert.equal(h.gateway.getActiveSlackTurn(RUN.later, false)?.message_id, "100.000001");
   const limit = h.gateway.status().providerLimit as { hint?: string } | null;

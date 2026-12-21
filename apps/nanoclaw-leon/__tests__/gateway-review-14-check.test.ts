@@ -552,7 +552,7 @@ function takeUp(w: World, id: string): FakeRun {
 }
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /** Paperclip's API as the gateway asks it, so a test can hold an answer back or act before one. */
 interface GatewayApi {

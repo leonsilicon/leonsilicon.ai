@@ -620,7 +620,7 @@ async function aFailedRunWaitsForTheList(
     });
     await h.follow(() => h.turns()[0]?.run_id === RETRY);
     await h.tick(2);
-    earlierNotice = "Paperclip will try again";
+    earlierNotice = "NanoClaw will try again";
     // The hour has passed and the retry runs.
     Object.assign(w.runs.get(RETRY) as FakeRun, {
       status: "running",
@@ -1025,7 +1025,7 @@ test("H9 (the run itself cannot be read, for longer than the wait): the turn sta
 
 const RETRY_OF_THE_RETRY = idOf(902);
 const LOST_TRACK =
-  ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: the run failed, and NanoClaw could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /**
  * The older message's run has failed, Paperclip's retry of it is at work on the older message
@@ -1058,7 +1058,7 @@ async function aRetryWorksAndNoTurnHasIt(t: TestContext, w: World) {
 // run was remembered and stopped, and the message was held and sent again when it had ended.)
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 const SECOND_RETRY_WAITS = "it is retried, and the second retry waits";
 const SECOND_RETRY_WORKS = "it is retried, and the second retry works";
 

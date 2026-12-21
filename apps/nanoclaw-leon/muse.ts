@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -109,6 +110,26 @@ export function isMuseChatId(id: string): boolean {
   return UUID_RE.test(id);
 }
 
+class MuseHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, body: string) {
+    super(`muse-mcp HTTP ${status}: ${body.slice(0, 200)}`);
+    this.status = status;
+  }
+}
+
+/** What muse-mcp gave as the reason a call did not work. */
+function reasonOf(res: Record<string, unknown>, fallback: string): string {
+  return typeof res.error === "string" && res.error ? res.error.slice(0, 300) : fallback;
+}
+
+/** While Muse is out of reach, it is asked this often whether it is back. */
+const LINK_PROBE_SECONDS = 60;
+/** A message Muse did not take within a day is given up, as a chat idle for a day stops being polled. */
+const GIVE_UP_SECONDS = 86_400;
+/** Schedules are read once a minute. */
+const SCHEDULE_LOOKBACK_SECONDS = 120;
+
 class MuseMcpClient {
   private readonly url: string;
   private readonly secret: string;
@@ -143,7 +164,7 @@ class MuseMcpClient {
     const sid = res.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
     const text = await res.text();
-    if (!res.ok) throw new Error(`muse-mcp HTTP ${res.status}: ${text.slice(0, 200)}`);
+    if (!res.ok) throw new MuseHttpError(res.status, text);
     let jsonText = text.trim();
     if (jsonText.startsWith("event:") || jsonText.includes("\ndata:")) {
       const dataLines = jsonText
@@ -172,7 +193,14 @@ class MuseMcpClient {
 
   async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.ensureInit();
-    const result = await this.rpc("tools/call", { name, arguments: args });
+    const result = await this.rpc("tools/call", { name, arguments: args }).catch(async (err) => {
+      // muse-mcp ends a session after 30 idle minutes and knows none from before its restart. It
+      // ran nothing, so the call is made again in a new session.
+      if (!(err instanceof MuseHttpError) || err.status !== 404) throw err;
+      this.sessionId = "";
+      await this.ensureInit();
+      return this.rpc("tools/call", { name, arguments: args });
+    });
     if (result.isError) throw new Error(`${name} returned an MCP error`);
     if (result.structuredContent && typeof result.structuredContent === "object") {
       return result.structuredContent as Record<string, unknown>;
@@ -204,16 +232,30 @@ class MuseMcpClient {
 
   async exists(chatId: string): Promise<boolean> {
     const res = await this.callTool("muse_chat_exists", { chat: chatId, from: CALLER });
-    return Boolean(res.ok && res.exists);
+    if (!res.ok || typeof res.exists !== "boolean") {
+      throw new Error(reasonOf(res, "side chat existence unknown"));
+    }
+    return res.exists;
   }
 
   async send(chatId: string, text: string): Promise<string> {
     const res = await this.callTool("muse_chat_send", { chat: chatId, text, from: CALLER });
     const id = typeof res.message_id === "string" ? res.message_id : "";
     if (!res.ok || res.session_id !== chatId || !id) {
-      throw new Error("side chat send returned no matching receipt");
+      throw new Error(reasonOf(res, "side chat send returned no matching receipt"));
     }
     return id;
+  }
+
+  /** Why nothing can reach Muse now, or null when the link is up. */
+  async linkProblem(): Promise<string | null> {
+    try {
+      const res = await this.callTool("muse_link_status", {});
+      if (!res.paired) return "not paired";
+      return res.vm_fetch_status === 200 ? null : `VM lookup: ${String(res.vm_fetch_status)}`;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
 
   async pendingApprovals(chatId: string): Promise<number | null> {
@@ -233,7 +275,7 @@ class MuseMcpClient {
       from: CALLER,
     });
     const parsed = paperclip22muse.history(res, chatId, HISTORY_LIMIT);
-    if ("error" in parsed && parsed.error) throw new Error(parsed.error);
+    if ("error" in parsed && parsed.error) throw new Error(reasonOf(res, parsed.error));
     return parsed as {
       messages: { id: string; role: string; text: string }[];
       full: boolean;
@@ -255,7 +297,10 @@ export class MuseService {
   private scheduleTimer: ReturnType<typeof setInterval> | null = null;
   private routineSyncTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  /** Set while Muse is out of reach: since when, and when it is asked again (ms). */
+  private linkDown: { since: number; askAt: number } | null = null;
   private pollingSchedules = false;
+  private readonly problems = new Map<string, string>();
   private readonly startingSchedules = new Map<string, Promise<string>>();
   /** How often in a row Slack could not say whether it has a channel's card. */
   private readonly cardAsks = new Map<string, number>();
@@ -353,6 +398,27 @@ export class MuseService {
     `);
     if (!this.tableColumns("task_progress").has("notice")) {
       this.db.exec("ALTER TABLE task_progress ADD COLUMN notice TEXT NOT NULL DEFAULT ''");
+    }
+    if (!this.tableColumns("inbound").has("failures")) {
+      this.db.exec("ALTER TABLE inbound ADD COLUMN failures INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("ALTER TABLE inbound ADD COLUMN gave_up INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("ALTER TABLE inbound ADD COLUMN queued_at REAL NOT NULL DEFAULT 0");
+      // Its key is the Slack message's time, in every row there is.
+      this.db.exec("UPDATE inbound SET queued_at = CAST(ts AS REAL)");
+      // Muse was out of reach for days before this was kept. What piled up is out of date, and a
+      // notice in each of its threads now would be too.
+      const { changes } = this.db
+        .prepare("UPDATE inbound SET gave_up = 1 WHERE receipt IS NULL AND queued_at < ?")
+        .run(Date.now() / 1000 - GIVE_UP_SECONDS);
+      if (changes) {
+        this.log(
+          "warn",
+          `paperclip22muse: ${changes} message(s) from before today never reached Muse and are given up`,
+        );
+      }
+    }
+    if (!this.tableColumns("handoffs").has("failures")) {
+      this.db.exec("ALTER TABLE handoffs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0");
     }
     this.rekeyed = this.rekeyNonUuidHandoffs();
   }
@@ -968,7 +1034,7 @@ elif action == "file":
     if (!job) return false;
     this.db
       .prepare(
-        "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due) VALUES (?, ?, ?, 0, 0)",
+        "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due, queued_at) VALUES (?, ?, ?, 0, 0, unixepoch('subsec'))",
       )
       .run(job.id, ts, text);
     this.db.prepare("UPDATE handoffs SET next_poll = 0 WHERE id = ?").run(job.id);
@@ -1010,7 +1076,7 @@ elif action == "file":
           .run(id, team, channel, request, root, actor, nowSec);
         this.db
           .prepare(
-            "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due) VALUES (?, ?, ?, 0, 0)",
+            "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due, queued_at) VALUES (?, ?, ?, 0, 0, unixepoch('subsec'))",
           )
           .run(id, request, museText);
         if (root && this.slack.token) {
@@ -1021,10 +1087,12 @@ elif action == "file":
       },
       followUp: async (id: string, text: string, threadText: string) => {
         const job = this.lookupHandoff(id);
-        const ts = `${Math.floor(Date.now() / 1000)}.${String(Date.now() % 1000).padStart(6, "0")}`;
+        // In Slack's form, microseconds, so that it sorts among the messages written in Slack.
+        const at = Date.now();
+        const ts = `${Math.floor(at / 1000)}.${String(at % 1000).padStart(3, "0")}000`;
         this.db
           .prepare(
-            "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due) VALUES (?, ?, ?, 0, 0)",
+            "INSERT OR IGNORE INTO inbound(handoff_id, ts, text, attempted, due, queued_at) VALUES (?, ?, ?, 0, 0, unixepoch('subsec'))",
           )
           .run(id, ts, text);
         this.db.prepare("UPDATE handoffs SET next_poll = 0 WHERE id = ?").run(id);
@@ -1041,15 +1109,19 @@ elif action == "file":
         const job = this.db
           .prepare("SELECT busy, polled, changed FROM handoffs WHERE id = ?")
           .get(id) as { busy: number; polled: number; changed: number } | undefined;
-        const firstInbound = this.db
-          .prepare("SELECT receipt FROM inbound WHERE handoff_id = ? ORDER BY ts ASC LIMIT 1")
-          .get(id) as { receipt?: string | null } | undefined;
+        // An answer is to the newest message: until Muse has that, what it said is to an older one.
+        const newest = this.db
+          .prepare(
+            "SELECT receipt, gave_up FROM inbound WHERE handoff_id = ? ORDER BY ts DESC LIMIT 1",
+          )
+          .get(id) as { receipt: string | null; gave_up: number } | undefined;
+        if (newest?.gave_up) return { status: "given_up", messages: [] };
         const rows = this.db
           .prepare("SELECT role, text FROM transcript WHERE handoff_id = ? ORDER BY rowid ASC")
           .all(id) as { role: string; text: string }[];
         return paperclip22muse.answerRows(
           job ? { busy: Boolean(job.busy), polled: job.polled, changed: job.changed } : undefined,
-          firstInbound?.receipt ?? undefined,
+          newest?.receipt ?? undefined,
           rows,
           3,
         );
@@ -1270,7 +1342,14 @@ elif action == "file":
   }
 
   async downloadFile(filePath: string): Promise<unknown> {
-    return this.callMuseWeb("file", { path: filePath });
+    const { agentFiles } = this.config;
+    const saved = await this.callMuseWeb("file", { path: filePath });
+    const file = (saved as { saved_to?: unknown } | null)?.saved_to;
+    if (!agentFiles || typeof file !== "string") return saved;
+    const given = await agentFiles.give(file, "muse");
+    // Muse's own copy has no reader here.
+    await rm(file, { force: true }).catch(() => {});
+    return { ...(saved as Record<string, unknown>), saved_to: given };
   }
 
   // ── Background Relay Loops ─────────────────────────────────────────────────
@@ -1279,12 +1358,31 @@ elif action == "file":
     if (this.polling || !this.mcp.available()) return;
     this.polling = true;
     try {
+      await this.giveUpOldMessages();
+      if (this.linkDown) {
+        if (Date.now() < this.linkDown.askAt || !(await this.linkIsBack())) return;
+      }
       const now = Date.now() / 1000;
 
-      // 1. Send pending inbound messages to Muse
+      const receipts = (id: string) =>
+        new Set(
+          (
+            this.db
+              .prepare("SELECT receipt FROM inbound WHERE handoff_id = ? AND receipt IS NOT NULL")
+              .all(id) as { receipt: string }[]
+          ).map((r) => r.receipt),
+        );
+
+      // 1. Send pending inbound messages to Muse, each chat's in order
       const pendingInbound = this.db
-        .prepare("SELECT * FROM inbound WHERE receipt IS NULL AND due <= ? ORDER BY ts ASC LIMIT 4")
+        .prepare(
+          `SELECT * FROM inbound i WHERE receipt IS NULL AND gave_up = 0 AND due <= ?
+             AND NOT EXISTS (SELECT 1 FROM inbound e WHERE e.handoff_id = i.handoff_id
+                             AND e.receipt IS NULL AND e.gave_up = 0 AND e.ts < i.ts)
+           ORDER BY due, ts LIMIT 4`,
+        )
         .all(now) as {
+        failures: number;
         handoff_id: string;
         ts: string;
         text: string;
@@ -1299,7 +1397,11 @@ elif action == "file":
             {
               register: (id) => this.mcp.ensureRegistered(id),
               exists: (id) => this.mcp.exists(id),
-              history: async (id) => (await this.mcp.history(id)).messages,
+              // The receipt of an earlier message with the same words is not this one's.
+              history: async (id) => {
+                const taken = receipts(id);
+                return (await this.mcp.history(id)).messages.filter((m) => !taken.has(m.id));
+              },
               attempted: async (id, ts) => {
                 this.db
                   .prepare("UPDATE inbound SET attempted = 1 WHERE handoff_id = ? AND ts = ?")
@@ -1309,30 +1411,52 @@ elif action == "file":
                 this.db
                   .prepare("UPDATE inbound SET receipt = ? WHERE handoff_id = ? AND ts = ?")
                   .run(receipt, id, ts);
+                // Muse has something to answer: the chat is in use again, however old it is.
+                this.db
+                  .prepare(
+                    "UPDATE handoffs SET changed = ?, next_poll = 0, failures = 0 WHERE id = ?",
+                  )
+                  .run(Date.now() / 1000, id);
               },
               send: (id, text) => this.mcp.send(id, text),
               byteLength: (t) => Buffer.byteLength(t, "utf8"),
               clipUtf8: (t, max) => Buffer.from(t, "utf8").subarray(0, max).toString("utf8"),
             },
-            job,
+            // The first message Muse takes opens the chat, also when the one before was given up.
+            receipts(entry.handoff_id).size ? job : { ...job, request: entry.ts },
             { ts: entry.ts, text: entry.text, attempted: Boolean(entry.attempted) },
             STAMP,
           );
         } catch (err) {
+          if (!this.db.isOpen || (await this.linkIsDown())) return;
           this.db
-            .prepare("UPDATE inbound SET due = ? WHERE handoff_id = ? AND ts = ?")
-            .run(Date.now() / 1000 + 15, entry.handoff_id, entry.ts);
-          this.log(
-            "warn",
-            `paperclip22muse: inbound send failed (${err instanceof Error ? err.message : String(err)})`,
-          );
+            .prepare(
+              "UPDATE inbound SET due = ?, failures = failures + 1 WHERE handoff_id = ? AND ts = ?",
+            )
+            .run(
+              Date.now() / 1000 + paperclip22muse.retryDelay(entry.failures, ""),
+              entry.handoff_id,
+              entry.ts,
+            );
+          if (!entry.failures) {
+            this.log(
+              "warn",
+              `paperclip22muse: a message for ${entry.handoff_id} did not reach Muse, trying again (${err instanceof Error ? err.message : String(err)})`,
+            );
+          }
         }
       }
 
       // 2. Poll due handoffs for Muse replies & approvals
       const dueHandoffs = this.db
-        .prepare("SELECT * FROM handoffs WHERE next_poll <= ? LIMIT 4")
+        .prepare(
+          // Muse has no chat for a handoff whose first message it has not taken.
+          `SELECT * FROM handoffs h WHERE next_poll <= ? AND EXISTS (
+             SELECT 1 FROM inbound i WHERE i.handoff_id = h.id AND i.receipt IS NOT NULL)
+           ORDER BY next_poll LIMIT 4`,
+        )
         .all(now) as {
+        failures: number;
         id: string;
         channel: string;
         root: string | null;
@@ -1369,7 +1493,39 @@ elif action == "file":
             Boolean(h.busy),
           );
 
+          // What Slack does not take now stays off the record, so the next poll posts it.
+          const unposted = new Set<string>();
+          for (const out of plan.output) {
+            let taken = true;
+            for (const [index, part] of out.parts.entries()) {
+              const key = out.parts.length > 1 ? `${out.id}#${index}` : out.id;
+              if (posted.includes(key) || !h.root || !this.museSlack.token) continue;
+              const res = await this.museSlack.postMessage({
+                channel: h.channel,
+                thread_ts: h.root,
+                text: part,
+              });
+              if (!res.ok && passing(res)) {
+                taken = false;
+                break;
+              }
+              if (!res.ok)
+                this.log(
+                  "warn",
+                  `paperclip22muse: Slack refused Muse's reply (${slackError(res)})`,
+                );
+              this.db
+                .prepare("INSERT OR IGNORE INTO posted(handoff_id, post_key) VALUES (?, ?)")
+                .run(h.id, key);
+            }
+            if (taken) {
+              this.db
+                .prepare("INSERT OR IGNORE INTO posted(handoff_id, post_key) VALUES (?, ?)")
+                .run(h.id, out.id);
+            } else unposted.add(out.id.replace(/^update\/(.*)\/\d+$/, "$1"));
+          }
           for (const row of plan.rows) {
+            if (unposted.has(row.id)) continue;
             this.db
               .prepare(
                 "INSERT OR REPLACE INTO transcript(handoff_id, msg_id, role, text) VALUES (?, ?, ?, ?)",
@@ -1377,28 +1533,10 @@ elif action == "file":
               .run(h.id, row.id, row.role, row.text);
           }
           for (const upd of plan.updates) {
+            if (unposted.has(upd.id)) continue;
             this.db
               .prepare("UPDATE transcript SET text = ? WHERE handoff_id = ? AND msg_id = ?")
               .run(upd.text, h.id, upd.id);
-          }
-
-          for (const out of plan.output) {
-            let postedOk = true;
-            for (const part of out.parts) {
-              if (h.root && this.museSlack.token) {
-                const res = await this.museSlack.postMessage({
-                  channel: h.channel,
-                  thread_ts: h.root,
-                  text: part,
-                });
-                if (!res.ok) postedOk = false;
-              }
-            }
-            if (postedOk) {
-              this.db
-                .prepare("INSERT OR IGNORE INTO posted(handoff_id, post_key) VALUES (?, ?)")
-                .run(h.id, out.id);
-            }
           }
 
           if (h.approvals_wanted > h.approvals_checked) {
@@ -1415,7 +1553,7 @@ elif action == "file":
           const delay = paperclip22muse.pollDelay(idleSec, hist.busy, 1e12);
           this.db
             .prepare(
-              "UPDATE handoffs SET busy = ?, polled = ?, changed = ?, next_poll = ? WHERE id = ?",
+              "UPDATE handoffs SET busy = ?, polled = ?, changed = ?, next_poll = ?, failures = 0 WHERE id = ?",
             )
             .run(
               hist.busy ? 1 : 0,
@@ -1425,17 +1563,94 @@ elif action == "file":
               h.id,
             );
         } catch (err) {
+          if (!this.db.isOpen || (await this.linkIsDown())) return;
+          // Like a chat that answers, one idle for a day is not asked again until it is used.
+          const idle = Date.now() / 1000 - h.changed >= GIVE_UP_SECONDS;
           this.db
-            .prepare("UPDATE handoffs SET next_poll = ? WHERE id = ?")
-            .run(Date.now() / 1000 + 20, h.id);
-          this.log(
-            "warn",
-            `paperclip22muse: poll failed for ${h.id} (${err instanceof Error ? err.message : String(err)})`,
-          );
+            .prepare("UPDATE handoffs SET next_poll = ?, failures = failures + 1 WHERE id = ?")
+            .run(
+              idle ? 1e12 : Date.now() / 1000 + paperclip22muse.retryDelay(h.failures, ""),
+              h.id,
+            );
+          if (!h.failures) {
+            this.log(
+              "warn",
+              `paperclip22muse: poll failed for ${h.id}, trying again (${err instanceof Error ? err.message : String(err)})`,
+            );
+          }
         }
+      }
+    } catch (err) {
+      // Nothing waits for this pass. A failure that got here must not end the host.
+      if (this.db.isOpen) {
+        this.log(
+          "error",
+          `paperclip22muse: a pass failed (${err instanceof Error ? err.message : String(err)})`,
+        );
       }
     } finally {
       this.polling = false;
+    }
+  }
+
+  /** After a failure: whether Muse itself is out of reach, which holds everything until it is back. */
+  private async linkIsDown(): Promise<boolean> {
+    const problem = await this.mcp.linkProblem();
+    if (!this.db.isOpen) return true;
+    if (!problem) return false;
+    this.linkDown = { since: Date.now(), askAt: Date.now() + LINK_PROBE_SECONDS * 1000 };
+    this.log(
+      "warn",
+      `paperclip22muse: Muse is out of reach (${problem}); messages wait, asking again every ${LINK_PROBE_SECONDS} s`,
+    );
+    return true;
+  }
+
+  private async linkIsBack(): Promise<boolean> {
+    if (await this.mcp.linkProblem()) {
+      this.linkDown!.askAt = Date.now() + LINK_PROBE_SECONDS * 1000;
+      return false;
+    }
+    const minutes = Math.round((Date.now() - this.linkDown!.since) / 60_000);
+    this.linkDown = null;
+    // Nothing waits out a delay from before.
+    this.db.exec("UPDATE inbound SET due = 0 WHERE receipt IS NULL");
+    this.db.exec("UPDATE handoffs SET next_poll = 0 WHERE failures > 0 AND next_poll < 1e12");
+    this.log("info", `paperclip22muse: Muse is back after ${minutes} min`);
+    return true;
+  }
+
+  /** A message Muse did not take within a day is not sent any more, and its thread is told once. */
+  private async giveUpOldMessages(): Promise<void> {
+    const old = this.db
+      .prepare(
+        "SELECT handoff_id, MIN(ts) AS ts, COUNT(*) AS n FROM inbound WHERE receipt IS NULL AND gave_up = 0 AND queued_at < ? AND due <= ? GROUP BY handoff_id LIMIT 4",
+      )
+      .all(Date.now() / 1000 - GIVE_UP_SECONDS, Date.now() / 1000) as {
+      handoff_id: string;
+      n: number;
+    }[];
+    for (const { handoff_id: id, n } of old) {
+      const job = this.lookupHandoff(id);
+      if (job?.root && this.slack.token) {
+        const res = await this.slack.postMessage({
+          channel: job.channel,
+          thread_ts: job.root,
+          text: `Not sent to Muse: ${n > 1 ? `${n} messages` : "the message"} above waited a day without reaching Muse and will not be sent any more. Write here again to send it.`,
+        });
+        if (!res.ok && passing(res)) {
+          this.db
+            .prepare("UPDATE inbound SET due = ? WHERE handoff_id = ? AND receipt IS NULL")
+            .run(Date.now() / 1000 + 60, id);
+          continue;
+        }
+      }
+      this.db
+        .prepare(
+          "UPDATE inbound SET gave_up = 1 WHERE handoff_id = ? AND receipt IS NULL AND queued_at < ?",
+        )
+        .run(id, Date.now() / 1000 - GIVE_UP_SECONDS);
+      this.log("warn", `paperclip22muse: gave up on ${n} message(s) for ${id}`);
     }
   }
 
@@ -1489,7 +1704,8 @@ elif action == "file":
             `INSERT INTO muse_schedules(id, title, kind, since, trigger_only) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind, trigger_only=excluded.trigger_only`,
           )
-          .run(job, title, kind, now, triggerOnly);
+          // One that was made, and fell due, since the last look is not one from before.
+          .run(job, title, kind, now - SCHEDULE_LOOKBACK_SECONDS, triggerOnly);
       }
 
       const known = new Map<
@@ -1540,21 +1756,29 @@ elif action == "file":
         .all() as { schedule_id: string; run_id: string; text: string }[];
       if (pending.length && this.slack.token) {
         const feedCh = await this.findChannelByName("feed-muse");
-        if (feedCh) {
-          for (const run of pending) {
+        for (const run of pending) {
+          let refused = "";
+          // A reminder #feed-muse does not take goes to Leon himself.
+          for (const channel of [feedCh, this.config.slackOwnerUserId]) {
+            if (!channel) continue;
             const res = await this.slack.postMessage({
-              channel: feedCh,
+              channel,
               text: run.text,
               client_msg_id: operationId("schedule", run.schedule_id, run.run_id),
             });
+            if (!res.ok && passing(res)) throw new Error(`Slack: ${slackError(res)}`);
             if (res.ok && typeof res.ts === "string") {
               this.db
                 .prepare(
                   "UPDATE muse_schedule_runs SET receipt = ? WHERE schedule_id = ? AND run_id = ?",
                 )
                 .run(res.ts, run.schedule_id, run.run_id);
+              refused = "";
+              break;
             }
+            refused = slackError(res);
           }
+          if (refused) throw new Error(`Slack refused a reminder: ${refused}`);
         }
       }
 
@@ -1572,14 +1796,16 @@ elif action == "file":
           headers: { Authorization: `Bearer ${this.config.autolinearToken}` },
           signal: AbortSignal.timeout(15_000),
         });
-        if (mapRes.ok) {
+        if (!mapRes.ok) throw new Error(`Autolinear's routine channels: HTTP ${mapRes.status}`);
+        {
           const mapping = (await mapRes.json()) as { channels?: Record<string, string> };
           for (const run of pendingRoutines) {
             const ch = mapping.channels?.[run.schedule_id];
             if (!ch) continue;
             await this.museSlack.call("conversations.join", { channel: ch });
             const res = await this.museSlack.postMessage({ channel: ch, text: run.text });
-            if (res.ok && typeof res.ts === "string") {
+            if (!res.ok) throw new Error(`Slack did not take a routine's run: ${slackError(res)}`);
+            if (typeof res.ts === "string") {
               this.db
                 .prepare(
                   "UPDATE muse_schedule_runs SET routine_receipt = ? WHERE schedule_id = ? AND run_id = ?",
@@ -1589,8 +1815,10 @@ elif action == "file":
           }
         }
       }
-    } catch {
-      // retry next minute
+      this.said("schedules");
+    } catch (err) {
+      // Read again next minute.
+      this.said("schedules", err);
     } finally {
       this.pollingSchedules = false;
     }
@@ -1610,9 +1838,22 @@ elif action == "file":
         body: JSON.stringify(snapshot),
         signal: AbortSignal.timeout(15_000),
       });
-    } catch {
-      // retry in 10 minutes
+      this.said("routine list");
+    } catch (err) {
+      // Sent again in 10 minutes.
+      this.said("routine list", err);
     }
+  }
+
+  /** What goes wrong in the background is logged when it starts and when it is over, not each time. */
+  private said(what: string, err?: unknown): void {
+    if (!this.db.isOpen) return;
+    const problem = err === undefined ? "" : err instanceof Error ? err.message : String(err);
+    const before = this.problems.get(what) ?? "";
+    this.problems.set(what, problem);
+    if (problem && problem !== before) {
+      this.log("warn", `paperclip22muse: ${what} failed, trying again (${problem.slice(0, 300)})`);
+    } else if (!problem && before) this.log("info", `paperclip22muse: ${what} works again`);
   }
 
   private async findChannelByName(name: string): Promise<string | null> {

@@ -20,7 +20,7 @@ import {
 const RUN = "11111111-1111-4111-8111-000000000201";
 const INSERT_ERROR =
   'Failed query: insert into "agent_task_sessions" ("id", "company_id", "agent_id", "adapter_type", "task_key") values ($1, $2, $3, $4, $5)\nparams: a,b,c,d,e';
-const REFUSED_DETAIL = `Paperclip's database refused a write to "agent_task_sessions"`;
+const REFUSED_DETAIL = `NanoClaw's database refused a write to "agent_task_sessions"`;
 
 interface ListedSession {
   sessionId: string;
@@ -405,7 +405,7 @@ test("an unclassified database error is told apart from other unknown errors", (
   );
   assert.equal(read.kind, "unknown");
   assert.equal(read.resend, false);
-  assert.equal(read.detail, 'Paperclip\'s database refused a read of "agent_task_sessions"');
+  assert.equal(read.detail, 'NanoClaw\'s database refused a read of "agent_task_sessions"');
   for (const [statement, detail] of [
     ['update "agent_task_sessions" set "updated_at" = $1', 'a write to "agent_task_sessions"'],
     ['delete from "heartbeat_runs" where "id" = $1', 'a write to "heartbeat_runs"'],
@@ -413,7 +413,7 @@ test("an unclassified database error is told apart from other unknown errors", (
   ] as const) {
     assert.equal(
       classifyTurnFailure(new Error(`Failed query: ${statement}`)).detail,
-      `Paperclip's database refused ${detail}`,
+      `NanoClaw's database refused ${detail}`,
     );
   }
   assert.deepEqual(classifyTurnFailure(new Error("something\nelse broke")), {

@@ -355,6 +355,9 @@ const nextSteps: Record<string, string> = {
   not_delivered:
     "Muse has not received the message yet (the Muse link may be down). Call muse_wait to keep " +
     "waiting, or tell Leon it is queued.",
+  given_up:
+    "Muse was out of reach for a day and will not get this message any more. Do the work another " +
+    "way, or tell Leon.",
   waiting_for_approval:
     "Muse is waiting for Leon's approval in this side chat. Answer it the way Leon would: read the " +
     "request in this result's `approvals` (or call muse_approvals with this handoff). Apply Leon's " +
@@ -562,6 +565,8 @@ export function approvalDecision(
   now: number,
   waited: number,
 ): "pending" | "check" | "clear" | "wait" {
+  // Nothing more comes of it.
+  if (status === "given_up") return "clear";
   const measured = approvals.wanted > 0 && approvals.checked >= approvals.wanted;
   if (measured && (approvals.count ?? 0) > 0 && now - approvals.checked < 60) return "pending";
   const outstanding = approvals.wanted > approvals.checked;

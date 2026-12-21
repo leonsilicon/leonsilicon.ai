@@ -9,6 +9,7 @@
  *   never sends the message a second time.
  * - Nothing more will happen. The owner is told why and can resend.
  */
+import { cutWhole } from "#slack-client";
 
 export type TurnFailureKind =
   | "host_unavailable"
@@ -90,7 +91,7 @@ const HOST_UNANSWERED = /Worker→host call "[^"]+" timed out/;
 
 function oneLine(text: string, max = 280): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+  return flat.length > max ? `${cutWhole(flat, max - 1).trimEnd()}…` : flat;
 }
 
 /**
@@ -145,7 +146,7 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
       kind: "outcome_unknown",
       resend: false,
       detail:
-        "Paperclip put this message into a run that was already going, and that run may not read it",
+        "NanoClaw put this message into a run that was already going, and that run may not read it",
     };
   }
 
@@ -161,7 +162,7 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
     return {
       kind: "host_unavailable",
       resend: true,
-      detail: "Paperclip's plugin host was restarting",
+      detail: "NanoClaw was restarting",
     };
   }
   if (START_UNANSWERED.test(message)) {
@@ -170,7 +171,7 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
     return {
       kind: "host_timeout",
       resend: false,
-      detail: "Paperclip did not say in time whether it had started the agent",
+      detail: "NanoClaw did not say in time whether it had started the agent",
     };
   }
   if (HOST_UNANSWERED.test(message)) {
@@ -178,14 +179,14 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
     return {
       kind: "host_slow",
       resend: true,
-      detail: "Paperclip did not answer in time",
+      detail: "NanoClaw did not answer in time",
     };
   }
   if (/wakeup was skipped/i.test(message)) {
     return {
       kind: "wakeup_skipped",
       resend: true,
-      detail: "Paperclip did not start the agent (it may be paused or over its budget)",
+      detail: "NanoClaw did not start the agent (it may be paused or over its budget)",
     };
   }
   if (OUTCOME_UNKNOWN.test(message)) {
@@ -207,7 +208,7 @@ export function classifyTurnFailure(err: unknown): TurnFailure {
     return {
       kind: "unknown",
       resend: false,
-      detail: `Paperclip's database refused a ${wrote ? "write to" : "read of"} "${query[2] ?? ""}"`,
+      detail: `NanoClaw's database refused a ${wrote ? "write to" : "read of"} "${query[2] ?? ""}"`,
     };
   }
   return { kind: "unknown", resend: false, detail: oneLine(message) || "unknown error" };
@@ -269,21 +270,21 @@ export function queuedNotice(failure: TurnFailure): string {
   if (failure.kind === "run_ahead") {
     return `:hourglass_flowing_sand: I couldn't start on this yet: ${failure.detail}. Your message is queued and I'll run it as soon as that run has ended.`;
   }
-  return `:hourglass_flowing_sand: I couldn't start on this yet: ${failure.detail}. Your message is queued and I'll run it as soon as Paperclip recovers.`;
+  return `:hourglass_flowing_sand: I couldn't start on this yet: ${failure.detail}. Your message is queued and I'll run it as soon as NanoClaw recovers.`;
 }
 
 /** What the owner reads when Paperclip is retrying the run and the answer will come later. */
 export function waitingNotice(failure: TurnFailure, retryAt: Date | null): string {
   const when = retryAt ? ` around ${clock(retryAt)}` : " shortly";
   if (failure.kind === "provider_limit") {
-    return `:hourglass_flowing_sand: I can't answer yet: ${failure.detail}. Paperclip will try again${when}, and I'll post the answer here.${quoted(failure.providerHint)}`;
+    return `:hourglass_flowing_sand: I can't answer yet: ${failure.detail}. NanoClaw will try again${when}, and I'll post the answer here.${quoted(failure.providerHint)}`;
   }
-  return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}. Paperclip will try again${when}, and I'll post the answer here.`;
+  return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}. NanoClaw will try again${when}, and I'll post the answer here.`;
 }
 
 /** What the owner reads when Paperclip has not said for a while how a run stands. */
 export function unreadRunNotice(): string {
-  return ":hourglass_flowing_sand: I hit a temporary problem: Paperclip isn't telling me how this run is going. I'm still watching, and I'll post the answer or the failure here.";
+  return ":hourglass_flowing_sand: I hit a temporary problem: NanoClaw isn't telling me how this run is going. I'm still watching, and I'll post the answer or the failure here.";
 }
 
 /**
@@ -291,7 +292,7 @@ export function unreadRunNotice(): string {
  * nobody can say whether it is trying the run again.
  */
 export function unseenRetryNotice(failure: TurnFailure): string {
-  return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}, and Paperclip isn't telling me whether it is trying again. I'm still watching, and I'll post the answer or the failure here.`;
+  return `:hourglass_flowing_sand: I hit a temporary problem: ${failure.detail}, and NanoClaw isn't telling me whether it is trying again. I'm still watching, and I'll post the answer or the failure here.`;
 }
 
 /** What the owner reads when a turn has failed for good. */
@@ -300,7 +301,7 @@ export function failedNotice(failure: TurnFailure, opts: { gaveUp?: boolean } = 
     return `:x: I gave up on this message after retrying: ${failure.detail}. Send it again when you want me to try once more.`;
   }
   if (failure.kind === "provider_limit") {
-    return `:x: I couldn't answer this: ${failure.detail}, and Paperclip has stopped retrying.${quoted(failure.providerHint)} Send it again once the limit has reset.`;
+    return `:x: I couldn't answer this: ${failure.detail}, and NanoClaw has stopped retrying.${quoted(failure.providerHint)} Send it again once the limit has reset.`;
   }
   if (failure.kind === "outcome_unknown") {
     return `:warning: I lost track of this run: ${failure.detail}. It may have done some of the work. Reply here and I'll check what was done before continuing.`;

@@ -962,7 +962,11 @@ async function theOwnerKeepsWriting(
     "UPDATE active_turns SET redirect_asked = redirect_asked - 30 WHERE redirect_asked > 0",
   );
   await h.tick(4);
-  await delay(50);
+  // Their turn is tried, finds the run ahead of it, and goes back to waiting.
+  await until(
+    () => h.turns()[1]?.status === "queued" && h.turns()[1]?.failure_kind === "run_ahead",
+    "the waiting messages got their turn",
+  );
   return {
     timeOfTheRequestStays,
     turns: h.turns().map((turn) => [turn.status, turn.failure_kind]),
@@ -1091,7 +1095,7 @@ test("someone else's message whose run failed gets no notice of that wait, and s
 // by a run of its own.
 
 const LOST_TRACK =
-  ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: the run failed, and NanoClaw could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 async function aMessageIsSentWithoutTheList(
   t: TestContext,
@@ -1170,7 +1174,7 @@ test("sent without the list, control: with no retry going, the message starts a 
 });
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 test("sent without the list into a retry that works: the message's turn is given up at once, the owner is told once, the retry is not asked to stop, the message is not sent again, and a later message is answered by a run of its own", async (t) => {
   assert.deepEqual(await aMessageIsSentWithoutTheList(t, "working"), {

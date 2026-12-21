@@ -13,6 +13,11 @@ import path from "node:path";
 
 const PROTOCOL_VERSION = "2025-06-18";
 const pluginData = process.env.PLUGIN_DATA || "/workspace/agent/plugin-data/leon";
+/** How long a call waits for a host that is restarting, which takes some seconds. */
+const HOST_WAIT_MS = Number(process.env.LEON_HOST_WAIT_MS || 60_000);
+/** Codex waits 30 s for a server's tools as it starts. */
+const LIST_WAIT_MS = Math.min(HOST_WAIT_MS, 10_000);
+const RETRY_MS = 500;
 
 interface HostFile {
   url: string;
@@ -35,15 +40,79 @@ function sessionId(): string {
   }
 }
 
-async function callHost(route: string, body: unknown): Promise<Record<string, unknown>> {
-  const { url, token } = hostFile();
-  const res = await fetch(`${url}${route}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+/** The host did not get the request, so it can be made again. */
+class HostAwayError extends Error {}
+
+const NOT_CONNECTED = new Set([
+  "ConnectionRefused",
+  "ECONNREFUSED",
+  "FailedToOpenSocket",
+  "EHOSTUNREACH",
+  "ENOTFOUND",
+]);
+
+async function askHost(route: string, body: unknown): Promise<Record<string, unknown>> {
+  let host: HostFile;
+  try {
+    host = hostFile();
+  } catch (err) {
+    throw new HostAwayError(`its address is not known (${String(err)})`);
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${host.url}${route}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${host.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      // Bun ends a request after five minutes otherwise, and a tool may take longer.
+      timeout: false,
+    } as RequestInit);
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? "";
+    if (NOT_CONNECTED.has(code)) throw new HostAwayError(`it does not answer (${code})`);
+    throw new Error(
+      `The leon host went away during the call (${code || String(err)}). It may have done what was asked: check before calling again.`,
+    );
+  }
+  // 404: a token from before the host's last start. 503: it is starting.
+  if (res.status === 404 || res.status === 503) {
+    throw new HostAwayError(`it answered ${res.status}`);
+  }
   if (!res.ok) throw new Error(`leon host answered ${res.status}: ${await res.text()}`);
   return (await res.json()) as Record<string, unknown>;
+}
+
+/** Ask the host, waiting out a restart of it. Nothing it may have received is asked twice. */
+async function callHost(
+  route: string,
+  body: unknown,
+  waitMs = HOST_WAIT_MS,
+): Promise<Record<string, unknown>> {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    try {
+      return await askHost(route, body);
+    } catch (err) {
+      if (!(err instanceof HostAwayError)) throw err;
+      if (Date.now() + RETRY_MS > end) {
+        throw new Error(
+          `The leon host is away: ${err.message}. Nothing was done; try again later.`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+    }
+  }
+}
+
+/** The tools as the host last wrote them down, for an agent that starts while it is away. */
+function writtenTools(): unknown[] | null {
+  try {
+    const file = path.join(pluginData, "tools.json");
+    const { tools } = JSON.parse(readFileSync(file, "utf8")) as { tools?: unknown };
+    return Array.isArray(tools) ? tools : null;
+  } catch {
+    return null;
+  }
 }
 
 type Id = string | number | null;
@@ -64,8 +133,15 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
     case "ping":
       return {};
     case "tools/list": {
-      const listed = await callHost("/tools/list", {});
-      return { tools: listed.tools ?? [] };
+      // An agent lists its tools once: without an answer it has none for as long as it runs.
+      const written = writtenTools();
+      try {
+        const listed = await callHost("/tools/list", {}, written ? RETRY_MS : LIST_WAIT_MS);
+        return { tools: listed.tools ?? [] };
+      } catch (err) {
+        if (written) return { tools: written };
+        throw err;
+      }
     }
     case "tools/call": {
       const called = await callHost("/tools/call", {
@@ -73,7 +149,7 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
         arguments: params.arguments ?? {},
         sessionId: sessionId(),
       });
-      const result = called.result;
+      const result = called.result ?? null;
       return {
         content: [
           {

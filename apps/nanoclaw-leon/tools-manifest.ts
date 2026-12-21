@@ -690,7 +690,10 @@ export const TOOL_DECLARATIONS: ToolDeclaration[] = [
       type: "object",
       properties: {
         room_id: { type: "string" },
-        path: { type: "string" },
+        path: {
+          type: "string",
+          description: "The file to send: one of your own, under /workspace/agent.",
+        },
         filename: { type: "string" },
         content_type: { type: "string" },
         caption: { type: "string" },

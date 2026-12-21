@@ -8,7 +8,7 @@
  * Slack, within the turn's conversation only (`HistoryScope`).
  */
 import { compareTs } from "#slack-catch-up";
-import type { SlackApiResponse } from "#slack-client";
+import { cutWhole, type SlackApiResponse } from "#slack-client";
 
 type Call = (
   method: string,
@@ -102,7 +102,7 @@ export function historyEntry(
   const files = Array.isArray(message.files) ? message.files.length : 0;
   let text = typeof message.text === "string" ? message.text.trim() : "";
   if (text.length > HISTORY.maxMessageChars) {
-    text = `${text.slice(0, HISTORY.maxMessageChars).trimEnd()} … [cut]`;
+    text = `${cutWhole(text, HISTORY.maxMessageChars).trimEnd()} … [cut]`;
   }
   if (files) text = `${text}${text ? " " : ""}[${files} file${files === 1 ? "" : "s"} attached]`;
   if (!text) return null;

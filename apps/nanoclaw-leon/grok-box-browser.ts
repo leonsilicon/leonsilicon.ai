@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { grokBoxBrowser } from "@-/ai.leonsilicon.configs.leon-policies";
 import { GrokRepair, RemoteEndpoint } from "@-/ai.leonsilicon.services.beeper-mcp-client";
@@ -165,7 +166,9 @@ export class GrokBoxBrowserService {
   private readonly config: LeonPluginConfig;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
   private readonly sharedDir: string;
-  private server: net.Server | null = null;
+  private readonly servers = new Set<net.Server>();
+  private readonly relisten = new Set<ReturnType<typeof setTimeout>>();
+  private readonly carriers = new Set<ChildProcessByStdio<Writable, Readable, null>>();
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private retireTimer: ReturnType<typeof setInterval> | null = null;
   /** When a tool call or a DevTools connection last used the browser. */
@@ -229,14 +232,20 @@ export class GrokBoxBrowserService {
     if (this.retireTimer) clearInterval(this.retireTimer);
     for (const timer of this.confirmations.values()) clearTimeout(timer);
     this.confirmations.clear();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-    }
+    for (const timer of this.relisten) clearTimeout(timer);
+    for (const server of this.servers) server.close();
+    this.servers.clear();
+    for (const child of this.carriers) child.kill();
   }
 
   private startForwarder(): void {
-    if (this.server) return;
+    for (const host of new Set(["127.0.0.1", this.config.grokBoxAgentHost ?? "127.0.0.1"])) {
+      this.listen(host);
+    }
+  }
+
+  private listen(host: string, tries = 0): void {
+    if (this.stopped) return;
     const server = net.createServer((clientSocket) => {
       const opened = Date.now();
       const args = [
@@ -247,12 +256,26 @@ export class GrokBoxBrowserService {
         this.config.grokBoxHost,
         String(this.config.grokBoxPort),
       ];
-      const child = spawn(this.config.grokBoxTailscaleBin, args, {
-        env: childEnv(),
-        stdio: ["pipe", "pipe", "ignore"],
+      clientSocket.on("error", () => clientSocket.destroy());
+      let child: ChildProcessByStdio<Writable, Readable, null>;
+      try {
+        child = spawn(this.config.grokBoxTailscaleBin, args, {
+          env: childEnv(),
+          stdio: ["pipe", "pipe", "ignore"],
+        });
+        clientSocket.pipe(child.stdin);
+        child.stdout.pipe(clientSocket);
+      } catch (error) {
+        // Out of file descriptors or processes: this connection fails, and the host goes on.
+        this.log("warn", `grok-box-browser: could not start tailscale nc (${String(error)})`);
+        clientSocket.destroy();
+        return;
+      }
+      this.carriers.add(child);
+      child.on("close", () => {
+        this.carriers.delete(child);
+        clientSocket.destroy();
       });
-      clientSocket.pipe(child.stdin);
-      child.stdout.pipe(clientSocket);
       const cleanup = () => {
         if (!child.killed) child.kill();
         if (!clientSocket.destroyed) clientSocket.destroy();
@@ -272,15 +295,27 @@ export class GrokBoxBrowserService {
       });
     });
     server.on("error", (err) => {
-      this.log("warn", `grok-box-browser: forwarder error (${err.message})`);
+      if (tries === 0) this.log("warn", `grok-box-browser: forwarder error (${err.message})`);
+      if (server.listening || this.stopped) return;
+      // The port is still held by the process before this one, or Docker's bridge is not up yet.
+      this.servers.delete(server);
+      const timer = setTimeout(
+        () => {
+          this.relisten.delete(timer);
+          this.listen(host, tries + 1);
+        },
+        Math.min(60_000, 2_000 * 2 ** Math.min(tries, 5)),
+      );
+      timer.unref();
+      this.relisten.add(timer);
     });
-    server.listen(this.config.grokBoxLocalPort, "127.0.0.1", () => {
+    server.listen(this.config.grokBoxLocalPort, host, () => {
       this.log(
         "info",
-        `grok-box-browser: forwarding 127.0.0.1:${this.config.grokBoxLocalPort} -> ${this.config.grokBoxHost}:${this.config.grokBoxPort}`,
+        `grok-box-browser: forwarding ${host}:${this.config.grokBoxLocalPort} -> ${this.config.grokBoxHost}:${this.config.grokBoxPort}`,
       );
     });
-    this.server = server;
+    this.servers.add(server);
   }
 
   /**
@@ -917,7 +952,13 @@ export class GrokBoxBrowserService {
       this.activeTasks.add(task);
       return {
         ok: true,
-        ...grokBoxBrowser.sessionInfo(task, this.config.grokBoxLocalPort, ws, data.seeded ?? 0),
+        ...grokBoxBrowser.sessionInfo(
+          task,
+          this.config.grokBoxLocalPort,
+          ws,
+          data.seeded ?? 0,
+          this.config.grokBoxAgentHost,
+        ),
       };
     } catch {
       if (sessionDeadline.aborted && !deadline.aborted) {

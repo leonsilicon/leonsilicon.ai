@@ -19,7 +19,7 @@ const SEARCH_CURSOR_PREFIX = "gmail-page-";
 const MAX_SEARCH_CURSORS = 1024;
 type GmailConfig = Pick<
   LeonPluginConfig,
-  "companyId" | "agentId" | "disabledFeatures" | "dataDir" | "gmail"
+  "companyId" | "agentId" | "disabledFeatures" | "dataDir" | "agentFiles" | "gmail"
 >;
 
 function requiredString(value: unknown, name: string): string {
@@ -91,7 +91,7 @@ export class GmailTools {
       run.companyId !== this.#config.companyId ||
       run.agentId !== this.#config.agentId
     ) {
-      throw new Error("Gmail access is restricted to the configured Paperclip company and agent");
+      throw new Error("Gmail access is restricted to the configured company and agent");
     }
     if (!this.#client)
       throw new Error(
@@ -245,9 +245,14 @@ export class GmailTools {
 
   async downloadAttachment(params: Record<string, unknown>, run: ToolRunContext) {
     const { bytes, ...attachment } = await this.attachmentRequest(params, run).read();
-    const parent = path.join(this.#config.dataDir, "gmail-downloads");
-    await mkdir(parent, { recursive: true, mode: 0o700 });
-    const dir = await mkdtemp(path.join(parent, "message-"));
+    const { agentFiles } = this.#config;
+    let dir: string;
+    if (agentFiles) dir = await agentFiles.folder("gmail");
+    else {
+      const parent = path.join(this.#config.dataDir, "gmail-downloads");
+      await mkdir(parent, { recursive: true, mode: 0o700 });
+      dir = await mkdtemp(path.join(parent, "message-"));
+    }
     const extension = path.extname(attachment.filename);
     const file = path.join(
       dir,
@@ -259,6 +264,6 @@ export class GmailTools {
       await rm(dir, { recursive: true, force: true });
       throw err;
     }
-    return { ...attachment, path: file };
+    return { ...attachment, path: agentFiles?.toAgent(file) ?? file };
   }
 }

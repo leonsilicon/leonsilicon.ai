@@ -27,11 +27,73 @@ const BACKUP_MINUTE_UTC = 20;
 const PART_BYTES = 16 * 1024 * 1024;
 /** A set larger than this is not sent: something large and new is in what it holds. */
 const MAX_SET_BYTES = 600 * 1024 * 1024;
-const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "latin1");
 /** How long a database's read lock is waited for before it is copied as it lies. */
 const LOCK_WAIT_MS = 5_000;
-/** More pages than any database here has, so a backup is one step. */
-const ALL_PAGES = 1_000_000_000;
+/** The longest one step (an archive, the snapshots, a dump) may take. All of them take seconds. */
+const STEP_MS = 15 * 60_000;
+/** A backup that failed is made again this much later, this many times, before the next day's. */
+const RETRY_BACKUP_MS = 60 * 60_000;
+const BACKUP_RETRIES = 3;
+
+/**
+ * Everything that opens a live database, run as a process of its own. NanoClaw holds its databases
+ * open in this one, and when a process closes any descriptor of a file, POSIX drops all the locks
+ * it has on it: opening `v2.db` here to look at it, or to copy it, would let another process write
+ * under NanoClaw's transaction.
+ *
+ * It reads a job from stdin and answers with a list of paths: of `find`, the files that are SQLite
+ * databases; of `copy`, the databases SQLite did not copy. A copy is made in one step, under one
+ * read lock: in steps, SQLite starts over whenever another process writes, and beeperd writes while
+ * it syncs, so the copy never ended. A database its owner holds locked would keep it waiting for
+ * ever, so a read that cannot get its lock in time throws first.
+ */
+const SQLITE_CHILD = `
+const fs = require("node:fs"), path = require("node:path");
+const job = JSON.parse(fs.readFileSync(0, "utf8"));
+const answer = [];
+const find = () => {
+  const magic = Buffer.from("SQLite format 3\\0", "latin1"), head = Buffer.alloc(magic.length);
+  for (const file of job.files) {
+    let fd;
+    try {
+      fd = fs.openSync(path.join(job.home, file), "r");
+      if (fs.readSync(fd, head, 0, head.length, 0) === head.length && head.equals(magic)) answer.push(file);
+    } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+};
+const copy = async () => {
+  const { DatabaseSync, backup } = require("node:sqlite");
+  for (const file of job.files) {
+    const target = path.join(job.root, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    let source;
+    try {
+      source = new DatabaseSync(path.join(job.home, file), { readOnly: true, timeout: job.lockWaitMs });
+      source.prepare("SELECT count(*) FROM sqlite_master").get();
+      await backup(source, target, { rate: 1000000000 });
+    } catch { answer.push(file); fs.rmSync(target, { force: true }); } finally { source?.close(); }
+  }
+};
+Promise.resolve(job.root ? copy() : find()).then(() => fs.writeFileSync(job.answer, JSON.stringify(answer)));
+`;
+
+async function sqliteChild(
+  workDir: string,
+  job: { home: string; files: string[]; root?: string },
+): Promise<string[]> {
+  if (!job.files.length) return [];
+  await mkdir(workDir, { recursive: true, mode: 0o700 });
+  const answer = path.join(workDir, `sqlite-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  try {
+    const { code, stderr } = await run(process.execPath, ["--no-warnings", "-e", SQLITE_CHILD], {
+      input: JSON.stringify({ ...job, answer, lockWaitMs: LOCK_WAIT_MS }),
+    });
+    if (code !== 0) throw new Error(`the databases could not be read: ${stderr.slice(0, 300)}`);
+    return JSON.parse(await readFile(answer, "utf8")) as string[];
+  } finally {
+    await rm(answer, { force: true });
+  }
+}
 
 /** What goes in a set, and from where. Paths are relative to `home`. */
 export interface BackupPlan {
@@ -72,6 +134,11 @@ export function defaultBackupPlan(home = os.homedir()): BackupPlan {
       "**/*.lock",
       // The scratch files of a backup being made.
       "leon/data/backup-work",
+      // What tools and Slack handed the agent, which its source still has.
+      "nanoclaw/groups/*/leon-files",
+      "leon/data/slack-images",
+      "leon/data/gmail-downloads",
+      "leon/data/paperclip22muse/files",
       // Programs, downloads and logs the daemons' installs put back, as backup.py left them out.
       "leon/.local",
       "leon/beeperd/bin",
@@ -169,26 +236,15 @@ export function excluded(relative: string, patterns: string[]): boolean {
   return false;
 }
 
-async function isSqlite(file: string): Promise<boolean> {
-  const handle = await open(file, "r").catch(() => null);
-  if (!handle) return false;
-  try {
-    const head = Buffer.alloc(SQLITE_MAGIC.length);
-    const { bytesRead } = await handle.read(head, 0, head.length, 0);
-    return bytesRead === head.length && head.equals(SQLITE_MAGIC);
-  } finally {
-    await handle.close();
-  }
-}
-
 const SQLITE_SIDE = /-(?:wal|shm|journal)$/;
 
 /** Every file below the trees, as paths relative to `home`, split into databases and the rest. */
 export async function collect(
   plan: BackupPlan,
+  workDir = os.tmpdir(),
 ): Promise<{ files: string[]; databases: string[]; sideFiles: string[] }> {
-  const files: string[] = [];
-  const databases: string[] = [];
+  const plain: string[] = [];
+  const links = new Set<string>();
   const sideFiles: string[] = [];
   const visit = async (relative: string): Promise<void> => {
     if (excluded(relative, plan.exclude)) return;
@@ -202,10 +258,18 @@ export async function collect(
     }
     if (!info.isFile() && !info.isSymbolicLink()) return;
     if (info.isFile() && SQLITE_SIDE.test(relative)) sideFiles.push(relative);
-    else if (info.isFile() && (await isSqlite(full))) databases.push(relative);
-    else files.push(relative);
+    else {
+      plain.push(relative);
+      if (info.isSymbolicLink()) links.add(relative);
+    }
   };
   for (const tree of plan.trees) await visit(tree);
+  const databases = await sqliteChild(workDir, {
+    home: plan.home,
+    files: plain.filter((file) => !links.has(file)),
+  });
+  const found = new Set(databases);
+  const files = plain.filter((file) => !found.has(file));
   // A -wal or -journal beside a database is in its snapshot; one with no database beside it is kept.
   const dbs = new Set(databases);
   for (const side of sideFiles) if (!dbs.has(side.replace(SQLITE_SIDE, ""))) files.push(side);
@@ -219,7 +283,13 @@ function run(
 ): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      stdio: ["pipe", options.stdout ? "pipe" : "ignore", "pipe"],
+      stdio: [
+        options.input === undefined ? "ignore" : "pipe",
+        options.stdout ? "pipe" : "ignore",
+        "pipe",
+      ],
+      timeout: STEP_MS,
+      killSignal: "SIGKILL",
     });
     let stderr = "";
     child.stderr!.on("data", (chunk: Buffer) => {
@@ -227,11 +297,20 @@ function run(
     });
     const piped =
       options.stdout && child.stdout ? pipeline(child.stdout, options.stdout) : Promise.resolve();
+    // Heard below, once the process has ended; until then it is no unhandled rejection.
+    piped.catch(() => {});
     child.on("error", reject);
-    child.stdin!.end(options.input ?? "");
-    child.on("close", (code) => {
+    // A process that ended before it read its input is told of by its exit code.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(options.input);
+    child.on("close", (code, signal) => {
       piped.then(
-        () => resolve({ code: code ?? 1, stderr: stderr.trim() }),
+        () =>
+          resolve({
+            // Never taken for GNU tar's 1, "a file changed": what was killed is not whole.
+            code: code ?? 128,
+            stderr: `${signal ? `ended by ${signal}. ` : ""}${stderr.trim()}`,
+          }),
         (err: unknown) => reject(err),
       );
     });
@@ -268,39 +347,11 @@ async function snapshotDatabases(
   work: string,
   target: string,
 ): Promise<string[]> {
-  const { DatabaseSync, backup } = (await import("node:sqlite")) as unknown as {
-    DatabaseSync: new (
-      file: string,
-      options?: { readOnly?: boolean; timeout?: number },
-    ) => { close(): void; prepare(sql: string): { get(): unknown } };
-    backup: (source: unknown, target: string, options?: { rate?: number }) => Promise<number>;
-  };
   const root = path.join(work, "databases");
-  const refused: string[] = [];
-  const taken: string[] = [];
-  for (const relative of databases) {
-    const copy = path.join(root, relative);
-    await mkdir(path.dirname(copy), { recursive: true });
-    let source: { close(): void; prepare(sql: string): { get(): unknown } } | null = null;
-    try {
-      source = new DatabaseSync(path.join(plan.home, relative), {
-        readOnly: true,
-        timeout: LOCK_WAIT_MS,
-      });
-      // A database its owner holds locked (Orca Device's link.lock is one) would keep the backup
-      // waiting for ever: a read that cannot get its lock in time throws instead, and the file goes
-      // in as it lies.
-      source.prepare("SELECT count(*) FROM sqlite_master").get();
-      // All pages in one step, under one read lock. In steps, SQLite starts the copy over whenever
-      // another process writes, and beeperd writes while it syncs, so the copy never ended.
-      await backup(source, copy, { rate: ALL_PAGES });
-      taken.push(relative);
-    } catch {
-      refused.push(relative);
-    } finally {
-      source?.close();
-    }
-  }
+  await mkdir(root, { recursive: true });
+  const refused = await sqliteChild(work, { home: plan.home, files: databases, root });
+  const without = new Set(refused);
+  const taken = databases.filter((file) => !without.has(file));
   // One SQLite would not copy goes in as it lies, and is named in the manifest.
   await tarList(root, taken, target);
   return refused;
@@ -382,7 +433,7 @@ export async function backUp(options: {
     const made: [string, string][] = [];
     const facts: Record<string, Record<string, unknown>> = {};
 
-    const { files, databases } = await collect(plan);
+    const { files, databases, sideFiles } = await collect(plan, workDir);
     const filesTar = path.join(workDir, "files.tar.gz");
     await tarList(plan.home, files, filesTar);
     made.push(["files.tar.gz", filesTar]);
@@ -394,7 +445,9 @@ export async function backUp(options: {
     facts["databases.tar.gz"] = { databases: databases.length, sqliteRefused: refused };
     if (refused.length) {
       const rawTar = path.join(workDir, "databases-raw.tar.gz");
-      await tarList(plan.home, refused, rawTar);
+      // With what SQLite keeps beside each: its latest writes may be there only.
+      const beside = sideFiles.filter((side) => refused.includes(side.replace(SQLITE_SIDE, "")));
+      await tarList(plan.home, [...refused, ...beside], rawTar);
       made.push(["databases-raw.tar.gz", rawTar]);
     }
 
@@ -402,7 +455,7 @@ export async function backUp(options: {
     const hostTar = path.join(workDir, "host.tar.gz");
     const hostFiles: string[] = [];
     for (const entry of hostList) {
-      const found = await collect({ ...plan, trees: [entry], exclude: [] });
+      const found = await collect({ ...plan, trees: [entry], exclude: [] }, workDir);
       hostFiles.push(...found.files, ...found.databases, ...found.sideFiles);
     }
     await tarList(plan.home, hostFiles, hostTar);
@@ -415,6 +468,7 @@ export async function backUp(options: {
       const gzip = createGzip();
       const sink = createWriteStream(dump, { mode: 0o600 });
       const written = pipeline(gzip, sink);
+      written.catch(() => {});
       const dumped = await run(
         "docker",
         ["exec", postgresContainer, "pg_dump", "-U", user, "--no-owner", database],
@@ -610,6 +664,15 @@ export class OutsideMonitor {
           fetch: this.fetcher,
         },
       });
+      const { sqliteRefused } = (manifest.whole as Record<string, { sqliteRefused?: string[] }>)[
+        "databases.tar.gz"
+      ]!;
+      if (sqliteRefused?.length) {
+        this.opts.log(
+          "warn",
+          `outside monitor: SQLite did not copy ${sqliteRefused.join(", ")}; sent as they lay`,
+        );
+      }
       Object.assign(result, {
         ok: true,
         set: manifest.set,
@@ -648,11 +711,18 @@ export class OutsideMonitor {
     this.scheduleBackup();
   }
 
-  private scheduleBackup(): void {
+  private scheduleBackup(failed = 0): void {
     if (this.stopped) return;
-    const wait = Math.max(1_000, nextBackupAt(this.now()) - this.now());
+    const daily = nextBackupAt(this.now()) - this.now();
+    const wait = Math.max(
+      1_000,
+      failed > 0 && failed <= BACKUP_RETRIES ? Math.min(RETRY_BACKUP_MS, daily) : daily,
+    );
     this.backupTimer = setTimeout(() => {
-      void this.backup().finally(() => this.scheduleBackup());
+      void this.backup().then(
+        ({ ok }) => this.scheduleBackup(ok ? 0 : failed + 1),
+        () => this.scheduleBackup(failed + 1),
+      );
     }, wait);
     this.backupTimer.unref();
   }

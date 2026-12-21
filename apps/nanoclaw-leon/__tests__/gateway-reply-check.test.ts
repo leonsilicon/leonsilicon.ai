@@ -560,7 +560,7 @@ const LATER_REPLY = "It has not been sent.";
 const OTHER_TURN = "Slack message in #leon-702 (turn some-other-turn)";
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /** The ID of the turn a run was sent for: the end of the wake reason the gateway made. */
 const turnOf = (run: FakeRun): string => {

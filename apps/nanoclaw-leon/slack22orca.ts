@@ -8,7 +8,7 @@ import { slack22orca } from "@-/ai.leonsilicon.configs.leon-policies";
 import { openAgentThread } from "#agent-threads";
 import { childEnv } from "#child-env";
 import type { LeonPluginConfig } from "#config";
-import { SlackWebClient } from "#slack-client";
+import { passing, SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
@@ -17,6 +17,13 @@ const TARGETS = ["macbook", "mini", "cloud", "desktop"];
 const TASK_LIMIT = 12_000;
 const POLL_SECONDS = 5;
 const READ_LIMIT = 60;
+/** A reply Orca did not take for this long is given up, and its thread is told. */
+const REPLY_GIVE_UP_SECONDS = 86_400;
+/** The answers of `orca agent send` that no later try changes. */
+const REPLY_REFUSED =
+  /^(agent_unknown|agent_invalid_id|agent_provider_id|agent_terminal_handle|agent_terminal_unsupported|agent_server_route_refused|incompatible_runtime|invalid_argument)$/;
+/** After these the message may have been taken: only a replay of the same request can tell. */
+const REPLY_UNSURE = /^(runtime_timeout|runtime_unavailable|operation_unknown)$/;
 
 interface StoredJob {
   id: string;
@@ -107,6 +114,11 @@ export class Slack22OrcaService {
         PRIMARY KEY (job_id, ts)
       );
     `);
+    const columns = this.db.prepare("PRAGMA table_info(inbox)").all() as { name: string }[];
+    if (!columns.some(({ name }) => name === "failures")) {
+      this.db.exec("ALTER TABLE inbox ADD COLUMN failures INTEGER NOT NULL DEFAULT 0");
+      this.db.exec("ALTER TABLE inbox ADD COLUMN request TEXT");
+    }
   }
 
   start(): void {
@@ -117,7 +129,8 @@ export class Slack22OrcaService {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.db.close();
+    // Stopped twice is no error.
+    if (this.db.isOpen) this.db.close();
   }
 
   private async runOrcaCommand<T>(
@@ -130,12 +143,13 @@ export class Slack22OrcaService {
     if (!existsSync(cli)) {
       return { error: `CLI missing at ${cli}` };
     }
-    const finalArgs = [...args, "--json"];
-    if (!isCloud) {
-      const envName =
-        host === "macbook" ? this.config.slack22orcaMacbook : this.config.slack22orcaMini;
-      finalArgs.push("--environment", envName);
-    }
+    // Always named: a command that names no Orca goes to the CLI's default one, a Mac.
+    const envName = isCloud
+      ? this.config.slack22orcaCloud
+      : host === "macbook"
+        ? this.config.slack22orcaMacbook
+        : this.config.slack22orcaMini;
+    const finalArgs = [...args, "--json", "--environment", envName];
     let stdout: string;
     let processError: string | undefined;
     try {
@@ -162,10 +176,14 @@ export class Slack22OrcaService {
       const envelope = JSON.parse(stdout) as {
         ok?: boolean;
         result?: T;
-        error?: { code?: string; data?: { operationId?: string } };
+        error?: {
+          code?: string;
+          data?: { operationId?: string; orchestrationRequestId?: string };
+        };
       } | null;
       if (envelope?.ok === false) {
-        const retry = envelope.error?.data?.operationId;
+        const retry =
+          envelope.error?.data?.operationId ?? envelope.error?.data?.orchestrationRequestId;
         return {
           error: envelope.error?.code || invalidResponse.error,
           ...(typeof retry === "string" && retry ? { retry } : {}),
@@ -186,13 +204,22 @@ export class Slack22OrcaService {
     return invalidResponse;
   }
 
-  private entryKeys(entries: { kind?: string; role?: string; text?: string }[]): string[] {
-    return entries.map((e, i) =>
-      createHash("sha256")
-        .update(`${i}:${e.kind ?? ""}:${e.role ?? ""}:${e.text ?? ""}`)
-        .digest("hex")
-        .slice(0, 16),
-    );
+  /**
+   * What stands for each entry of a transcript page. Its place on the page is no part of it: the
+   * page shows the newest entries, so each moves up as more are written. Pages were kept with it
+   * once (`numbered`), and a job of that time goes on as it was.
+   */
+  private entryKeys(
+    entries: { kind?: string; role?: string; text?: string }[],
+    numbered: boolean,
+  ): string[] {
+    return entries.map((e, i) => {
+      const what = `${e.kind ?? ""}:${e.role ?? ""}:${e.text ?? ""}`;
+      const hash = createHash("sha256")
+        .update(numbered ? `${i}:${what}` : what)
+        .digest("hex");
+      return numbered ? hash.slice(0, 16) : `t${hash.slice(0, 16)}`;
+    });
   }
 
   async handleCommand(params: {
@@ -363,11 +390,14 @@ export class Slack22OrcaService {
     text: string,
   ): boolean {
     if (event.bot_id) return false;
+    // One that is still being started gets the reply once it has.
     const job = this.db
       .prepare(
-        "SELECT id, session, host FROM jobs WHERE channel=? AND thread_ts=? AND session IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        `SELECT id FROM jobs WHERE channel=? AND thread_ts=?
+           AND (session IS NOT NULL OR state IN ('queued', 'launching'))
+         ORDER BY rowid DESC LIMIT 1`,
       )
-      .get(channel, root) as { id?: string; session?: string; host?: string } | undefined;
+      .get(channel, root) as { id?: string } | undefined;
     if (!job?.id) return false;
     this.db
       .prepare("INSERT OR IGNORE INTO inbox(job_id, ts, text, sent, due) VALUES (?, ?, ?, 0, 0)")
@@ -379,139 +409,227 @@ export class Slack22OrcaService {
     if (this.busy) return;
     this.busy = true;
     try {
-      const now = Date.now() / 1000;
-
-      // 1. Advance due jobs
-      const dueJobs = this.db
-        .prepare(
-          "SELECT * FROM jobs WHERE state IN ('queued','launching','reading') AND due <= ? LIMIT 4",
-        )
-        .all(now) as unknown as StoredJob[];
-
-      for (const row of dueJobs) {
-        const jobObj = {
-          id: row.id,
-          state: row.state,
-          due: row.due,
-          repo: row.repo,
-          target: row.target,
-          host: row.host,
-          repo_id: row.repo_id ?? undefined,
-          operation: row.operation,
-          prompt: row.prompt ?? undefined,
-          session: row.session ?? undefined,
-          previous: JSON.parse(row.previous_json) as string[],
-          recovery_attempts: row.recovery_attempts,
-          read_unavailable: Boolean(row.read_unavailable),
-        };
-        await slack22orca.advance(
-          {
-            command: (host, args, timeout) => this.runOrcaCommand(host, args, timeout),
-            save: async (next, messages) => {
-              this.db
-                .prepare(
-                  `UPDATE jobs SET state=?, due=?, host=?, repo_id=?, operation=?, prompt=?,
-                   session=?, previous_json=?, recovery_attempts=?, read_unavailable=? WHERE id=?`,
-                )
-                .run(
-                  next.state,
-                  next.due,
-                  next.host,
-                  next.repo_id ?? null,
-                  next.operation ?? null,
-                  next.prompt ?? null,
-                  next.session ?? null,
-                  JSON.stringify(next.previous ?? []),
-                  next.recovery_attempts ?? 0,
-                  next.read_unavailable ? 1 : 0,
-                  next.id,
-                );
-              for (const msg of messages) {
-                this.db
-                  .prepare("INSERT INTO outbox(job_id, text, sent, due) VALUES (?, ?, 0, 0)")
-                  .run(next.id, msg);
-              }
-            },
-            keys: async (entries) => this.entryKeys(entries),
-            now: () => Date.now() / 1000,
-            log: (msg) => this.log("info", `slack22orca: ${msg}`),
-          },
-          jobObj,
-          ["macbook", "mini", "cloud"],
-          POLL_SECONDS,
-          READ_LIMIT,
-        );
-      }
-
-      // 2. Deliver Slack outbox
-      const outRows = this.db
-        .prepare(
-          `SELECT o.id, o.job_id, o.text, j.channel, j.thread_ts, j.use_orca_bot
-           FROM outbox o JOIN jobs j ON j.id = o.job_id
-           WHERE o.sent = 0 AND o.due <= ? ORDER BY o.id LIMIT 8`,
-        )
-        .all(now) as {
-        id: number;
-        job_id: string;
-        text: string;
-        channel: string;
-        thread_ts: string;
-        use_orca_bot: number;
-      }[];
-
-      for (const out of outRows) {
-        const client = out.use_orca_bot ? this.orcaSlack : this.slack;
-        const res = await client.postMessage({
-          channel: out.channel,
-          thread_ts: out.thread_ts,
-          text: out.text,
-        });
-        if (res.ok) {
-          this.db.prepare("UPDATE outbox SET sent = 1 WHERE id = ?").run(out.id);
-        } else {
-          const delay = slack22orca.slackRetry(res.retryAfter ?? "");
-          this.db
-            .prepare("UPDATE outbox SET due = ? WHERE id = ?")
-            .run(Date.now() / 1000 + delay, out.id);
-        }
-      }
-
-      // 3. Forward Slack follow-up replies to running Orca sessions
-      const inRows = this.db
-        .prepare(
-          `SELECT i.job_id, i.ts, i.text, j.host, j.session
-           FROM inbox i JOIN jobs j ON j.id = i.job_id
-           WHERE i.sent = 0 AND i.due <= ? AND j.session IS NOT NULL LIMIT 4`,
-        )
-        .all(now) as {
-        job_id: string;
-        ts: string;
-        text: string;
-        host: string;
-        session: string;
-      }[];
-
-      for (const item of inRows) {
-        const res = await this.runOrcaCommand(
-          item.host,
-          ["orchestration", "send", `orca_session_id:${item.session}`, "--prompt", item.text],
-          30,
-        );
-        if (res.error === undefined) {
-          this.db
-            .prepare("UPDATE inbox SET sent = 1 WHERE job_id = ? AND ts = ?")
-            .run(item.job_id, item.ts);
-          this.db
-            .prepare("UPDATE jobs SET state = 'reading', due = 0 WHERE id = ?")
-            .run(item.job_id);
-        } else {
-          this.db
-            .prepare("UPDATE inbox SET due = ? WHERE job_id = ? AND ts = ?")
-            .run(Date.now() / 1000 + 20, item.job_id, item.ts);
-        }
-      }
+      await this.advanceJobs();
+      if (this.db.isOpen) await this.postOutbox();
+      if (this.db.isOpen) await this.forwardReplies();
+    } catch (err) {
+      if (this.db.isOpen) this.log("error", `slack22orca: a pass failed (${errorText(err)})`);
     } finally {
       this.busy = false;
     }
   }
+
+  private async advanceJobs(): Promise<void> {
+    const dueJobs = this.db
+      .prepare(
+        "SELECT * FROM jobs WHERE state IN ('queued','launching','reading') AND due <= ? ORDER BY due LIMIT 4",
+      )
+      .all(Date.now() / 1000) as unknown as StoredJob[];
+    for (const row of dueJobs) {
+      try {
+        await this.advanceJob(row);
+      } catch (err) {
+        if (!this.db.isOpen) return;
+        // One job's trouble is not the others'.
+        this.log("warn", `slack22orca: job ${row.id} failed a step (${errorText(err)})`);
+        this.db.prepare("UPDATE jobs SET due = ? WHERE id = ?").run(Date.now() / 1000 + 20, row.id);
+      }
+    }
+  }
+
+  private async advanceJob(row: StoredJob): Promise<void> {
+    const previous = JSON.parse(row.previous_json) as string[];
+    const numbered = previous.length > 0 && !previous[0]!.startsWith("t");
+    await slack22orca.advance(
+      {
+        command: (host, args, timeout) => this.runOrcaCommand(host, args, timeout),
+        save: async (next, messages) => {
+          this.db.exec("BEGIN IMMEDIATE");
+          try {
+            this.db
+              .prepare(
+                `UPDATE jobs SET state=?, due=?, host=?, repo_id=?, operation=?, prompt=?,
+                 session=?, previous_json=?, recovery_attempts=?, read_unavailable=? WHERE id=?`,
+              )
+              .run(
+                next.state,
+                next.due,
+                next.host,
+                next.repo_id ?? null,
+                next.operation ?? null,
+                next.prompt ?? null,
+                next.session ?? null,
+                JSON.stringify(next.previous ?? []),
+                next.recovery_attempts ?? 0,
+                next.read_unavailable ? 1 : 0,
+                next.id,
+              );
+            for (const msg of messages) {
+              this.db
+                .prepare("INSERT INTO outbox(job_id, text, sent, due) VALUES (?, ?, 0, 0)")
+                .run(next.id, msg);
+            }
+            this.db.exec("COMMIT");
+          } catch (err) {
+            this.db.exec("ROLLBACK");
+            throw err;
+          }
+        },
+        keys: async (entries) => this.entryKeys(entries, numbered),
+        now: () => Date.now() / 1000,
+        log: (msg) => this.log("info", `slack22orca: ${msg}`),
+      },
+      {
+        id: row.id,
+        state: row.state,
+        due: row.due,
+        repo: row.repo,
+        target: row.target,
+        host: row.host,
+        repo_id: row.repo_id ?? undefined,
+        operation: row.operation,
+        prompt: row.prompt ?? undefined,
+        session: row.session ?? undefined,
+        previous,
+        recovery_attempts: row.recovery_attempts,
+        read_unavailable: Boolean(row.read_unavailable),
+      },
+      ["macbook", "mini", "cloud"],
+      POLL_SECONDS,
+      READ_LIMIT,
+    );
+  }
+
+  /** Post what Orca said, each job's messages in order: one Slack holds up holds the later ones. */
+  private async postOutbox(): Promise<void> {
+    const rows = this.db
+      .prepare(
+        `SELECT o.id, o.job_id, o.text, j.channel, j.thread_ts, j.use_orca_bot
+         FROM outbox o JOIN jobs j ON j.id = o.job_id
+         WHERE o.sent = 0 AND NOT EXISTS (
+           SELECT 1 FROM outbox e
+           WHERE e.job_id = o.job_id AND e.sent = 0 AND e.id <= o.id AND e.due > ?
+         ) ORDER BY o.id LIMIT 8`,
+      )
+      .all(Date.now() / 1000) as {
+      id: number;
+      job_id: string;
+      text: string;
+      channel: string;
+      thread_ts: string;
+      use_orca_bot: number;
+    }[];
+    const held = new Set<string>();
+    for (const out of rows) {
+      if (held.has(out.job_id)) continue;
+      const client = out.use_orca_bot ? this.orcaSlack : this.slack;
+      const res = await client.postMessage({
+        channel: out.channel,
+        thread_ts: out.thread_ts,
+        text: out.text,
+      });
+      if (!this.db.isOpen) return;
+      if (!res.ok && passing(res)) {
+        held.add(out.job_id);
+        this.db
+          .prepare("UPDATE outbox SET due = ? WHERE id = ?")
+          .run(Date.now() / 1000 + slack22orca.slackRetry(res.retryAfter ?? ""), out.id);
+        continue;
+      }
+      if (!res.ok) {
+        this.log(
+          "error",
+          `slack22orca: Slack refused a message of job ${out.job_id} (${String(res.error ?? "unknown")}); it is not posted`,
+        );
+      }
+      this.db.prepare("UPDATE outbox SET sent = ? WHERE id = ?").run(res.ok ? 1 : -1, out.id);
+    }
+  }
+
+  /** Pass what is written in a job's thread on to its Orca chat, in order. */
+  private async forwardReplies(): Promise<void> {
+    const rows = this.db
+      .prepare(
+        `SELECT i.job_id, i.ts, i.text, i.failures, i.request, j.host, j.session
+         FROM inbox i JOIN jobs j ON j.id = i.job_id
+         WHERE i.sent = 0 AND i.due <= ? AND (j.session IS NOT NULL OR j.state = 'done')
+           AND NOT EXISTS (
+             SELECT 1 FROM inbox e WHERE e.job_id = i.job_id AND e.sent = 0 AND e.ts < i.ts
+           )
+         ORDER BY i.due, i.ts LIMIT 4`,
+      )
+      .all(Date.now() / 1000) as {
+      job_id: string;
+      ts: string;
+      text: string;
+      failures: number;
+      request: string | null;
+      host: string;
+      session: string | null;
+    }[];
+    for (const item of rows) {
+      const res = item.session
+        ? await this.runOrcaCommand(
+            item.host,
+            [
+              "agent",
+              "send",
+              "--id",
+              `orca_session_id:${item.session}`,
+              `--text=${item.text}`,
+              ...(item.request ? ["--retry-request", item.request] : []),
+            ],
+            30,
+          )
+        : { error: "the task was never started" };
+      if (!this.db.isOpen) return;
+      if (res.error === undefined) {
+        this.db
+          .prepare("UPDATE inbox SET sent = 1 WHERE job_id = ? AND ts = ?")
+          .run(item.job_id, item.ts);
+        this.db.prepare("UPDATE jobs SET state = 'reading', due = 0 WHERE id = ?").run(item.job_id);
+        continue;
+      }
+      // A replay that finds no such request has sent nothing, and the message can go out anew.
+      const request = REPLY_UNSURE.test(res.error)
+        ? (("retry" in res ? res.retry : undefined) ?? item.request)
+        : null;
+      const old = Date.now() / 1000 - Number(item.ts) > REPLY_GIVE_UP_SECONDS;
+      if (!item.session || old || REPLY_REFUSED.test(res.error)) {
+        this.db
+          .prepare("INSERT INTO outbox(job_id, text, sent, due) VALUES (?, ?, 0, 0)")
+          .run(
+            item.job_id,
+            request
+              ? `I can't tell whether the reply above reached Orca on ${item.host} (${res.error}). Check the chat there before you write it again.`
+              : `The reply above was not passed on to Orca on ${item.host || "any host"} (${res.error}).`,
+          );
+        this.db
+          .prepare("UPDATE inbox SET sent = -1 WHERE job_id = ? AND ts = ?")
+          .run(item.job_id, item.ts);
+        this.log("warn", `slack22orca: gave up on a reply for job ${item.job_id} (${res.error})`);
+        continue;
+      }
+      this.db
+        .prepare(
+          "UPDATE inbox SET due = ?, failures = failures + 1, request = ? WHERE job_id = ? AND ts = ?",
+        )
+        .run(
+          Date.now() / 1000 + Math.min(300, 20 * 2 ** Math.min(item.failures, 4)),
+          request,
+          item.job_id,
+          item.ts,
+        );
+      if (!item.failures) {
+        this.log(
+          "warn",
+          `slack22orca: a reply for job ${item.job_id} did not reach Orca, trying again (${res.error})`,
+        );
+      }
+    }
+  }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }

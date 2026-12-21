@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { GmailClient, GmailError } from "@-/ai.leonsilicon.services.gmail2slack";
 import type { ToolRunContext } from "#agent-sessions";
 import type { LeonPluginConfig } from "#config";
@@ -16,7 +19,7 @@ const MAX_SUBJECT_CHARS = 250;
 
 type GmailSendConfig = Pick<
   LeonPluginConfig,
-  "companyId" | "agentId" | "disabledFeatures" | "gmail" | "gmailSend"
+  "companyId" | "agentId" | "dataDir" | "disabledFeatures" | "gmail" | "gmailSend"
 >;
 
 type Kind = "send" | "draft";
@@ -123,6 +126,51 @@ function header(message: { payload?: { headers?: Array<{ name: string; value: st
     message.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
 }
 
+/**
+ * The emails given to Gmail, on disk from just before the request. What was sent, or may have
+ * been when the process ended, is known to the next one, so a repeated call sends nothing twice.
+ */
+class SendRecord {
+  private readonly db: DatabaseSync;
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path.join(dataDir, "gmail-send.db"));
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS sends (
+        key TEXT PRIMARY KEY,
+        until INTEGER NOT NULL,
+        result TEXT
+      );
+    `);
+  }
+
+  /** The send's result, "unsure" when its outcome was never learned, undefined when there is none. */
+  get(key: string, now: number): Result | "unsure" | undefined {
+    this.db.prepare("DELETE FROM sends WHERE until < ?").run(now);
+    const row = this.db.prepare("SELECT result FROM sends WHERE key = ?").get(key) as
+      | { result: string | null }
+      | undefined;
+    if (!row) return undefined;
+    return row.result === null ? "unsure" : (JSON.parse(row.result) as Result);
+  }
+
+  set(key: string, until: number, result: Result | null): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO sends(key, until, result) VALUES (?, ?, ?)")
+      .run(key, until, result && JSON.stringify(result));
+  }
+
+  delete(key: string): void {
+    this.db.prepare("DELETE FROM sends WHERE key = ?").run(key);
+  }
+
+  close(): void {
+    if (this.db.isOpen) this.db.close();
+  }
+}
+
 export class GmailSender {
   readonly #config: GmailSendConfig;
   readonly #reader?: GmailClient;
@@ -130,6 +178,7 @@ export class GmailSender {
   readonly #ownerRequestActive: (runId: string) => boolean;
   readonly #done = new Map<string, { until: number; result: Promise<Result> }>();
   #mailbox: string | undefined;
+  #sends: SendRecord | undefined;
 
   constructor(
     config: GmailSendConfig,
@@ -148,6 +197,16 @@ export class GmailSender {
     return Boolean(this.#writer);
   }
 
+  /** Opened with the first send: when it cannot be, nothing is sent. */
+  get #record(): SendRecord {
+    return (this.#sends ??= new SendRecord(this.#config.dataDir));
+  }
+
+  stop(): void {
+    this.#sends?.close();
+    this.#sends = undefined;
+  }
+
   #authorized(run: ToolRunContext): GmailClient {
     if (
       !this.#config.companyId ||
@@ -155,7 +214,7 @@ export class GmailSender {
       run.companyId !== this.#config.companyId ||
       run.agentId !== this.#config.agentId
     ) {
-      throw new Error("Gmail access is restricted to the configured Paperclip company and agent");
+      throw new Error("Gmail access is restricted to the configured company and agent");
     }
     if (this.#config.disabledFeatures.has("gmail_send"))
       throw new Error("Sending Gmail is turned off (the gmail_send feature is disabled).");
@@ -191,7 +250,7 @@ export class GmailSender {
     return mail;
   }
 
-  async #compose(kind: Kind, writer: GmailClient, mail: Outgoing): Promise<Result> {
+  async #compose(kind: Kind, writer: GmailClient, mail: Outgoing, key: string): Promise<Result> {
     let reply: { messageId: string; references: string } | undefined;
     let threadId: string | undefined;
     let subject = mail.subject;
@@ -228,22 +287,29 @@ export class GmailSender {
       };
     }
     let sent: Awaited<ReturnType<GmailClient["send"]>>;
+    this.#record.set(key, Date.now() + REMEMBER_MS, null);
     try {
       sent = await writer.send(raw, threadId);
     } catch (err) {
       // Gmail refusing it (a bad address, an expired grant) means nothing went out.
-      if (err instanceof GmailError && err.status >= 400 && err.status < 500) throw err;
+      if (err instanceof GmailError && err.status >= 400 && err.status < 500) {
+        this.#record.delete(key);
+        throw err;
+      }
+      this.#record.set(key, Date.now() + UNSURE_MS, null);
       throw new UnsureSendError(
         `This send failed in a way that may still have delivered it (${err instanceof Error ? err.message : String(err)}). Search in:sent with ${TOOL_NAMES.gmailSearch} and tell Leon what you find; don't send it again.`,
       );
     }
-    return {
+    const result = {
       status: "sent",
       from: this.#mailbox,
       message_id: sent.id,
       thread_id: sent.threadId,
       gmail_url: `https://mail.google.com/mail/u/0/?authuser=${account}#sent/${encodeURIComponent(sent.threadId)}`,
     };
+    this.#record.set(key, Date.now() + REMEMBER_MS, result);
+    return result;
   }
 
   async #run(kind: Kind, params: Record<string, unknown>, run: ToolRunContext): Promise<Result> {
@@ -259,7 +325,17 @@ export class GmailSender {
     const key = createHash("sha256")
       .update(JSON.stringify([kind, mail]))
       .digest("hex");
-    const earlier = this.#done.get(key);
+    let earlier = this.#done.get(key);
+    if (!earlier && kind === "send") {
+      // Sent by the process before this one, which a restart of NanoClaw ended.
+      const before = this.#record.get(key, now);
+      if (before === "unsure") {
+        throw new UnsureSendError(
+          `NanoClaw restarted while this email was being sent, so it may have gone out. Search in:sent with ${TOOL_NAMES.gmailSearch} and tell Leon what you find; don't send it again.`,
+        );
+      }
+      if (before) earlier = { until: now + REMEMBER_MS, result: Promise.resolve(before) };
+    }
     let result: Promise<Result>;
     if (earlier) {
       result = earlier.result.then((done) => ({
@@ -268,7 +344,7 @@ export class GmailSender {
         note: `This exact ${kind === "send" ? "email was sent" : "draft was saved"} by an earlier call; nothing new happened. To send it again on purpose, Leon must ask, and the body or subject must differ.`,
       }));
     } else {
-      result = this.#compose(kind, writer, mail);
+      result = this.#compose(kind, writer, mail, key);
       const entry = { until: now + REMEMBER_MS, result };
       this.#done.set(key, entry);
       result.catch((err: unknown) => {

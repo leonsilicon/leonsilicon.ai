@@ -2,7 +2,8 @@
 # Deploys the leon host module and plugin to NanoClaw on the exe.dev VM: builds dist/leon-host.js,
 # copies it to ~/nanoclaw/leon/, copies the plugin's public files into ~/nanoclaw/templates/leon
 # (beside the private persona, skills and tasks only the VM holds), copies the Muse app client into
-# the module's data directory, restamps the agent group from the plugin and restarts NanoClaw.
+# the module's data directory, installs the daily log rotation, restamps the agent group from the
+# plugin and restarts NanoClaw.
 # When the module does not answer its status route after the restart, the previous bundle is put
 # back and NanoClaw restarted again.
 #
@@ -70,7 +71,14 @@ remote 'mkdir -p ~/nanoclaw/leon ~/nanoclaw/templates/leon ~/leon/data'
 scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/dist/leon-host.js" "$vm:nanoclaw/leon/leon-host.next.js"
 scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/plugin/leon/plugin.json" "$here/plugin/leon/mcp.json" \
   "$here/plugin/leon/server.ts" "$vm:nanoclaw/templates/leon/"
-scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/museweb.py" "$here/@assets/muse-routes.json" "$vm:leon/data/"
+scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/museweb.py" "$here/@assets/muse-routes.json" \
+  "$here/@assets/leon-logrotate.conf" "$vm:leon/data/"
+remote 'mkdir -p ~/.config/systemd/user'
+scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/leon-logrotate.service" \
+  "$here/@assets/leon-logrotate.timer" "$vm:.config/systemd/user/"
+# logrotate takes no file others could write.
+remote 'chmod 644 ~/leon/data/leon-logrotate.conf && systemctl --user daemon-reload &&
+  systemctl --user enable --now --quiet leon-logrotate.timer'
 
 remote "$remote_env"'
   if [ -f leon/leon-host.js ]; then cp leon/leon-host.js leon/leon-host.prev.js; fi

@@ -10,6 +10,45 @@ import type { RegisteredTool } from "#tools";
 
 const SERVER = path.join(import.meta.dirname, "..", "plugin", "leon", "server.ts");
 
+function echoTools(calls: string[] = []) {
+  return new Map<string, RegisteredTool>([
+    [
+      "echo",
+      {
+        declaration: {
+          name: "echo",
+          displayName: "Echo",
+          description: "Say it back",
+          parametersSchema: { type: "object" },
+        },
+        handler: async (params) => {
+          calls.push(String(params.text));
+          return { said: params.text };
+        },
+      },
+    ],
+  ]);
+}
+
+function toolServer(port: number, calls: string[] = [], logs: string[] = []) {
+  return new ToolServer({
+    host: "127.0.0.1",
+    port,
+    tools: () => echoTools(calls),
+    runOf: () => "run-1",
+    agentGroupId: "ag-1",
+    log: (_level, message) => logs.push(message),
+  });
+}
+
+/** What the plugin's server reads, with loopback in place of Docker's name for the host. */
+function writeHost(server: ToolServer, dir: string, port: number): void {
+  server.writeHostFile(dir);
+  const file = path.join(dir, "host.json");
+  const { token } = JSON.parse(readFileSync(file, "utf8")) as HostFile;
+  writeFileSync(file, JSON.stringify({ url: `http://127.0.0.1:${port}`, token }));
+}
+
 /** Talk MCP over stdio to the plugin's server, as the agent's runtime does. */
 function mcpClient(env: Record<string, string>) {
   const child = spawn("bun", [SERVER], { env: { ...process.env, ...env }, stdio: "pipe" });
@@ -141,5 +180,72 @@ test("the plugin's MCP server lists the host's tools and calls them with the ses
     client.close();
     await server.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const freePort = () => 19_000 + Math.floor(Math.random() * 5_000);
+
+test("a call made while NanoClaw restarts waits for it, and is made once", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "leon-tools-"));
+  const port = freePort();
+  const calls: string[] = [];
+  const before = toolServer(port, calls);
+  await before.start();
+  writeHost(before, dir, port);
+  const client = mcpClient({ PLUGIN_DATA: dir });
+  let after: ToolServer | undefined;
+  try {
+    await client.request("initialize");
+    await before.stop();
+    const call = client.request("tools/call", { name: "echo", arguments: { text: "late" } });
+    // An agent that starts meanwhile still gets its tools, as they were last written down.
+    const listed = await client.request("tools/list");
+    assert.deepEqual(
+      (listed.result as { tools: { name: string }[] }).tools.map(({ name }) => name),
+      ["echo"],
+    );
+    assert.deepEqual(calls, []);
+    after = toolServer(port, calls);
+    await after.start();
+    writeHost(after, dir, port);
+    assert.equal(((await call).result as { isError: boolean }).isError, false);
+    assert.deepEqual(calls, ["late"]);
+  } finally {
+    client.close();
+    await after?.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a call to a NanoClaw that does not come back says that nothing was done", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "leon-tools-"));
+  const client = mcpClient({ PLUGIN_DATA: dir, LEON_HOST_WAIT_MS: "600" });
+  try {
+    const answer = await client.request("tools/call", { name: "echo", arguments: {} });
+    assert.match((answer.error as { message: string }).message, /away.*Nothing was done/);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the tool server takes its port once the process that held it is gone", async () => {
+  const port = freePort();
+  const holder = toolServer(port);
+  await holder.start();
+  const logs: string[] = [];
+  const server = toolServer(port, [], logs);
+  try {
+    await server.start();
+    assert.equal(server.listening, false);
+    assert.match(logs[0]!, /cannot listen on/);
+    await holder.stop();
+    for (let n = 0; n < 1_000 && !server.listening; n++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(server.listening, true);
+  } finally {
+    await holder.stop();
+    await server.stop();
   }
 });

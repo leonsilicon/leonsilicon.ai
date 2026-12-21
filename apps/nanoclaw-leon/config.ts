@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { GmailCredentials } from "@-/ai.leonsilicon.services.gmail2slack";
+import type { AgentFiles } from "#agent-files";
 import {
   DEFAULT_AUTOLINEAR_URL,
   DEFAULT_BEEPER_BIN,
@@ -27,6 +28,10 @@ export interface LeonPluginConfig {
   companyId: string;
   agentId: string;
   dataDir: string;
+  /** Where files for the agent go, set by the host module. Without it both share one disk (tests). */
+  agentFiles?: AgentFiles;
+  /** The most characters of a prompt sent to the agent. A longer one goes into a file, with the message itself still sent. */
+  promptBudgetChars: number;
   disabledFeatures: Set<string>;
   slackSocketModeEnabled: boolean;
   slackBotToken: string;
@@ -62,11 +67,15 @@ export interface LeonPluginConfig {
   slack22orcaDeviceProfile: string;
   slack22orcaMacbook: string;
   slack22orcaMini: string;
+  /** The Orca server on this machine, by the name its CLI has it saved under. */
+  slack22orcaCloud: string;
   slack22orcaRepo: string;
   grokBoxToken: string;
   grokBoxHost: string;
   grokBoxPort: number;
   grokBoxLocalPort: number;
+  /** The host's address an agent in a container reaches the forwarder by. Loopback without it. */
+  grokBoxAgentHost?: string;
   grokBoxTailscaleBin: string;
   grokBoxTailscaleSocket: string;
   grokBoxWakeToken: string;
@@ -238,6 +247,8 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
     companyId: pick("companyId", "LEON_COMPANY_ID") || "nanoclaw",
     agentId: pick("agentId", "LEON_AGENT_GROUP_ID", "LEON_PAPERCLIP_AGENT_ID"),
     dataDir,
+    // NanoClaw passes a message on whole; Codex takes a turn of up to a million characters.
+    promptBudgetChars: asNumber(pick("promptBudgetChars", "LEON_PROMPT_BUDGET_CHARS"), 150_000),
     disabledFeatures: parseDisabledFeatures(disabledRaw),
     slackSocketModeEnabled: asBool(socketRaw, false),
     slackBotToken: await secret("slackBotToken", "SLACK_BOT_TOKEN"),
@@ -290,6 +301,7 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
       pick("slack22orcaDeviceProfile", "SLACK22ORCA_DEVICE_PROFILE") || DEFAULT_ORCA_DEVICE_PROFILE,
     slack22orcaMacbook: pick("slack22orcaMacbook", "SLACK22ORCA_MACBOOK") || "MacBook",
     slack22orcaMini: pick("slack22orcaMini", "SLACK22ORCA_MINI") || "Mac mini",
+    slack22orcaCloud: pick("slack22orcaCloud", "SLACK22ORCA_CLOUD") || "Paperclip",
     slack22orcaRepo: pick("slack22orcaRepo", "SLACK22ORCA_REPO") || "leonsilicon.ai",
     grokBoxToken: await secret("grokBoxToken", "GROK_BOX_BROWSER_TOKEN"),
     grokBoxHost: pick("grokBoxHost", "GROK_BOX_BROWSER_HOST") || "grok-box",

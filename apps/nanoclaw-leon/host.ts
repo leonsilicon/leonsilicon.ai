@@ -1,21 +1,24 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import type { AgentSessionEvent, PluginContext } from "#agent-sessions";
 import { BeeperAndGrokTools } from "#beeper-tools";
 import { loadConfig, type LeonPluginConfig } from "#config";
-import { PLUGIN_VERSION } from "#constants";
+import { AgentFiles, DOWNLOAD_KINDS } from "#agent-files";
+import { PLUGIN_VERSION, TOOL_NAMES } from "#constants";
 import { DropboxTaskMemoryService } from "#dropbox-task-memory";
 import { GmailSender } from "#gmail-send";
 import { GmailTools } from "#gmail-tools";
 import { GrokBoxBrowserService } from "#grok-box-browser";
 import { MuseService } from "#muse";
-import { HOST_API_VERSION, type NanoclawHostApi } from "#nanoclaw-host-api";
+import { ADDED_MEMBERS, HOST_API_VERSION, type NanoclawHostApi } from "#nanoclaw-host-api";
 import { OutsideMonitor } from "#outside-monitor";
 import { ProviderFailover } from "#provider-failover";
-import { LEON_CHANNEL, NanoclawRuns, type DeliveredReply } from "#nanoclaw-runs";
+import { LEON_CHANNEL, NanoclawRuns, type DeliveredFiles } from "#nanoclaw-runs";
 import { OrcaToolsService } from "#orca-tools";
-import type { SlackApiResponse } from "#slack-client";
+import { threadTsOf } from "#reply-outbox";
+import { SlackFileShareUnconfirmedError, type SlackApiResponse } from "#slack-client";
 import { SlackGateway } from "#slack-gateway";
+import { SLACK_IMAGES_DIR } from "#slack-images";
 import { OwnThreadReplyService } from "#slack-own-thread-reply";
 import { Slack22OrcaService } from "#slack22orca";
 import { ToolServer } from "#tool-server";
@@ -34,9 +37,71 @@ export interface LeonHost {
   stop(): Promise<void>;
 }
 
-/** A Slack thread key of the gateway ("top" for a channel's top level) as a `thread_ts`. */
-function threadTsOf(threadId: string | null): string | undefined {
-  return threadId && /^\d+\.\d+$/.test(threadId) ? threadId : undefined;
+/** Docker's bridge: this host, as the agent's container reaches it. */
+const TOOLS_HOST = process.env.LEON_TOOLS_HOST || "172.17.0.1";
+
+/** Tools that show Leon something in Slack, or take his task to someone who does. */
+const ANSWERING_TOOLS = new Set<string>([
+  TOOL_NAMES.slackTaskProgress,
+  TOOL_NAMES.slackReplyOwnThread,
+  TOOL_NAMES.gmailAttachToSlack,
+  TOOL_NAMES.museHandoff,
+  TOOL_NAMES.museReply,
+  TOOL_NAMES.slack22orcaDelegate,
+  TOOL_NAMES.grokBotSend,
+  TOOL_NAMES.beeperSendMessage,
+  TOOL_NAMES.beeperSendFile,
+]);
+
+/** How long the files of one message are tried. NanoClaw gives a delivery a minute. */
+const FILE_TRIES_MS = 40_000;
+/** The feed channel is looked for again after this long while Slack does not give it. */
+const FEED_RETRY_MS = 5 * 60_000;
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Slack's attachments were kept in the module's own data, which the agent cannot open. They move
+ * to the agent's folder once, so that what earlier turns were sent can be opened after all.
+ */
+async function moveAttachments(dataDir: string, filesDir: string): Promise<void> {
+  const from = path.join(dataDir, SLACK_IMAGES_DIR);
+  const to = path.join(filesDir, SLACK_IMAGES_DIR);
+  if (!(await stat(from).catch(() => null)) || (await stat(to).catch(() => null))) return;
+  await mkdir(filesDir, { recursive: true, mode: 0o700 });
+  await rename(from, to);
+}
+
+/** Share files in a conversation, trying again while Slack is away. Those it did not take. */
+export async function shareFiles(
+  slack: Pick<SlackGateway["slack"], "uploadThreadFile">,
+  { platformId, threadId, files }: DeliveredFiles,
+  opts: { triesMs?: number; pauseMs?: number } = {},
+): Promise<{ filename: string; reason: string }[]> {
+  const end = Date.now() + (opts.triesMs ?? FILE_TRIES_MS);
+  const missed: { filename: string; reason: string }[] = [];
+  for (const file of files) {
+    for (let pause = opts.pauseMs ?? 1_000; ; pause *= 2) {
+      try {
+        await slack.uploadThreadFile(platformId, threadTsOf(threadId) ?? "", {
+          filename: file.filename,
+          bytes: Buffer.from(file.data),
+        });
+        break;
+      } catch (err) {
+        // Slack may have shared it: a second try could show it twice.
+        const unsure = err instanceof SlackFileShareUnconfirmedError;
+        if (unsure || file.data.length === 0 || Date.now() + pause > end) {
+          missed.push({ filename: file.filename, reason: errorText(err) });
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, pause));
+      }
+    }
+  }
+  return missed;
 }
 
 /**
@@ -140,6 +205,12 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
       `leon: built for host API v${String(HOST_API_VERSION)}, NanoClaw gives v${String(host.version)}`,
     );
   }
+  const missing = ADDED_MEMBERS.filter((member) => host[member] === undefined);
+  if (missing.length > 0) {
+    throw new Error(
+      `leon: NanoClaw's src/modules/leon is older than this bundle (no ${missing.join(", ")}): update the fork there first`,
+    );
+  }
   const config = await loadConfig();
   const log = (level: "info" | "warn" | "error", message: string) => host.log(level, message);
 
@@ -147,33 +218,13 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   const group = await host.findAgentGroup(groupRef);
   if (!group) throw new Error(`leon: no NanoClaw agent group ${groupRef}`);
   config.agentId = group.id;
+  config.agentFiles = new AgentFiles(host.groupDir(group.id));
+  config.grokBoxAgentHost = TOOLS_HOST;
+  await moveAttachments(config.dataDir, config.agentFiles.dir).catch((err: unknown) =>
+    log("warn", `leon: earlier Slack attachments stay out of the agent's reach: ${errorText(err)}`),
+  );
 
   let gatewayRef: SlackGateway | null = null;
-  const postStray = async (reply: DeliveredReply) => {
-    // A reply that belongs to no run of the gateway: a scheduled task's, or one the agent wrote
-    // after its run ended. It goes to the conversation it was written in.
-    const slack = gatewayRef?.slack;
-    if (!slack || !reply.text) return;
-    const res = await slack.postMessage({
-      channel: reply.platformId,
-      text: reply.text,
-      thread_ts: threadTsOf(reply.threadId),
-    });
-    if (!res.ok) log("warn", `leon: posting a reply outside a run failed: ${String(res.error)}`);
-  };
-  const shareFiles = async (reply: DeliveredReply) => {
-    const slack = gatewayRef?.slack;
-    if (!slack) return;
-    for (const file of reply.files) {
-      await slack
-        .uploadThreadFile(reply.platformId, threadTsOf(reply.threadId) ?? "", {
-          filename: file.filename,
-          bytes: Buffer.from(file.data),
-        })
-        .catch((err) => log("warn", `leon: sharing ${file.filename} failed: ${String(err)}`));
-    }
-  };
-
   // Assigned once the run layer exists; a run cannot fail before then.
   let failover: ProviderFailover | null = null;
   const runs = new NanoclawRuns({
@@ -181,8 +232,17 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     agentGroupId: group.id,
     dataDir: config.dataDir,
     log,
-    onStrayReply: postStray,
-    onFiles: shareFiles,
+    slack: () => (config.slackBotToken ? (gatewayRef?.slack ?? null) : null),
+    ownerUserId: config.slackOwnerUserId,
+    onFiles: async (files) => {
+      const slack = gatewayRef?.slack;
+      if (!slack) throw new Error("Slack is not connected yet");
+      const missed = await shareFiles(slack, files);
+      for (const { filename, reason } of missed) {
+        log("warn", `leon: sharing ${filename} failed: ${reason}`);
+      }
+      return missed;
+    },
     onFailed: (run) => void failover?.runFailed(run),
     explainFailure: async (failed) => {
       // The archive is written as the turn ends; give it a moment.
@@ -212,6 +272,8 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     ctx,
     config,
     api: runs,
+    // A run that failed is not tried again by anyone but the gateway.
+    timing: { retryAppearsWithinMs: 0 },
     hooks: {
       onMuseThreadReply: (event, team, channel, root, ts, actor, text) =>
         museRef?.receiveSlackReply(event, team, channel, root, ts, actor, text) ?? false,
@@ -229,7 +291,9 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   });
   gatewayRef = gateway;
 
-  const getActiveTurn = (runId?: string) => gateway.getActiveSlackTurn(runId);
+  // Of the run that calls, and no other: a scheduled task has no Slack conversation, and must not
+  // act in the one that happened to be last.
+  const getActiveTurn = (runId?: string) => gateway.getActiveSlackTurn(runId, false);
   const muse = new MuseService({ config, slack: gateway.slack, getActiveTurn, log });
   museRef = muse;
   const slack22orca = new Slack22OrcaService({ config, slack: gateway.slack, getActiveTurn, log });
@@ -255,30 +319,66 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   const tools = buildTools(services);
 
   const toolServer = new ToolServer({
-    host: process.env.LEON_TOOLS_HOST || "172.17.0.1",
+    host: TOOLS_HOST,
     port: Number(process.env.LEON_TOOLS_PORT || 7911),
     tools: () => tools,
     runOf: (sessionId) => runs.currentRun(sessionId),
+    onCalled: (tool, runId) => {
+      if (ANSWERING_TOOLS.has(tool)) runs.noteActed(runId);
+    },
     agentGroupId: group.id,
     log,
   });
   await toolServer.start();
   toolServer.writeHostFile(path.join(host.groupDir(group.id), "plugin-data", PLUGIN_NAME));
 
+  let stopped = false;
+  let feedTimer: ReturnType<typeof setTimeout> | undefined;
+  const pruneDownloads = () =>
+    void config.agentFiles
+      ?.prune(DOWNLOAD_KINDS)
+      .catch((err: unknown) => log("warn", `leon: pruning downloads failed: ${errorText(err)}`));
+  const pruneTimer = setInterval(pruneDownloads, 24 * 60 * 60_000);
+  pruneTimer.unref();
+  pruneDownloads();
+  const findFeedChannel = async (): Promise<void> => {
+    try {
+      await ensureFeedChannel({
+        slack: gateway.slack,
+        host,
+        agentGroupId: group.id,
+        name: config.feedChannel,
+        ownerUserId: config.slackOwnerUserId,
+      });
+    } catch (err) {
+      log("error", `leon: the #${config.feedChannel} destination: ${errorText(err)}`);
+      if (stopped) return;
+      feedTimer = setTimeout(() => void findFeedChannel(), FEED_RETRY_MS);
+      feedTimer.unref();
+    }
+  };
+
+  // Replies to runs of the last process can come at once. Messages to the agent wait until
+  // NanoClaw has taken up the containers that still run, which it does after this returns.
   runs.start();
-  gateway.start();
-  if (config.slackBotToken) {
-    await ensureFeedChannel({
-      slack: gateway.slack,
-      host,
-      agentGroupId: group.id,
-      name: config.feedChannel,
-      ownerUserId: config.slackOwnerUserId,
-    }).catch((err) => log("error", `leon: the #${config.feedChannel} destination: ${String(err)}`));
-  }
-  if (!config.disabledFeatures.has("paperclip22muse")) muse.start();
-  if (!config.disabledFeatures.has("slack22orca")) slack22orca.start();
-  if (!config.disabledFeatures.has("grok_box_browser")) services.grokBox.start();
+  const begin = () => {
+    if (stopped) return;
+    const start = (name: string, part: () => void) => {
+      try {
+        part();
+      } catch (err) {
+        log("error", `leon: ${name} did not start: ${errorText(err)}`);
+      }
+    };
+    start("the Slack gateway", () => gateway.start());
+    if (config.slackBotToken) void findFeedChannel();
+    if (!config.disabledFeatures.has("paperclip22muse")) start("Muse", () => muse.start());
+    if (!config.disabledFeatures.has("slack22orca")) start("Orca", () => slack22orca.start());
+    if (!config.disabledFeatures.has("grok_box_browser")) {
+      start("the Grok box browser", () => services.grokBox.start());
+    }
+    failover?.start();
+  };
 
   // The provider switch: off until a backup provider is named (LEON_FAILOVER=claude).
   if (config.failoverProvider) {
@@ -288,7 +388,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
       timeZone: config.timeZone,
       dataDir: config.dataDir,
       log,
-      setProvider: (id, provider) => host.setProvider(id, provider),
+      setProvider: (id, provider, model) => host.setProvider(id, provider, model),
       getProvider: (id) => host.getProvider(id),
       busy: () => runs.liveCount() > 0,
       notify: async (text) => {
@@ -297,7 +397,6 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
         await slack.postMessage({ channel: config.slackOwnerUserId, text });
       },
     });
-    failover.start();
   }
 
   // What the Paperclip watchdog did for the outside monitor: off until the token is set at cutover.
@@ -307,7 +406,11 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
         token: config.monitorToken,
         dataDir: config.dataDir,
         log,
-        problems: () => (gateway.status().healthy ? [] : ["slack-gateway"]),
+        problems: () => [
+          ...(gateway.status().healthy ? [] : ["slack-gateway"]),
+          // Without it the agent has none of its Slack, Gmail, Beeper, Muse and Orca tools.
+          ...(toolServer.listening ? [] : ["leon-tools"]),
+        ],
       })
     : null;
   monitor?.start();
@@ -318,6 +421,9 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     agentGroup: group.folder,
     provider: await host.getProvider(group.id).catch(() => null),
     gateway: gateway.status(),
+    toolServerListening: toolServer.listening,
+    liveRuns: runs.liveCount(),
+    postsWaiting: runs.waitingPosts(),
     dropboxConfigured: services.dropbox.available(),
     gmailConfigured: services.gmail.available(),
     gmailSendConfigured: services.gmailSend.available(),
@@ -330,8 +436,9 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
 
   // NanoClaw routes /webhook/<one segment>.
   host.registerWebhook("leon-status", async (_req, res) => {
+    const body = JSON.stringify(await status());
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(await status()));
+    res.end(body);
   });
 
   // Sends a backup set now (POST), answering how it went.
@@ -353,35 +460,50 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
       res.writeHead(code, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
-    if (req.method !== "POST") return answer(405, { error: "POST a JSON {prompt}" });
+    if (req.method !== "POST") {
+      return answer(405, { error: "POST a JSON {prompt, conversation?}" });
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     let prompt = "";
+    // The same name again is the next message of one conversation.
+    let conversation = "";
     try {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { prompt?: unknown };
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        prompt?: unknown;
+        conversation?: unknown;
+      };
       if (typeof body.prompt === "string") prompt = body.prompt;
+      if (typeof body.conversation === "string") conversation = body.conversation;
     } catch {
       return answer(400, { error: "body is not JSON" });
     }
     if (!prompt) return answer(400, { error: "no prompt" });
-    const turn = `smoke-${Date.now()}`;
+    const turn = conversation.replace(/[^\w-]/g, "") || `smoke-${Date.now()}`;
     const { sessionId } = await runs.sessions.create(group.id, config.companyId, {
       taskKey: `leon:smoke:${turn}`,
       reason: `Slack conversation leon-smoke/${turn}`,
     });
-    const ended = new Promise<AgentSessionEvent>((resolve) => {
-      void runs.sessions.sendMessage(sessionId, config.companyId, {
-        prompt,
-        reason: `smoke test ${turn}`,
-        onEvent: (event) => {
-          if (event.eventType === "done" || event.eventType === "error") resolve(event);
-        },
-      });
+    const ended = new Promise<AgentSessionEvent>((resolve, reject) => {
+      runs.sessions
+        .sendMessage(sessionId, config.companyId, {
+          prompt,
+          reason: `smoke test ${turn}`,
+          onEvent: (event) => {
+            if (event.eventType === "done" || event.eventType === "error") resolve(event);
+          },
+        })
+        .catch(reject);
     });
-    const event = await Promise.race([
-      ended,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10 * 60_000).unref()),
-    ]);
+    let event: AgentSessionEvent | null;
+    try {
+      event = await Promise.race([
+        ended,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 10 * 60_000).unref()),
+      ]);
+    } catch (err) {
+      return answer(502, { sessionId, error: errorText(err) });
+    }
     if (!event) return answer(504, { sessionId, error: "no end within 10 minutes" });
     answer(200, { sessionId, run: await runs.getRun(event.runId), event });
   });
@@ -391,6 +513,11 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     `leon v${PLUGIN_VERSION} started for agent group ${group.folder} (dataDir=${config.dataDir})`,
   );
 
+  void host.ready.then(begin, (err: unknown) => {
+    log("error", `leon: NanoClaw did not say it is ready: ${errorText(err)}`);
+    begin();
+  });
+
   return {
     channel: runs.adapter,
     config,
@@ -398,14 +525,28 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     runs,
     status,
     async stop() {
-      monitor?.stop();
-      failover?.stop();
-      services.grokBox.stop();
-      slack22orca.stop();
-      await gateway.stop();
-      muse.stop();
-      await toolServer.stop();
-      runs.stop();
+      stopped = true;
+      clearTimeout(feedTimer);
+      clearInterval(pruneTimer);
+      // One part that fails to stop keeps none of the others from it.
+      const parts: [string, () => unknown][] = [
+        ["the outside monitor", () => monitor?.stop()],
+        ["the provider switch", () => failover?.stop()],
+        ["the Grok box browser", () => services.grokBox.stop()],
+        ["Gmail sending", () => services.gmailSend.stop()],
+        ["Orca", () => slack22orca.stop()],
+        ["the Slack gateway", () => gateway.stop()],
+        ["Muse", () => muse.stop()],
+        ["the tool server", () => toolServer.stop()],
+        ["the run layer", () => runs.stop()],
+      ];
+      for (const [name, stop] of parts) {
+        try {
+          await stop();
+        } catch (err) {
+          log("error", `leon: stopping ${name} failed: ${errorText(err)}`);
+        }
+      }
     },
   };
 }

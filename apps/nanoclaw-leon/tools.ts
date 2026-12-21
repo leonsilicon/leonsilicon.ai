@@ -149,7 +149,7 @@ export function buildTools(rt: ToolServices): Map<string, RegisteredTool> {
     rt.muse.approve({
       approval_id: String(p.approval_id ?? ""),
       decision: String(p.decision ?? ""),
-      leon_confirmed: Boolean(p.leon_confirmed),
+      leon_confirmed: p.leon_confirmed === true,
     }),
   );
   reg(TOOL_NAMES.museAppMethods, "Search Muse app methods", async (p) =>
@@ -162,7 +162,7 @@ export function buildTools(rt: ToolServices): Map<string, RegisteredTool> {
         typeof p.params === "object" && p.params !== null
           ? (p.params as Record<string, unknown>)
           : undefined,
-      leon_confirmed: Boolean(p.leon_confirmed),
+      leon_confirmed: p.leon_confirmed === true,
     }),
   );
   reg(TOOL_NAMES.museFile, "Download Muse file", (p) => rt.muse.downloadFile(String(p.path ?? "")));

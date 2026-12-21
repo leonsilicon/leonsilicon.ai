@@ -16,6 +16,8 @@ export function config(
     companyId: "company-1",
     agentId: "agent-1",
     dataDir,
+    // Small, so the tests of long prompts stay small.
+    promptBudgetChars: 11_000,
     disabledFeatures: new Set([
       "agent_threads",
       "autolinear",
@@ -53,6 +55,7 @@ export function config(
     slack22orcaDeviceProfile: dataDir,
     slack22orcaMacbook: "MacBook",
     slack22orcaMini: "Mac mini",
+    slack22orcaCloud: "Paperclip",
     slack22orcaRepo: "leonsilicon.ai",
     grokBoxToken: "",
     grokBoxHost: "grok-box",

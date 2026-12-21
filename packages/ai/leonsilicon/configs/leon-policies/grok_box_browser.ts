@@ -34,12 +34,18 @@ export function shouldRetire(stateType: string) {
   return stateType === "completed" || stateType === "canceled";
 }
 
-/** Session metadata for a task's browser: its DevTools URL through the loopback forwarder. */
-export function sessionInfo(task: string, localPort: number, ws: string, seeded: number) {
+/** Session metadata for a task's browser: its DevTools URL through the plugin's forwarder. */
+export function sessionInfo(
+  task: string,
+  localPort: number,
+  ws: string,
+  seeded: number,
+  host = "127.0.0.1",
+) {
   return {
     session_name: `grok-box-${task}`,
     bb_session_id: task,
-    cdp_url: `ws://127.0.0.1:${localPort}${ws}`,
+    cdp_url: `ws://${host}:${localPort}${ws}`,
     features: { grok_box: true, task, seeded_cookies: seeded },
   };
 }

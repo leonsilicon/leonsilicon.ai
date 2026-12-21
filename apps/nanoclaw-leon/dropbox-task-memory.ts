@@ -29,6 +29,11 @@ export class DropboxTaskMemoryService {
     return Boolean(this.config.dropboxRefreshToken && this.config.dropboxAppKey);
   }
 
+  /** A token Dropbox no longer takes is not used again, whatever its hour of validity says. */
+  private refused(status: number): void {
+    if (status === 401) this.accessToken = "";
+  }
+
   private async getToken(): Promise<string> {
     if (this.accessToken && Date.now() < this.accessTokenExpiresAt - 60_000) {
       return this.accessToken;
@@ -81,6 +86,7 @@ export class DropboxTaskMemoryService {
             return { error: err.error_summary ?? "Dropbox download conflict", status: 409 };
           }
           if (!res.ok) {
+            this.refused(res.status);
             return { error: `Dropbox download failed (${res.status})`, status: res.status };
           }
           const rawMeta = res.headers.get("dropbox-api-result") ?? "{}";
@@ -116,6 +122,7 @@ export class DropboxTaskMemoryService {
           });
           const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
           if (!res.ok) {
+            this.refused(res.status);
             return {
               error: String(data.error_summary ?? `Dropbox upload failed (${res.status})`),
               summary: typeof data.error_summary === "string" ? data.error_summary : undefined,
@@ -145,6 +152,7 @@ export class DropboxTaskMemoryService {
             return {};
           }
           if (!res.ok) {
+            this.refused(res.status);
             return {
               error: String(data.error_summary ?? `Dropbox metadata failed (${res.status})`),
               status: res.status,
@@ -178,6 +186,7 @@ export class DropboxTaskMemoryService {
             error_summary?: string;
           };
           if (!res.ok) {
+            this.refused(res.status);
             return {
               error: data.error_summary ?? `Dropbox list failed (${res.status})`,
               summary: data.error_summary,
@@ -211,6 +220,7 @@ export class DropboxTaskMemoryService {
             error_summary?: string;
           };
           if (!res.ok) {
+            this.refused(res.status);
             return {
               error: data.error_summary ?? `Dropbox move failed (${res.status})`,
               status: res.status,

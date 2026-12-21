@@ -5,6 +5,7 @@
   "description": "Leon's NanoClaw host module and agent plugin: the Slack gateway and its policies, Muse, Gmail, Dropbox, Grok box, Beeper and Orca tools, carried over from the Paperclip plugin.",
   "type": "module",
   "imports": {
+    "#agent-files": "./agent-files.ts",
     "#agent-sessions": "./agent-sessions.ts",
     "#agent-threads": "./agent-threads.ts",
     "#beeper-remote": "./beeper-remote.ts",
@@ -26,6 +27,7 @@
     "#provider-failover": "./provider-failover.ts",
     "#orca-tools": "./orca-tools.ts",
     "#paperclip-api": "./paperclip-api.ts",
+    "#reply-outbox": "./reply-outbox.ts",
     "#runs-api": "./runs-api.ts",
     "#slack-catch-up": "./slack-catch-up.ts",
     "#slack-client": "./slack-client.ts",

@@ -8,6 +8,7 @@ import {
   type AgentLabel,
   type CodexRelay,
 } from "#agent-threads";
+import type { AgentFiles } from "#agent-files";
 import { childEnv } from "#child-env";
 import { RemoteBeeperTools } from "#beeper-remote";
 import type { LeonPluginConfig } from "#config";
@@ -15,6 +16,17 @@ import type { SlackWebClient } from "#slack-client";
 import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
+
+/** beeperd's answer to a download, with the file where the agent can open it. */
+export async function handDownload(agentFiles: AgentFiles, result: unknown): Promise<unknown> {
+  const saved = (result as { path?: unknown } | null)?.path;
+  if (typeof saved !== "string") return result;
+  return {
+    ...(result as Record<string, unknown>),
+    path: await agentFiles.give(saved, "beeper"),
+    note: "Open it with your file or vision tools at this path. It is removed after two weeks.",
+  };
+}
 
 export class BeeperAndGrokTools {
   private readonly config: LeonPluginConfig;
@@ -146,6 +158,14 @@ export class BeeperAndGrokTools {
   ): Promise<unknown> {
     if (this.remote) return this.remote.call("inbox", toolName, params, runId);
     let effectiveParams = params;
+    const { agentFiles } = this.config;
+    if (agentFiles && toolName === "send_file") {
+      try {
+        effectiveParams = { ...params, path: await agentFiles.toHost(String(params.path ?? "")) };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
     const isCodexHandoff =
       toolName === "send_message" &&
       Boolean(params.room_id) &&
@@ -158,6 +178,9 @@ export class BeeperAndGrokTools {
     }
 
     const result = await this.runBeeper(["tool", toolName, JSON.stringify(effectiveParams)]);
+    if (agentFiles && toolName === "download_attachment") {
+      return handDownload(agentFiles, result);
+    }
 
     if (isCodexHandoff && this.codexRelay && typeof effectiveParams.room_id === "string") {
       const channel = String(effectiveParams.slack_channel ?? "");

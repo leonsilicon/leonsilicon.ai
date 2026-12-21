@@ -113,17 +113,17 @@ export function safeFileName(name: string): string {
     : replaced.replace(/^[._]+/, "").replace(/[._]+$/, "");
   if (!cleaned) return "attachment";
   const extension = /\.[\p{L}\p{N}]{1,10}$/u.exec(cleaned)?.[0] ?? "";
-  // By code point, so no character is cut in two.
-  const stem = Array.from(cleaned.slice(0, cleaned.length - extension.length));
-  const fits = (): boolean => {
-    const whole = `${stem.join("")}${extension}`;
-    return (
-      stem.length + extension.length <= FILE_NAME_LENGTH &&
-      Buffer.byteLength(whole) <= FILE_NAME_BYTES
-    );
-  };
-  while (stem.length > 1 && !fits()) stem.pop();
-  return `${stem.join("")}${extension}`.replace(/^[._]+/, "") || "attachment";
+  // By code point, so no character is cut in two, and one of them at least.
+  let stem = "";
+  let length = extension.length;
+  let bytes = Buffer.byteLength(extension);
+  for (const character of cleaned.slice(0, cleaned.length - extension.length)) {
+    length += 1;
+    bytes += Buffer.byteLength(character);
+    if (stem && (length > FILE_NAME_LENGTH || bytes > FILE_NAME_BYTES)) break;
+    stem += character;
+  }
+  return `${stem}${extension}`.replace(/^[._]+/, "") || "attachment";
 }
 
 /** Whether a file of the store holds the very bytes of one of the others. Never throws. */
@@ -171,11 +171,21 @@ export class SlackImages {
   private readonly keptMs: number;
   private readonly maxBytes: number;
   private forgetting: Promise<void> | null = null;
+  private readonly makeRoot: (root: string) => Promise<unknown>;
 
-  constructor(dataDir: string, opts: { keptMs?: number; maxBytes?: number } = {}) {
+  constructor(
+    dataDir: string,
+    opts: {
+      keptMs?: number;
+      maxBytes?: number;
+      /** Makes the store's own directory, where others can write beside it. */
+      makeRoot?: (root: string) => Promise<unknown>;
+    } = {},
+  ) {
     this.root = path.join(dataDir, SLACK_IMAGES_DIR);
     this.keptMs = opts.keptMs ?? SLACK_IMAGES_KEPT_MS;
     this.maxBytes = opts.maxBytes ?? SLACK_IMAGES_MAX_BYTES;
+    this.makeRoot = opts.makeRoot ?? ((root) => mkdir(root, { recursive: true, mode: 0o700 }));
   }
 
   /** A conversation's directory. Its name says nothing of the channel. */
@@ -231,7 +241,7 @@ export class SlackImages {
     const file = path.join(dir, name);
     for (let attempt = 0; ; attempt++) {
       try {
-        await mkdir(this.root, { recursive: true, mode: 0o700 });
+        await this.makeRoot(this.root);
         // Each directory is made by itself and looked at before anything goes into it, so
         // nothing is made or written through a link that leads out of the store.
         for (const part of [conversation, dir]) {
@@ -406,6 +416,7 @@ export class SlackImages {
     try {
       const before = Date.now() - this.keptMs;
       const files: KeptFile[] = [];
+      if (!(await ownDirectory(path.dirname(this.root)))) return;
       // One that cannot be removed is left for the next time, and the rest still go.
       const remove = (file: string): Promise<boolean> =>
         rm(file, { force: true }).then(

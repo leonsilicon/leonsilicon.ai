@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test, { afterEach, beforeEach } from "node:test";
 import { GmailClient, GmailError } from "@-/ai.leonsilicon.services.gmail2slack";
 import { GmailSender, buildRawMessage, encodeWords, formatAddress } from "#gmail-send";
 
@@ -7,10 +10,15 @@ const creds = { clientId: "client", clientSecret: "secret", refreshToken: "refre
 const config = {
   companyId: "company",
   agentId: "agent",
+  dataDir: "",
   disabledFeatures: new Set<never>(),
   gmail: creds,
   gmailSend: creds,
 };
+beforeEach(() => {
+  config.dataDir = mkdtempSync(path.join(tmpdir(), "gmail-send-"));
+});
+afterEach(() => rmSync(config.dataDir, { recursive: true, force: true }));
 const run = { companyId: "company", agentId: "agent", runId: "run", projectId: "" };
 
 function decode(raw: string) {
@@ -49,7 +57,7 @@ test("gmail_send sends a plain-text email once, only for Leon's request", async 
   await assert.rejects(sender.send(params, run), /only while answering a Slack request from Leon/);
   await assert.rejects(
     sender.send(params, { ...run, agentId: "other" }),
-    /restricted to the configured Paperclip company and agent/,
+    /restricted to the configured company and agent/,
   );
   assert.equal(calls.length, 0);
 
@@ -246,4 +254,42 @@ test("headers carry non-ASCII text as encoded words", () => {
   });
   assert.match(decode(raw).head, /Subject: =\?UTF-8\?B\?/);
   assert.equal(decode(raw).body, "é");
+});
+
+test("an email sent, or being sent, when NanoClaw restarts is not sent again by a repeated call", async () => {
+  const mail = { to: ["ada@example.org"], subject: "Hi", body: "Hello" };
+  const first = fakeWriter(async () => ({ id: "m1", threadId: "t1" }));
+  const before = new GmailSender(config, () => true, first.writer);
+  assert.equal((await before.send(mail, run)).status, "sent");
+  before.stop();
+
+  const second = fakeWriter(async () => new Promise(() => {}));
+  const after = new GmailSender(config, () => true, second.writer);
+  assert.equal((await after.send(mail, run)).status, "already_sent");
+  assert.equal(second.calls.length, 0);
+  // This one's answer never comes: the process ends while it waits.
+  void after.send({ ...mail, subject: "Other" }, run);
+  while (second.calls.length < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  after.stop();
+
+  const third = fakeWriter(async () => ({ id: "m3", threadId: "t3" }));
+  const last = new GmailSender(config, () => true, third.writer);
+  await assert.rejects(last.send({ ...mail, subject: "Other" }, run), /may have gone out/);
+  assert.equal(third.calls.length, 0);
+  last.stop();
+});
+
+test("an email Gmail refused can be sent again after a restart", async () => {
+  const mail = { to: ["ada@example.org"], subject: "Hi", body: "Hello" };
+  const refusing = fakeWriter(async () => {
+    throw new GmailError("send", 400, "bad address");
+  });
+  const before = new GmailSender(config, () => true, refusing.writer);
+  await assert.rejects(before.send(mail, run), /bad address/);
+  before.stop();
+  const { writer, calls } = fakeWriter(async () => ({ id: "m1", threadId: "t1" }));
+  const after = new GmailSender(config, () => true, writer);
+  assert.equal((await after.send(mail, run)).status, "sent");
+  assert.equal(calls.length, 1);
+  after.stop();
 });

@@ -576,7 +576,7 @@ function takeUp(w: World, id: string): FakeRun {
 }
 
 const MISSED_NOTICE =
-  ":warning: I lost track of this run: Paperclip put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
+  ":warning: I lost track of this run: NanoClaw put this message into a run that was already going, and that run may not read it. It may have done some of the work. Reply here and I'll check what was done before continuing.";
 
 /** How many runs acted on the newer message: were taken up with it in their context. */
 const actedOnTheNewer = (w: World) =>

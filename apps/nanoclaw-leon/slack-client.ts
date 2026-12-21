@@ -9,6 +9,16 @@ function escapeSlackText(text: string): string {
 }
 
 /** Agent replies can mix Markdown with Slack mentions, links, and single-marker formatting. */
+/**
+ * The start of a text, `max` UTF-16 units at most, that does not end in half a character: Codex
+ * cannot read a request with a lone half in it, and never answers one.
+ */
+export function cutWhole(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
 export function markdownToSlack(markdown: string): string {
   const saved: string[] = [];
   const hold = (text: string) => `\uE000${saved.push(text) - 1}\uE001`;
@@ -104,11 +114,6 @@ const UNREADABLE_ERRORS = new Set([
   "missing_scope",
 ]);
 
-/**
- * Whether Slack may have done what a call asked although it did not say so: the request got no
- * answer, or Slack answered with an error after which, by its own account, part of the operation
- * may have succeeded.
- */
 /** Whether the same call may work a little later: Slack was busy or out of reach. */
 export function passing(res: SlackApiResponse): boolean {
   return (
@@ -123,6 +128,11 @@ export function passing(res: SlackApiResponse): boolean {
   );
 }
 
+/**
+ * Whether Slack may have done what a call asked although it did not say so: the request got no
+ * answer, or Slack answered with an error after which, by its own account, part of the operation
+ * may have succeeded.
+ */
 export function mayHaveTaken(res: SlackApiResponse): boolean {
   return (
     res.requestFailed === true || res.error === "internal_error" || res.error === "fatal_error"
@@ -406,7 +416,8 @@ export class SlackWebClient {
       {
         files: [{ id: fileId, title: filename }],
         channel_id: channel,
-        thread_ts: threadTs,
+        // A file for a channel's top level has no thread.
+        ...(threadTs ? { thread_ts: threadTs } : {}),
         ...(file.comment ? { initial_comment: file.comment } : {}),
       },
       { timeoutMs: 60_000 },
@@ -911,9 +922,9 @@ export class SlackSocketModeClient {
         if (this.stopped || !this.sockets.has(ws)) return;
         void this.handleMessage(ws, String(event.data ?? ""));
       });
-      ws.addEventListener("close", () => {
+      const closed = () => {
         clearTimeout(opening);
-        this.sockets.delete(ws);
+        if (!this.sockets.delete(ws)) return;
         if (this.primary !== ws) {
           // A replaced connection, or one that never opened while another still serves.
           if (!this.primary && !this.stopped) this.scheduleReconnect();
@@ -926,9 +937,12 @@ export class SlackSocketModeClient {
           this.log("warn", "slack-socket: disconnected; scheduling reconnect");
           this.scheduleReconnect();
         }
-      });
+      };
+      ws.addEventListener("close", closed);
       ws.addEventListener("error", () => {
         if (this.primary === ws) this.connected = false;
+        // Node 22 says no more than this of a connection that never opened.
+        else if (ws.readyState === WebSocket.CLOSED) closed();
       });
     } catch (err) {
       this.log(

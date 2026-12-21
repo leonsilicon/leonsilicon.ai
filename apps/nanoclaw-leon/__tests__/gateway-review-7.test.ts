@@ -636,7 +636,7 @@ test("B: while Paperclip's list of runs fails, a turn whose run has failed is no
     // Nobody could say for a day whether Paperclip tried the run again, and the owner is told
     // that, not that it failed for good.
     replies: [
-      ":warning: I lost track of this run: the run failed, and Paperclip could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.",
+      ":warning: I lost track of this run: the run failed, and NanoClaw could not say whether it tried again. It may have done some of the work. Reply here and I'll check what was done before continuing.",
       "Friday is free.",
     ],
   });

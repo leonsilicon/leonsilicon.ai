@@ -127,6 +127,14 @@ export async function write(
     if (found.error !== undefined) return error(found.error);
     if (found.value) {
       const [meta, old] = found.value;
+      // An append whose answer was lost and that is made again: it is there already.
+      if (old.trimEnd().endsWith("\n" + text.trimEnd()) || old.trimEnd() === text.trimEnd())
+        return {
+          success: true,
+          path,
+          note: "This text already ends the note; nothing was added.",
+          ...summary(meta),
+        };
       text = (old && !old.endsWith("\n") ? old + "\n" : old) + text;
       if (host.byteLength(text) > maxBytes)
         return error(

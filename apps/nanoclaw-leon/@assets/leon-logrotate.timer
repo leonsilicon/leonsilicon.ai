@@ -1,0 +1,9 @@
+[Unit]
+Description=Rotate NanoClaw's and its daemons' logs daily
+
+[Timer]
+OnCalendar=*-*-* 08:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -7,7 +7,7 @@
  * handled as if it had just arrived when it is recent, and listed for the owner when it is old,
  * because an instruction that is hours old may no longer be wanted.
  */
-import type { SlackApiResponse } from "#slack-client";
+import { cutWhole, type SlackApiResponse } from "#slack-client";
 import { RESEND_WINDOW_SECONDS } from "#turn-failures";
 
 export const CATCH_UP = {
@@ -237,7 +237,7 @@ export function missedMessage(
 function preview(text: unknown): string {
   const flat = (typeof text === "string" ? text : "").replace(/\s+/g, " ").trim();
   if (!flat) return "(no text)";
-  return flat.length > 90 ? `${flat.slice(0, 89)}…` : flat;
+  return flat.length > 90 ? `${cutWhole(flat, 89)}…` : flat;
 }
 
 /** What the owner reads about missed messages that were too old to act on. */

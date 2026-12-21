@@ -21,9 +21,12 @@ test("Codex's reset time is read in the agent's time zone", () => {
   assert.equal(parseResetTime("You've hit your usage limit.", "America/Toronto"), null);
 });
 
-function setup(options: { backup?: string; busy?: boolean } = {}) {
+function setup(options: { backup?: string; busy?: boolean; model?: string } = {}) {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "leon-failover-"));
   let provider = "codex";
+  let model: string | null = options.model ?? null;
+  let refuses = false;
+  const models: (string | null)[] = [];
   let now = Date.UTC(2026, 11, 18, 22, 40);
   let busy = options.busy ?? false;
   const moves: string[] = [];
@@ -34,11 +37,14 @@ function setup(options: { backup?: string; busy?: boolean } = {}) {
     timeZone: "America/Toronto",
     dataDir,
     log: () => {},
-    setProvider: async (_id, next) => {
+    setProvider: async (_id, next, nextModel) => {
+      if (refuses) throw new Error("the containers did not stop");
       provider = next;
+      model = nextModel;
+      models.push(nextModel);
       moves.push(next);
     },
-    getProvider: async () => ({ provider }),
+    getProvider: async () => ({ provider, model }),
     busy: () => busy,
     notify: (text) => {
       told.push(text);
@@ -48,7 +54,9 @@ function setup(options: { backup?: string; busy?: boolean } = {}) {
   return {
     failover,
     moves,
+    models,
     told,
+    refuse: (value: boolean) => (refuses = value),
     at: (when: number) => (now = when),
     setBusy: (value: boolean) => (busy = value),
     done: () => rmSync(dataDir, { recursive: true, force: true }),
@@ -100,5 +108,38 @@ test("without a reset time Codex is tried again after three hours; without a bac
     assert.deepEqual(off.moves, []);
   } finally {
     off.done();
+  }
+});
+
+test("Codex's model is left out on Claude, which does not have it, and set again on the way back", async () => {
+  const t = setup({ model: "gpt-6-astra" });
+  try {
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    t.at(Date.UTC(2026, 11, 21, 20, 0));
+    await t.failover.check();
+    assert.deepEqual(t.models, [null, "gpt-6-astra"]);
+  } finally {
+    t.done();
+  }
+});
+
+test("a move that fails is not taken for made, and one back is tried again", async () => {
+  const t = setup();
+  try {
+    t.refuse(true);
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    assert.equal(t.failover.state().active, "primary");
+    assert.deepEqual(t.told, []);
+    t.refuse(false);
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    t.at(Date.UTC(2026, 11, 21, 20, 0));
+    t.refuse(true);
+    await t.failover.check();
+    assert.equal(t.failover.state().active, "backup");
+    t.refuse(false);
+    await t.failover.check();
+    assert.deepEqual(t.moves, ["claude", "codex"]);
+  } finally {
+    t.done();
   }
 });

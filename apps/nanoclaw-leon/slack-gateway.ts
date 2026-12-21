@@ -30,6 +30,7 @@ import {
 } from "#slack-catch-up";
 import { HISTORY, type HistoryScope, historyBlock, readHistory } from "#slack-history";
 import {
+  cutWhole,
   markdownToSlack,
   mayHaveTaken,
   passing,
@@ -299,6 +300,9 @@ interface TurnRow {
   updated_at: number | null;
 }
 
+export const NO_ANSWER_NOTICE =
+  "I finished without writing an answer. If you expected one, ask me again.";
+
 /** `active_turns.noticed` bits: what the owner has been shown about a turn that isn't done. */
 const NOTICED_REACTION = 1;
 const NOTICED_MESSAGE = 2;
@@ -308,16 +312,6 @@ const NOTICED_CARD = 4;
  * notices, which are about something else: a turn that had one of those is told this too, once.
  */
 const NOTICED_SILENCE = 8;
-
-/**
- * The start of a text, `max` UTF-16 units at most, that does not end in half a character: a cut
- * between the two halves of one leaves a lone half, which Paperclip's database does not store.
- */
-function cutWhole(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const last = text.charCodeAt(max - 1);
-  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
-}
 
 /**
  * A file's name as one short line of a prompt: whoever names a file writes it, so it gets no line
@@ -385,11 +379,6 @@ const REDIRECT_PENDING_SECONDS = 120;
 const RUN_AHEAD_CHECK_SECONDS = 15;
 /** After how long the owner is told what such a message waits for: a run asked to stop is gone by then. */
 const RUN_AHEAD_TOLD_SECONDS = 60;
-/**
- * Paperclip passes on the first 12,000 characters of a message to the agent and drops the rest
- * unsaid, after replacing what looks like a secret. A longer prompt goes into a file.
- */
-const PROMPT_BUDGET_CHARS = 11_000;
 const LONG_PROMPT_DIR = "paperclip-slack-messages";
 /** A run is followed for a day, so the files its prompt names are kept for two. */
 const TURN_FILES_KEPT_MS = 2 * 86_400_000;
@@ -811,7 +800,10 @@ export class SlackGateway {
       : null;
 
     mkdirSync(opts.config.dataDir, { recursive: true, mode: 0o700 });
-    this.images = new SlackImages(opts.config.dataDir);
+    const { agentFiles } = opts.config;
+    this.images = agentFiles
+      ? new SlackImages(agentFiles.dir, { makeRoot: (root) => agentFiles.ensure(root) })
+      : new SlackImages(opts.config.dataDir);
     this.db = new DatabaseSync(path.join(opts.config.dataDir, "slack-gateway.db"));
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -967,6 +959,10 @@ export class SlackGateway {
             dataDir: opts.config.dataDir,
             beeperBin: opts.config.beeperBin,
             beeperHome: opts.config.beeperHome,
+            notify: async (channel, root, text) => {
+              const res = await this.slack.postMessage({ channel, thread_ts: root, text });
+              return Boolean(res.ok) || !passing(res);
+            },
             log: (level, msg) => this.log(level, msg),
           })
         : null;
@@ -2103,11 +2099,12 @@ export class SlackGateway {
         runningChats.push(chat);
       }
     }
-    // A message that is queued, or waiting on Paperclip's own retry, is still this gateway's to
-    // answer. Reporting it keeps Autolinear from asking for the turn to be picked up again.
+    // A message whose turn is on record is this gateway's to answer, however long its run takes
+    // and whether it says anything meanwhile. Reporting it keeps Autolinear from asking for the
+    // turn to be picked up again.
     const waiting = this.db
       .prepare(
-        "SELECT DISTINCT channel FROM active_turns WHERE status IN ('queued', 'following', 'delivering')",
+        "SELECT DISTINCT channel FROM active_turns WHERE status IN ('running', 'queued', 'following', 'delivering')",
       )
       .all() as { channel: string }[];
     for (const { channel } of waiting) {
@@ -2504,15 +2501,15 @@ export class SlackGateway {
     // 2. Capture replies in tracked agent threads (Codex, Muse, Orca) before mention/bot filters
     const reply = extractThreadReply(event, team);
     if (reply) {
+      // Whoever takes it is told when it is not the owner's own word.
+      const text = attributedReply(
+        event,
+        reply.actor,
+        reply.text,
+        this.config.slackOwnerUserId,
+        reply.actor === id.userId,
+      );
       if (this.codexRelay && !isCodexPost(event)) {
-        const ownBot = reply.actor === id.userId;
-        const text = attributedReply(
-          event,
-          reply.actor,
-          reply.text,
-          this.config.slackOwnerUserId,
-          ownBot,
-        );
         if (this.codexRelay.enqueue(reply.team, reply.channel, reply.root, reply.ts, text)) {
           return;
         }
@@ -2526,7 +2523,7 @@ export class SlackGateway {
           reply.root,
           reply.ts,
           reply.actor,
-          reply.text,
+          text,
         )
       ) {
         return;
@@ -2540,7 +2537,7 @@ export class SlackGateway {
           reply.root,
           reply.ts,
           reply.actor,
-          reply.text,
+          text,
         )
       ) {
         return;
@@ -3391,7 +3388,7 @@ export class SlackGateway {
         contextBlocks.push(
           [
             "Images attached to the original Slack message are available at these local paths. Inspect them with the image-viewing tool before answering.",
-            ...images,
+            ...images.map((file) => this.seenByAgent(file)),
           ].join("\n"),
         );
       }
@@ -3399,7 +3396,7 @@ export class SlackGateway {
         contextBlocks.push(
           [
             "Files attached to the original Slack message are available at these local paths. Read what you need of them before answering.",
-            ...files,
+            ...files.map((file) => this.seenByAgent(file)),
           ].join("\n"),
         );
       }
@@ -3408,7 +3405,9 @@ export class SlackGateway {
         contextBlocks.push(
           [
             "Images attached to earlier messages of this conversation are still at these local paths, oldest first. Open one again with the image-viewing tool when this message refers to it or you need it to answer. Do not ask for an image to be sent again while it is listed here.",
-            ...earlierImages.map((image) => `${image.path} (Slack message ts=${image.ts})`),
+            ...earlierImages.map(
+              (image) => `${this.seenByAgent(image.path)} (Slack message ts=${image.ts})`,
+            ),
           ].join("\n"),
         );
       }
@@ -3417,7 +3416,9 @@ export class SlackGateway {
         contextBlocks.push(
           [
             "Files attached to earlier messages of this conversation are still at these local paths, oldest first. Read one again when this message refers to it or you need it to answer. Do not ask for a file to be sent again while it is listed here.",
-            ...earlierFiles.map((file) => `${file.path} (Slack message ts=${file.ts})`),
+            ...earlierFiles.map(
+              (file) => `${this.seenByAgent(file.path)} (Slack message ts=${file.ts})`,
+            ),
           ].join("\n"),
         );
       }
@@ -3443,6 +3444,7 @@ export class SlackGateway {
         );
       }
       const message = text || "(empty message)";
+      const budget = this.config.promptBudgetChars;
       const plain = [sourceLine, ...contextBlocks, "---", message].join("\n\n");
       let whole = plain;
       // Paperclip starts each run in a fresh session, so the conversation so far comes with the
@@ -3450,18 +3452,17 @@ export class SlackGateway {
       // file; a prompt that goes into one anyway carries the block whole.
       const history = await this.conversationHistory(request);
       if (history.length) {
-        const over = plain.length > PROMPT_BUDGET_CHARS;
-        const block = historyBlock(
-          history,
-          over ? HISTORY.maxChars : PROMPT_BUDGET_CHARS - plain.length - 2,
-        );
+        const over = plain.length > budget;
+        const block = historyBlock(history, over ? HISTORY.maxChars : budget - plain.length - 2);
         if (block) whole = [sourceLine, ...contextBlocks, block, "---", message].join("\n\n");
       }
-      // The owner's own words come last, which is where Paperclip cuts.
-      const prompt =
-        whole.length > PROMPT_BUDGET_CHARS
-          ? await this.longPrompt(turnId, sourceLine, whole, plain)
-          : whole;
+      // Half of a character (an emoji cut in two somewhere on the way) is no text Codex can read,
+      // and it answers nothing at all to a request with one in it.
+      const prompt = (
+        whole.length > budget
+          ? await this.longPrompt(turnId, sourceLine, whole, message, plain)
+          : whole
+      ).toWellFormed();
 
       // Stopped while the prompt was put together: nothing was sent, and the next worker sends it.
       if (this.stopped) throw new Error("Slack gateway stopped");
@@ -3858,6 +3859,11 @@ export class SlackGateway {
               )),
           });
           for (const ev of early.splice(0)) onRunEvent(ev);
+          // One that came while the run was being started had nothing to stop yet.
+          const newest = this.waitingTurns.get(convKey)?.at(-1);
+          if (!settled && newest && this.isOwnersOwn(newest)) {
+            this.redirectRunningTurn(convKey, newest);
+          }
         })
         .catch((err: unknown) => {
           if (!runId) {
@@ -4112,7 +4118,9 @@ export class SlackGateway {
     finalText: string,
     at: { from: number },
   ): Promise<"posted" | "stopped" | { error: string }> {
-    const trimmed = finalText.trim();
+    // A run that said nothing anywhere: the owner, who asked, is told so and not shown a bare
+    // check mark. NO_REPLY is an agent's choice, or one that answered in another place.
+    const trimmed = finalText.trim() || (this.isOwnersOwn(request) ? NO_ANSWER_NOTICE : "");
     if (!trimmed || trimmed === "NO_REPLY") return "posted";
     if (this.stopped) return "stopped";
     let begun = this.getTurn(turnId)?.post_began_at ?? null;
@@ -5209,35 +5217,54 @@ export class SlackGateway {
   }
 
   /**
-   * A prompt longer than Paperclip passes on. All of it goes into a file the agent can read, and
-   * what is sent says so ahead of the prompt's beginning. The file is written again whenever the
-   * message is sent again, and removed after two days. When it cannot be written the prompt goes
-   * as it is, and Paperclip cuts it.
+   * A prompt over the budget. All of it goes into a file the agent can read, and what is sent says
+   * so, with the beginning of what precedes the message and then the message itself: the request is
+   * there even if the file is never opened. A message that alone takes more than half the room is
+   * cut. The file is written again whenever the message is sent again, and removed after two days.
+   * When it cannot be written the prompt goes as it is.
    */
   private async longPrompt(
     turnId: string,
     sourceLine: string,
     whole: string,
-    /** What goes when the file cannot be written: the prompt without the conversation's history, which would push the owner's words past where Paperclip cuts. */
+    message: string,
+    /** What goes when the file cannot be written: the prompt without the conversation's history. */
     fallback = whole,
   ): Promise<string> {
-    const dir = path.join(tmpdir(), LONG_PROMPT_DIR);
+    const dir = path.join(this.config.agentFiles?.dir ?? tmpdir(), LONG_PROMPT_DIR);
     const file = path.join(dir, `${turnId.replaceAll(/[^\w.-]/g, "_")}.txt`);
     try {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await writeFile(file, whole, { mode: 0o600 });
+      if (this.config.agentFiles) await this.config.agentFiles.ensure(dir);
+      else await mkdir(dir, { recursive: true, mode: 0o700 });
+      // In place of what is there, never through it: the agent can write here too.
+      await rm(file, { force: true });
+      await writeFile(file, whole, { mode: 0o600, flag: "wx" });
     } catch (err) {
       this.log(
         "warn",
-        `slack-gateway: could not keep the ${whole.length} characters of turn ${turnId}'s prompt in a file (${errorText(err)}); Paperclip cuts it`,
+        `slack-gateway: could not keep the ${whole.length} characters of turn ${turnId}'s prompt in a file (${errorText(err)}); it is sent whole`,
       );
       return fallback;
     }
     void this.forgetOldFiles(dir, "");
-    const note = `This turn's instructions and message are ${whole.length} characters long, more than reaches you here in one piece. All of it is in the file ${file}. Read that whole file before anything else, and act on it as if it had been sent here. What follows is only its beginning, cut off.`;
-    const rest = whole.slice(sourceLine.length).trimStart();
-    const room = Math.max(0, PROMPT_BUDGET_CHARS - sourceLine.length - note.length - 4);
-    return [sourceLine, note, cutWhole(rest, room)].join("\n\n");
+    const note = `This turn's instructions and message are ${whole.length} characters long, more than reaches you here in one piece. All of it is in the file ${this.seenByAgent(file)}. Read that whole file before anything else, and act on it as if it had been sent here. What follows is only its beginning, cut off, and then the message, also cut off if it is long.`;
+    const rule = "---";
+    const before = whole.slice(sourceLine.length, whole.length - message.length).trim();
+    const context = before.endsWith(rule) ? before.slice(0, -rule.length).trimEnd() : before;
+    const room = Math.max(
+      0,
+      this.config.promptBudgetChars - sourceLine.length - note.length - rule.length - 8,
+    );
+    const shown = cutWhole(
+      message,
+      Math.max(Math.floor(room / 2), room - Math.min(room, context.length)),
+    );
+    return [sourceLine, note, cutWhole(context, room - shown.length), rule, shown].join("\n\n");
+  }
+
+  /** The path the agent has for a file it is handed. */
+  private seenByAgent(file: string): string {
+    return this.config.agentFiles?.toAgent(file) ?? file;
   }
 
   /**
@@ -5312,7 +5339,7 @@ export class SlackGateway {
         await this.noticeTurn(
           row.turn_id,
           request,
-          queuedNotice({ kind: "host_slow", resend: true, detail: "Paperclip is not answering" }),
+          queuedNotice({ kind: "host_slow", resend: true, detail: "NanoClaw is not answering" }),
           false,
         );
       }
@@ -5347,8 +5374,7 @@ export class SlackGateway {
         await this.failTurn(row.turn_id, request, {
           kind: "host_timeout",
           resend: false,
-          detail:
-            row.last_error || "Paperclip did not say in time whether it had started the agent",
+          detail: row.last_error || "NanoClaw did not say in time whether it had started the agent",
         });
         return;
       }
@@ -5415,7 +5441,7 @@ export class SlackGateway {
             await this.failTurn(row.turn_id, request, {
               kind: "outcome_unknown",
               resend: false,
-              detail: "Paperclip did not say within two hours whether it had started the agent",
+              detail: "NanoClaw did not say within two hours whether it had started the agent",
             });
             return;
           }
@@ -5426,7 +5452,7 @@ export class SlackGateway {
               // What it waited for: Paperclip to take it, or a run of its conversation to end.
               kind: row.failure_kind === "run_ahead" ? "run_ahead" : "host_unavailable",
               resend: false,
-              detail: row.last_error || "Paperclip did not accept it",
+              detail: row.last_error || "NanoClaw did not accept it",
             },
             { gaveUp: true },
           );
@@ -5498,7 +5524,7 @@ export class SlackGateway {
     if (!run) {
       if (!this.api.available() || ageSeconds > FOLLOW_WINDOW_SECONDS) {
         this.silentSince.delete(row.turn_id);
-        await lose("I could not read the run's result from Paperclip");
+        await lose("I could not read the run's result from NanoClaw");
       } else {
         this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
         await this.tellOfSilence(
@@ -5625,7 +5651,7 @@ export class SlackGateway {
           "warn",
           `slack-gateway: Paperclip's runs could not be listed for a day after run ${run.id} ended ${run.status}; giving its turn up`,
         );
-        await lose("the run failed, and Paperclip could not say whether it tried again");
+        await lose("the run failed, and NanoClaw could not say whether it tried again");
         return;
       }
       this.setTurn(row.turn_id, { next_check_at: nowSeconds() + 30 });
