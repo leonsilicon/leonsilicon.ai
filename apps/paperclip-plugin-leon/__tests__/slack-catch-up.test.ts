@@ -21,8 +21,9 @@ import { NOTICE_OPENINGS } from "#turn-failures";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-/** 2026-12-07 18:00 UTC. */
-const NOW = Date.UTC(2026, 11, 7, 18);
+/** Yesterday, 18:00 UTC: the gateway forgets the messages it saw more than two weeks ago. */
+const NOW = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 6 * 3_600_000;
+const NOW_DAY = new Date(NOW).toISOString().slice(0, 10);
 const ts = (ms: number, n = 0): string => `${Math.floor(ms / 1000)}.${String(n).padStart(6, "0")}`;
 
 interface Posted {
@@ -554,7 +555,9 @@ test("the notice about missed messages opens like a gateway notice", () => {
   assert.match(notice, /They are more than 2 hours old, so I have not acted on them:/);
   assert.match(
     notice,
-    /• <#C1>, <!date\^\d+\^\{date_short_pretty\} at \{time\}\|2026-12-07 13:00 UTC>: “one two”/,
+    new RegExp(
+      `• <#C1>, <!date\\^\\d+\\^\\{date_short_pretty\\} at \\{time\\}\\|${NOW_DAY} 13:00 UTC>: “one two”`,
+    ),
   );
   assert.match(
     notice,
