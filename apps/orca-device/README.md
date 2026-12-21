@@ -10,7 +10,7 @@ Everything is in the Paperclip container's volume, under `$ORCA_DEVICE_HOME`, el
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `bundle/`                            | Orca's Linux runtime bundle (`orcad-template` common files + the `linux-x64-glibc` target) from Orca.app 1.4.263, every file checked against `orcad-template.json`, plus `ripgrep/linux-x64/rg` and the `.version` stamp |
 | `runtimes/node-<sha>/bin/node`       | Node 24.22.1, Orca's pinned runtime, from nodejs.org, checked against the archive and executable hashes Orca pins                                                                                                        |
-| `bin/orca`                           | The CLI wrapper: `ORCA_USER_DATA=data/`, default environment from `default-environment`                                                                                                                                  |
+| `bin/orca`                           | The CLI wrapper: `ORCA_USER_DATA=data/`, default environment from `default-environment`. It runs the CLI of the host's own Orca server release (`../orca-server/current`) where there is one, else `bundle/`'s           |
 | `data/` (0700)                       | The Orca profile: pairing store and device keys                                                                                                                                                                          |
 | `tailscale/`                         | Tailscale 1.104.7 (`bin/`, `state/`, socket), from pkgs.tailscale.com with its published sha256                                                                                                                          |
 | `app/orca-device.mjs`                | This app, bundled (`mcp`, `link`, `start`, `status`, `stop`)                                                                                                                                                             |
@@ -47,9 +47,13 @@ bin/orca repo add --environment Paperclip --path /paperclip/orca-server/workspac
 bin/orca worktree create --environment Paperclip --repo name:<repo> --name <task> --agent codex --surface terminal --prompt "<task>"
 ```
 
-To update it, unpack the new `orca-server-linux-x64.tar.gz` under `releases/`, point `current` at it and restart the `orca-server` unit. Keep it at the Macs' Orca version. To turn it off, disable the unit, remove the `Paperclip` environment from the MacBook's Orca and from `bin/orca` (`orca environment rm`), and run `tailscale serve --https=16768 off` on this device.
+To update it, and the agent's CLI with it (`bin/orca` runs this release's), unpack the new `orca-server-linux-x64.tar.gz` under `releases/`, point `current` at it and restart the unit (`leon-orca-server` on the NanoClaw VM). Keep it at the Macs' Orca version. To turn it off, disable the unit, remove the `Paperclip` environment from the MacBook's Orca and from `bin/orca` (`orca environment rm`), and run `tailscale serve --https=16768 off` on this device.
 
 ## Updating
+
+On the NanoClaw VM, update the Orca server (above): the CLI is its release's, and `install.sh` is not for that VM, where systemd (`leon-orca-device`) runs the link, not the script. `_build-orca-device.ts` fails on Orca 1.4.316 as of 2026-12-21: the app no longer has `emojibase-data` where its `orcad-template.json` says.
+
+Elsewhere:
 
 Rebuild after Orca updates on the Macs, so the host's CLI keeps their version:
 

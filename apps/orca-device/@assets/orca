@@ -20,4 +20,7 @@ if [ -z "$local_only" ]; then
   fi
 fi
 for node in "$D"/runtimes/node-*/bin/node; do :; done
-exec "$node" "$D/bundle/out/cli/index.js" "$@"
+# Where this host runs an Orca server of its own, its release's CLI is used: one Orca to update.
+cli=${ORCA_SERVER_HOME:-$D/../orca-server}/current/orcad/out/cli/index.js
+[ -f "$cli" ] || cli=$D/bundle/out/cli/index.js
+exec "$node" "$cli" "$@"
