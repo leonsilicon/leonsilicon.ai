@@ -29,7 +29,7 @@ Files: the agent's container has one folder of the host, its group's (`~/nanocla
 Work handed to others is kept until it is delivered or given up on, and is never dropped silently:
 
 - Muse ([`muse.ts`](muse.ts)): while muse-mcp has no paired Muse, only the link is asked for, once a minute, and messages wait. One that waited a day is given up, with one notice in its thread.
-- Orca ([`slack22orca.ts`](slack22orca.ts)): every command names its Orca (`cloud` is this VM's own server, `Paperclip`; `SLACK22ORCA_CLOUD` renames it). A reply in a task's thread goes to its chat with `orca agent send`, which needs Orca 1.4.316 or so on both ends; a host without it is named in the thread.
+- Orca ([`slack22orca.ts`](slack22orca.ts)): every command names its Orca (`cloud` is this VM's own server, `Paperclip`; `SLACK22ORCA_CLOUD` renames it). A reply in a task's thread goes to its chat with `orca agent send`, which needs Orca 1.4.313 or later on both ends; a host without it is named in the thread.
 - Codex by Beeper ([`agent-threads.ts`](agent-threads.ts)): tried for a day, less and less often.
 - An email given to Gmail is on record (`gmail-send.db`) from just before the request, so a repeated call after a restart does not send it twice.
 

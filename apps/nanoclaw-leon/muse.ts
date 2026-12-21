@@ -310,7 +310,7 @@ export class MuseService {
   private routineSyncTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   /** Set while Muse is out of reach: since when, and when it is asked again (ms). */
-  private linkDown: { since: number; askAt: number } | null = null;
+  private linkDown: { problem: string; since: number; askAt: number } | null = null;
   private pollingSchedules = false;
   private readonly problems = new Map<string, string>();
   private readonly startingSchedules = new Map<string, Promise<string>>();
@@ -1612,7 +1612,11 @@ elif action == "file":
     const problem = await this.mcp.linkProblem();
     if (!this.db.isOpen) return true;
     if (!problem) return false;
-    this.linkDown = { since: Date.now(), askAt: Date.now() + LINK_PROBE_SECONDS * 1000 };
+    this.linkDown = {
+      problem,
+      since: Date.now(),
+      askAt: Date.now() + LINK_PROBE_SECONDS * 1000,
+    };
     this.log(
       "warn",
       `paperclip22muse: Muse is out of reach (${problem}); messages wait, asking again every ${LINK_PROBE_SECONDS} s`,
@@ -1862,7 +1866,14 @@ elif action == "file":
   /** What goes wrong in the background is logged when it starts and when it is over, not each time. */
   /** What of Muse does not work now, and why. */
   troubles(): Record<string, string> {
-    return Object.fromEntries([...this.problems].filter(([, problem]) => problem));
+    return {
+      ...Object.fromEntries([...this.problems].filter(([, problem]) => problem)),
+      ...(this.linkDown
+        ? {
+            link: `${this.linkDown.problem}, since ${new Date(this.linkDown.since).toISOString()}: messages wait`,
+          }
+        : {}),
+    };
   }
 
   private said(what: string, err?: unknown): void {

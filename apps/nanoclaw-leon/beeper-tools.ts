@@ -61,7 +61,7 @@ export class BeeperAndGrokTools {
   private async runBeeper(args: string[]): Promise<unknown> {
     if (!existsSync(this.config.beeperBin)) {
       return {
-        error: `beeperd binary not found at ${this.config.beeperBin}. Deploy beeperd on the Paperclip host first.`,
+        error: `beeperd binary not found at ${this.config.beeperBin}. Deploy beeperd on the NanoClaw VM first.`,
       };
     }
     try {

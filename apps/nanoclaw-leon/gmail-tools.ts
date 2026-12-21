@@ -101,7 +101,8 @@ export class GmailTools {
   }
 
   #resolveSearchCursor(value: unknown, searchKey: string): string | undefined {
-    if (value === undefined) return undefined;
+    // Blank is how a model says it has none.
+    if (value === undefined || value === null || value === "") return undefined;
     const cursor = requiredString(value, "cursor");
     if (cursor === "***REDACTED***") {
       throw new Error("The Gmail cursor was redacted. Restart the search without a cursor.");
