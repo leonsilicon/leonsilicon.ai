@@ -424,6 +424,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     toolServerListening: toolServer.listening,
     liveRuns: runs.liveCount(),
     postsWaiting: runs.waitingPosts(),
+    museProblems: muse.troubles(),
     dropboxConfigured: services.dropbox.available(),
     gmailConfigured: services.gmail.available(),
     gmailSendConfigured: services.gmailSend.available(),

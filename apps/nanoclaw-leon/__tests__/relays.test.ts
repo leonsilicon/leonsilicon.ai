@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { CodexRelay } from "#agent-threads";
-import { MuseService, operationId } from "#muse";
+import { museAppProblem, MuseService, operationId } from "#muse";
 import { Slack22OrcaService } from "#slack22orca";
 import type { SlackApiResponse, SlackWebClient } from "#slack-client";
 import { config as testConfig } from "./fixtures.ts";
@@ -459,4 +459,18 @@ test("Codex: a reply that does not arrive is tried less and less often, logged o
   await relay.tick();
   assert.equal(told.length, 1);
   assert.match(told[0]!, /was not passed on/);
+});
+
+test("a failure of the Muse app client is told by its last word, without what was sent to Muse", () => {
+  const failed = Object.assign(
+    new Error("Command failed: python3 -c import json … my private words"),
+    {
+      code: 1,
+      stderr:
+        "Traceback (most recent call last):\n  File \"x\"\nModuleNotFoundError: No module named 'httpx'\n",
+    },
+  );
+  assert.equal(museAppProblem(failed), "ModuleNotFoundError: No module named 'httpx'");
+  assert.match(museAppProblem(Object.assign(new Error("x"), { killed: true })), /did not answer/);
+  assert.doesNotMatch(museAppProblem(new Error("Command failed: my private words")), /private/);
 });

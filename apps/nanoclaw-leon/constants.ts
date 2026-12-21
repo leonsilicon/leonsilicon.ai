@@ -39,13 +39,8 @@ export const DEFAULT_ORCA_DEVICE_DIR = path.join(LEON_HOME, "orca-device");
 export const DEFAULT_ORCA_CLOUD_CLI = path.join(LEON_HOME, "orca", "bin", "orca");
 export const DEFAULT_ORCA_DEVICE_CLI = path.join(DEFAULT_ORCA_DEVICE_DIR, "bin", "orca");
 export const DEFAULT_ORCA_DEVICE_PROFILE = path.join(DEFAULT_ORCA_DEVICE_DIR, "data");
-export const DEFAULT_MUSE_PYTHON_BIN = path.join(
-  LEON_HOME,
-  "muse-gadget",
-  ".venv",
-  "bin",
-  "python3",
-);
+// Its own environment, which the deploy installs: what the Muse Gadget's happens to hold changes.
+export const DEFAULT_MUSE_PYTHON_BIN = path.join(LEON_HOME, "museweb", ".venv", "bin", "python3");
 export const DEFAULT_MUSE_MCP_URL = "http://127.0.0.1:7899/mcp";
 export const DEFAULT_AUTOLINEAR_URL = "https://autolinear.leonsilicon.ai/intake";
 export const DEFAULT_GROK_BOX_WAKE_URL = "https://grokbot-admin.leonsilicon.ai/sandbox/ensure";

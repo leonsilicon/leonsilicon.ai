@@ -2,8 +2,8 @@
 # Deploys the leon host module and plugin to NanoClaw on the exe.dev VM: builds dist/leon-host.js,
 # copies it to ~/nanoclaw/leon/, copies the plugin's public files into ~/nanoclaw/templates/leon
 # (beside the private persona, skills and tasks only the VM holds), copies the Muse app client into
-# the module's data directory, installs the daily log rotation, restamps the agent group from the
-# plugin and restarts NanoClaw.
+# the module's data directory and its Python environment beside it, installs the daily log rotation,
+# restamps the agent group from the plugin and restarts NanoClaw.
 # When the module does not answer its status route after the restart, the previous bundle is put
 # back and NanoClaw restarted again.
 #
@@ -73,6 +73,15 @@ scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/plugin/leon/plugin.json" "$here/pl
   "$here/plugin/leon/server.ts" "$vm:nanoclaw/templates/leon/"
 scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/museweb.py" "$here/@assets/muse-routes.json" \
   "$here/@assets/leon-logrotate.conf" "$vm:leon/data/"
+remote 'mkdir -p ~/leon/museweb'
+scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/museweb-requirements.txt" "$vm:leon/museweb/requirements.txt"
+# The Muse app client's own Python environment, exactly as pinned, and proof that it has all it
+# imports. One that fails is said, and does not hold back the rest of the module.
+remote 'cd ~/leon/museweb && export PATH=$HOME/.local/bin:/usr/local/bin:$PATH &&
+  { [ -x .venv/bin/python3 ] || uv venv --quiet --python 3.13 .venv; } &&
+  uv pip sync --quiet --require-hashes --python .venv/bin/python3 requirements.txt &&
+  .venv/bin/python3 -c "import cryptography, httpx, websockets.sync.client"' ||
+  echo "the Muse app client's Python environment is not right: its tools and schedules will not work" >&2
 remote 'mkdir -p ~/.config/systemd/user'
 scp ${ssh_opts[@]+"${ssh_opts[@]}"} -q "$here/@assets/leon-logrotate.service" \
   "$here/@assets/leon-logrotate.timer" "$vm:.config/systemd/user/"

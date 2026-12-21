@@ -284,6 +284,18 @@ class MuseMcpClient {
   }
 }
 
+/**
+ * What went wrong in the Muse app client: the exception Python ends its report with. Node's own
+ * message is the whole command, with the program and what was sent to Muse in it.
+ */
+export function museAppProblem(err: unknown): string {
+  const failed = err as { stderr?: unknown; killed?: boolean; code?: unknown };
+  if (failed.killed) return "the Muse app did not answer within 45 seconds";
+  const report = typeof failed.stderr === "string" ? failed.stderr.trimEnd() : "";
+  const last = report.slice(report.lastIndexOf("\n") + 1).trim();
+  return last || `the Muse app client ended with ${String(failed.code ?? "no word why")}`;
+}
+
 export class MuseService {
   private readonly config: LeonPluginConfig;
   private readonly slack: SlackWebClient;
@@ -502,7 +514,7 @@ export class MuseService {
     if (!this.hasMuseApp()) {
       return {
         error:
-          "Muse app gateway (museweb) is not set up: it needs the Muse Gadget's Python, museweb.py (installed by the plugin's deploy script) and a saved muse.ai login in /paperclip/leon-plugin/paperclip22muse/muse-login.json.",
+          "Muse app gateway (museweb) is not set up: it needs its Python environment and museweb.py (both installed by the module's deploy script), and a saved muse.ai login (muse-login.json in the module's data directory).",
       };
     }
     const runner = `
@@ -533,7 +545,9 @@ elif action == "file":
       this.config.musePythonBin,
       ["-c", runner, this.config.museWebScript, action, JSON.stringify(payload), this.dataDir],
       { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
-    );
+    ).catch((err: unknown) => {
+      throw new Error(museAppProblem(err));
+    });
     return JSON.parse(stdout.trim());
   }
 
@@ -1846,6 +1860,11 @@ elif action == "file":
   }
 
   /** What goes wrong in the background is logged when it starts and when it is over, not each time. */
+  /** What of Muse does not work now, and why. */
+  troubles(): Record<string, string> {
+    return Object.fromEntries([...this.problems].filter(([, problem]) => problem));
+  }
+
   private said(what: string, err?: unknown): void {
     if (!this.db.isOpen) return;
     const problem = err === undefined ? "" : err instanceof Error ? err.message : String(err);
