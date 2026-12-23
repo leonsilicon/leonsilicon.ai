@@ -22,7 +22,7 @@ Each site is a private workspace application with an empty `exports` map. Its `i
 
 A service Worker serves its hostname's pages by uploading `dist/www` as its assets and calling `serveSite` from [`@-/ai.leonsilicon.configs.cloudflare`](packages/ai/leonsilicon/configs/cloudflare/README.md) before its own handler. Browsers (GET with `Accept: text/html`) get the page; every other request, MCP included, goes to the handler.
 
-The apex domain, leonsilicon.ai, is the `landing` Worker: a redirect to the portfolio. The page at `www/ai/leonsilicon/index.html` is built with the other sites but isn't served there.
+The apex domain, leonsilicon.ai, is the `landing` Worker: a redirect to the NanoClaw instance's dashboard, https://nanoclaw.leonsilicon.io, which answers only on the tailnet. The page at `www/ai/leonsilicon/index.html` is built with the other sites but isn't served there.
 
 To add a site, create `www/<reversed host>/index.html` and its `package.json`. If the site serves a new Custom Domain on a Worker, add it to `worker.domains` in that Worker's `cloudflare.config.ts`. Tests check that every Custom Domain has a page and that the site packages have no exports or dependents.
 
