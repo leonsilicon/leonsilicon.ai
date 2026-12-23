@@ -121,6 +121,8 @@ To restore, fetch the newest complete set with the restore token as in the watch
 
 [`provider-failover.ts`](provider-failover.ts) does what `services/paperclip-failover` does for Paperclip. When a run fails on Codex's usage limit (the run layer codes it `provider_quota` from Codex's own words), it moves the agent group to the backup provider and tells Leon in a DM until when. Codex says when its limit resets ("try again at Dec 21st, 2026 2:51 PM", in the agent's time zone, `LEON_TIMEZONE`, default America/Toronto); two minutes after that, once no run is live, it moves the group back to Codex. Without a time it tries Codex again after three hours. A move is NanoClaw's `setProvider`, which restarts the group's containers, so the move back waits for a moment without a run.
 
+It moves to `claude-sonnet-5-5` (`LEON_FAILOVER_MODEL`), and Codex gets its own model back.
+
 It is off until `LEON_FAILOVER=claude` is in `~/leon/data/env`. Claude runs on the credential OneCLI holds for it, so that is set once Leon has signed in to Claude with his subscription (`pnpm exec tsx setup/index.ts --step gateway-auth claude` in `~/nanoclaw`), never with an API key: the switch makes no credential of its own. Its state is `~/leon/data/provider-failover.json`, and `/webhook/leon-status` shows it.
 
 ## Tests

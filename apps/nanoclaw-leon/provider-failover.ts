@@ -85,6 +85,8 @@ export interface FailoverOptions {
   agentGroupId: string;
   /** The provider taken over by; empty leaves the agent on Codex. */
   backup: string;
+  /** The backup's model; empty is the provider's default. */
+  backupModel?: string;
   timeZone: string;
   dataDir: string;
   log: Log;
@@ -156,7 +158,11 @@ export class ProviderFailover {
         primaryModel: model ?? null,
       });
       try {
-        await this.opts.setProvider(this.opts.agentGroupId, this.opts.backup, null);
+        await this.opts.setProvider(
+          this.opts.agentGroupId,
+          this.opts.backup,
+          this.opts.backupModel || null,
+        );
       } catch (err) {
         this.save(state);
         throw err;

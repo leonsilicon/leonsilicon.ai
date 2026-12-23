@@ -23,6 +23,8 @@ export interface LeonPluginConfig {
   monitorToken: string;
   /** The provider the agent moves to on Codex's usage limit; empty keeps it on Codex. */
   failoverProvider: string;
+  /** Its model there; empty is the provider's own default. */
+  failoverModel: string;
   /** The agent's time zone, in which Codex says when its limit resets. */
   timeZone: string;
   companyId: string;
@@ -243,6 +245,8 @@ export async function loadConfig(overrideCfg?: Record<string, unknown>): Promise
       pick("monitorUrl", "LEON_MONITOR_URL") || "https://paperclip-watchdog.leonsilicon.ai",
     monitorToken: pick("monitorToken", "LEON_MONITOR_TOKEN", "PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN"),
     failoverProvider: pick("failoverProvider", "LEON_FAILOVER").replace(/^(off|none)$/i, ""),
+    // Leon's choice (2026-12-15): Claude Code's own default is Opus.
+    failoverModel: pick("failoverModel", "LEON_FAILOVER_MODEL") || "claude-sonnet-5-5",
     timeZone: pick("timeZone", "LEON_TIMEZONE", "TZ") || "America/Toronto",
     companyId: pick("companyId", "LEON_COMPANY_ID") || "nanoclaw",
     agentId: pick("agentId", "LEON_AGENT_GROUP_ID", "LEON_PAPERCLIP_AGENT_ID"),

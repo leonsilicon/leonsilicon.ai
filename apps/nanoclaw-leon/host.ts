@@ -109,11 +109,19 @@ export async function shareFiles(
  * (`groups/<folder>/conversations/*.md`): the newest archive written since the run started whose
  * last exchange is of this conversation and ended in an error. NanoClaw's own notice for such a
  * turn is generic.
+ *
+ * The archive names the conversation as the agent was shown it: by its destination
+ * (`slack-<channel id>`, or `localName` for one that has its own), or by its address when it has none.
  */
 export async function archivedProviderError(
   conversationsDir: string,
-  failed: { platformId: string; startedAt: number },
+  failed: { platformId: string; startedAt: number; localName?: string },
 ): Promise<string | undefined> {
+  const from = [
+    `slack-${failed.platformId.toLowerCase()}`,
+    `unknown:${LEON_CHANNEL}:${failed.platformId}`,
+    ...(failed.localName ? [failed.localName] : []),
+  ].map((name) => ` from="${name}"`);
   const names = await readdir(conversationsDir).catch(() => [] as string[]);
   const recent: { file: string; mtime: number }[] = [];
   for (const name of names) {
@@ -128,7 +136,7 @@ export async function archivedProviderError(
     const text = await readFile(file, "utf8").catch(() => "");
     const last = text.slice(text.lastIndexOf("Archived: "));
     if (!/Status: error/.test(last.split("\n", 1)[0] ?? "")) continue;
-    if (!last.includes(`:${LEON_CHANNEL}:${failed.platformId}"`)) continue;
+    if (!from.some((name) => last.includes(name))) continue;
     const error = last.match(/\*\*Assistant\*\*: Error: ([^\n]+)/)?.[1]?.trim();
     if (error) return error;
   }
@@ -227,6 +235,8 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   let gatewayRef: SlackGateway | null = null;
   // Assigned once the run layer exists; a run cannot fail before then.
   let failover: ProviderFailover | null = null;
+  // Known once Slack has answered.
+  let feedChannelId = "";
   const runs = new NanoclawRuns({
     host,
     agentGroupId: group.id,
@@ -244,14 +254,14 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
       return missed;
     },
     onFailed: (run) => void failover?.runFailed(run),
-    explainFailure: async (failed) => {
-      // The archive is written as the turn ends; give it a moment.
+    explainFailure: async ({ platformId, startedAt }) => {
       const dir = path.join(host.groupDir(group.id), "conversations");
+      const localName = platformId === feedChannelId ? config.feedChannel : undefined;
+      const look = () => archivedProviderError(dir, { platformId, startedAt, localName });
+      // The archive is written as the turn ends; give it a moment.
       return (
-        (await archivedProviderError(dir, failed)) ??
-        (await new Promise((resolve) => setTimeout(resolve, 1_500)).then(() =>
-          archivedProviderError(dir, failed),
-        ))
+        (await look()) ??
+        (await new Promise((resolve) => setTimeout(resolve, 1_500)).then(() => look()))
       );
     },
   });
@@ -343,7 +353,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
   pruneDownloads();
   const findFeedChannel = async (): Promise<void> => {
     try {
-      await ensureFeedChannel({
+      feedChannelId = await ensureFeedChannel({
         slack: gateway.slack,
         host,
         agentGroupId: group.id,
@@ -385,6 +395,7 @@ export async function startLeon(host: NanoclawHostApi): Promise<LeonHost> {
     failover = new ProviderFailover({
       agentGroupId: group.id,
       backup: config.failoverProvider,
+      backupModel: config.failoverModel,
       timeZone: config.timeZone,
       dataDir: config.dataDir,
       log,

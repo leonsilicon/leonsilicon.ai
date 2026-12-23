@@ -21,7 +21,9 @@ test("Codex's reset time is read in the agent's time zone", () => {
   assert.equal(parseResetTime("You've hit your usage limit.", "America/Toronto"), null);
 });
 
-function setup(options: { backup?: string; busy?: boolean; model?: string } = {}) {
+function setup(
+  options: { backup?: string; busy?: boolean; model?: string; backupModel?: string } = {},
+) {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "leon-failover-"));
   let provider = "codex";
   let model: string | null = options.model ?? null;
@@ -34,6 +36,7 @@ function setup(options: { backup?: string; busy?: boolean; model?: string } = {}
   const failover = new ProviderFailover({
     agentGroupId: "ag-1",
     backup: options.backup ?? "claude",
+    backupModel: options.backupModel,
     timeZone: "America/Toronto",
     dataDir,
     log: () => {},
@@ -118,6 +121,18 @@ test("Codex's model is left out on Claude, which does not have it, and set again
     t.at(Date.UTC(2026, 11, 21, 20, 0));
     await t.failover.check();
     assert.deepEqual(t.models, [null, "gpt-6-astra"]);
+  } finally {
+    t.done();
+  }
+});
+
+test("the backup runs on the model chosen for it, and Codex gets its own back", async () => {
+  const t = setup({ model: "gpt-6-astra", backupModel: "claude-sonnet-5-5" });
+  try {
+    await t.failover.runFailed({ errorCode: "provider_quota", error: LIMIT });
+    t.at(Date.UTC(2026, 11, 21, 20, 0));
+    await t.failover.check();
+    assert.deepEqual(t.models, ["claude-sonnet-5-5", "gpt-6-astra"]);
   } finally {
     t.done();
   }

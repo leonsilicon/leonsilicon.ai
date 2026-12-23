@@ -666,7 +666,7 @@ test("a failed run carries the provider's own words, and a usage limit is coded 
 test("the provider's error is read from the newest archive of the conversation that ended in one", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "leon-archive-"));
   try {
-    const archive = (platformId: string, status: string, reply: string) =>
+    const archive = (from: string, status: string, reply: string) =>
       [
         "# Codex Conversation",
         "",
@@ -676,7 +676,7 @@ test("the provider's error is read from the newest archive of the conversation t
         "",
         `Archived: 2026-12-18 17:40 · Status: ${status}`,
         "",
-        `**User**: <message id="2" from="unknown:leon-slack:${platformId}" sender="Slack">hi</message>`,
+        `**User**: <message id="2" from="${from}" sender="Slack">hi</message>`,
         "",
         `**Assistant**: ${reply}`,
         "",
@@ -684,17 +684,36 @@ test("the provider's error is read from the newest archive of the conversation t
     writeFileSync(
       path.join(dir, "a.md"),
       archive(
-        "C1",
+        "unknown:leon-slack:C1",
         "error",
         "Error: You’ve hit your usage limit. Try again at Dec 21st, 2026 2:51 PM.",
       ),
     );
-    writeFileSync(path.join(dir, "b.md"), archive("C2", "error", "Error: something else"));
-    writeFileSync(path.join(dir, "c.md"), archive("C3", "ok", "pong"));
+    writeFileSync(path.join(dir, "b.md"), archive("slack-c2", "error", "Error: something else"));
+    writeFileSync(path.join(dir, "c.md"), archive("slack-c3", "ok", "pong"));
+    writeFileSync(path.join(dir, "d.md"), archive("feed-nanoclaw", "error", "Error: a limit"));
     const since = Date.now() - 60_000;
     assert.equal(
       await archivedProviderError(dir, { platformId: "C1", startedAt: since }),
       "You’ve hit your usage limit. Try again at Dec 21st, 2026 2:51 PM.",
+    );
+    assert.equal(
+      await archivedProviderError(dir, { platformId: "C2", startedAt: since }),
+      "something else",
+      "a conversation is named by its destination",
+    );
+    assert.equal(
+      await archivedProviderError(dir, {
+        platformId: "C4",
+        startedAt: since,
+        localName: "feed-nanoclaw",
+      }),
+      "a limit",
+      "or by the name it was given",
+    );
+    assert.equal(
+      await archivedProviderError(dir, { platformId: "C4", startedAt: since }),
+      undefined,
     );
     assert.equal(
       await archivedProviderError(dir, { platformId: "C3", startedAt: since }),
