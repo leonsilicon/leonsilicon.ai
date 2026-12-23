@@ -22,7 +22,7 @@ Each site is a private workspace application with an empty `exports` map. Its `i
 
 A service Worker serves its hostname's pages by uploading `dist/www` as its assets and calling `serveSite` from [`@-/ai.leonsilicon.configs.cloudflare`](packages/ai/leonsilicon/configs/cloudflare/README.md) before its own handler. Browsers (GET with `Accept: text/html`) get the page; every other request, MCP included, goes to the handler.
 
-The apex domain, leonsilicon.ai, is the `landing` Worker: a redirect to the NanoClaw instance's dashboard, https://nanoclaw.leonsilicon.io, which answers only on the tailnet. The page at `www/ai/leonsilicon/index.html` is built with the other sites but isn't served there.
+The apex domain, leonsilicon.ai, is a redirect, deployed from another repository. The page at `www/ai/leonsilicon/index.html` is built with the other sites but isn't served there.
 
 To add a site, create `www/<reversed host>/index.html` and its `package.json`. If the site serves a new Custom Domain on a Worker, add it to `worker.domains` in that Worker's `cloudflare.config.ts`. Tests check that every Custom Domain has a page and that the site packages have no exports or dependents.
 
@@ -75,7 +75,6 @@ CI deploys the Cloudflare Workers (see Deploying). Its credentials are in the Gi
 
 | What                          | Command                                                                                                                                                  |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `leonsilicon.ai` landing page | Automatic on push to `main`; by hand `vpr -w deploy:landing`                                                                                             |
 | `slack-as-leon` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack-as-leon`                                                                                       |
 | `slack22linear` Worker        | Automatic on push to `main`; by hand `vpr -w deploy:slack22linear`                                                                                       |
 | `autolinear` Worker           | Automatic on push to `main`; by hand `vpr -w deploy:autolinear` (after `slack22linear` when `/adopt` changes)                                            |
@@ -95,7 +94,7 @@ CI deploys the Cloudflare Workers (see Deploying). Its credentials are in the Gi
 | Orca Device (Paperclip)       | `node apps/orca-device/_build-orca-device.ts`, then upload and install; see [its README](apps/orca-device/README.md#updating)                            |
 | Todoist Automations           | Automatic on every Deploy run; by hand `vpx _todoist-automations push --yes`                                                                             |
 
-The service Worker tasks build `www/` before deploying and need Infisical access for their configuration. The landing page and `orcarouter` deploys need only Cloudflare credentials. The retired Mac mini Orca bridge keeps its deploy script for reference.
+The service Worker tasks build `www/` before deploying and need Infisical access for their configuration. The `orcarouter` deploy needs only Cloudflare credentials. The retired Mac mini Orca bridge keeps its deploy script for reference.
 
 ## Patching
 

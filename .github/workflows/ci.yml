@@ -37,8 +37,7 @@ jobs:
       - name: Test the Muse app client
         run: |
           uv run --no-project --python 3.14 --with pytest --with cryptography python -m pytest \
-            --rootdir=. --import-mode=importlib apps/paperclip-plugin-leon/__tests__/test_museweb.py \
-            apps/nanoclaw-leon/__tests__/test_museweb.py
+            --rootdir=. --import-mode=importlib apps/paperclip-plugin-leon/__tests__/test_museweb.py
       - run: vp build
       - run: vpr -w build:beeper-sites
       # Every Worker: cf builds it through Vite+ and checks its bindings, without credentials. Its

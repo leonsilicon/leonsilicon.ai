@@ -7,7 +7,7 @@ cron */5 ─▶ Worker ─┬─▶ Tailscale API: OAuth token, GET /tailnet/-/d
                     └─▶ Cloudflare API: the leonsilicon.io zone's records; create, update, delete its own
 ```
 
-A name only resolves the machine. HTTPS under the new name needs a certificate on the machine that serves it, set up per machine: `nanoclaw.leonsilicon.io` has one (Caddy on the VM, [nanoclaw-leon](../nanoclaw-leon/README.md#the-onecli-dashboard-on-the-tailnet)).
+A name only resolves the machine. HTTPS under the new name needs a certificate on the machine that serves it, set up per machine: `nanoclaw.leonsilicon.io` has one (Caddy on that machine).
 
 ## Pieces
 

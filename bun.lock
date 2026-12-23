@@ -191,32 +191,8 @@
         "vite-plus": "catalog:",
       },
     },
-    "apps/landing": {
-      "name": "@-apps/landing",
-      "devDependencies": {
-        "@cloudflare/vite-plugin": "catalog:",
-        "cf": "catalog:",
-        "vite": "catalog:",
-        "vite-plus": "catalog:",
-      },
-    },
     "apps/muse-gadget": {
       "name": "@-apps/muse-gadget",
-    },
-    "apps/nanoclaw-leon": {
-      "name": "@-apps/nanoclaw-leon",
-      "version": "1.0.0",
-      "dependencies": {
-        "@-/ai.leonsilicon.configs.leon-policies": "workspace:*",
-        "@-/ai.leonsilicon.services.beeper-contracts": "workspace:*",
-        "@-/ai.leonsilicon.services.beeper-mcp-client": "workspace:*",
-        "@-/ai.leonsilicon.services.gmail2slack": "workspace:*",
-      },
-      "devDependencies": {
-        "@-/ai.leonsilicon.testing.beeper-integrations": "workspace:*",
-        "@types/node": "catalog:",
-        "vite-plus": "catalog:",
-      },
     },
     "apps/orca-bridge": {
       "name": "@-apps/orca-bridge",
@@ -1183,11 +1159,7 @@
 
     "@-apps/kvm-pilot": ["@-apps/kvm-pilot@workspace:apps/kvm-pilot"],
 
-    "@-apps/landing": ["@-apps/landing@workspace:apps/landing"],
-
     "@-apps/muse-gadget": ["@-apps/muse-gadget@workspace:apps/muse-gadget"],
-
-    "@-apps/nanoclaw-leon": ["@-apps/nanoclaw-leon@workspace:apps/nanoclaw-leon"],
 
     "@-apps/orca-bridge": ["@-apps/orca-bridge@workspace:apps/orca-bridge"],
 

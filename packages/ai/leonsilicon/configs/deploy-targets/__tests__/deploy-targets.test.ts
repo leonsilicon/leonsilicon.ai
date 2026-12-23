@@ -22,7 +22,6 @@ test("the Workers are the apps with a cf config, each with a deploy task", () =>
     "grok-bot-roster",
     "grokbot22zami",
     "kvm-pilot",
-    "landing",
     "orcarouter",
     "paperclip-watchdog",
     "slack-as-leon",
@@ -50,7 +49,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "slack22grokbot",
   ]);
   assert.deepEqual(affected("beeper-sites.vite.config.mjs"), ["beeper-inbox", "slack22grokbot"]);
-  assert.deepEqual(affected("apps/landing/cloudflare.config.ts"), ["landing"]);
   assert.deepEqual(affected("packages/ai/leonsilicon/services/tailscale22dns/plan.ts"), [
     "tailscale22dns",
   ]);
@@ -104,7 +102,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grok-bot-roster",
     "grokbot22zami",
     "kvm-pilot",
-    "landing",
     "orcarouter",
     "paperclip-watchdog",
     "slack-as-leon",
@@ -123,7 +120,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grok-bot-roster",
     "grokbot22zami",
     "kvm-pilot",
-    "landing",
     "orcarouter",
     "paperclip-watchdog",
     "slack-as-leon",
@@ -142,7 +138,6 @@ test("a change deploys exactly the Workers whose build it reaches", () => {
     "grok-bot-roster",
     "grokbot22zami",
     "kvm-pilot",
-    "landing",
     "orcarouter",
     "paperclip-watchdog",
     "slack-as-leon",

@@ -34,7 +34,7 @@ export default defineConfig({
   },
   lint: {
     ...flatcap.configs.oxlint,
-    ignorePatterns: ["apps/paperclip-plugin-leon/dist/**", "apps/nanoclaw-leon/dist/**"],
+    ignorePatterns: ["apps/paperclip-plugin-leon/dist/**"],
     options: { typeAware: true, typeCheck: true },
     overrides: [
       {
@@ -48,7 +48,6 @@ export default defineConfig({
     ignorePatterns: [
       "patches.gen/**",
       "apps/paperclip-plugin-leon/dist/**",
-      "apps/nanoclaw-leon/dist/**",
       "**/@fixtures/**",
       // beeperd's tool contracts and test data were recorded from the TypeScript it replaced, and
       // its tests compare against them byte for byte.
@@ -95,7 +94,6 @@ export default defineConfig({
           `${ai}/configs/todoist-automations/__tests__/*.test.ts`,
           `${ai}/configs/varlock-cf/__tests__/*.test.ts`,
           "apps/paperclip-plugin-leon/__tests__/*.test.ts",
-          "apps/nanoclaw-leon/__tests__/*.test.ts",
           "apps/paperclip-watchdog/__tests__/*.test.ts",
           "apps/autolinear/__tests__/*.test.ts",
           "apps/feedwaker/__tests__/*.test.ts",
@@ -112,11 +110,6 @@ export default defineConfig({
       "build:paperclip-plugin": {
         cache: false,
         command: "vp -C apps/paperclip-plugin-leon pack",
-      },
-      // NanoClaw's host module, loaded by the fork's src/modules/leon/index.ts on the exe.dev VM.
-      "build:nanoclaw-leon": {
-        cache: false,
-        command: "vp -C apps/nanoclaw-leon pack",
       },
       // The watchdog is Python, as the Paperclip host had no Node or Bun: standard library only. Its
       // Worker's tests are TypeScript and run with the rest.
@@ -221,11 +214,6 @@ export default defineConfig({
         // dist/www. No vars.
         command:
           "tsc --noEmit && vp build && vp build --config apps/orcarouter/bundle.vite.config.ts && cd apps/orcarouter && node_modules/.bin/cf deploy",
-      },
-      "deploy:landing": {
-        cache: false,
-        // A redirect only: no assets and no vars.
-        command: "cd apps/landing && node_modules/.bin/cf deploy",
       },
       "deploy:slack-as-leon": {
         cache: false,

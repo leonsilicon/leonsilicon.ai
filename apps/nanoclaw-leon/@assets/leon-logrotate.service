@@ -1,7 +1,0 @@
-[Unit]
-Description=Rotate NanoClaw's and its daemons' logs
-
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/logrotate --state %h/leon/data/logrotate.state %h/leon/data/leon-logrotate.conf
-Nice=10
