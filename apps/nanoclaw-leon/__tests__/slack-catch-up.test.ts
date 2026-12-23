@@ -21,8 +21,12 @@ import { NOTICE_OPENINGS } from "#turn-failures";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-/** Yesterday, 18:00 UTC: the gateway forgets the messages it saw more than two weeks ago. */
-const NOW = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 6 * 3_600_000;
+/**
+ * The day before yesterday, 18:00 UTC. The gateway forgets the messages it saw more than two weeks
+ * ago, and puts those of the last 24 hours in the next prompt as history, where they would count
+ * as asked again.
+ */
+const NOW = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 30 * 3_600_000;
 const NOW_DAY = new Date(NOW).toISOString().slice(0, 10);
 const ts = (ms: number, n = 0): string => `${Math.floor(ms / 1000)}.${String(n).padStart(6, "0")}`;
 
