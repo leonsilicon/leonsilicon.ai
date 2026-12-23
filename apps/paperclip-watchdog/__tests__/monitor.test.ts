@@ -107,7 +107,7 @@ test("a host that stops reporting and whose address is dead is reported once, th
   );
   assert.match(alerts[0]?.text ?? "", /^:rotating_light: The Paperclip server has gone silent\./);
   assert.match(alerts[0]?.text ?? "", /web address does not answer either \(no answer in 15 s\)/);
-  assert.match(alerts[0]?.text ?? "", /Look at the `nanoclaw` VM on exe\.dev/);
+  assert.match(alerts[0]?.text ?? "", /Look at the `nanosilicon` VM on exe\.dev/);
   assert.match(
     alerts[0]?.text ?? "",
     /<!date\^\d+\^\{date_short_pretty\} at \{time\}\|2026-\d\d-\d\d \d\d:\d\d UTC>, 8 min ago/,

@@ -423,8 +423,8 @@ export function tick(state: MonitorState, probe: Probe | null, now: number): Out
       const quiet = `Its watchdog last reported ${at(next.lastBeatAt)}, ${span(now - next.lastBeatAt)} ago.`;
       messages.push(
         addressDown || !probe
-          ? `:rotating_light: The Paperclip server has gone silent. ${quiet}${address} The server is probably down or offline, and the agent cannot answer in Slack until it is back. Look at the \`nanoclaw\` VM on exe.dev (\`ssh nanoclaw.exe.xyz\`).`
-          : `:rotating_light: The Paperclip server's watchdog has gone silent. ${quiet}${address} So the server is up, but nothing checks or repairs it now. Its reports come from NanoClaw's host module: on the server (\`ssh nanoclaw.exe.xyz\`), run \`systemctl --user status nanoclaw-v2-37e6d0ec\` and \`curl -s 127.0.0.1:3000/webhook/leon-status\`.`,
+          ? `:rotating_light: The Paperclip server has gone silent. ${quiet}${address} The server is probably down or offline, and the agent cannot answer in Slack until it is back. Look at the \`nanosilicon\` VM on exe.dev (\`ssh nanosilicon.exe.xyz\`).`
+          : `:rotating_light: The Paperclip server's watchdog has gone silent. ${quiet}${address} So the server is up, but nothing checks or repairs it now. Its reports come from NanoClaw's host module: on the server (\`ssh nanosilicon.exe.xyz\`), run \`systemctl --user status nanoclaw-v2-37e6d0ec\` and \`curl -s 127.0.0.1:3000/webhook/leon-status\`.`,
       );
     } else {
       if (addressDown) next.silence.unreachable = true;
