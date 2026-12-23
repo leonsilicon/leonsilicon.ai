@@ -7,7 +7,7 @@ Everything Paperclip ran moves into one of two NanoClaw extension points, both b
 - **The `leon` host module**: what runs _in NanoClaw's host process_. That is the Slack gateway, the services behind the agent's tools, and the tool server they are called through. The code is this app, built to one bundle (`dist/leon-host.js`, `vpr -w build:nanoclaw-leon`). The fork's `add-leon` skill installs `src/modules/leon/index.ts`, the whole seam: it builds a [`NanoclawHostApi`](nanoclaw-host-api.ts) from NanoClaw's own functions, loads the bundle and calls [`startLeon`](host.ts).
 - **The `leon` plugin** ([`plugin/leon`](plugin/leon), an [Agent Plugin](https://agent-plugins.org) stamped onto the agent group): what runs _inside_ the agent's container. That is the MCP server [`server.ts`](plugin/leon/server.ts) (Bun, no dependencies), which lists the host module's tools and forwards each call, and the remote MCP servers. The persona, memory and personal skills are private and are not in this public repository: they are added to the plugin on the VM only (see [Deploying](#deploying)).
 
-Status: NanoClaw has run Leon's agent since 2026-12-18 23:27 UTC, with Paperclip's Slack app (the bot U0CEXQLFJSH, `@hermes`), so the Workers needed no change. Paperclip is stopped and its VPS volume kept until 2026-12-25. The provider switch waits for a Claude sign-in, and Muse waits for a new pairing (it was already unpaired on the VPS).
+Status: NanoClaw has run Leon's agent since 2026-12-18 23:27 UTC, with Paperclip's Slack app (the bot U0CEXQLFJSH, `@hermes`), so the Workers needed no change. Paperclip is stopped and its VPS volume kept until 2026-12-25. The provider switch has been on since 2026-12-22, with Leon's Claude subscription. Muse waits for a new pairing (it was already unpaired on the VPS).
 
 ## How it fits together
 
@@ -53,7 +53,7 @@ Configuration is read from `~/leon/data/env` on the VM (`LEON_HOME` moves `~/leo
 
 | Connection                                                                          | NanoClaw                                                                                |
 | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Anthropic (Claude), My OpenAI subscription                                          | OneCLI gateway secrets (Codex connected 2026-12-18; Claude at failover setup)           |
+| Anthropic (Claude), My OpenAI subscription                                          | OneCLI gateway secrets (Codex connected 2026-12-18, Claude 2026-12-22)           |
 | Cronometer, Grok Bot Admin, Kernel, Slack Puppet, kvm-pilot (API key)               | Plugin `mcp.json` HTTP servers; their bearer tokens are OneCLI secrets injected by host |
 | Linear, Notion, Todoist (OAuth)                                                     | Plugin `mcp.json` HTTP servers; OAuth tokens connected once in OneCLI                   |
 | Arcade                                                                              | Added on the VM (`ncl groups config add-mcp-server`): its gateway URL is private        |
@@ -123,7 +123,7 @@ To restore, fetch the newest complete set with the restore token as in the watch
 
 It moves to `claude-sonnet-5-5` (`LEON_FAILOVER_MODEL`), and Codex gets its own model back.
 
-It is off until `LEON_FAILOVER=claude` is in `~/leon/data/env`. Claude runs on the credential OneCLI holds for it, so that is set once Leon has signed in to Claude with his subscription (`pnpm exec tsx setup/index.ts --step gateway-auth claude` in `~/nanoclaw`), never with an API key: the switch makes no credential of its own. Its state is `~/leon/data/provider-failover.json`, and `/webhook/leon-status` shows it.
+It is on while `LEON_FAILOVER=claude` is in `~/leon/data/env`, as it has been since 2026-12-22. Claude runs on the credential OneCLI holds for it, so that is set only once Leon has signed in to Claude with his subscription (`pnpm exec tsx setup/index.ts --step gateway-auth claude` in `~/nanoclaw`), never with an API key: the switch makes no credential of its own. Its state is `~/leon/data/provider-failover.json`, and `/webhook/leon-status` shows it.
 
 ## Tests
 
