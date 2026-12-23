@@ -53,7 +53,7 @@ Configuration is read from `~/leon/data/env` on the VM (`LEON_HOME` moves `~/leo
 
 | Connection                                                                          | NanoClaw                                                                                |
 | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Anthropic (Claude), My OpenAI subscription                                          | OneCLI gateway secrets (Codex connected 2026-12-18, Claude 2026-12-22)           |
+| Anthropic (Claude), My OpenAI subscription                                          | OneCLI gateway secrets (Codex connected 2026-12-18, Claude 2026-12-22)                  |
 | Cronometer, Grok Bot Admin, Kernel, Slack Puppet, kvm-pilot (API key)               | Plugin `mcp.json` HTTP servers; their bearer tokens are OneCLI secrets injected by host |
 | Linear, Notion, Todoist (OAuth)                                                     | Plugin `mcp.json` HTTP servers; OAuth tokens connected once in OneCLI                   |
 | Arcade                                                                              | Added on the VM (`ncl groups config add-mcp-server`): its gateway URL is private        |
