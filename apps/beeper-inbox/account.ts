@@ -404,8 +404,18 @@ export class BeeperAccount extends DurableObject<Settings> {
           : null;
       },
       senderNames: (ids) => controller.senderNames(ids),
-      verifiedBridgeSender: (roomId) =>
-        verifiedBridgeSender(client, roomId, AbortSignal.timeout(5_000)),
+      verifiedBridgeSender: async (roomId) => {
+        const deadline = new AbortController();
+        const timer = globalThis.setTimeout(
+          () => deadline.abort(new DOMException("The operation timed out.", "TimeoutError")),
+          5_000,
+        );
+        try {
+          return await verifiedBridgeSender(client, roomId, deadline.signal);
+        } finally {
+          globalThis.clearTimeout(timer);
+        }
+      },
       sendRoom: (roomId) => this.#freshRoom(client, userId, roomId, true),
       writer: (purpose) => this.#writer(purpose),
       deviceRevision: (_roomId, joined) => controller.deviceRevision(joined),

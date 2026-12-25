@@ -2122,3 +2122,199 @@ void test("backup dispatch rechecks its generation after an asynchronous prepara
   assert.equal(dispatched, false);
   assert.deepEqual(await f.account.mode(), { mode: "shadow", generation: 2 });
 });
+
+function trackDeadlines(t: test.TestContext) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const pending = new Set<ReturnType<typeof setTimeout>>();
+  let uncancelable = 0;
+
+  globalThis.setTimeout = ((
+    callback: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    const id = realSetTimeout(
+      (...cbArgs: unknown[]) => {
+        pending.delete(id);
+        callback(...cbArgs);
+      },
+      ms,
+      ...args,
+    );
+    pending.add(id);
+    return id;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined) pending.delete(id);
+    return realClearTimeout(id);
+  }) as typeof clearTimeout;
+  AbortSignal.timeout = (ms: number) => {
+    uncancelable++;
+    return realAbortTimeout(ms);
+  };
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    AbortSignal.timeout = realAbortTimeout;
+  });
+  return {
+    get pendingCount() {
+      return pending.size;
+    },
+    get uncancelableCount() {
+      return uncancelable;
+    },
+  };
+}
+
+void test("run clears its deadline timer after normal completion, job failure, and operator interrupt", async (t) => {
+  const f = setup();
+  t.after(() => f.database.close());
+  f.server.addRoom(room);
+  await f.open("shadow");
+
+  const tracker = trackDeadlines(t);
+
+  // 1. Normal completion
+  f.say("$normal-1", "hello");
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(tracker.uncancelableCount, 0);
+  assert.equal(tracker.pendingCount, 0);
+
+  // 2. Job throws
+  f.server.injectFault("/_matrix/client/v3/sync", { kind: "server_error" }, 1);
+  await f.account.requestSync({ reason: "tool" });
+  assert.equal(f.account.coverage().failureCount, 1);
+  assert.equal(tracker.uncancelableCount, 0);
+  assert.equal(tracker.pendingCount, 0);
+
+  // 3. Operator interrupt
+  let enteredSync!: () => void;
+  const syncEntered = new Promise<void>((resolve) => {
+    enteredSync = resolve;
+  });
+  f.beforeNextSync(() => enteredSync());
+  f.server.injectFault("/_matrix/client/v3/sync", { kind: "hang" }, 1);
+  // Advance past the retry backoff from step 2 so sync is due immediately.
+  f.clock.advance(60_000);
+  const running = f.account.requestSync({ reason: "tool" });
+  await syncEntered;
+  await f.account.setMode("off", 1);
+  await running;
+  assert.equal(f.account.coverage().failureCount, 1);
+  assert.equal(tracker.uncancelableCount, 0);
+  assert.equal(tracker.pendingCount, 0);
+});
+
+void test("run aborts on activationMs deadline with TimeoutError and records retry while operator interrupt skips retry", async (t) => {
+  async function withHangingSync() {
+    const f = setup();
+    t.after(() => f.database.close());
+    f.server.addRoom(room);
+    await f.open("shadow");
+
+    let capturedSignal: AbortSignal | undefined;
+    let entered!: () => void;
+    const syncEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const baseClient = createMatrixClient(f.server.session, { fetch: f.server.fetch });
+    const hangingClient = {
+      ...baseClient,
+      sync(input: Parameters<typeof baseClient.sync>[0]) {
+        capturedSignal = input.signal;
+        entered();
+        return new Promise<never>((_resolve, reject) => {
+          if (input.signal?.aborted) {
+            reject(input.signal.reason);
+            return;
+          }
+          input.signal?.addEventListener("abort", () => reject(input.signal?.reason), {
+            once: true,
+          });
+        });
+      },
+    };
+    const account = new BeeperAccount(
+      {
+        sql: {
+          exec<T>(query: string, ...params: (number | string | null | ArrayBuffer)[]): Iterable<T> {
+            return f.database
+              .prepare(query)
+              .all(
+                ...params.map((value) =>
+                  value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+                ),
+              ) as T[];
+          },
+        },
+        transactionSync(run) {
+          f.database.exec("BEGIN");
+          try {
+            const value = run();
+            f.database.exec("COMMIT");
+            return value;
+          } catch (err) {
+            f.database.exec("ROLLBACK");
+            throw err;
+          }
+        },
+        setAlarm: (at) => f.alarm.setAlarm(at),
+        deleteAlarm: () => f.alarm.deleteAlarm(),
+      },
+      {
+        clock: f.clock,
+        loadDevice: async () => ({ ...f.server.session, client: hangingClient, crypto: f.crypto }),
+      },
+    );
+    return {
+      f,
+      account,
+      syncEntered,
+      get signal() {
+        return capturedSignal;
+      },
+    };
+  }
+
+  // Case 1: Deadline timeout at activationMs (25_000 ms)
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const timed = await withHangingSync();
+    const runPromise = timed.account.requestSync({ reason: "tool" });
+    await timed.syncEntered;
+    assert.ok(timed.signal);
+    assert.equal(timed.signal.aborted, false);
+    t.mock.timers.tick(24_999);
+    assert.equal(timed.signal.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(timed.signal.aborted, true);
+    assert.ok(timed.signal.reason instanceof DOMException);
+    assert.equal(timed.signal.reason.name, "TimeoutError");
+    await runPromise;
+    assert.equal(timed.account.coverage().failureCount, 1);
+    const job = timed.f.database
+      .prepare("SELECT attempts FROM jobs WHERE kind='sync' AND scope=''")
+      .get() as { attempts: number } | undefined;
+    assert.equal(job?.attempts, 1);
+
+    // Case 2: Operator interrupt aborts without recording a retry
+    const interrupted = await withHangingSync();
+    const interruptRun = interrupted.account.requestSync({ reason: "tool" });
+    await interrupted.syncEntered;
+    assert.ok(interrupted.signal);
+    assert.equal(interrupted.signal.aborted, false);
+    await interrupted.account.setMode("off", 1);
+    await interruptRun;
+    assert.equal(interrupted.signal.aborted, true);
+    assert.notEqual(
+      (interrupted.signal.reason as { name?: string } | undefined)?.name,
+      "TimeoutError",
+    );
+    assert.equal(interrupted.account.coverage().failureCount, 0);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
