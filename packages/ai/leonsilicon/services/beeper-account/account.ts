@@ -1049,8 +1049,13 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
     let ctx: RunContext | null = null;
     let attempts = 0;
     const activation = new AbortController();
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () => deadline.abort(new DOMException("The operation timed out.", "TimeoutError")),
+      activationMs,
+    );
     this.#activation = activation;
-    const signal = AbortSignal.any([AbortSignal.timeout(activationMs), activation.signal]);
+    const signal = AbortSignal.any([deadline.signal, activation.signal]);
     try {
       for (let steps = 0; steps < 12 && !signal.aborted && (ctx?.requests ?? 0) < 16; steps++) {
         const state = this.#state();
@@ -1111,6 +1116,7 @@ export class BeeperAccount implements InboxJournal, MatrixPushReceiver {
         }
       }
     } finally {
+      clearTimeout(timer);
       this.#activation = null;
       this.#logicallyDue(this.#clock.now());
       await this.rearm();

@@ -15,7 +15,7 @@ import {
 import { createMatrixClient } from "@-/ai.leonsilicon.services.beeper-matrix";
 import { bridge, owner, text, version } from "./values.ts";
 
-type Context = CryptoContext & { storage: AccountStorage };
+type Context = CryptoContext & { storage: AccountStorage; abort?: (reason?: string) => void };
 interface Env {
   ACCOUNT: { getByName(name: string): { fetch(request: Request): Promise<Response> } };
   WAKES: { send(wake: JournalWake): Promise<void> };
@@ -27,6 +27,7 @@ export class AccountFixture {
   readonly #account: BeeperAccount;
   readonly #ctx: Context;
   readonly #env: Env;
+  readonly #instance = crypto.randomUUID();
   #bridge: BridgeDevice | undefined;
 
   constructor(ctx: Context, env: Env) {
@@ -87,7 +88,11 @@ export class AccountFixture {
           coverage: account.coverage(),
           directory: account.directoryStatus(),
           head: await account.journalHead(),
+          instance: this.#instance,
         };
+      case "/evict":
+        this.#ctx.abort?.("evict");
+        return true;
       case "/wake":
         await account.wakeForPush({ roomId: "!hint:test", eventId: "$hint" });
         return true;

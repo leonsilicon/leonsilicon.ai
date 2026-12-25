@@ -27,6 +27,7 @@ type State = {
   coverage: CoverageReport;
   directory: { rebuilding: boolean; revision: number; refreshedAt: number };
   head: JournalWake;
+  instance: string;
 };
 type Share = {
   keys: ToDeviceEvent[];
@@ -486,6 +487,78 @@ void test(
       assert.ok(combined < 128, "Sampled account and crypto exceed 128 MiB");
     } finally {
       await Promise.all([accounts.close(), peers.close(), http.close()]);
+    }
+  },
+);
+
+void test(
+  "workerd alarm carries sync forward from saved state after object eviction",
+  { timeout: 90_000 },
+  async () => {
+    const { server, cursors, http } = await fixture();
+    const room = "!evict-sync:test";
+    const member = "@member:example.test";
+    server.addRoom(room, { members: [member] });
+    const accounts = await createWorkerdHarness();
+    const options = {
+      workers: [config],
+      vars: { MATRIX_ORIGIN: http.origin },
+      readyTimeoutMs: 45_000,
+    };
+    try {
+      const account = await accounts.start(options);
+      const status = () => call<State>(account, "/status");
+      await call(account, "/start");
+      await waitFor(status, (value) => value.coverage.state === "covered");
+
+      server.injectTimelineEvent(room, {
+        event_id: "$before-evict",
+        type: "m.room.message",
+        sender: member,
+        content: { msgtype: "m.text", body: "before eviction" },
+        origin_server_ts: Date.now(),
+      });
+      await call(account, "/wake");
+      await waitFor(
+        () => call<JournalPage>(account, "/changes", { after: 0 }),
+        (page) => page.entries.some((entry) => entry.eventId === "$before-evict"),
+      );
+      const before = await status();
+      const cursorsBefore = cursors.length;
+
+      // Evict the Durable Object instance in-process via ctx.abort().
+      await account.fetch(account.origin + "/evict", { method: "POST" }).catch(() => undefined);
+
+      server.injectTimelineEvent(room, {
+        event_id: "$after-evict",
+        type: "m.room.message",
+        sender: member,
+        content: { msgtype: "m.text", body: "after eviction" },
+        origin_server_ts: Date.now(),
+      });
+      await call(account, "/wake");
+      const page = await waitFor(
+        () => call<JournalPage>(account, "/changes", { after: 0 }),
+        (result) => result.entries.some((entry) => entry.eventId === "$after-evict"),
+      );
+      const after = await status();
+      assert.notEqual(after.instance, before.instance);
+      assert.equal(after.coverage.state, "covered");
+      assert.deepEqual(
+        page.entries.map(({ seq, rev, eventId, text }) => [seq, rev, eventId, text]),
+        [
+          [1, 1, "$before-evict", "before eviction"],
+          [2, 2, "$after-evict", "after eviction"],
+        ],
+      );
+      const postEvictCursors = cursors.slice(cursorsBefore);
+      assert.ok(postEvictCursors.length >= 1);
+      assert.ok(
+        postEvictCursors.every((cursor) => cursor !== null),
+        JSON.stringify({ postEvictCursors }),
+      );
+    } finally {
+      await Promise.all([accounts.close(), http.close()]);
     }
   },
 );
