@@ -261,23 +261,35 @@ export function httpAdmin(
   fetchImpl: typeof fetch = (input, init) => fetch(input, init),
 ): Admin {
   const post = async <T>(path: string, body: unknown): Promise<T> => {
-    const response = await fetchImpl(`${origin.replace(/\/+$/, "")}${path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        "user-agent": "grokbot22zami",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(25_000),
-    });
-    const answer = (await response.json().catch(() => ({}))) as T & {
-      ok?: boolean;
-      error?: string;
-    };
-    if (!response.ok || answer.ok === false)
-      throw new Error(answer.error ?? `grokbot-admin answered HTTP ${response.status}`);
-    return answer;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+        ),
+      25_000,
+    );
+    try {
+      const response = await fetchImpl(`${origin.replace(/\/+$/, "")}${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "user-agent": "grokbot22zami",
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const answer = (await response.json().catch(() => ({}))) as T & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!response.ok || answer.ok === false)
+        throw new Error(answer.error ?? `grokbot-admin answered HTTP ${response.status}`);
+      return answer;
+    } finally {
+      clearTimeout(timer);
+    }
   };
   return {
     cards: async (track) => {

@@ -2956,3 +2956,91 @@ test("a question for a project that isn't a Watcher with a channel is dropped", 
   assert.equal(t.slack.posts.filter((p) => p.by === "bot" && p.username === "Waker").length, 0);
   assert.equal(t.logs.filter(([event]) => event === "waker_ask_no_channel").length, 2);
 });
+
+test("respondAt clears its 20 s timeout on every exit path and aborts with TimeoutError", async (ctx) => {
+  const realFetch = globalThis.fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realAbortTimeout = AbortSignal.timeout;
+  let nextId = 1;
+  let now = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const leakedSignals: number[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+    const id = nextId++;
+    timers.set(id, { at: now + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  }) as typeof clearTimeout;
+  AbortSignal.timeout = ((ms: number) => {
+    leakedSignals.push(ms);
+    return realAbortTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+  ctx.after(() => {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    AbortSignal.timeout = realAbortTimeout;
+  });
+  const pending = () => timers.size + leakedSignals.length;
+  const advance = (ms: number) => {
+    const target = now + ms;
+    for (;;) {
+      let next: [number, { at: number; fn: () => void }] | undefined;
+      for (const entry of timers)
+        if (entry[1].at <= target && (!next || entry[1].at < next[1].at)) next = entry;
+      if (!next) break;
+      timers.delete(next[0]);
+      now = next[1].at;
+      next[1].fn();
+    }
+    now = target;
+  };
+
+  const t = setup(undefined, { respond: undefined });
+  const { channel } = await issueChannel(t);
+  const cmd = (ts: string): CommandJob => ({
+    channel: channel.id,
+    ts,
+    text: "help",
+    by: "leon",
+    responseUrl: `https://hooks.slack.com/commands/${ts}`,
+  });
+
+  globalThis.fetch = (async () => new Response(null, { status: 200 })) as typeof fetch;
+  await t.sync.run("command", cmd("slash-ok"));
+  assert.equal(pending(), 0);
+
+  globalThis.fetch = (async () => new Response(null, { status: 500 })) as typeof fetch;
+  await assert.rejects(t.sync.run("command", cmd("slash-500")), /answered 500/);
+  assert.equal(pending(), 0);
+
+  globalThis.fetch = (async () => {
+    throw new Error("network down");
+  }) as typeof fetch;
+  await assert.rejects(t.sync.run("command", cmd("slash-throw")), /network down/);
+  assert.equal(pending(), 0);
+
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    })) as typeof fetch;
+  let settled = false;
+  const hung = t.sync.run("command", cmd("slash-hang")).finally(() => {
+    settled = true;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  advance(19_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  advance(1);
+  await assert.rejects(hung, (error: unknown) => {
+    assert.ok(error instanceof DOMException);
+    assert.equal(error.name, "TimeoutError");
+    return true;
+  });
+  assert.equal(pending(), 0);
+});

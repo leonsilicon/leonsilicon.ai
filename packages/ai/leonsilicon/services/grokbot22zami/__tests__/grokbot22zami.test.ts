@@ -379,3 +379,98 @@ test("the config needs grokbot-admin's token and Leon's Matrix ID", () => {
     },
   );
 });
+
+function fakeTimers() {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realAbortTimeout = AbortSignal.timeout;
+  let nextId = 1;
+  let now = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const leakedSignals: number[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+    const id = nextId++;
+    timers.set(id, { at: now + ms, fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  }) as typeof clearTimeout;
+  AbortSignal.timeout = ((ms: number) => {
+    leakedSignals.push(ms);
+    return realAbortTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+  return {
+    pending: () => timers.size + leakedSignals.length,
+    advance(ms: number) {
+      const target = now + ms;
+      for (;;) {
+        let next: [number, { at: number; fn: () => void }] | undefined;
+        for (const entry of timers)
+          if (entry[1].at <= target && (!next || entry[1].at < next[1].at)) next = entry;
+        if (!next) break;
+        timers.delete(next[0]);
+        now = next[1].at;
+        next[1].fn();
+      }
+      now = target;
+    },
+    restore() {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      AbortSignal.timeout = realAbortTimeout;
+    },
+  };
+}
+
+function hangingFetch(): typeof fetch {
+  return ((_input: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    })) as typeof fetch;
+}
+
+test("httpAdmin clears its request timeout on every exit path and times out with TimeoutError at 25 s", async (t) => {
+  const timers = fakeTimers();
+  t.after(() => timers.restore());
+
+  const ok = httpAdmin("https://admin.test", "t".repeat(48), (async () =>
+    Response.json({ ok: true, cards: [], gone: [], hot: false })) as typeof fetch);
+  await ok.cards([]);
+  assert.equal(timers.pending(), 0);
+
+  const httpErr = httpAdmin("https://admin.test", "t".repeat(48), (async () =>
+    Response.json({ ok: false, error: "bad" }, { status: 500 })) as typeof fetch);
+  await assert.rejects(httpErr.cards([]), /bad/);
+  assert.equal(timers.pending(), 0);
+
+  const thrown = httpAdmin("https://admin.test", "t".repeat(48), (async () => {
+    throw new Error("network down");
+  }) as typeof fetch);
+  await assert.rejects(thrown.cards([]), /network down/);
+  assert.equal(timers.pending(), 0);
+
+  const badBody = httpAdmin(
+    "https://admin.test",
+    "t".repeat(48),
+    (async () => new Response("not-json", { status: 200 })) as typeof fetch,
+  );
+  await badBody.cards([]);
+  assert.equal(timers.pending(), 0);
+
+  const hung = httpAdmin("https://admin.test", "t".repeat(48), hangingFetch());
+  let settled = false;
+  const pending = hung.cards([]).finally(() => {
+    settled = true;
+  });
+  timers.advance(24_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  timers.advance(1);
+  await assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof DOMException);
+    assert.equal(error.name, "TimeoutError");
+    return true;
+  });
+  assert.equal(timers.pending(), 0);
+});
