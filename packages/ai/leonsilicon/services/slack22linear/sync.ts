@@ -288,13 +288,25 @@ export interface SyncDeps {
 /** Answers a slash command, visible only to whoever typed it. */
 async function respondAt(url: string, text: string): Promise<void> {
   if (!url.startsWith("https://hooks.slack.com/")) throw new Error("not a Slack response URL");
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ response_type: "ephemeral", text }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!response.ok) throw new Error(`Slack's response URL answered ${response.status}`);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+      ),
+    20_000,
+  );
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ response_type: "ephemeral", text }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`Slack's response URL answered ${response.status}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 interface ChannelInfo {

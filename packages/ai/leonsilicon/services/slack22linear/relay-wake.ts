@@ -25,17 +25,15 @@ export async function deliverRelayWake(
   sink: SlackThreadWakeSink,
   wake: SlackThreadWake,
 ): Promise<void> {
-  const signal = AbortSignal.timeout(4000);
-  let expire: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    expire = () => reject(new Error("relay wake deadline elapsed"));
-    signal.addEventListener("abort", expire, { once: true });
+    timer = setTimeout(() => reject(new Error("relay wake deadline elapsed")), 4000);
   });
   try {
     const status = await Promise.race([sink.slackThreadChanged(wake), timeout]);
     if (status !== "accepted" && status !== "disabled") throw new Error("relay unavailable");
   } finally {
-    if (expire) signal.removeEventListener("abort", expire);
+    clearTimeout(timer);
   }
 }
 

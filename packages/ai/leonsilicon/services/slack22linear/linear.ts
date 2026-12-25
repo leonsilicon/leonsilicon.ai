@@ -242,19 +242,31 @@ export class LinearClient implements LinearApi {
   }
 
   async gql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-    const response = await this.#fetch("https://api.linear.app/graphql", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: this.#apiKey },
-      body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const json = (await response.json().catch(() => ({}))) as {
-      data?: T;
-      errors?: { message: string }[];
-    };
-    if (json.errors?.length) throw new LinearError(json.errors.map((e) => e.message).join("; "));
-    if (!response.ok || !json.data) throw new LinearError(`HTTP ${response.status}`);
-    return json.data;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+        ),
+      20_000,
+    );
+    try {
+      const response = await this.#fetch("https://api.linear.app/graphql", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: this.#apiKey },
+        body: JSON.stringify({ query, variables }),
+        signal: controller.signal,
+      });
+      const json = (await response.json().catch(() => ({}))) as {
+        data?: T;
+        errors?: { message: string }[];
+      };
+      if (json.errors?.length) throw new LinearError(json.errors.map((e) => e.message).join("; "));
+      if (!response.ok || !json.data) throw new LinearError(`HTTP ${response.status}`);
+      return json.data;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async issue(id: string) {

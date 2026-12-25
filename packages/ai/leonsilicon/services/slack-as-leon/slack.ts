@@ -81,31 +81,47 @@ function slackClient(
     const body = new URLSearchParams(token === undefined ? undefined : { token });
     for (const [key, value] of Object.entries(params))
       if (value !== undefined) body.set(key, String(value));
-    const response = await fetchImpl(`https://slack.com/api/${method}`, {
-      method: "POST",
-      body,
-      headers,
-      signal: AbortSignal.timeout(privateRead ? 3500 : 20_000),
-    });
-    if (response.status === 429) {
-      if (privateRead) await response.body?.cancel();
-      const wait = Number(response.headers.get("retry-after") ?? "1");
-      if (!privateRead && !retried && wait <= MAX_RETRY_AFTER_SECONDS) {
-        await new Promise((resolve) => setTimeout(resolve, wait * 1000));
-        return call(method, params, true);
-      }
-      throw new SlackError(method, "ratelimited");
-    }
-    let data: SlackResponse;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+        ),
+      privateRead ? 3500 : 20_000,
+    );
+    let retryAfter: number | undefined;
     try {
-      data = privateRead
-        ? await boundedSlackJson(response)
-        : ((await response.json()) as SlackResponse);
-    } catch {
-      throw new SlackError(method, `http_${response.status}`);
+      const response = await fetchImpl(`https://slack.com/api/${method}`, {
+        method: "POST",
+        body,
+        headers,
+        signal: controller.signal,
+      });
+      if (response.status === 429) {
+        if (privateRead) await response.body?.cancel();
+        const wait = Number(response.headers.get("retry-after") ?? "1");
+        if (!privateRead && !retried && wait <= MAX_RETRY_AFTER_SECONDS) {
+          retryAfter = wait;
+        } else {
+          throw new SlackError(method, "ratelimited");
+        }
+      } else {
+        let data: SlackResponse;
+        try {
+          data = privateRead
+            ? await boundedSlackJson(response)
+            : ((await response.json()) as SlackResponse);
+        } catch {
+          throw new SlackError(method, `http_${response.status}`);
+        }
+        if (!data.ok) throw new SlackError(method, data.error ?? `http_${response.status}`);
+        return data;
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    if (!data.ok) throw new SlackError(method, data.error ?? `http_${response.status}`);
-    return data;
+    await new Promise((resolve) => setTimeout(resolve, retryAfter! * 1000));
+    return call(method, params, true);
   };
   return (method, params) => call(method, params);
 }
