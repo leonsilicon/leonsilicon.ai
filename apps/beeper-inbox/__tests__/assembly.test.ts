@@ -439,6 +439,8 @@ void test(
       await waitFor(
         async () => matrix.sends.filter((send) => send.roomId === dot).length,
         (n) => n === 2,
+        // A refused send is tried again after 30 seconds.
+        60_000,
       );
       const followUp = matrix.sends.filter((send) => send.roomId === dot)[1];
       assert.equal(followUp.type, "m.room.encrypted");
