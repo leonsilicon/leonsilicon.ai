@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomInt } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -17,6 +17,7 @@ const BODY_PAGE_SIZE = 32_000;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const SEARCH_CURSOR_PREFIX = "gmail-page-";
 const MAX_SEARCH_CURSORS = 1024;
+const MAX_SEARCH_PAGE_REF = 2 ** 40 - 1;
 type GmailConfig = Pick<
   LeonPluginConfig,
   "companyId" | "agentId" | "disabledFeatures" | "dataDir" | "gmail"
@@ -110,26 +111,33 @@ export class GmailTools {
     if (!cursor.startsWith(SEARCH_CURSOR_PREFIX)) return cursor;
     const saved = this.#searchCursors.get(cursor);
     if (!saved) {
-      throw new Error("The Gmail cursor expired. Restart the search without a cursor.");
+      throw new Error(
+        "The Gmail page reference expired. Restart the search without a continuation.",
+      );
     }
     if (saved.searchKey !== searchKey) {
       throw new Error(
-        "Use the same query, page_size and include_spam_trash with this Gmail cursor.",
+        "Use the same query, page_size and include_spam_trash for this Gmail search continuation.",
       );
     }
     return saved.pageToken;
   }
 
-  #saveSearchCursor(searchKey: string, pageToken?: string): string | null {
-    if (!pageToken) return null;
+  #saveSearchCursor(searchKey: string, pageToken?: string) {
+    if (!pageToken) return { next_page_ref: null, next_cursor: null };
+    // The Tool Gateway gets a numeric reference. Gmail's token stays in this worker.
+    let pageRef: number;
+    let cursor: string;
+    do {
+      pageRef = randomInt(1, MAX_SEARCH_PAGE_REF + 1);
+      cursor = SEARCH_CURSOR_PREFIX + pageRef.toString(16);
+    } while (this.#searchCursors.has(cursor));
     if (this.#searchCursors.size >= MAX_SEARCH_CURSORS) {
       const oldest = this.#searchCursors.keys().next();
       if (!oldest.done) this.#searchCursors.delete(oldest.value);
     }
-    // Keep the upstream token inside the worker, including when the gateway logs the result.
-    const cursor = `${SEARCH_CURSOR_PREFIX}${randomUUID()}`;
     this.#searchCursors.set(cursor, { searchKey, pageToken });
-    return cursor;
+    return { next_page_ref: pageRef, next_cursor: cursor };
   }
 
   async search(params: Record<string, unknown>, run: ToolRunContext) {
@@ -138,10 +146,15 @@ export class GmailTools {
     const pageSize = boundedInteger(params.page_size ?? 10, "page_size", 1, 20);
     const includeSpamTrash = params.include_spam_trash === true;
     const searchKey = JSON.stringify([query, pageSize, includeSpamTrash]);
-    const pageToken = this.#resolveSearchCursor(params.cursor ?? params.page_token, searchKey);
+    let cursor = params.cursor ?? params.page_token;
+    if (params.page_ref !== undefined) {
+      const pageRef = boundedInteger(params.page_ref, "page_ref", 1, MAX_SEARCH_PAGE_REF);
+      cursor = SEARCH_CURSOR_PREFIX + pageRef.toString(16);
+    }
+    const pageToken = this.#resolveSearchCursor(cursor, searchKey);
     const page = await client.searchMessages(query, pageSize, pageToken, includeSpamTrash);
     if (!page.messages.length) {
-      return { messages: [], next_cursor: this.#saveSearchCursor(searchKey, page.nextPageToken) };
+      return { messages: [], ...this.#saveSearchCursor(searchKey, page.nextPageToken) };
     }
     this.#mailbox ??= (await client.profile()).emailAddress;
     const mailbox = this.#mailbox;
@@ -160,7 +173,7 @@ export class GmailTools {
     const unavailable = messages.flatMap(({ missing }) => (missing ? [missing] : []));
     return {
       messages: messages.flatMap(({ message }) => (message ? [message] : [])),
-      next_cursor: this.#saveSearchCursor(searchKey, page.nextPageToken),
+      ...this.#saveSearchCursor(searchKey, page.nextPageToken),
       ...(unavailable.length ? { unavailable_message_ids: unavailable } : {}),
     };
   }

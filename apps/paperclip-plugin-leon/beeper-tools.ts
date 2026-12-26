@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import {
@@ -16,6 +16,16 @@ import type { SlackTurnContext } from "#slack-gateway";
 
 const execFileAsync = promisify(execFile);
 
+// Paperclip's legacy tool gateway stops waiting after 10 seconds.
+const grokReceiptWaitMs = 5_000;
+const grokReceiptLifetimeMs = 15 * 60_000;
+
+interface GrokSend {
+  intent?: string;
+  result: Promise<unknown>;
+  settled: boolean;
+}
+
 export class BeeperAndGrokTools {
   private readonly config: LeonPluginConfig;
   private readonly slack: SlackWebClient;
@@ -23,6 +33,7 @@ export class BeeperAndGrokTools {
   private readonly getActiveTurn: (runId?: string) => SlackTurnContext | undefined;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
   private readonly remote?: RemoteBeeperTools;
+  private readonly grokSends = new Map<string, GrokSend>();
 
   constructor(opts: {
     config: LeonPluginConfig;
@@ -175,18 +186,91 @@ export class BeeperAndGrokTools {
     params: Record<string, unknown>,
     runId?: string,
   ): Promise<unknown> {
-    if (this.remote) return this.remote.call("grok", toolName, params, runId);
-    let effectiveParams = params;
-    if (toolName === "grok_bot_send") {
-      const routed = await this.routeAgentThread("Grok Bot", params, runId);
-      if (!routed.ok) return { error: routed.error };
-      effectiveParams = routed.params;
+    if (toolName === "grok_bot_send") return this.startGrokSend(params, runId);
+    if (toolName === "grok_bot_read" && "receipt" in params) {
+      const receipt = params.receipt;
+      if (typeof receipt === "string") {
+        const send = this.grokSends.get(receipt);
+        if (send) return send.settled ? send.result : this.pendingGrokSend(receipt);
+      }
+      return {
+        error:
+          "Grok send receipt unavailable. Check the dedicated Slack thread and grok_bots for delivery before sending again.",
+      };
     }
+    if (this.remote) return this.remote.call("grok", toolName, params, runId);
+    return this.runBeeper(["extension", "slack22grokbot", toolName, JSON.stringify(params)]);
+  }
+
+  private pendingGrokSend(receipt: string) {
+    return {
+      status: "pending",
+      receipt,
+      note: "The handoff is still in progress. Check it in a few seconds with grok_bot_read and this receipt.",
+    };
+  }
+
+  private async startGrokSend(params: Record<string, unknown>, runId?: string): Promise<unknown> {
+    const bot = params.bot;
+    const args = {
+      ...params,
+      bot:
+        bot === undefined || (typeof bot === "string" && /^task bot$/i.test(bot.trim()))
+          ? "Grok Bot"
+          : bot,
+      wait_seconds: params.wait_seconds ?? 0,
+    };
+    const intent = runId
+      ? createHash("sha256")
+          .update(
+            JSON.stringify([runId, Object.entries(args).sort(([a], [b]) => a.localeCompare(b))]),
+          )
+          .digest("hex")
+      : undefined;
+    if (intent) {
+      for (const [receipt, send] of this.grokSends) {
+        if (!send.settled && send.intent === intent) return this.pendingGrokSend(receipt);
+      }
+    }
+
+    const receipt = randomUUID();
+    const send: GrokSend = {
+      intent,
+      settled: false,
+      result: this.sendGrok(args, runId)
+        .catch(() => ({
+          error:
+            "Could not confirm the Grok handoff. Check the dedicated Slack thread before sending again.",
+        }))
+        .finally(() => {
+          send.settled = true;
+          setTimeout(() => this.grokSends.delete(receipt), grokReceiptLifetimeMs).unref();
+        }),
+    };
+    this.grokSends.set(receipt, send);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        send.result,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(this.pendingGrokSend(receipt)), grokReceiptWaitMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async sendGrok(params: Record<string, unknown>, runId?: string): Promise<unknown> {
+    if (this.remote) return this.remote.call("grok", "grok_bot_send", params, runId);
+    const routed = await this.routeAgentThread("Grok Bot", params, runId);
+    if (!routed.ok) return { error: routed.error };
     return this.runBeeper([
       "extension",
       "slack22grokbot",
-      toolName,
-      JSON.stringify(effectiveParams),
+      "grok_bot_send",
+      JSON.stringify(routed.params),
     ]);
   }
 }

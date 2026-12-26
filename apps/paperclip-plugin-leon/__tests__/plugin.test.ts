@@ -141,7 +141,7 @@ test("Paperclip can inspect the initial Slack image after AutoLinear moves the m
   assert.equal(imageRequests, 1);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /Source: slack channel=CDEST \(#leon-1-test\)/);
-  assert.match(prompts[0], /Follow next_cursor as cursor/);
+  assert.match(prompts[0], /Pass next_page_ref as the numeric page_ref/);
   assert.match(prompts[0], /gmail_download_attachment and inspect the local files/);
   assert.match(prompts[0], /Inspect them with the image-viewing tool before answering/);
   assert.match(prompts[0], /How do I do this\?$/);
@@ -1771,6 +1771,77 @@ test("Beeper configured off keeps both exact local binary commands", async (t) =
   });
 });
 
+test("a slow Grok handoff returns a receipt and only sends once", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = baseConfig(dir);
+  cfg.beeperBin = path.join(dir, "beeperd");
+  writeFileSync(
+    cfg.beeperBin,
+    '#!/bin/sh\nprintf "sent\\n" >> "$BEEPERD_HOME/grok-sends"\nprintf \'{"ok":true,"args":%s}\\n\' "$4"\n',
+    { mode: 0o700 },
+  );
+  const opened = Promise.withResolvers<void>();
+  const releaseSlack = Promise.withResolvers<void>();
+  let slackPosts = 0;
+  class SlowSlack extends SlackWebClient {
+    async authTest() {
+      return { teamId: "TTEST", userId: "UAPP", botId: "BAPP" };
+    }
+    async call(method: string) {
+      if (method === "conversations.history") return { ok: true, messages: [] };
+      assert.equal(method, "chat.postMessage");
+      slackPosts++;
+      opened.resolve();
+      await releaseSlack.promise;
+      return { ok: true, ts: "1796415681.578449", channel: "CTEST" };
+    }
+  }
+  const tools = new BeeperAndGrokTools({
+    config: cfg,
+    slack: new SlowSlack("test"),
+    codexRelay: null,
+    getActiveTurn: () => undefined,
+    log() {},
+  });
+  const args = {
+    bot: "Task Bot",
+    text: "Please sign in.",
+    slack_channel: "CTEST",
+    slack_thread_ts: "1796415563.902229",
+    wait_seconds: 0,
+  };
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = tools.callGrokTool("grok_bot_send", args, "run-1");
+  await opened.promise;
+  t.mock.timers.tick(5_000);
+  const pending = (await result) as { status: string; receipt: string };
+  t.mock.timers.reset();
+  assert.equal(pending.status, "pending");
+  assert.ok(pending.receipt);
+  assert.deepEqual(await tools.callGrokTool("grok_bot_send", args, "run-1"), pending);
+  const readReceipt = () => tools.callGrokTool("grok_bot_read", { receipt: pending.receipt });
+  assert.deepEqual(await readReceipt(), pending);
+
+  releaseSlack.resolve();
+  let receipt = await readReceipt();
+  for (
+    let attempt = 0;
+    attempt < 100 && (receipt as { status?: string }).status === "pending";
+    attempt++
+  ) {
+    await delay(10);
+    receipt = await readReceipt();
+  }
+  assert.deepEqual(receipt, {
+    ok: true,
+    args: { ...args, bot: "Grok Bot", slack_thread_ts: "1796415681.578449" },
+  });
+  assert.equal(slackPosts, 1);
+  assert.equal(await readFile(path.join(dir, "grok-sends"), "utf8"), "sent\n");
+});
+
 test("remote Paperclip tools preserve handoff provenance, park uncertain Slack writes, and save verified files", async (t) => {
   const dataDir = makeTempDir();
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
@@ -1796,6 +1867,7 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
   let dropSlack = false;
   const events: string[] = [];
   const grokKeys: (string | null)[] = [];
+  const grokTargets: unknown[][] = [];
   const grokEffects = new Set<string>();
   const dotEffects = new Map<string, Record<string, unknown>>();
   let reserved: Record<string, unknown> | undefined;
@@ -1948,6 +2020,7 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
       assert.ok(grokKey);
       grokKeys.push(grokKey);
       grokEffects.add(grokKey);
+      grokTargets.push([args.bot, args.wait_seconds]);
       assert.equal(args.slack_thread_ts, grokRoot);
       if (loseGrokResponse) {
         loseGrokResponse = false;
@@ -2069,7 +2142,7 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
   assert.equal(slackPostCount, 2);
   assert.equal((await readdir(path.join(dataDir, "agent-threads"))).includes("codex.db"), false);
 
-  const grok = { bot: "Grok Bot", text, slack_channel: channel, slack_thread_ts: grokRoot };
+  const grok = { text, slack_channel: channel, slack_thread_ts: grokRoot };
   assert.match(
     JSON.stringify(await tools.callGrokTool("grok_bot_send", grok, "grok-run")),
     /outcome is unknown/,
@@ -2080,6 +2153,10 @@ test("remote Paperclip tools preserve handoff provenance, park uncertain Slack w
     sent: { messageID: "$grok" },
   });
   assert.equal(grokKeys[0], grokKeys[1]);
+  assert.deepEqual(grokTargets, [
+    ["Grok Bot", 0],
+    ["Grok Bot", 0],
+  ]);
   assert.equal(grokEffects.size, 1);
 
   const onDisk = path.join(dataDir, "report.pdf");

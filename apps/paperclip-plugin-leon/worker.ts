@@ -413,9 +413,7 @@ function registerTools(ctx: PluginContext): void {
     [TOOL_NAMES.grokTaskComplete, "grok_task_complete"],
   ];
   for (const [toolName, grokName] of grokTools) {
-    reg(toolName, `Grok ${grokName}`, (p, run) =>
-      runtime!.beeper.callGrokTool(grokName, p, run.runId),
-    );
+    reg(toolName, null, (p, run) => runtime!.beeper.callGrokTool(grokName, p, run.runId));
   }
 
   // Orca Device CLI (3)
