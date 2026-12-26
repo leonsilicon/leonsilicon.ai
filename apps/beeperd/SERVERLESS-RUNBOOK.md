@@ -1,6 +1,6 @@
 # Beeper serverless cutover and rollback
 
-Run from the repository root in Bash 4+ with Node 24+, Vite+, and this checkout's dependencies. Use the same tools and revision on the old host, or run the exporter against a coherent offline snapshot copied from that host. Keep the device, Slack app and producer inventory in an approved private directory. Set `PRIVATE_RUN` to a new directory outside the checkout on an encrypted volume. Use `umask 077`, mode 0700 on directories and 0600 on files. Set `GO_HOME` to the old daemon's existing data directory, `BEEPERD_BIN` to its installed binary, and record `WORKER_USER`, `WORKER_DEVICE` and `OLD_DEVICE` from authenticated device inventories. Export `BEEPER_INBOX_URL` and its scoped admin bearer privately.
+Run from the repository root in Bash 4+ with Node 26.8.2+, Vite+, and this checkout's dependencies. Use the same tools and revision on the old host, or run the exporter against a coherent offline snapshot copied from that host. Keep the device, Slack app and producer inventory in an approved private directory. Set `PRIVATE_RUN` to a new directory outside the checkout on an encrypted volume. Use `umask 077`, mode 0700 on directories and 0600 on files. Set `GO_HOME` to the old daemon's existing data directory, `BEEPERD_BIN` to its installed binary, and record `WORKER_USER`, `WORKER_DEVICE` and `OLD_DEVICE` from authenticated device inventories. Export `BEEPER_INBOX_URL` and its scoped admin bearer privately.
 
 ## Offline rehearsal
 

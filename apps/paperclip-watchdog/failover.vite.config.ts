@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite-plus";
 
 export default defineConfig({
-  configFile: false,
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: false,
   logLevel: "warn",

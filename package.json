@@ -29,8 +29,8 @@
       "react-native-indexeddb-sqlite": "0.2.0",
       "typescript": "7.0.2",
       "varlock": "1.24.0",
-      "vite": "npm:@voidzero-dev/vite-plus-core@1.5.0",
-      "vite-plus": "1.5.0",
+      "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001",
+      "vite-plus": "1.11.1",
       "vscode-jsonrpc": "10.0.0",
       "yaml": "2.9.1",
       "zod": "4.6.7"
@@ -51,9 +51,9 @@
     "vite-plus": "catalog:"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=26.8.2"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "patchedDependencies": {
     "fake-indexeddb@6.2.7": "patches.gen/fake-indexeddb@6.2.7.patch"
   }

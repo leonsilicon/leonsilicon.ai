@@ -39,7 +39,7 @@ To add a site, create `www/<reversed host>/index.html` and its `package.json`. I
 
 ## Commands
 
-Use Node 24+ for runtime and tests, Bun 1.4.4 for the lockfile, and Vite+ 1.5.0 for development tasks.
+Use Node 26.8.2+ for runtime and tests, Bun 1.5.0 for the lockfile, and Vite+ 1.11.1 for development tasks.
 
 ```sh
 vp install

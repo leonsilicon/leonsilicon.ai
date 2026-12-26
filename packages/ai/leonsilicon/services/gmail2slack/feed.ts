@@ -293,13 +293,11 @@ export class GmailFeed {
       try {
         ts = (await this.#slack.post(channel, post.text, root ?? undefined)).ts;
       } catch (error) {
-        if (
-          !(
-            root &&
-            error instanceof SlackError &&
-            (error.code === "thread_not_found" || error.code === "message_not_found")
-          )
-        )
+        if (!(
+          root &&
+          error instanceof SlackError &&
+          (error.code === "thread_not_found" || error.code === "message_not_found")
+        ))
           throw error;
         this.#store.set(key, null);
         ts = (await this.#slack.post(channel, post.text)).ts;

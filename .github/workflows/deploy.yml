@@ -45,7 +45,7 @@ jobs:
           fetch-depth: 0
       - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: true
       # The newest push to main whose CI run (checks and deploy) succeeded. Diffing against it, rather
       # than against the push's own `before`, means a failed deploy is retried by the next push.
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: true
       # On the first rollout, the selector has to be reachable before the sync sends it jobs.
       - name: Wait for FeedWaker
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: true
       - run: node packages/ai/leonsilicon/configs/todoist-automations/_todoist-automations.ts push --yes
 

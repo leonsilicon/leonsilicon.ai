@@ -62,7 +62,7 @@ Personal prefs that aren't part of the setup (agent personas and memory, for exa
 
 ## Commands
 
-Install with Node 24+, Bun 1.4.4 and Vite+ 1.5.0:
+Install with Node 26.8.2+, Bun 1.5.0 and Vite+ 1.11.1:
 
 ```sh
 vp install

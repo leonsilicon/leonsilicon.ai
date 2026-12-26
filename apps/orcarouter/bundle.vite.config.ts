@@ -10,7 +10,6 @@ import { VERSION } from "@-/ai.leonsilicon.services.orcarouter";
 const BUNDLE = "orcarouter.mjs";
 
 export default defineConfig({
-  configFile: false,
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: false,
   logLevel: "warn",
