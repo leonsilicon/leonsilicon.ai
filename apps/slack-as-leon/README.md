@@ -22,7 +22,7 @@ This is a Worker of its own, like every `*.leonsilicon.ai` service since 2026-11
 
 ## Deploy
 
-Pushes to `main` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml), after CI's checks). By hand:
+Pushes to `trunk` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml), after CI's checks). By hand:
 
 ```sh
 vpr -w deploy:slack-as-leon

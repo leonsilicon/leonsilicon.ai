@@ -1,6 +1,6 @@
 # @-/ai.leonsilicon.configs.todoist-automations
 
-Leon's [Todoist Automations](https://www.todoist.com/automations), as the manifests Todoist runs, one per automation in [`@assets/`](@assets/). This repo is their source of truth: every run of the [Deploy workflow](../../../../../.github/workflows/deploy.yml) (each push to `main`) runs `push --yes`, which publishes each manifest Todoist doesn't match.
+Leon's [Todoist Automations](https://www.todoist.com/automations), as the manifests Todoist runs, one per automation in [`@assets/`](@assets/). This repo is their source of truth: every run of the [Deploy workflow](../../../../../.github/workflows/deploy.yml) (each push to `trunk`) runs `push --yes`, which publishes each manifest Todoist doesn't match.
 
 To change one, edit its manifest here, or build the change in Todoist's Automations agent and `pull` it into the repo before the next deploy; a change left only in Todoist is overwritten.
 

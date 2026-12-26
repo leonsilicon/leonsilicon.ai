@@ -10,7 +10,7 @@ Runs [grokbot22zami](../../packages/ai/leonsilicon/services/grokbot22zami/README
 
 ## Deploy
 
-Automatic on push to `main`; by hand `vpr -w deploy:grokbot22zami` (typecheck, build, then `_varlock-cf deploy`, which uploads the `#grokbot22zami` items with cf).
+Automatic on push to `trunk`; by hand `vpr -w deploy:grokbot22zami` (typecheck, build, then `_varlock-cf deploy`, which uploads the `#grokbot22zami` items with cf).
 
 ## Health
 

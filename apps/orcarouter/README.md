@@ -30,7 +30,7 @@ It needs macOS, Node 24+ as `node` on Orca's PATH, `vp install` in this checkout
 | `/orcarouter.json` | That file's version, size, SHA-256 and build time                                                            |
 | `/healthz`         | Up while the file is there to download, with the same fields                                                 |
 
-The Deploy workflow deploys it on a push to `main` that changes the router or the site (`vpr -w deploy:orcarouter`), so the download always matches `main`. Tests: `node --test apps/orcarouter/__tests__/*.test.ts` (part of `vpr -w test`).
+The Deploy workflow deploys it on a push to `trunk` that changes the router or the site (`vpr -w deploy:orcarouter`), so the download always matches `trunk`. Tests: `node --test apps/orcarouter/__tests__/*.test.ts` (part of `vpr -w test`).
 
 ## Logs
 

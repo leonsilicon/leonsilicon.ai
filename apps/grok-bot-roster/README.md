@@ -10,7 +10,7 @@ Runs the [Grok Bot admin](../../packages/ai/leonsilicon/services/grok-bot-roster
 
 ## Deploy
 
-Automatic on push to `main`; by hand `vpr -w deploy:grok-bot-roster` (typecheck, build, then `_varlock-cf deploy`, which uploads the `#grok-bot-roster` items with cf).
+Automatic on push to `trunk`; by hand `vpr -w deploy:grok-bot-roster` (typecheck, build, then `_varlock-cf deploy`, which uploads the `#grok-bot-roster` items with cf).
 
 ## Health
 

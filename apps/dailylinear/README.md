@@ -23,7 +23,7 @@ One Durable Object runs one day at a time, so the alarm, the cron and a hand-run
 
 ## Deploy
 
-Pushes to `main` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml)). By hand:
+Pushes to `trunk` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml)). By hand:
 
 ```sh
 vpr -w deploy:dailylinear

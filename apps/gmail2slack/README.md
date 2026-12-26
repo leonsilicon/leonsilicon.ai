@@ -23,7 +23,7 @@ The deployed script ID `gmail-feed` keeps the existing Durable Object, Gmail his
 
 ## Deploy
 
-A push to `main` deploys it when it changed, like the other Workers ([DEVELOPMENT.md](../../DEVELOPMENT.md#deploying)). By hand:
+A push to `trunk` deploys it when it changed, like the other Workers ([DEVELOPMENT.md](../../DEVELOPMENT.md#deploying)). By hand:
 
 ```sh
 vpr -w deploy:gmail2slack

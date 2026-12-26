@@ -30,7 +30,7 @@ The Worker only verifies and queues. One Durable Object, `SyncObject`, drains a 
 
 The deploy task targets the existing Cloudflare script `linear-slack-sync` to keep `SyncObject`'s queue and mappings. Its custom domain serves the registered webhook URLs.
 
-Pushes to `main` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml), after CI's checks). By hand:
+Pushes to `trunk` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml), after CI's checks). By hand:
 
 ```sh
 vpr -w deploy:slack22linear

@@ -302,7 +302,7 @@ PAPERCLIP_SSH=root@<host> PAPERCLIP_CONTAINER=<container> apps/paperclip-watchdo
 
 Without `--start` it replaces the code (`watchdog.py`, `backup.py` and `end-leftover`). With it, it also writes the settings file, the outside monitor's address and token (which needs Infisical access in the root `.env`) and the systemd units, creates the API key when the host has none, starts the two timers, and sets up the host (above) and its security updates. It restarts no daemon: a changed drop-in takes effect at the daemon's next start.
 
-The Worker deploys on a push to `main`, like the other Workers. Its token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in Infisical's `/paperclip-watchdog`, is shared with the host: after changing it, deploy the Worker and run the host script with `--start`.
+The Worker deploys on a push to `trunk`, like the other Workers. Its token, `PAPERCLIP_WATCHDOG_HEARTBEAT_TOKEN` in Infisical's `/paperclip-watchdog`, is shared with the host: after changing it, deploy the Worker and run the host script with `--start`.
 
 ## Backup model provider
 

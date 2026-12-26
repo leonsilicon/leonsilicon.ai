@@ -36,7 +36,7 @@ Paperclip ──HTTPS + bearer──▶ kvm-pilot.leonsilicon.ai: Worker "kvm-pi
 
 ## Deploy
 
-- **Worker.** Pushes to `main` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:kvm-pilot`.
+- **Worker.** Pushes to `trunk` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:kvm-pilot`.
 - **Server.** By hand, from the MacBook:
 
   ```sh

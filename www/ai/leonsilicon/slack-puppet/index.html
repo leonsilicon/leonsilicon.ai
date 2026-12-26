@@ -56,7 +56,7 @@
           <p>
             Outgoing messages carry a marker that the
             <a
-              href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/paperclip-plugin-leon/README.md"
+              href="https://github.com/leonsilicon/leonsilicon.ai/blob/trunk/apps/paperclip-plugin-leon/README.md"
               >Paperclip plugin’s guard</a
             >
             uses to recognize the Worker’s posts and avoid reply loops. Cloudflare KV tracks
@@ -90,14 +90,14 @@
               <strong>Configure your own Worker.</strong> Put an authorized Slack web session, a
               blocked-user list, and separate MCP tokens in Infisical using the
               <code>#slack-as-leon</code> group in the
-              <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/.env.schema"
+              <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/trunk/.env.schema"
                 >environment schema</a
               >. Configure the rate-limit KV binding.
             </li>
             <li>
               <strong>Deploy and connect.</strong> Enable the
               <a
-                href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/paperclip-plugin-leon/README.md"
+                href="https://github.com/leonsilicon/leonsilicon.ai/blob/trunk/apps/paperclip-plugin-leon/README.md"
                 >Paperclip plugin’s guard</a
               >, deploy the Worker, and check <code>/healthz</code> before connecting clients. Use
               <code>slack_bots</code> for a read-only check with the Paperclip token.
@@ -120,10 +120,11 @@
     </main>
 
     <footer class="shell site-footer">
-      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/apps/slack-as-leon/README.md"
+      <a
+        href="https://github.com/leonsilicon/leonsilicon.ai/blob/trunk/apps/slack-as-leon/README.md"
         >Source and runbook</a
       >
-      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/main/DEVELOPMENT.md#deploying"
+      <a href="https://github.com/leonsilicon/leonsilicon.ai/blob/trunk/DEVELOPMENT.md#deploying"
         >Deployment workflow</a
       >
     </footer>

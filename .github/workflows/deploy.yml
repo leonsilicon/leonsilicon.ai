@@ -2,14 +2,14 @@ name: Deploy
 
 # Deploys the Cloudflare Workers (autolinear, cronometer, dailylinear, feedwaker, gmail2slack,
 # grok-bot-roster, grokbot22zami, kvm-pilot, orcarouter, paperclip-watchdog, slack-as-leon / slack-puppet, slack22linear, tailscale22dns) whose code
-# changed since the last successful run on main, and publishes the Todoist Automations on every run. CI
-# calls this after its checks pass on a push to main; it can also be run by hand (Actions → Deploy → Run
+# changed since the last successful run on trunk, and publishes the Todoist Automations on every run. CI
+# calls this after its checks pass on a push to trunk; it can also be run by hand (Actions → Deploy → Run
 # workflow) for all or chosen Workers, or to delete a Worker that is no longer in the repository
 # (`retire`). What runs on the Paperclip host is deployed by hand (DEVELOPMENT.md).
 #
 # Each Worker deploys with cf (the Cloudflare CLI) from its cloudflare.config.ts, built through Vite+.
 #
-# Secrets live in the `production` environment, which only main can use: CLOUDFLARE_API_TOKEN (an
+# Secrets live in the `production` environment, which only trunk can use: CLOUDFLARE_API_TOKEN (an
 # account-owned token: Workers Scripts edit, Workers Routes edit on leonsilicon.ai, Account Settings read,
 # Queues Write on this account for consumer registration (also permits queue lookup), and Connectivity
 # Directory bind for the cronometer and kvm-pilot Workers' VPC bindings to the Paperclip host), INFISICAL_CLIENT_ID and
@@ -47,15 +47,16 @@ jobs:
         with:
           node-version: "26"
           cache: true
-      # The newest push to main whose CI run (checks and deploy) succeeded. Diffing against it, rather
-      # than against the push's own `before`, means a failed deploy is retried by the next push.
+      # The newest push to trunk whose CI run (checks and deploy) succeeded. Diffing against it, rather
+      # than against the push's own `before`, means a failed deploy is retried by the next push. CI only
+      # runs on pushes to trunk, and runs from before 2026-12-26 are listed under its old name, main.
       - name: Find the last successful deploy
         id: base
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
+          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       # Hold the new scripts through bootstrap. The existing receiver (slack22linear) deploys

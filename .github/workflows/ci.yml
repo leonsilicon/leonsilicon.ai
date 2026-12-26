@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [trunk]
   pull_request:
 
 permissions:
@@ -65,10 +65,10 @@ jobs:
           node --test apps/beeper-inbox/__tests__/shadow-profile.test.ts
           cd apps/beeper-inbox && node_modules/.bin/cf deploy --dry-run --mode shadow
 
-  # Pushes to main deploy the Cloudflare Workers they changed, once the checks above pass.
+  # Pushes to trunk deploy the Cloudflare Workers they changed, once the checks above pass.
   deploy:
     needs: check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
     uses: ./.github/workflows/deploy.yml
     secrets: inherit
     permissions:

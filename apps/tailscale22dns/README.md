@@ -19,7 +19,7 @@ A name only resolves the machine. HTTPS under the new name needs a certificate o
 
 ## Deploy
 
-Pushes to `main` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml)). By hand:
+Pushes to `trunk` deploy it automatically when they change its code ([Deploy workflow](../../.github/workflows/deploy.yml)). By hand:
 
 ```sh
 vpr -w deploy:tailscale22dns

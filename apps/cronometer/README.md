@@ -37,7 +37,7 @@ The host units run their program inside the container with `docker exec`, like t
 
 ## Deploy
 
-- **Worker.** Pushes to `main` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:cronometer`. `_varlock-cf deploy` uploads its secret too. The Workers VPC binding needs the deploy token's Connectivity Directory bind permission.
+- **Worker.** Pushes to `trunk` deploy it when they change it ([Deploy workflow](../../.github/workflows/deploy.yml)); by hand, `vpr -w deploy:cronometer`. `_varlock-cf deploy` uploads its secret too. The Workers VPC binding needs the deploy token's Connectivity Directory bind permission.
 - **Server.** By hand, from the MacBook:
 
   ```sh
